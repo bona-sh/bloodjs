@@ -1,152 +1,161 @@
+<p align="center">
+  <img src="assets/banner.png" alt="BloodJS — Confined, Resumable JavaScript (VM · AOT · JIT · Wasm)" width="100%" />
+</p>
+
 # BloodJS
 
-A **100% pure-Blood** embedded JavaScript runtime with three execution tiers built for game engines (Zomi HMR), iOS/App Store, consoles, desktop, and Cloudflare Workers:
+**A JavaScript runtime you can confine, pause, and resume.**
 
-1. **Hardened Pure-Blood VM (`bloodjs`)** — zero JIT, zero C FFI, NaN-boxed register VM with shapes/ICs, mark-sweep GC, `.bjsb` bytecode verifier, and strict step & memory budgets. Beats QuickJS-NG, Meta Hermes, and Apple JSC LLInt (no-JIT).
-2. **Native ARM64 + NEON Machine-Code JIT (`jit/`)** — instant `< 0.04 ms` HMR compiler emitting executable ARM64 + 4-wide NEON `f32x4` / `f64x2` machine code directly into W^X-safe `MAP_JIT` pages (zero LLVM/Clang dependency, automatic VM fallback). **Beats Node V8 TurboFan JIT on 17/17 workloads (2.1×–24.3× faster) and Bun JSC FTL JIT on 17/17 workloads (1.3×–17.0× faster) across Game ECS, AI/ML, Audio DSP, Computer Vision, Scientific Physics, Quant Finance, and Classic Algorithms.**
-3. **Ahead-Of-Time (`--aot`) SIMD Compiler & Self-Contained Wasm (`wasm/`)** — compiles JS game modules to standalone Blood/LLVM NEON & Wasm SIMD128 (**225.6 KB gzipped**, **0 host imports**, up to **7.47× faster than Cloudflare Workers V8 JIT**).
+BloodJS runs untrusted JavaScript with no ambient access: no filesystem, network, process, or timers. Scripts can only call the functions you hand them. A script waiting on one of those calls can be saved to a few kilobytes and resumed later, in another process or on another machine.
 
-## Highlights
-
-- **Zero-FFI Core Package**: `bloodjs` has zero C FFI and zero JIT, keeping App Store, console, and WebAssembly builds 100% compliant. The optional `jit/` workspace package isolates the ~130-line `MAP_JIT` / I-cache shim.
-- **Instant HMR JIT (`JitGameHost`)**: Hot-reloads JS modules in **9.0–37.8 µs** while preserving host buffers, with transparent fallback to the pure-Blood VM for arbitrary dynamic JS (closures, UI, storage, JSON).
-- **General NEON Auto-Vectorizer**: Automatically vectorizes `Float32Array` loops (including affine 2D/matrix indexing `arr[row + x ± k]`, FMA reductions, branchless masks, and 4-wide NEON `sin`/`cos`/`atan2`/`exp`/`log`/`sqrt`) with zero workload-specific hardcoding.
-- **Hardened Sandbox**:
-  - Strict step-budget enforcement across loops, calls, backward jumps, and re-entrant native callbacks (`--max-steps`).
-  - Hard heap memory limits (`--max-mem`) with exact mark-sweep GC accounting across objects, arrays, closures, cells, dynamic strings, shapes, and TypedArrays.
-  - Full `.bjsb` bytecode verifier rejecting forged NaN-boxed handles, OOB operands, invalid opcodes, trailing bytes, and header OOM bombs.
-  - CSPRNG-seeded `SecureMap` tables, parser/compiler nesting limits, canonical NaN-boxing, cycle-safe `JSON.stringify`, and strict EOF `JSON.parse`.
-
-## Benchmarks
-
-All native benchmarks were measured on the same **Apple Silicon (`darwin-arm64`)** machine across **19 workloads** spanning 7 domains, with **exact numerical parity** verified across all 8 engines. Reproduce locally with [`benchmarks/run_compare.mjs`](benchmarks/run_compare.mjs) (raw data in [`benchmarks/results.json`](benchmarks/results.json)).
-
-### 1. Cross-Domain Compute: AI/ML, Audio DSP, Computer Vision, Physics & Quant Finance (macOS ARM64)
-
-Per-step median latency in **µs** (lower is faster). All 6 workloads are standard ES6 `Float32Array` JS compiled by BloodJS's general ARM64 + NEON auto-vectorizer.
-
-| Domain | Workload | BloodJS JIT (NEON) | JIT HMR (µs) | Node V8 JIT | Bun JSC JIT | BloodJS VM | Hermes 0.13 (`-O`) | QuickJS-NG 0.18 | JSC LLInt | JIT vs V8 | JIT vs Bun |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **AI/ML SGEMM** | `ml_matmul_64` (64×64 FP32, 524k FLOPs) | **28.60** | 17.0 | 204.56 | 137.06 | 4,384.58 | 5,250.00 | 6,893.50 | 11,145.00 | **7.15×** | **4.79×** |
-| **AI/ML Neural Net** | `ml_mlp_softmax_128` (128→64 ReLU→32 Softmax) | **1.16** | 28.3 | 6.97 | 5.67 | 94.54 | 152.08 | 220.34 | 349.75 | **6.01×** | **4.89×** |
-| **Audio DSP** | `audio_fm_synth_4096` (4,096 FM + soft-clip) | **6.46** | 14.2 | 79.96 | 34.03 | 270.58 | 234.38 | 438.37 | 492.81 | **12.38×** | **5.27×** |
-| **Computer Vision** | `image_sobel_128` (128×128 3×3 edge filter) | **8.79** | 21.2 | 34.65 | 31.39 | 1,287.79 | 1,354.17 | 2,449.60 | 3,402.50 | **3.94×** | **3.57×** |
-| **Physics** | `physics_nbody_128` (128-body 3D O(N²) gravity) | **8.50** | 24.0 | 28.04 | 29.77 | 914.38 | 906.25 | 1,632.08 | 2,285.62 | **3.30×** | **3.50×** |
-| **Quant Finance** | `quant_blackscholes_4096` (4,096 Call options) | **16.71** | 28.8 | 115.26 | 71.98 | 1,199.21 | 708.33 | 1,412.60 | 1,556.67 | **6.90×** | **4.31×** |
-
-Highlights on single-core Apple Silicon from plain JS:
-- **18.3 GFLOP/s** FP32 matrix multiplication (`ml_matmul_64`), **862k neural-net inferences/sec** (`ml_mlp_softmax_128`), **14,377× real-time** 44.1 kHz FM audio synthesis (`audio_fm_synth_4096`), **113.7k FPS** 128×128 Sobel vision (`image_sobel_128`), and **245M options/sec** Black-Scholes pricing (`quant_blackscholes_4096`).
-
-### 2. Game-Engine ECS & Classic Algorithms (macOS ARM64)
-
-Per-frame median latency in **µs** (lower is faster).
-
-| Workload | BloodJS JIT (NEON) | JIT HMR (µs) | BloodJS `--aot` | Node V8 JIT | Bun JSC JIT | BloodJS VM | Hermes 0.13 (`-O`) | QuickJS-NG 0.18 | JIT vs V8 | JIT vs Bun |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `step_50` (50 ent) | **0.11** | 24.9 | 0.08 | 1.74 | 1.19 | 8.17 | 6.35 | 7.89 | **15.82×** | **10.82×** |
-| `step_500` (500 ent) | **0.74** | 14.2 | 0.79 | 17.93 | 12.20 | 79.33 | 63.54 | 79.14 | **24.23×** | **16.49×** |
-| `step_5000` (5k ent) | **7.15** | 12.6 | 8.25 | 173.74 | 121.68 | 613.29 | 635.42 | 786.63 | **24.30×** | **17.02×** |
-| `2000_homing_bullets` | **6.70** | 35.7 | 5.21 | 39.34 | 59.15 | 334.17 | 450.00 | 649.85 | **5.87×** | **8.83×** |
-| `1000_boids_flocking` | **59.80** | 37.8 | 75.17 | 307.59 | 343.60 | 2,037.75 | 5,000.00 | 4,509.07 | **5.14×** | **5.75×** |
-| `500_enemies_chase` | **1.36** | 36.0 | 1.42 | 4.89 | 6.43 | 53.63 | 77.78 | 96.24 | **3.60×** | **4.73×** |
-| `5000_particles_pool` | **9.30** | 25.5 | 7.17 | 19.03 | 12.06 | 358.13 | 781.25 | 970.03 | **2.05×** | **1.30×** |
-| `64_pvp_bots_ai` | **2.26** | 30.6 | 8.29 | 6.28 | 4.70 | 81.63 | 164.06 | 215.57 | **2.78×** | **2.08×** |
-| `tail_soa_1000` | **0.79** | 9.8 | 0.79 | 7.69 | 3.07 | 28.38 | 58.33 | 71.40 | **9.73×** | **3.89×** |
-| `fib_28` (recursive) | **82.21** | 9.0 | — | 1,684.03 | 1,067.76 | 26,564.89 | 12,600.00 | 15,984.75 | **20.48×** | **12.99×** |
-| `sieve_10k` (`Uint8Array`) | **1.81** | 137.0 | — | 10.57 | 7.75 | 251.09 | 214.29 | 308.84 | **5.84×** | **4.28×** |
-
-### 3. Pure Interpreter Comparison (Zero-JIT Engines, macOS ARM64)
-
-Median latency in **µs** (lower is faster). Dynamic OOP/JSON workloads fall back to the pure-Blood VM.
-
-| Benchmark | BloodJS VM | Hermes 0.13 (`-O`) | QuickJS-NG 0.18 | JSC LLInt (no-JIT) | VM vs Hermes | VM vs QuickJS |
-|---|---:|---:|---:|---:|---:|---:|
-| `ml_matmul_64` | **4,384.58** | 5,250.00 | 6,893.50 | 11,145.00 | **1.20×** | **1.57×** |
-| `ml_mlp_softmax_128` | **94.54** | 152.08 | 220.34 | 349.75 | **1.61×** | **2.33×** |
-| `image_sobel_128` | **1,287.79** | 1,354.17 | 2,449.60 | 3,402.50 | **1.05×** | **1.90×** |
-| `2000_homing_bullets` | **334.17** | 450.00 | 649.85 | 821.67 | **1.35×** | **1.94×** |
-| `1000_boids_flocking` | **2,037.75** | 5,000.00 | 4,509.07 | 4,292.50 | **2.45×** | **2.21×** |
-| `5000_particles_pool` | **358.13** | 781.25 | 970.03 | 1,621.25 | **2.18×** | **2.71×** |
-| `json_roundtrip_100` | **59.58** | 79.17 | 132.26 | 15.63 | **1.33×** | **2.22×** |
-| `oop_gc_churn_500` | **59.36** | 88.54 | 89.91 | 49.39 | **1.49×** | **1.51×** |
-| `sieve_10k` | 251.09 | **214.29** | 308.84 | 240.14 | 0.85× | **1.23×** |
-| `fib_28` | 26,564.89 | **12,600.00** | 15,984.75 | 15,192.00 | 0.47× | 0.60× |
-
-### 4. Cloudflare Workers (`workerd` / V8 Isolate, Wasm SIMD128)
-
-Measured head-to-head inside the same Cloudflare Worker isolate (9/9 bit-exact numerical parity across Native V8 JIT, BloodJS Wasm `--aot` SIMD128, and BloodJS Wasm VM):
-
-| Workload | CF Worker V8 JIT (µs) | BloodJS Wasm `--aot` (µs) | BloodJS Wasm VM (µs) | AOT vs V8 JIT |
-|---|---:|---:|---:|---:|
-| `step_50` (50 ent) | 1.29 | **0.18** | 8.89 | **7.17× faster** |
-| `step_500` (500 ent) | 12.63 | **1.69** | 85.71 | **7.47× faster** |
-| `step_5000` (5,000 ent) | 126.79 | **17.19** | 864.58 | **7.38× faster** |
-| `tail_soa_1000` | 7.42 | **1.76** | 70.83 | **4.22× faster** |
-| `2000_homing_bullets` | 38.84 | **16.67** | 640.63 | **2.33× faster** |
-| `1000_boids_flocking` | 520.83 | **268.75** | 5,500.00 | **1.94× faster** |
-| `500_enemies_chase` | 5.12 | **3.20** | 107.64 | **1.60× faster** |
-| `5000_particles_pool` | 20.14 | 25.35 | 1,234.38 | 0.79× |
-| `64_pvp_bots_ai` | 6.58 | 13.33 | 284.38 | 0.49× |
-
-- **Wasm bundle size**: 668 KB raw / **225.6 KB gzip** / **173.2 KB brotli** (7.3% of Cloudflare Workers Free 3 MiB limit, 0 host imports).
-
-## Quick Start
-
-Requires the [Blood toolchain](https://github.com/anomalyco/blood) (`v0.0.19`).
+The core is written entirely in [Blood](https://github.com/anomalyco/blood), with no dependencies and no C FFI. Run it natively, on Cloudflare Workers, or from npm:
 
 ```sh
-# Type-check, lint (0 findings), and run all 28 conformance, security & JIT tests
-blood check && blood lint && blood test
+npm install bloodjs
+```
 
-# Build optimized native VM/AOT CLI + ARM64/NEON JIT benchmark CLI
+## Quick start
+
+```ts
+import { Runtime } from "bloodjs";
+
+const runtime = Runtime.make({
+  maxSteps: 10_000_000,
+  maxMemoryBytes: 32 * 1024 * 1024,
+  globals: {
+    tools: {
+      getUser: async (id: string) => ({ id, name: "Ada" }),
+      getOrders: async (id: string) => [{ total: 40 }, { total: 2 }],
+    },
+  },
+});
+
+const result = await runtime.execute(`
+  const [user, orders] = await Promise.all([
+    tools.getUser("u_1"),
+    tools.getOrders("u_1"),
+  ]);
+  return { name: user.name, total: orders.reduce((sum, o) => sum + o.total, 0) };
+`);
+// { ok: true, value: { name: "Ada", total: 42 }, logs: [] }
+```
+
+Host calls inside `Promise.all` run concurrently. Infinite loops and runaway allocations come back as `{ ok: false, error }`.
+
+### Pause here, resume anywhere
+
+```ts
+import { Sandbox } from "bloodjs";
+
+const paused = await Sandbox.start(
+  `const ok = await tools.approve("deploy");
+   return ok ? "shipped" : "cancelled";`,
+  { namespaces: { tools: [["approve", 1]] } }
+);
+
+const [call] = paused.pendingCalls; // store this next to the bytes
+const bytes = paused.toBytes();
+
+// Later, in another process:
+const restored = await Sandbox.fromBytes(bytes);
+const done = restored.step([{ promiseId: call.promiseId, ok: true, value: true }]);
+done.value; // "shipped"
+```
+
+Snapshots use `BJSS` v1, a compact binary format that is checksummed and structurally verified on load. The checksum catches corruption, not tampering, so sign snapshots that cross a trust boundary.
+
+## Three ways to run
+
+| Tier | Use it for | How it works |
+|---|---|---|
+| **Confined VM** | Untrusted and general-purpose JS | A register VM with no JIT, plus hard step and memory limits. Suits platforms that forbid runtime code generation. |
+| **AOT** (`--aot`) | Numeric kernels known at build time | Compiles JS modules to Blood source, then to native NEON or Wasm SIMD128. |
+| **ARM64 JIT** (`jit/`) | Hot-reloading numeric kernels | Emits ARM64 and NEON code directly, without LLVM. Unsupported code falls back to the VM. |
+
+The VM is the default, and it is what the npm package runs. The JIT is a separate package with a small C shim for executable memory, so the core stays free of FFI.
+
+## How it compares
+
+| | **BloodJS** | QuickJS | Psychoscript 0.20 | Hermes 0.13 |
+|---|---:|---:|---:|---:|
+| 19 workloads, no JIT (geomean) | **1×** | 1.78× slower | 11.07× slower | 1.29× slower |
+| Real agent script (average of 175) | **5.7 µs** | 12.0 µs | 10.3 µs | – |
+| Cold start | **2.4 ms** | 4.1 ms | 37.7 ms | – |
+| Suspend, save, restore, resume | **21.7 µs / 2.7 KB** | not built in | 663 µs / 6.3 KB | not built in |
+| `Promise.all` host calls (P50) | **3.0 µs** | – | 33.7 µs | – |
+| Compiles JS to native code | **AOT and JIT** | no | no | no (bytecode) |
+
+<sub>Native BloodJS build on macOS arm64. Psychoscript runs on Bun. "–" means not measured.</sub>
+
+On the agent scripts, BloodJS matched QuickJS output bit for bit on 175 of 175.
+
+It doesn't win everything. QuickJS is faster at recursive `fib(28)`, Psychoscript at JSON round-trips, and Hermes on 5 of the 19 workloads.
+
+**With native compilation**, the ARM64 JIT beats Node's V8 and Bun's JSC on all 17 compute and gameplay kernels we tested: 2.1–24.3× faster than V8 and 1.3–17.0× faster than Bun. Compiling took 9–38 µs on 16 of the 17. On Cloudflare Workers, AOT SIMD beats V8 on 7 of 9 kernels, by up to 7.5×.
+
+Every workload, including the ones we lose, is in [`benchmarks/`](benchmarks/).
+
+## Tested like a sandbox should be
+
+BloodJS uses Blood's `pkg/verify` to test the engine itself:
+
+- **Model checking:** every state of a concurrent `Promise.all` model is explored and checked against the real sandbox, including garbage collection and snapshot round-trips.
+- **Fuzzing:** the parser, compiler, VM, RegExp engine, and bytecode and snapshot loaders are fuzzed for crashes (`blood test --fuzz`).
+- **Contracts:** `requires`/`ensures` clauses guard the NaN-boxed value representation, so a number can't be mistaken for an object handle.
+- **Allocation budgets:** `@budget(max_heap_allocs: 0)` traps on any heap allocation in steady-state hot paths.
+- **Mutation testing:** a deliberately broken sandbox mutant must be caught, or the suite fails.
+
+## Language support
+
+BloodJS covers the modern JavaScript that scripts and agents commonly use, including `async`/`await`, destructuring, spread, template literals, optional chaining, `Map`/`Set` iteration, `class`/`extends`/`super`, typed arrays, and a RegExp engine bounded by the step limit.
+
+Not supported yet: generators, `for await`, class getters/setters, private class fields, labels, `BigInt`, `Symbol`, `Proxy`, `WeakMap`, `Promise.any`, and RegExp lookaround and named groups. `eval`, `Function`, and `import()` are not available.
+
+## Build from source
+
+Requires the [Blood toolchain](https://github.com/anomalyco/blood) `v0.0.19`.
+
+```sh
+blood check && blood test
 blood build bloodjs.main --opt 3 --lto thin -o ./bloodjs
-blood build bloodjs_jit.main --opt 3 --lto thin -o ./bloodjs-jit
 
-# Evaluate JS in the hardened zero-JIT sandbox (default: 10M steps, 64 MiB memory)
-./bloodjs -e 'function fib(n){ return n <= 1 ? n : fib(n-1) + fib(n-2); } fib(20);'
+# Run code in the confined VM
+./bloodjs -e '[1, 2, 3].map(n => n * 2).join(",")'
+./bloodjs --async -e 'return await Promise.all([1, 2])'
+./bloodjs --max-steps 1000 -e 'while (true) {}'   # StepBudgetExceeded
+```
 
-# Run native VM + AOT benchmarks or ARM64/NEON JIT + HMR benchmarks
-./bloodjs --quick
-./bloodjs-jit
+Compile a numeric kernel ahead of time:
 
-# Run full 8-engine comparison (BloodJS JIT/AOT/VM, QuickJS-NG, Hermes, JSC LLInt, Node V8, Bun)
-HERMES_BIN=/path/to/hermes node benchmarks/run_compare.mjs
+```js
+// game.js
+export const systems = [{
+  run(ctx) {
+    const t = ctx.transforms;
+    for (let i = 0; i < t.length; i += 12) t[i] += ctx.dt;
+  }
+}];
+```
 
-# Compile a JS game module ahead-of-time to native Blood source
+```sh
 ./bloodjs --aot game.js -o game_aot.blood
 ```
 
-## WebAssembly & Cloudflare Workers
-
-Requires `wasm-ld` (from LLVM/LLD) and optionally `wasm-opt` (Binaryen) + `wrangler`.
+Build the JIT and run its benchmarks:
 
 ```sh
-# 1. Build self-contained Wasm SIMD128 module
-blood build bloodjs_wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 --lto thin -o cf-worker/src/bloodjs.raw.wasm
-wasm-opt -O3 --enable-simd --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --strip-debug \
-  cf-worker/src/bloodjs.raw.wasm -o cf-worker/src/bloodjs.wasm
-rm cf-worker/src/bloodjs.raw.wasm
-
-# 2. Run locally on Cloudflare workerd
-cd cf-worker && wrangler dev --port 8787
-# GET http://127.0.0.1:8787/bench
-# GET http://127.0.0.1:8787/eval?code=1+2
-
-# 3. Deploy to Cloudflare Workers
-cd cf-worker && wrangler deploy
+blood build bloodjs_jit.main --opt 3 --lto thin -o ./bloodjs-jit
+./bloodjs-jit
 ```
 
-## Project Layout
+## Repository
 
-- `lexer.blood`, `parser.blood`, `ast.blood` — JS lexer & recursive-descent parser with depth/size budgets
-- `bytecode.blood`, `compiler.blood` — Register bytecode compiler, `.bjsb` serializer, and bytecode verifier
-- `value.blood`, `heap.blood`, `vm.blood`, `error.blood` — NaN-boxed register VM, hidden-class shapes, ICs, mark-sweep GC, and builtins
-- `host.blood` — Zero-copy ECS/game-engine `GameHost` bridge with HMR and pinned roots
-- `aot.blood`, `aot_kernels.blood` — Ahead-Of-Time JS-to-Blood SIMD compiler & generated benchmark kernels
-- `jit/` — Native ARM64 + NEON machine-code JIT (`arm64.blood`, `jit_fn.blood`, `jit_kernel.blood`, `host.blood`, `c/jit_mem.c`) with `< 0.05 ms` HMR
-- `wasm/` — Zero-import `wasm32-unknown-unknown` cdylib wrapper
-- `cf-worker/` — Cloudflare Worker benchmark & sandboxed `/eval` harness
-- `benchmarks/` — Reproducible 8-engine comparison harness (`zomi_workloads.js`, `run_compare.mjs`, `results.json`)
+- **Root `.blood` files:** the VM, compiler, sandbox, snapshots, and AOT compiler
+- **[`jit/`](jit/):** ARM64 and NEON JIT
+- **[`wasm/`](wasm/):** WebAssembly build
+- **[`packages/bloodjs/`](packages/bloodjs/):** npm package
+- **[`cf-worker/`](cf-worker/):** Cloudflare Workers example and benchmarks
+- **[`benchmarks/`](benchmarks/):** workloads and full results
 
 ## License
 

@@ -1,18 +1,23 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/julionav/bloodjs/main/assets/banner.png" alt="BloodJS — Confined, Resumable JavaScript (VM · AOT · JIT · Wasm)" width="100%" />
+</p>
+
 # bloodjs
 
-Zero-JIT, confined, resumable JavaScript sandbox compiled from [Blood](https://github.com/julionav/bloodjs) to WebAssembly — with full `Promise`/`async`/`await`, concurrent `Promise.all` host fan-out, pure-Blood ReDoS-safe `RegExp`, strict step/memory budgets, and verified `BJSS` v1 binary snapshots (`toBytes` / `fromBytes`).
+**Run untrusted JavaScript. Pause it, save it, resume it anywhere.**
 
-Runs anywhere WebAssembly runs (**Node 18+**, **Bun**, **Deno**, **Cloudflare Workers**, and **browsers**) with **zero dependencies** and **zero ambient access** (no filesystem, network, process, or timers unless explicitly provided by the host).
+`bloodjs` is a confined JavaScript runtime in a single WebAssembly module. Scripts have no filesystem, network, process, or timers. They can only call the functions you provide.
 
-## Install
+- **Confined:** hard step and memory limits on every run
+- **Async:** `Promise`, `async`/`await`, and concurrent host calls
+- **Resumable:** save a waiting script to bytes and continue it in another process
+- **Portable:** Node 18+, Bun, Deno, Cloudflare Workers, and browsers, with zero dependencies
 
-```bash
+```sh
 npm install bloodjs
 ```
 
-## Quick Start
-
-### 1. Confined Async Runtime (`Promise.all` host fan-out)
+## Run a script
 
 ```ts
 import { Runtime } from "bloodjs";
@@ -22,76 +27,94 @@ const runtime = Runtime.make({
   maxMemoryBytes: 32 * 1024 * 1024,
   globals: {
     tools: {
-      fetch: async (id: string) => ({ id, ok: true }),
+      getUser: async (id: string) => ({ id, name: "Ada" }),
+      getOrders: async (id: string) => [{ total: 40 }, { total: 2 }],
     },
   },
 });
 
 const result = await runtime.execute(`
-  const [a, b] = await Promise.all([
-    tools.fetch("alpha"),
-    tools.fetch("beta"),
+  const [user, orders] = await Promise.all([
+    tools.getUser("u_1"),
+    tools.getOrders("u_1"),
   ]);
-  return { a, b };
+  return { name: user.name, total: orders.reduce((sum, o) => sum + o.total, 0) };
 `);
-
-console.log(result);
-// { ok: true, value: { a: { id: "alpha", ok: true }, b: { id: "beta", ok: true } }, logs: [] }
+// { ok: true, value: { name: "Ada", total: 42 }, logs: [] }
 ```
 
-### 2. Suspend to Bytes & Resume Across Processes (`BJSS` v1 Snapshots)
+Script errors and exceeded limits return `{ ok: false, error, logs }`. Arguments and results cross the boundary as JSON.
+
+## Pause and resume
 
 ```ts
 import { Sandbox } from "bloodjs";
 
-// Process A: start program, suspend on host call, serialize to verified bytes
-const sb1 = await Sandbox.start(
-  `
-    let total = 0;
-    for (const n of [1, 2, 3]) total += await tools.fetch(n);
-    return total;
-  `,
-  { namespaces: { tools: [["fetch", 1]] } }
+const paused = await Sandbox.start(
+  `const ok = await tools.approve("deploy");
+   return ok ? "shipped" : "cancelled";`,
+  { namespaces: { tools: [["approve", 1]] } } // [name, your numeric id]
 );
 
-const firstCall = sb1.pendingCalls[0];
-const snapshotBytes = sb1.toBytes(); // Uint8Array (compact ~2.7 KB BJSS v1 binary with checksum)
+const [call] = paused.pendingCalls;
+const bytes = paused.toBytes();
+// Store both `bytes` and `call.promiseId`.
 
-// Process B (or another Cloudflare Worker / container): restore & resume
-let sb2 = await Sandbox.fromBytes(snapshotBytes);
-sb2 = sb2.step([{ promiseId: firstCall.promiseId, ok: true, value: 10 }]);
-while (!sb2.done) {
-  sb2 = sb2.step(
-    sb2.pendingCalls.map((c) => ({
-      promiseId: c.promiseId,
-      ok: true,
-      value: Number(c.args[0]) * 10,
-    }))
-  );
-}
-console.log(sb2.value); // 60
+// Later, in another process or Worker:
+const restored = await Sandbox.fromBytes(bytes);
+const done = restored.step([{ promiseId: call.promiseId, ok: true, value: true }]);
+done.value; // "shipped"
 ```
 
-### 3. Synchronous Confined Eval
+`pendingCalls` is empty after `fromBytes`, so save the call details with the snapshot. Snapshots are checksummed against corruption, not signed. Authenticate any that cross a trust boundary.
 
-```ts
-import { evalSync } from "bloodjs";
-
-const res = await evalSync(`
-  const { items, ...rest } = { items: [1, 2, 3], a: 10, b: 20 };
-  items.reduce((s, x) => s + x, 0) + rest.a + rest.b;
-`);
-// { ok: true, value: 36, logs: [] }
-```
-
-### 4. Cloudflare Workers
+## Cloudflare Workers
 
 ```ts
 import wasm from "bloodjs/bloodjs.wasm";
 import { Runtime } from "bloodjs";
 
-const rt = Runtime.make({ wasm, globals: { ... } });
+const runtime = Runtime.make({
+  wasm,
+  globals: { lookup: async (key: string) => `value for ${key}` },
+});
+
+export default {
+  async fetch() {
+    return Response.json(await runtime.execute(`return await lookup("a")`));
+  },
+};
 ```
+
+## Evaluate an expression
+
+```ts
+import { evalSync } from "bloodjs";
+
+await evalSync("[1, 2, 3].map((n) => n * 2)");
+// { ok: true, value: [2, 4, 6], logs: [] }
+```
+
+The script runs synchronously, but `evalSync` returns a promise because the Wasm module loads on first use.
+
+## Why bloodjs?
+
+| | **BloodJS** | QuickJS | Psychoscript 0.20 | Hermes 0.13 |
+|---|---:|---:|---:|---:|
+| Built-in resumable snapshots | **yes** | no | yes | no |
+| Snapshot round trip* | **21.7 µs / 2.7 KB** | – | 663 µs / 6.3 KB | – |
+| 19 workloads, no JIT* | **1×** | 1.78× slower | 11.07× slower | 1.29× slower |
+| Cold start* | **2.4 ms** | 4.1 ms | 37.7 ms | not measured |
+
+<sub>*Native BloodJS build on macOS arm64, with Psychoscript on Bun. This package runs the same VM in WebAssembly, which is slower. [Full results](https://github.com/julionav/bloodjs/tree/main/benchmarks).</sub>
+
+## Language support
+
+Not supported yet: generators, `for await`, class getters/setters, private class fields, labels, `BigInt`, `Symbol`, `Proxy`, `WeakMap`, `Promise.any`, and RegExp lookaround and named groups. `eval`, `Function`, and `import()` are not available.
+
+## Need native speed?
+
+The [GitHub repo](https://github.com/julionav/bloodjs) also has the native CLI, an ahead-of-time SIMD compiler, and an ARM64 JIT for numeric kernels. They are not part of this npm package.
 
 ## License
 
