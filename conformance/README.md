@@ -1,0 +1,77 @@
+# BloodJS ECMA-262 Differential Conformance Suite
+
+A fast, zero-dependency ECMAScript conformance test suite that differentially verifies BloodJS against **Node.js / V8** as the ground-truth oracle.
+
+## ECMAScript Target
+
+BloodJS targets:
+
+- **ES5.1 Strict Mode** — lexical grammar, types, coercions, operators, control flow, functions/closures, prototypes, `Array`, `String`, `RegExp`, `JSON`, `Math`, `Number`, `Error`, URI helpers.
+- **ES2015 (ES6) Core** — `let`/`const` + TDZ, per-iteration `for (let ...)` closure bindings, arrow functions (lexical `this`/`arguments`), default/rest/spread parameters, destructuring, template literals, `class`/`extends`/`super`, `for..of`, `Map`, `Set`, `Promise`, TypedArrays (`Float32Array`, `Float64Array`, `Int32Array`, `Uint8Array`), `Object.assign`/`Object.is`/`Array.from`/`Array.of`, `RegExp` flags (`y`).
+- **ES2017–ES2020** — `async`/`await`, `Object.values`/`Object.entries`/`Object.fromEntries`/`Object.hasOwn`, `String.prototype.padStart`/`padEnd`/`trimStart`/`trimEnd`/`replaceAll`, `Array.prototype.includes`/`flat`/`flatMap`/`at` + stable `sort`, optional catch binding, `Promise.prototype.finally`, `Promise.allSettled`, `RegExp` `s` (dotAll), lookbehind (`(?<=...)`/`(?<!...)`), named capture groups (`(?<name>...)`), optional chaining (`?.`), nullish coalescing (`??`), logical assignment (`&&=`/`||=`/`??=`), numeric separators (`1_000`).
+- **BloodJS Sandbox Contract** — deterministic step budget (`--max-steps`), memory limit (`--max-mem`), call-depth/stack-overflow bounds, and bounded ReDoS execution.
+
+Intentionally out of scope for the confined sandbox: `eval`, `new Function`, dynamic `import()`, `Proxy`, `WeakMap`/`WeakRef`, `BigInt`, `Symbol`, and host I/O APIs.
+
+## Suite Layout (10 Chapters, 373 Tests)
+
+| Suite | Spec Coverage | Tests |
+|---|---|---:|
+| `01_lexical_types.js` | Literals, radices, separators, escapes, `NaN`/`-0`/`Infinity`, `typeof`, `void`, ASI, comments, strict mode | 38 |
+| `02_operators_coercion.js` | Arithmetic, `%`, `**`, bitwise, `===`/`==` matrices, relational, `&&`/`||`/`??`, `?.`, `&&=`/`||=`/`??=`, compound assigns, `delete`, `in`, `instanceof` | 46 |
+| `03_control_flow.js` | `if`/`else`, `switch`, `for`/`while`/`do..while`, `for..in`, `for..of`, labeled `break`/`continue`, `try`/`catch`/`finally` abrupt completions | 36 |
+| `04_functions_scopes.js` | Hoisting, TDZ, block scope, per-iteration `for (let)` closures, defaults, rest/spread, arrows + lexical `this`, destructuring, `arguments`, `.call`/`.apply`/`.bind`, recursion | 40 |
+| `05_objects_classes.js` | Shorthand/computed/accessor object literals, `Object.*` static methods, `class`/`extends`/`super`/getters/setters/static/fields/`instanceof` | 37 |
+| `06_arrays_typedarrays.js` | Full `Array.prototype` matrix (including 3rd `arr` arg & `thisArg`, stable `sort`, `flat`/`flatMap`, `at`, `Array.from`/`of`) + `Float32Array`/`Float64Array`/`Int32Array`/`Uint8Array` | 44 |
+| `07_strings_regex.js` | Full `String.prototype` matrix, template literals + self-assignment aliasing, `RegExp` flags (`g`/`i`/`m`/`s`/`y`), backrefs, lazy quantifiers, lookahead/lookbehind, named groups, `lastIndex` | 37 |
+| `08_collections_json_math.js` | `Map`, `Set`, `JSON.parse`/`JSON.stringify` (cycles, escapes, trailing garbage, `toJSON`), `Number.*`, `Math.*`, `parseInt`/`parseFloat`, `encodeURIComponent`/`decodeURIComponent` | 37 |
+| `09_promises_async.js` | `Promise.resolve`/`reject`/`all`/`race`/`allSettled`, `.then`/`.catch`/`.finally`, `async`/`await`, microtask ordering | 28 |
+| `10_sandbox_errors.js` | Runtime `TypeError`/`ReferenceError`/`RangeError`, `Error` hierarchy, isolated `SyntaxError` checks, step budget, memory limit, stack overflow, ReDoS bounds | 30 |
+
+## How Differential Verification Works
+
+1. **Batched Harness Execution**: For each suite, all synchronous tests are bundled into a single pure-ES5 harness script (and async tests into a single `--async` / ESM harness script), wrapping each test in `try/catch` and encoding values with a canonical serializer that distinguishes `undefined`, `null`, `NaN`, `-0`, `+0`, `Infinity`, and `-Infinity` (avoiding `JSON.stringify`'s lossy encoding).
+2. **V8 Oracle Ground Truth**: Every test runs on **Node.js (V8)** first. Any unexpected throw or failure on Node is treated as a fatal **oracle error** (exit code `2`), ensuring the test suite itself is always spec-valid.
+3. **Automatic Binary-Split Isolation**: If BloodJS fails to parse, compile, or execute a batched suite (e.g., due to unsupported syntax or an uncaught fatal VM error), the runner automatically binary-splits the batch (`O(k log N)`) to isolate the exact failing test(s) without losing coverage on the remaining tests in the suite.
+4. **Process-Isolated Tests**: Syntax-error tests (`mode: "syntax_error"`) verify that both `node --check` (ESM mode) and BloodJS reject invalid syntax. Sandbox confinement tests (`mode: "bloodjs_limit"`) verify that BloodJS enforces `--max-steps`, `--max-mem`, stack-depth, and ReDoS bounds cleanly without hanging or crashing.
+5. **Concurrent Execution**: Suites execute in parallel across CPU cores, completing all 373 tests in **< 2 seconds**.
+
+## Running Locally
+
+Requires **Node.js 18+** and a compiled `bloodjs` binary:
+
+```sh
+# 1. Build BloodJS
+blood build bloodjs.main --opt 3 --lto thin -o ./bloodjs
+
+# 2. Run the full differential conformance suite
+node conformance/run_conformance.mjs
+
+# Custom binary path (or set BLOODJS_BIN)
+node conformance/run_conformance.mjs --bin /path/to/bloodjs
+
+# Filter to specific suite(s)
+node conformance/run_conformance.mjs --suite 04_functions_scopes
+node conformance/run_conformance.mjs --suite 07,09
+
+# Write structured JSON results
+node conformance/run_conformance.mjs --json conformance-report.json
+
+# Print Markdown summary (also auto-appends to $GITHUB_STEP_SUMMARY in CI)
+node conformance/run_conformance.mjs --markdown
+
+# CI strict mode: exit 1 if any non-known-skip failure occurs
+node conformance/run_conformance.mjs --strict
+
+# Baseline workflow: track known failures and fail CI only on new regressions
+node conformance/run_conformance.mjs --update-baseline
+node conformance/run_conformance.mjs --strict --baseline conformance/baseline.json
+```
+
+## Exit Codes
+
+| Code | Meaning |
+|---:|---|
+| `0` | All oracle checks passed (and in `--strict` mode, no unexpected BloodJS failures) |
+| `1` | `--strict` mode detected one or more failing tests not listed in `--baseline` / `knownSkip` |
+| `2` | Usage error, missing binary, or **Node/V8 oracle error** (bug in a test definition) |
