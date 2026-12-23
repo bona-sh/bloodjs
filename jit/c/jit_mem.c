@@ -81,12 +81,42 @@ double bjs_jit_call_kernel(uint64_t fn_addr, uint64_t ctx_addr) {
     return fn((void *)(uintptr_t)ctx_addr);
 }
 
+// Single-FFI-crossing kernel step: populates ctx header and invokes JIT code directly.
+double bjs_jit_step_kernel(
+    uint64_t fn_addr,
+    uint64_t ctx_addr,
+    uint64_t transforms_addr,
+    uint64_t transforms_len,
+    double dt,
+    double time,
+    int32_t tick
+) {
+    if (fn_addr == 0 || ctx_addr == 0) return 0.0;
+    uint8_t *c = (uint8_t *)(uintptr_t)ctx_addr;
+    *(uint64_t *)(c + 0) = transforms_addr;
+    *(uint64_t *)(c + 8) = transforms_len;
+    *(double *)(c + 16) = dt;
+    *(double *)(c + 24) = time;
+    *(float *)(c + 32) = (float)dt;
+    *(float *)(c + 36) = (float)time;
+    *(uint64_t *)(c + 40) = (uint64_t)(uint32_t)tick;
+    jit_fn_kernel fn = (jit_fn_kernel)(uintptr_t)fn_addr;
+    return fn((void *)c);
+}
+
 // Native zero-overhead aligned buffer allocator for JIT state & TypedArray backing stores.
 uint64_t bjs_jit_buf_alloc(uint64_t bytes) {
     if (bytes == 0 || bytes > (256ULL * 1024ULL * 1024ULL)) return 0;
     void *p = NULL;
     if (posix_memalign(&p, 64, (size_t)bytes) != 0 || p == NULL) return 0;
     memset(p, 0, (size_t)bytes);
+    return (uint64_t)(uintptr_t)p;
+}
+
+uint64_t bjs_jit_buf_alloc_uninit(uint64_t bytes) {
+    if (bytes == 0 || bytes > (256ULL * 1024ULL * 1024ULL)) return 0;
+    void *p = NULL;
+    if (posix_memalign(&p, 64, (size_t)bytes) != 0 || p == NULL) return 0;
     return (uint64_t)(uintptr_t)p;
 }
 
@@ -162,13 +192,78 @@ void bjs_jit_buf_fill_u8(uint64_t base_addr, uint64_t count, uint8_t val) {
     memset((void *)(uintptr_t)base_addr, val, (size_t)count);
 }
 
+// Populate fixed 16-byte-aligned RW L1D NEON math constants table at ctx_buf + 96 (20 x 16B = 320B).
+void bjs_jit_init_math_consts(uint64_t ctx_addr) {
+    if (ctx_addr == 0) return;
+    float *tbl = (float *)((uint8_t *)(uintptr_t)ctx_addr + 96);
+    const float vals[18] = {
+        0.15915494309189535f,  // 0: 1/(2*pi)      off 96
+        6.283185307179586f,    // 1: 2*pi          off 112
+        1.5707963267948966f,   // 2: pi/2          off 128
+        3.141592653589793f,    // 3: pi            off 144
+        2.7525562e-6f,         // 4: sin c7        off 160
+        -0.00019840874f,       // 5: sin c5        off 176
+        0.0083333310f,         // 6: sin c3        off 192
+        -0.16666667f,          // 7: sin c1        off 208
+        2.47609e-5f,           // 8: cos c8        off 224
+        -0.0013888397f,        // 9: cos c6        off 240
+        0.0416666418f,         // 10: cos c4       off 256
+        -0.5f,                 // 11: cos c2       off 272
+        1.0f,                  // 12: 1.0f         off 288
+        -0.01172120f,          // 13: atan c5      off 304
+        0.05265332f,           // 14: atan c4      off 320
+        -0.11643287f,          // 15: atan c3      off 336
+        0.19354346f,           // 16: atan c2      off 352
+        -0.33262347f,          // 17: atan c1      off 368
+    };
+    for (int i = 0; i < 18; i++) {
+        tbl[i * 4 + 0] = vals[i];
+        tbl[i * 4 + 1] = vals[i];
+        tbl[i * 4 + 2] = vals[i];
+        tbl[i * 4 + 3] = vals[i];
+    }
+    // 18: atan c0 = 0.99997726f (off 384)
+    for (int k = 0; k < 4; k++) tbl[18 * 4 + k] = 0.99997726f;
+    // 19: [0.0f, 1.0f, 2.0f, 3.0f] (off 400)
+    tbl[19 * 4 + 0] = 0.0f;
+    tbl[19 * 4 + 1] = 1.0f;
+    tbl[19 * 4 + 2] = 2.0f;
+    tbl[19 * 4 + 3] = 3.0f;
+    // 20: [4.0f, 4.0f, 4.0f, 4.0f] (off 416)
+    for (int k = 0; k < 4; k++) tbl[20 * 4 + k] = 4.0f;
+    // 21: [0, 1, 2, 3] as int32x4 (off 432)
+    int32_t *itbl = (int32_t *)((uint8_t *)(uintptr_t)ctx_addr + 432);
+    itbl[0] = 0; itbl[1] = 1; itbl[2] = 2; itbl[3] = 3;
+    // 22: 0.0001f (off 448)
+    for (int k = 0; k < 4; k++) tbl[22 * 4 + k] = 0.0001f;
+    // 23: 1e-12f (off 464)
+    for (int k = 0; k < 4; k++) tbl[23 * 4 + k] = 1e-12f;
+    // 24..28: lane masks for rem=0..4 (off 480..544)
+    uint32_t *mtbl = (uint32_t *)((uint8_t *)(uintptr_t)ctx_addr + 480);
+    for (int r = 0; r <= 4; r++) {
+        for (int k = 0; k < 4; k++) {
+            mtbl[r * 4 + k] = (k < r) ? 0xFFFFFFFFU : 0U;
+        }
+    }
+    // 29: [1, 1, 1, 1] as int32x4 (off 560)
+    int32_t *i1tbl = (int32_t *)((uint8_t *)(uintptr_t)ctx_addr + 560);
+    i1tbl[0] = 1; i1tbl[1] = 1; i1tbl[2] = 1; i1tbl[3] = 1;
+    // 30: [0x10000, 0x10000, 0x10000, 0x10000] as int32x4 (off 576)
+    int32_t *iytbl = (int32_t *)((uint8_t *)(uintptr_t)ctx_addr + 576);
+    iytbl[0] = 0x10000; iytbl[1] = 0x10000; iytbl[2] = 0x10000; iytbl[3] = 0x10000;
+}
+
 // Address of cold-path libm helpers (only used for cold init / rare ops; hot loops use inline NEON!)
 static double bjs_jit_sin_f64(double x) { return sin(x); }
 static double bjs_jit_cos_f64(double x) { return cos(x); }
 static double bjs_jit_atan2_f64(double y, double x) { return atan2(y, x); }
 static double bjs_jit_pow_f64(double a, double b) { return pow(a, b); }
 
-// Fast contiguous SoA spatial-hash scatter helper callable from JIT code (used by boids spatial-hash)
+// Fast AoSoA-4 96-byte contiguous bucket spatial-hash builder callable from JIT code.
+// `sh_id` points to the contiguous AoSoA-4 block arena:
+//   Each 96-byte block holds: [id[4] (+0), cxy[4] (+16), px[4] (+32), py[4] (+48), vx[4] (+64), vy[4] (+80)].
+// `sh_start[t]` stores the starting BYTE offset (`blk_idx * 96`) for bucket `t`.
+// `sh_slot[i]` stores the BYTE offset `blk_idx * 96 + lane * 4` for O(1) in-place write mirroring!
 void bjs_jit_sh_build(
     const float *transforms,
     int32_t *cellX,
@@ -176,17 +271,19 @@ void bjs_jit_sh_build(
     int32_t *sh_cnt,
     int32_t *sh_start,
     int32_t *sh_slot,
-    int32_t *sh_id,
-    int32_t *sh_cx,
-    int32_t *sh_cy,
-    float *sh_px,
-    float *sh_py,
-    float *sh_vx,
-    float *sh_vy,
+    int32_t *sh_blocks,
+    int32_t *sh_cx_unused,
+    int32_t *sh_cy_unused,
+    float *sh_px_unused,
+    float *sh_py_unused,
+    float *sh_vx_unused,
+    float *sh_vy_unused,
     uint64_t n,
     uint64_t table_len,
     float inv_cell
 ) {
+    (void)sh_cx_unused; (void)sh_cy_unused;
+    (void)sh_px_unused; (void)sh_py_unused; (void)sh_vx_unused; (void)sh_vy_unused;
     uint32_t mask = (uint32_t)(table_len - 1ULL);
     memset(sh_cnt, 0, (size_t)table_len * sizeof(int32_t));
     for (uint64_t i = 0; i < n; i++) {
@@ -199,28 +296,39 @@ void bjs_jit_sh_build(
         sh_slot[i] = (int32_t)h;
         sh_cnt[h]++;
     }
-    int32_t acc = 0;
+    int32_t blk_acc = 0;
     for (uint64_t t = 0; t < table_len; t++) {
-        sh_start[t] = acc;
-        acc += sh_cnt[t];
-        sh_cnt[t] = sh_start[t];
+        int32_t c = sh_cnt[t];
+        sh_start[t] = blk_acc * 96;
+        int32_t nblks = (c + 3) >> 2;
+        if (nblks > 0) {
+            // Initialize tail block's unused lanes to sentinel -1 (only last block needs padding!)
+            int32_t tail_blk = blk_acc + nblks - 1;
+            int32_t *bp = (int32_t *)((uint8_t *)sh_blocks + (size_t)tail_blk * 96ULL);
+            bp[0] = -1; bp[1] = -1; bp[2] = -1; bp[3] = -1;
+            bp[4] = -1; bp[5] = -1; bp[6] = -1; bp[7] = -1;
+        }
+        blk_acc += nblks;
+        sh_cnt[t] = 0; // local fill cursor within bucket `t`
     }
-    sh_start[table_len] = acc;
+    sh_start[table_len] = blk_acc * 96;
+    uint8_t *arena = (uint8_t *)sh_blocks;
     for (uint64_t i = 0; i < n; i++) {
         uint32_t h = (uint32_t)sh_slot[i] & mask;
-        uint32_t k = (uint32_t)sh_cnt[h];
-        if ((uint64_t)k < n) {
-            sh_cnt[h] = (int32_t)(k + 1U);
-            uint64_t b = i * 12ULL;
-            sh_id[k] = (int32_t)i;
-            sh_cx[k] = cellX[i];
-            sh_cy[k] = cellY[i];
-            sh_px[k] = transforms[b];
-            sh_py[k] = transforms[b + 1ULL];
-            sh_vx[k] = transforms[b + 9ULL];
-            sh_vy[k] = transforms[b + 10ULL];
-            sh_slot[i] = (int32_t)k;
-        }
+        int32_t pos = sh_cnt[h]++;
+        int32_t blk_byte = sh_start[h] + (pos >> 2) * 96;
+        int32_t lane = pos & 3;
+        uint8_t *bp = arena + (size_t)blk_byte;
+        uint64_t b = i * 12ULL;
+        uint32_t bx = (uint32_t)(cellX[i] + 32768);
+        uint32_t by = (uint32_t)(cellY[i] + 32768);
+        ((int32_t *)(bp + 0))[lane] = (int32_t)i;
+        ((int32_t *)(bp + 16))[lane] = (int32_t)((bx & 0xFFFFU) | (by << 16));
+        ((float *)(bp + 32))[lane] = transforms[b];
+        ((float *)(bp + 48))[lane] = transforms[b + 1ULL];
+        ((float *)(bp + 64))[lane] = transforms[b + 9ULL];
+        ((float *)(bp + 80))[lane] = transforms[b + 10ULL];
+        sh_slot[i] = blk_byte + lane * 4;
     }
 }
 
