@@ -16,20 +16,39 @@ A **100% pure-Blood**, zero-JIT, zero-C-FFI embedded JavaScript runtime and **Ah
 
 ## Benchmarks
 
-### Native ARM64 (macOS, `--opt 3 --lto thin`)
+All benchmarks below were measured on the same **Apple Silicon (`darwin-arm64`)** machine with **exact numerical parity** verified across every engine. Reproduce locally with [`benchmarks/run_compare.mjs`](benchmarks/run_compare.mjs).
 
-| Workload | BloodJS VM Interp (P50) | BloodJS `--aot` NEON (P50) |
-|---|---:|---:|
-| `step_50` (50 entities, 0 allocs) | 3.25 µs | **0.08 µs** |
-| `step_500` (500 entities, 0 allocs) | 31.42 µs | **0.75 µs** |
-| `step_5000` (5,000 entities, 0 allocs) | 328.04 µs | **6.96 µs** |
-| `2000_homing_bullets` | 238.46 µs | **4.96 µs** |
-| `1000_boids_flocking` | 1,898.00 µs | **70.33 µs** |
-| `500_enemies_chase_combat` | 49.96 µs | **1.25 µs** |
-| `5000_particles_pool` | 353.88 µs | **6.38 µs** |
-| `64_pvp_bots_tactical_ai` | 81.42 µs | **7.25 µs** |
+### 1. Zero-JIT Engines Head-to-Head: BloodJS vs QuickJS-NG vs Meta Hermes vs JSC LLInt (macOS ARM64)
 
-### Cloudflare Workers (`workerd` / V8 Isolate, Wasm SIMD128)
+Per-frame median latency in **µs** (lower is faster). JIT ceilings (Node V8 & Bun JSC) shown on the right for reference.
+
+| Workload | BloodJS `--aot` (NEON) | BloodJS VM (Interp) | Hermes 0.13 (`-O`) | QuickJS-NG 0.18 | JSC LLInt (no-JIT) | *Node V8 JIT* | *Bun JSC JIT* | VM vs Hermes | VM vs QuickJS | AOT vs Hermes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `step_50` (50 ent) | **0.08** | **3.71** | 6.35 | 7.71 | 10.66 | *1.76* | *1.17* | **1.71×** | **2.08×** | **79×** |
+| `step_500` (500 ent) | **0.75** | **36.67** | 61.46 | 75.29 | 106.75 | *17.56* | *12.15* | **1.68×** | **2.05×** | **82×** |
+| `step_5000` (5k ent) | **7.88** | **366.83** | 625.00 | 769.63 | 1,005.62 | *171.82* | *128.00* | **1.70×** | **2.10×** | **79×** |
+| `2000_homing_bullets` | **4.58** | **245.13** | 453.13 | 666.22 | 840.42 | *41.06* | *59.37* | **1.85×** | **2.72×** | **99×** |
+| `1000_boids_flocking` | **73.50** | **1,965.79** | 4,833.33 | 4,490.29 | 4,327.14 | *304.94* | *320.67* | **2.46×** | **2.28×** | **66×** |
+| `500_enemies_chase` | **1.38** | **51.50** | 76.39 | 92.76 | 140.87 | *4.89* | *6.29* | **1.48×** | **1.80×** | **55×** |
+| `5000_particles_pool` | **7.17** | **357.71** | 760.42 | 944.91 | 1,606.25 | *18.46* | *12.06* | **2.13×** | **2.64×** | **106×** |
+| `64_pvp_bots_ai` | **8.04** | **81.17** | 161.46 | 218.60 | 213.75 | *6.01* | *5.00* | **1.99×** | **2.69×** | **20×** |
+| `tail_soa_1000` | **0.71** | **29.42** | 58.33 | 68.92 | 99.44 | *7.70* | *2.98* | **1.98×** | **2.34×** | **82×** |
+
+- **BloodJS VM (Pure-Blood Interpreter)** beats **QuickJS-NG** (1.80×–2.72×), **Meta Hermes `-O`** (1.48×–2.46×), and **Apple JSC LLInt no-JIT** (2.20×–4.49×) across **9/9** workloads.
+- **BloodJS `--aot` (NEON SIMD, zero JIT)** is **20×–106× faster than Hermes**, **27×–145× faster than QuickJS-NG**, and **beats Node V8 JIT and Bun JSC JIT on 8/9 workloads** (up to **23.4× faster than V8 JIT**).
+
+### 2. General-Purpose JS Microbenchmarks (Interpreter Comparison, macOS ARM64)
+
+Median latency in **µs** (lower is faster).
+
+| Benchmark | BloodJS VM | Hermes 0.13 (`-O`) | QuickJS-NG 0.18 | JSC LLInt (no-JIT) | *Node V8 JIT* | *Bun JSC JIT* |
+|---|---:|---:|---:|---:|---:|---:|
+| `json_roundtrip_100` (100-item stringify + parse) | **56.28** | 77.08 | 135.92 | 15.19 | *31.59* | *8.32* |
+| `oop_gc_churn_500` (500 objs + filter/map + GC) | **59.76** | 88.54 | 86.35 | 50.60 | *4.05* | *4.25* |
+| `sieve_10k` (Uint8Array Eratosthenes) | 245.94 | **210.71** | 307.27 | 239.79 | *10.35* | *8.29* |
+| `fib_28` (recursive calls) | 27,495.21 | **13,000.00** | 15,936.50 | 15,268.00 | *1,715.83* | *1,068.27* |
+
+### 3. Cloudflare Workers (`workerd` / V8 Isolate, Wasm SIMD128)
 
 Measured head-to-head inside the same Cloudflare Worker isolate (9/9 bit-exact numerical parity across Native V8 JIT, BloodJS Wasm `--aot` SIMD128, and BloodJS Wasm VM):
 
@@ -64,6 +83,9 @@ blood build bloodjs.main --opt 3 --lto thin -o ./bloodjs
 # Run native benchmark suite
 ./bloodjs --quick
 
+# Run full cross-engine comparison (QuickJS-NG, Hermes, JSC LLInt, Node V8, Bun)
+HERMES_BIN=/path/to/hermes node benchmarks/run_compare.mjs
+
 # Compile a JS game module ahead-of-time to native Blood source
 ./bloodjs --aot game.js -o game_aot.blood
 ```
@@ -96,6 +118,7 @@ cd cf-worker && wrangler deploy
 - `host.blood` — Zero-copy ECS/game-engine `GameHost` bridge with HMR and pinned roots
 - `aot.blood`, `aot_kernels.blood` — Ahead-Of-Time JS-to-Blood SIMD compiler & generated benchmark kernels
 - `bench.blood`, `main.blood`, `bloodjs_tests.blood` — Benchmark suites, CLI, and 24 conformance/security tests
+- `benchmarks/` — Reproducible cross-engine benchmark harness (`zomi_workloads.js`, `run_compare.mjs`, `results.json`)
 - `wasm/` — Zero-import `wasm32-unknown-unknown` cdylib wrapper
 - `cf-worker/` — Cloudflare Worker benchmark & sandboxed `/eval` harness
 
