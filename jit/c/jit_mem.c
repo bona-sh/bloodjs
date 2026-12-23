@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -10,7 +14,13 @@
 #include <libkern/OSCacheControl.h>
 #endif
 
-// Allocate a JIT-executable memory page (W^X safe via MAP_JIT on macOS arm64).
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+
+// Allocate a JIT-executable memory page.
+// - macOS arm64: W^X via MAP_JIT + pthread_jit_write_protect_np().
+// - Linux arm64: W^X via mmap(PROT_READ|PROT_WRITE) -> mprotect(PROT_READ|PROT_EXEC).
 uint64_t bjs_jit_alloc(uint64_t size) {
     if (size == 0 || size > (64ULL * 1024ULL * 1024ULL)) {
         return 0;
@@ -18,6 +28,9 @@ uint64_t bjs_jit_alloc(uint64_t size) {
 #if defined(__APPLE__)
     void *p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE | PROT_EXEC,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+#elif defined(__linux__)
+    void *p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 #else
     void *p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -39,6 +52,15 @@ int32_t bjs_jit_write_code(uint64_t dst_addr, const uint8_t *src, size_t len, ui
     memcpy(dst, src, len);
     pthread_jit_write_protect_np(1);
     sys_icache_invalidate(dst, len);
+#elif defined(__linux__)
+    if (mprotect(dst, (size_t)alloc_size, PROT_READ | PROT_WRITE) != 0) {
+        return -1;
+    }
+    memcpy(dst, src, len);
+    if (mprotect(dst, (size_t)alloc_size, PROT_READ | PROT_EXEC) != 0) {
+        return -1;
+    }
+    __builtin___clear_cache((char *)dst, (char *)dst + len);
 #else
     if (mprotect(dst, (size_t)alloc_size, PROT_READ | PROT_WRITE) != 0) {
         return -1;
