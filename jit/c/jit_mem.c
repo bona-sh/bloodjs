@@ -251,6 +251,29 @@ void bjs_jit_init_math_consts(uint64_t ctx_addr) {
     // 30: [0x10000, 0x10000, 0x10000, 0x10000] as int32x4 (off 576)
     int32_t *iytbl = (int32_t *)((uint8_t *)(uintptr_t)ctx_addr + 576);
     iytbl[0] = 0x10000; iytbl[1] = 0x10000; iytbl[2] = 0x10000; iytbl[3] = 0x10000;
+    // 31..46: exp/log NEON constants (off 592..847)
+    const float exp_log_vals[13] = {
+        1.4426950408889634f,   // 31: inv_ln2      off 592
+        0.6931471805599453f,   // 32: ln2          off 608
+        88.3762626647949f,     // 33: exp_hi       off 624
+        -87.3365447504f,       // 34: exp_lo       off 640
+        0.5f,                  // 35: 0.5f         off 656
+        0.16666667f,           // 36: 1/6          off 672
+        0.041666668f,          // 37: 1/24         off 688
+        0.008333334f,          // 38: 1/120        off 704
+        1.4142135623730951f,   // 39: sqrt2        off 720
+        2.0f,                  // 40: 2.0f         off 736
+        0.33333334f,           // 41: 1/3          off 752
+        0.2f,                  // 42: 1/5          off 768
+        0.14285715f,           // 43: 1/7          off 784
+    };
+    for (int i = 0; i < 13; i++) {
+        for (int k = 0; k < 4; k++) tbl[(31 + i) * 4 + k] = exp_log_vals[i];
+    }
+    uint32_t *utbl = (uint32_t *)((uint8_t *)(uintptr_t)ctx_addr + 800);
+    for (int k = 0; k < 4; k++) utbl[0 * 4 + k] = 127U;        // 44: i32 127        off 800
+    for (int k = 0; k < 4; k++) utbl[1 * 4 + k] = 0x007FFFFFU; // 45: mantissa mask  off 816
+    for (int k = 0; k < 4; k++) utbl[2 * 4 + k] = 0x3F800000U; // 46: exp=0 bits     off 832
 }
 
 // Address of cold-path libm helpers (only used for cold init / rare ops; hot loops use inline NEON!)
@@ -258,6 +281,8 @@ static double bjs_jit_sin_f64(double x) { return sin(x); }
 static double bjs_jit_cos_f64(double x) { return cos(x); }
 static double bjs_jit_atan2_f64(double y, double x) { return atan2(y, x); }
 static double bjs_jit_pow_f64(double a, double b) { return pow(a, b); }
+static double bjs_jit_exp_f64(double x) { return exp(x); }
+static double bjs_jit_log_f64(double x) { return log(x); }
 
 // Fast AoSoA-4 96-byte contiguous bucket spatial-hash builder callable from JIT code.
 // `sh_id` points to the contiguous AoSoA-4 block arena:
@@ -339,6 +364,8 @@ uint64_t bjs_jit_helper_addr(uint32_t id) {
         case 2: return (uint64_t)(uintptr_t)&bjs_jit_atan2_f64;
         case 3: return (uint64_t)(uintptr_t)&bjs_jit_pow_f64;
         case 4: return (uint64_t)(uintptr_t)&bjs_jit_sh_build;
+        case 5: return (uint64_t)(uintptr_t)&bjs_jit_exp_f64;
+        case 6: return (uint64_t)(uintptr_t)&bjs_jit_log_f64;
         default: return 0;
     }
 }

@@ -53,7 +53,7 @@ function parseBloodJsQuick() {
   const out = execFileSync(bloodjsBin, ["--quick"], { encoding: "utf8", cwd: rootDir });
   const map = new Map();
   for (const line of out.split("\n")) {
-    const m = line.match(/^(script|gameplay|aot)\s+(\S+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)/);
+    const m = line.match(/^(script|gameplay|compute|aot)\s+(\S+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)/);
     if (m) map.set(m[2], Number(m[3]));
   }
   const interp = {
@@ -66,6 +66,12 @@ function parseBloodJsQuick() {
     "5000_particles_pool": map.get("bjs_5000_particles_pool"),
     "64_pvp_bots_ai": map.get("bjs_64_pvp_bots_tactical_ai"),
     tail_soa_1000: map.get("bjs_tail_gc_soa_1500f"),
+    ml_matmul_64: map.get("bjs_ml_matmul_64"),
+    ml_mlp_softmax_128: map.get("bjs_ml_mlp_softmax_128"),
+    audio_fm_synth_4096: map.get("bjs_audio_fm_synth_4096"),
+    image_sobel_128: map.get("bjs_image_sobel_128"),
+    physics_nbody_128: map.get("bjs_physics_nbody_128"),
+    quant_blackscholes_4096: map.get("bjs_quant_blackscholes_4096"),
   };
   const aot = {
     step_50: map.get("aot_step_50"),

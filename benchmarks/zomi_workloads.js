@@ -569,6 +569,290 @@
     };
   }
 
+  // Cross-domain compute workloads (AI/ML, Audio DSP, Computer Vision, Physics, Quant Finance)
+  function makeMlMatmul64() {
+    return function () {
+      var N = 64, NN = 4096;
+      var A = new Float32Array(NN);
+      var B = new Float32Array(NN);
+      var C = new Float32Array(NN);
+      var inited = false;
+      return function (iters) {
+        var score = 0;
+        for (var it = 0; it < iters; it++) {
+          if (!inited) {
+            for (var i0 = 0; i0 < NN; i0++) {
+              A[i0] = ((i0 % 17) - 8) * 0.05;
+              B[i0] = ((i0 % 13) - 6) * 0.05;
+            }
+            inited = true;
+          }
+          C.fill(0);
+          for (var i = 0; i < N; i++) {
+            var rowC = i * 64;
+            for (var k = 0; k < N; k++) {
+              var a = A[rowC + k];
+              var rowB = k * 64;
+              for (var j = 0; j < N; j++) {
+                C[rowC + j] += a * B[rowB + j];
+              }
+            }
+          }
+          var sum = 0.0;
+          for (var i2 = 0; i2 < NN; i2++) sum += C[i2];
+          score = sum;
+        }
+        return score;
+      };
+    };
+  }
+
+  function makeMlMlpSoftmax128() {
+    return function () {
+      var IN = 128, HID = 64, OUT = 32;
+      var W1 = new Float32Array(8192);
+      var b1 = new Float32Array(HID);
+      var W2 = new Float32Array(2048);
+      var b2 = new Float32Array(OUT);
+      var x = new Float32Array(IN);
+      var h = new Float32Array(HID);
+      var logits = new Float32Array(OUT);
+      var probs = new Float32Array(OUT);
+      var inited = false;
+      return function (iters) {
+        var score = 0;
+        for (var it = 0; it < iters; it++) {
+          if (!inited) {
+            for (var i0 = 0; i0 < 8192; i0++) W1[i0] = ((i0 % 29) - 14) * 0.015;
+            for (var i1 = 0; i1 < HID; i1++) b1[i1] = ((i1 % 7) - 3) * 0.05;
+            for (var i2 = 0; i2 < 2048; i2++) W2[i2] = ((i2 % 23) - 11) * 0.02;
+            for (var i3 = 0; i3 < OUT; i3++) b2[i3] = ((i3 % 5) - 2) * 0.04;
+            for (var i4 = 0; i4 < IN; i4++) x[i4] = Math.sin(i4 * 0.13) * 0.8;
+            inited = true;
+          }
+          for (var o = 0; o < HID; o++) {
+            var row = o * 128;
+            var acc = b1[o];
+            for (var j = 0; j < IN; j++) acc += W1[row + j] * x[j];
+            h[o] = Math.max(0.0, acc);
+          }
+          for (var o2 = 0; o2 < OUT; o2++) {
+            var row2 = o2 * 64;
+            var acc2 = b2[o2];
+            for (var j2 = 0; j2 < HID; j2++) acc2 += W2[row2 + j2] * h[j2];
+            logits[o2] = acc2;
+          }
+          var maxL = logits[0];
+          for (var m = 1; m < OUT; m++) if (logits[m] > maxL) maxL = logits[m];
+          var expSum = 0.0;
+          for (var eIdx = 0; eIdx < OUT; eIdx++) {
+            var ev = Math.exp(logits[eIdx] - maxL);
+            probs[eIdx] = ev;
+            expSum += ev;
+          }
+          var invSum = 1.0 / expSum;
+          var weighted = 0.0;
+          for (var wIdx = 0; wIdx < OUT; wIdx++) {
+            var p = probs[wIdx] * invSum;
+            probs[wIdx] = p;
+            weighted += p * (wIdx + 1);
+          }
+          score = weighted;
+        }
+        return score;
+      };
+    };
+  }
+
+  function makeAudioFmSynth4096() {
+    return function () {
+      var N = 4096;
+      var out = new Float32Array(N);
+      var phase = 0.0;
+      return function (iters) {
+        var score = 0;
+        for (var it = 0; it < iters; it++) {
+          var basePhase = phase;
+          var dCar = 0.062689;
+          var dMod = 0.125378;
+          var energy = 0.0;
+          for (var i = 0; i < N; i++) {
+            var pC = basePhase + i * dCar;
+            var pM = basePhase * 2.0 + i * dMod;
+            var mod = Math.sin(pM) * 2.2;
+            var raw = Math.sin(pC + mod) * 1.4;
+            var x2 = raw * raw;
+            var clipped = raw * (27.0 + x2) / (27.0 + 9.0 * x2);
+            out[i] = clipped;
+            energy += clipped * clipped;
+          }
+          phase = basePhase + N * dCar;
+          if (phase > 6283.185) phase -= 6283.185;
+          score = energy;
+        }
+        return score;
+      };
+    };
+  }
+
+  function makeImageSobel128() {
+    return function () {
+      var W = 128, H = 128, SZ = 16384;
+      var img = new Float32Array(SZ);
+      var out = new Float32Array(SZ);
+      var inited = false;
+      return function (iters) {
+        var score = 0;
+        for (var it = 0; it < iters; it++) {
+          if (!inited) {
+            for (var y0 = 0; y0 < H; y0++) {
+              var row0 = y0 * 128;
+              for (var x0 = 0; x0 < W; x0++) {
+                img[row0 + x0] = Math.sin(x0 * 0.15) * Math.cos(y0 * 0.15) * 0.5 + 0.5;
+              }
+            }
+            inited = true;
+          }
+          var edgeSum = 0.0;
+          for (var y = 1; y < 127; y++) {
+            var r0 = (y - 1) * 128;
+            var r1 = y * 128;
+            var r2 = (y + 1) * 128;
+            for (var x = 1; x < 127; x++) {
+              var tl = img[r0 + x - 1];
+              var tc = img[r0 + x];
+              var tr = img[r0 + x + 1];
+              var ml = img[r1 + x - 1];
+              var mr = img[r1 + x + 1];
+              var bl = img[r2 + x - 1];
+              var bc = img[r2 + x];
+              var br = img[r2 + x + 1];
+              var gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+              var gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+              var mag = Math.sqrt(gx * gx + gy * gy);
+              out[r1 + x] = mag;
+              edgeSum += mag;
+            }
+          }
+          score = edgeSum;
+        }
+        return score;
+      };
+    };
+  }
+
+  function makePhysicsNbody128() {
+    return function () {
+      var N = 128;
+      var px = new Float32Array(N);
+      var py = new Float32Array(N);
+      var pz = new Float32Array(N);
+      var vx = new Float32Array(N);
+      var vy = new Float32Array(N);
+      var vz = new Float32Array(N);
+      var mass = new Float32Array(N);
+      var inited = false;
+      return function (iters) {
+        var score = 0;
+        var dt = 0.01;
+        for (var it = 0; it < iters; it++) {
+          if (!inited) {
+            for (var i0 = 0; i0 < N; i0++) {
+              var a = i0 * 0.27;
+              var r = 2.0 + (i0 % 16) * 0.4;
+              px[i0] = Math.cos(a) * r;
+              py[i0] = Math.sin(a) * r;
+              pz[i0] = ((i0 % 9) - 4) * 0.5;
+              vx[i0] = -Math.sin(a) * 0.5;
+              vy[i0] = Math.cos(a) * 0.5;
+              vz[i0] = 0.0;
+              mass[i0] = 0.5 + (i0 % 5) * 0.25;
+            }
+            inited = true;
+          }
+          for (var i = 0; i < N; i++) {
+            var xi = px[i], yi = py[i], zi = pz[i];
+            var ax = 0.0, ay = 0.0, az = 0.0;
+            for (var j = 0; j < N; j++) {
+              var dx = px[j] - xi;
+              var dy = py[j] - yi;
+              var dz = pz[j] - zi;
+              var d2 = dx * dx + dy * dy + dz * dz + 0.01;
+              var invD = 1.0 / Math.sqrt(d2);
+              var s = mass[j] * invD * invD * invD;
+              ax += dx * s;
+              ay += dy * s;
+              az += dz * s;
+            }
+            vx[i] += ax * dt;
+            vy[i] += ay * dt;
+            vz[i] += az * dt;
+          }
+          var ke = 0.0;
+          for (var i2 = 0; i2 < N; i2++) {
+            px[i2] += vx[i2] * dt;
+            py[i2] += vy[i2] * dt;
+            pz[i2] += vz[i2] * dt;
+            ke += 0.5 * mass[i2] * (vx[i2] * vx[i2] + vy[i2] * vy[i2] + vz[i2] * vz[i2]);
+          }
+          score = ke;
+        }
+        return score;
+      };
+    };
+  }
+
+  function makeQuantBlackScholes4096() {
+    return function () {
+      var N = 4096;
+      var S = new Float32Array(N);
+      var K = new Float32Array(N);
+      var T = new Float32Array(N);
+      var V = new Float32Array(N);
+      var callOut = new Float32Array(N);
+      var inited = false;
+      return function (iters) {
+        var score = 0;
+        var r = 0.05;
+        var invSqrt2Pi = 0.39894228;
+        for (var it = 0; it < iters; it++) {
+          if (!inited) {
+            for (var i0 = 0; i0 < N; i0++) {
+              S[i0] = 80.0 + (i0 % 41);
+              K[i0] = 85.0 + ((i0 * 7) % 35);
+              T[i0] = 0.25 + (i0 % 20) * 0.1;
+              V[i0] = 0.15 + (i0 % 15) * 0.02;
+            }
+            inited = true;
+          }
+          var total = 0.0;
+          for (var i = 0; i < N; i++) {
+            var s = S[i], k = K[i], t = T[i], v = V[i];
+            var sqrtT = Math.sqrt(t);
+            var vSqrtT = v * sqrtT;
+            var d1 = (Math.log(s / k) + (r + 0.5 * v * v) * t) / vSqrtT;
+            var d2 = d1 - vSqrtT;
+            var a1 = Math.abs(d1);
+            var k1 = 1.0 / (1.0 + 0.2316419 * a1);
+            var pdf1 = invSqrt2Pi * Math.exp(-0.5 * a1 * a1);
+            var poly1 = k1 * (0.31938153 + k1 * (-0.356563782 + k1 * (1.781477937 + k1 * (-1.821255978 + k1 * 1.330274429))));
+            var cnd1 = d1 >= 0.0 ? 1.0 - pdf1 * poly1 : pdf1 * poly1;
+            var a2 = Math.abs(d2);
+            var k2 = 1.0 / (1.0 + 0.2316419 * a2);
+            var pdf2 = invSqrt2Pi * Math.exp(-0.5 * a2 * a2);
+            var poly2 = k2 * (0.31938153 + k2 * (-0.356563782 + k2 * (1.781477937 + k2 * (-1.821255978 + k2 * 1.330274429))));
+            var cnd2 = d2 >= 0.0 ? 1.0 - pdf2 * poly2 : pdf2 * poly2;
+            var price = s * cnd1 - k * Math.exp(-r * t) * cnd2;
+            callOut[i] = price;
+            total += price;
+          }
+          score = total / 4096.0;
+        }
+        return score;
+      };
+    };
+  }
+
   var benchmarks = [
     { suite: "zomi", name: "step_50", initBatch: 80, create: makeTransformLoop(50) },
     { suite: "zomi", name: "step_500", initBatch: 20, create: makeTransformLoop(500) },
@@ -579,6 +863,12 @@
     { suite: "zomi", name: "5000_particles_pool", initBatch: 4, create: makeParticles() },
     { suite: "zomi", name: "64_pvp_bots_ai", initBatch: 12, create: makeBots() },
     { suite: "zomi", name: "tail_soa_1000", initBatch: 15, create: makeTailSoa() },
+    { suite: "compute", name: "ml_matmul_64", initBatch: 4, create: makeMlMatmul64() },
+    { suite: "compute", name: "ml_mlp_softmax_128", initBatch: 20, create: makeMlMlpSoftmax128() },
+    { suite: "compute", name: "audio_fm_synth_4096", initBatch: 8, create: makeAudioFmSynth4096() },
+    { suite: "compute", name: "image_sobel_128", initBatch: 6, create: makeImageSobel128() },
+    { suite: "compute", name: "physics_nbody_128", initBatch: 8, create: makePhysicsNbody128() },
+    { suite: "compute", name: "quant_blackscholes_4096", initBatch: 6, create: makeQuantBlackScholes4096() },
     { suite: "classic", name: "fib_28", initBatch: 1, create: makeFib28() },
     { suite: "classic", name: "sieve_10k", initBatch: 5, create: makeSieve10k() },
     { suite: "classic", name: "json_roundtrip_100", initBatch: 5, create: makeJsonRoundtrip() },
