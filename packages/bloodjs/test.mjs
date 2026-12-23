@@ -1,0 +1,530 @@
+import assert from "node:assert/strict";
+import { evalSync, Sandbox, Runtime, createRuntime } from "./dist/index.js";
+
+const runtimeName = typeof Bun !== "undefined" ? `Bun ${Bun.version}` : `Node ${process.version}`;
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  PASS  ${name}`);
+  } catch (err) {
+    failed++;
+    console.error(`  FAIL  ${name}`);
+    console.error(err);
+  }
+}
+
+console.log(`Running bloodjs package tests on ${runtimeName}...`);
+
+// 1. Preserve undefined vs null across JS/Wasm boundary
+await test("undefined vs null in evalSync", async () => {
+  const rUndef = await evalSync("undefined");
+  assert.equal(rUndef.ok, true);
+  assert.equal(rUndef.value, undefined);
+  assert.equal("value" in rUndef, true);
+
+  const rVoid = await evalSync("let x = 1;");
+  assert.equal(rVoid.ok, true);
+  assert.equal(rVoid.value, undefined);
+
+  const rNull = await evalSync("null");
+  assert.equal(rNull.ok, true);
+  assert.equal(rNull.value, null);
+  assert.notEqual(rNull.value, undefined);
+
+  const rGlobals = await evalSync("[a === undefined, b === null, c === 42]", {
+    globals: { a: undefined, b: null, c: 42 },
+  });
+  assert.equal(rGlobals.ok, true);
+  assert.deepEqual(rGlobals.value, [true, true, true]);
+});
+
+await test("undefined vs null in Runtime.execute (script return, host return, host args)", async () => {
+  const seenArgs = [];
+  const rt = Runtime.make({
+    globals: {
+      api: {
+        retUndef: async () => undefined,
+        retNull: async () => null,
+        echoArgs: async (a, b, c) => {
+          seenArgs.push([a, b, c]);
+          return { aUndef: a === undefined, bNull: b === null, c };
+        },
+      },
+    },
+  });
+
+  const r1 = await rt.execute("return undefined;");
+  assert.equal(r1.ok, true);
+  assert.equal(r1.value, undefined);
+
+  const r2 = await rt.execute("return null;");
+  assert.equal(r2.ok, true);
+  assert.equal(r2.value, null);
+
+  const r3 = await rt.execute("const x = 1;");
+  assert.equal(r3.ok, true);
+  assert.equal(r3.value, undefined);
+
+  const r4 = await rt.execute(`
+    const [u, n, echoed] = await Promise.all([
+      api.retUndef(),
+      api.retNull(),
+      api.echoArgs(undefined, null, "ok"),
+    ]);
+    return {
+      uIsUndef: u === undefined,
+      uIsNull: u === null,
+      nIsUndef: n === undefined,
+      nIsNull: n === null,
+      echoed,
+    };
+  `);
+  assert.equal(r4.ok, true);
+  assert.deepEqual(r4.value, {
+    uIsUndef: true,
+    uIsNull: false,
+    nIsUndef: false,
+    nIsNull: true,
+    echoed: { aUndef: true, bNull: true, c: "ok" },
+  });
+  assert.equal(seenArgs.length, 1);
+  assert.equal(seenArgs[0][0], undefined);
+  assert.equal(seenArgs[0][1], null);
+  assert.equal(seenArgs[0][2], "ok");
+});
+
+await test("undefined vs null in low-level Sandbox.step", async () => {
+  const sb = await Sandbox.start(
+    `const a = await getA(); const b = await getB(); return [a === undefined, b === null];`,
+    { asyncFns: [["getA", 1], ["getB", 2]] }
+  );
+  assert.equal(sb.status, "pending");
+  assert.equal(sb.pendingCalls.length, 1);
+  const sb2 = sb.step([{ promiseId: sb.pendingCalls[0].promiseId, ok: true, value: undefined }]);
+  assert.equal(sb2.status, "pending");
+  assert.equal(sb2.pendingCalls.length, 1);
+  const sb3 = sb2.step([{ promiseId: sb2.pendingCalls[0].promiseId, ok: true, value: null }]);
+  assert.equal(sb3.ok, true);
+  assert.deepEqual(sb3.value, [true, true]);
+});
+
+// 2. syncFns + structured log levels + uncatchable exit(val)
+await test("syncFns (flat globals + namespaced) and chronological execution across awaits", async () => {
+  const events = [];
+  const kv = new Map();
+  const rt = createRuntime({
+    globals: {
+      tools: {
+        fetchItem: async (id) => {
+          events.push(`async:fetch:${id}`);
+          return `item_${id}`;
+        },
+      },
+    },
+    syncFns: {
+      text: (s) => events.push(`text:${s}`),
+      image: (url) => events.push(`image:${url}`),
+      store: (k, v) => {
+        kv.set(k, v);
+        events.push(`store:${k}=${v}`);
+      },
+      load: (k) => kv.get(k),
+      ui: {
+        badge: (label) => events.push(`ui.badge:${label}`),
+      },
+    },
+  });
+
+  const res = await rt.execute(`
+    text("start");
+    store("count", 10);
+    ui.badge("beta");
+    const item = await tools.fetchItem("42");
+    const loaded = await load("count");
+    image("https://example.com/" + item + ".png");
+    text("done:" + loaded);
+    return { item, loaded };
+  `);
+
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.value, { item: "item_42", loaded: 10 });
+  assert.deepEqual(events, [
+    "text:start",
+    "store:count=10",
+    "ui.badge:beta",
+    "async:fetch:42",
+    "image:https://example.com/item_42.png",
+    "text:done:10",
+  ]);
+});
+
+await test("structured console.{log, info, warn, error, debug} with backward-compat logs", async () => {
+  const rt = Runtime.make({
+    globals: {
+      step: async () => "ok",
+    },
+  });
+  const res = await rt.execute(`
+    console.log("a", 1);
+    console.info("b");
+    console.warn("c");
+    await step();
+    console.error("d");
+    console.debug("e");
+    return 1;
+  `);
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.logs, ["a 1", "b", "c", "d", "e"]);
+  assert.deepEqual(res.logEntries, [
+    { level: "log", text: "a 1" },
+    { level: "info", text: "b" },
+    { level: "warn", text: "c" },
+    { level: "error", text: "d" },
+    { level: "debug", text: "e" },
+  ]);
+
+  const sres = await evalSync(`console.warn("w"); console.debug("d"); 7;`);
+  assert.equal(sres.ok, true);
+  assert.equal(sres.value, 7);
+  assert.deepEqual(sres.logs, ["w", "d"]);
+  assert.deepEqual(sres.logEntries, [
+    { level: "warn", text: "w" },
+    { level: "debug", text: "d" },
+  ]);
+});
+
+await test("uncatchable exit(val) in evalSync and Runtime.execute (including syncFns.exit)", async () => {
+  const r1 = await evalSync(
+    `
+    try {
+      exit({ answer: 42 });
+    } catch (e) {
+      return "caught";
+    }
+    "after";
+  `,
+    { exit: true }
+  );
+  assert.equal(r1.ok, true);
+  assert.equal(r1.exited, true);
+  assert.deepEqual(r1.value, { answer: 42 });
+
+  const rUndef = await evalSync(`exit();`, { exit: true });
+  assert.equal(rUndef.ok, true);
+  assert.equal(rUndef.exited, true);
+  assert.equal(rUndef.value, undefined);
+
+  const exitHookCalls = [];
+  const texts = [];
+  const rt = Runtime.make({
+    globals: {
+      work: async () => "step1",
+    },
+    syncFns: {
+      text: (s) => texts.push(s),
+      exit: (val) => exitHookCalls.push(val),
+    },
+  });
+
+  const r2 = await rt.execute(`
+    const w = await work();
+    text("before-exit:" + w);
+    try {
+      exit({ status: "early", w });
+    } catch (e) {
+      return "must-not-catch";
+    }
+    return "unreachable";
+  `);
+  assert.equal(r2.ok, true);
+  assert.equal(r2.exited, true);
+  assert.deepEqual(r2.value, { status: "early", w: "step1" });
+  assert.deepEqual(texts, ["before-exit:step1"]);
+  assert.deepEqual(exitHookCalls, [{ status: "early", w: "step1" }]);
+});
+
+// 3. determinism: { nowMs, seed }
+await test("determinism { nowMs, seed } across evalSync, Runtime.execute, and snapshots", async () => {
+  const code = `
+    const r1 = Math.random();
+    const r2 = Math.random();
+    const now = Date.now();
+    const d = new Date();
+    return { r1, r2, now, iso: d.toISOString(), isDate: d instanceof Date };
+  `;
+  const rtA = Runtime.make({ determinism: { nowMs: 1_700_000_000_000, seed: 12345 } });
+  const rtB = Runtime.make({ determinism: { nowMs: 1_700_000_000_000, seed: 12345 } });
+  const rtC = Runtime.make({ determinism: { nowMs: 1_700_000_000_000, seed: 99999 } });
+
+  const a = await rtA.execute(code);
+  const b = await rtB.execute(code);
+  const c = await rtC.execute(code);
+
+  assert.equal(a.ok, true);
+  assert.equal(b.ok, true);
+  assert.equal(c.ok, true);
+  assert.deepEqual(a.value, b.value);
+  assert.equal(a.value.now, 1_700_000_000_000);
+  assert.equal(a.value.iso, "2023-11-14T22:13:20.000Z");
+  assert.equal(a.value.isDate, true);
+  assert.notEqual(a.value.r1, c.value.r1);
+
+  const ev1 = await evalSync("[Date.now(), Math.random()]", {
+    determinism: { nowMs: 1_600_000_000_000, seed: 7 },
+  });
+  const ev2 = await evalSync("[Date.now(), Math.random()]", {
+    determinism: { nowMs: 1_600_000_000_000, seed: 7 },
+  });
+  assert.equal(ev1.ok, true);
+  assert.deepEqual(ev1.value, ev2.value);
+  assert.equal(ev1.value[0], 1_600_000_000_000);
+});
+
+// 4. Structured error classification + stalled detection + host error { name, message }
+await test("structured error classification (syntax, memory, step_limit, runtime, stalled)", async () => {
+  const syn = await evalSync("const x = ;");
+  assert.equal(syn.ok, false);
+  assert.equal(syn.errorKind, "syntax");
+  assert.equal(syn.errorName, "SyntaxError");
+  assert.equal(typeof syn.error, "string");
+  assert.equal(typeof syn.errorMessage, "string");
+
+  const mem = await evalSync("new Float32Array(50_000_000);", { maxMemoryBytes: 256 * 1024 });
+  assert.equal(mem.ok, false);
+  assert.equal(mem.errorKind, "memory");
+
+  const step = await evalSync("let i = 0; while (true) { i++; }", { maxSteps: 5000 });
+  assert.equal(step.ok, false);
+  assert.equal(step.errorKind, "step_limit");
+
+  const typeErr = await evalSync("const x = null; x.foo;");
+  assert.equal(typeErr.ok, false);
+  assert.equal(typeErr.errorKind, "runtime");
+  assert.equal(typeErr.errorName, "TypeError");
+
+  const rangeErr = await evalSync(`throw new RangeError("out of bounds");`);
+  assert.equal(rangeErr.ok, false);
+  assert.equal(rangeErr.errorKind, "runtime");
+  assert.equal(rangeErr.errorName, "RangeError");
+  assert.equal(rangeErr.errorMessage, "out of bounds");
+
+  const rt = Runtime.make();
+  const stalled = await rt.execute("await new Promise(() => {}); return 1;");
+  assert.equal(stalled.ok, false);
+  assert.equal(stalled.errorKind, "stalled");
+  assert.equal(stalled.errorName, "StalledError");
+  assert.match(stalled.errorMessage, /stalled/i);
+
+  // Stalled after a resolved host call
+  const rt2 = Runtime.make({ globals: { ping: async () => "ok" } });
+  const stalled2 = await rt2.execute("await ping(); await new Promise(() => {}); return 2;");
+  assert.equal(stalled2.ok, false);
+  assert.equal(stalled2.errorKind, "stalled");
+  assert.equal(stalled2.errorName, "StalledError");
+});
+
+await test("host call rejection preserves { name, message } inside JS and back to host", async () => {
+  class QuotaError extends Error {
+    constructor(msg) {
+      super(msg);
+      this.name = "QuotaError";
+    }
+  }
+  const rt = Runtime.make({
+    globals: {
+      tools: {
+        badType: async () => {
+          throw new TypeError("expected string");
+        },
+        overQuota: async () => {
+          throw new QuotaError("daily cap reached");
+        },
+      },
+    },
+  });
+
+  const caught = await rt.execute(`
+    let a, b;
+    try { await tools.badType(); } catch (e) { a = { name: e.name, msg: e.message, isType: e instanceof TypeError }; }
+    try { await tools.overQuota(); } catch (e) { b = { name: e.name, msg: e.message }; }
+    return { a, b };
+  `);
+  assert.equal(caught.ok, true);
+  assert.deepEqual(caught.value, {
+    a: { name: "TypeError", msg: "expected string", isType: true },
+    b: { name: "QuotaError", msg: "daily cap reached" },
+  });
+
+  const uncaught = await rt.execute(`await tools.overQuota();`);
+  assert.equal(uncaught.ok, false);
+  assert.equal(uncaught.errorKind, "runtime");
+  assert.equal(uncaught.errorName, "QuotaError");
+  assert.equal(uncaught.errorMessage, "daily cap reached");
+});
+
+// 5. Wall-clock timeoutMs & AbortSignal + non-blocking Worker runner
+await test("timeoutMs kills while(true){} in evalSync without blocking event loop", async () => {
+  let ticks = 0;
+  const interval = setInterval(() => {
+    ticks++;
+  }, 10);
+  const t0 = Date.now();
+  try {
+    const res = await evalSync("let i = 0; while (true) { i++; }", {
+      maxSteps: 1_000_000_000,
+      timeoutMs: 60,
+    });
+    const elapsed = Date.now() - t0;
+    assert.equal(res.ok, false);
+    assert.equal(res.errorKind, "timeout");
+    assert.equal(res.errorName, "TimeoutError");
+    assert.ok(elapsed < 1500, `expected fast timeout termination, got ${elapsed}ms`);
+    assert.ok(ticks >= 1, `expected main event loop to stay responsive (ticks=${ticks})`);
+  } finally {
+    clearInterval(interval);
+  }
+});
+
+await test("timeoutMs kills while(true){} after await in Runtime.execute (Worker mode)", async () => {
+  const rt = Runtime.make({
+    maxSteps: 1_000_000_000,
+    globals: {
+      go: async () => "ready",
+    },
+  });
+  const t0 = Date.now();
+  const res = await rt.execute(
+    `
+    console.info("before-spin");
+    const x = await go();
+    while (true) {}
+    return x;
+  `,
+    { timeoutMs: 60 }
+  );
+  const elapsed = Date.now() - t0;
+  assert.equal(res.ok, false);
+  assert.equal(res.errorKind, "timeout");
+  assert.equal(res.errorName, "TimeoutError");
+  assert.ok(elapsed < 1500, `expected fast timeout termination, got ${elapsed}ms`);
+  assert.deepEqual(res.logs, ["before-spin"]);
+  assert.deepEqual(res.logEntries, [{ level: "info", text: "before-spin" }]);
+});
+
+await test("AbortSignal kills while(true){} and handles pre-aborted signals", async () => {
+  const pre = new AbortController();
+  pre.abort(new Error("already cancelled"));
+  const rPre = await evalSync("1 + 1", { signal: pre.signal });
+  assert.equal(rPre.ok, false);
+  assert.equal(rPre.errorKind, "timeout");
+  assert.equal(rPre.errorMessage, "already cancelled");
+
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 50);
+  const t0 = Date.now();
+  const rt = Runtime.make({ maxSteps: 1_000_000_000 });
+  const rSpin = await rt.execute("while (true) {}", { signal: ac.signal });
+  const elapsed = Date.now() - t0;
+  assert.equal(rSpin.ok, false);
+  assert.equal(rSpin.errorKind, "timeout");
+  assert.equal(rSpin.errorName, "AbortError");
+  assert.ok(elapsed < 1500, `expected fast abort termination, got ${elapsed}ms`);
+});
+
+await test("in-process fallback (worker: false) respects AbortSignal during async host call", async () => {
+  const ac = new AbortController();
+  const rt = Runtime.make({
+    worker: false,
+    globals: {
+      hang: () => new Promise(() => {}),
+    },
+  });
+  setTimeout(() => ac.abort(), 30);
+  const res = await rt.execute("await hang(); return 1;", { signal: ac.signal });
+  assert.equal(res.ok, false);
+  assert.equal(res.errorKind, "timeout");
+  assert.equal(res.errorName, "AbortError");
+});
+
+// 6. Full BJSS snapshot round-trip with v0.2 features
+await test("BJSS snapshot round-trip preserves determinism, structured logs, undefined, and errorName", async () => {
+  const sb1 = await Sandbox.start(
+    `
+    console.info("hop1");
+    const r1 = Math.random();
+    const t1 = Date.now();
+    const v = await tools.fetch();
+    console.warn("hop2");
+    return { r1, t1, vUndef: v === undefined, r2: Math.random(), t2: Date.now() };
+  `,
+    {
+      namespaces: { tools: [["fetch", 1]] },
+      determinism: { nowMs: 1_700_000_000_000, seed: 777 },
+    }
+  );
+  assert.equal(sb1.status, "pending");
+  assert.deepEqual(sb1.logEntries, [{ level: "info", text: "hop1" }]);
+  const bytes = sb1.toBytes();
+  assert.ok(bytes.length > 0);
+  const call = sb1.pendingCalls[0];
+
+  const restored = await Sandbox.fromBytes(bytes);
+  const done = restored.step([{ promiseId: call.promiseId, ok: true, value: undefined }]);
+  assert.equal(done.ok, true);
+  assert.equal(done.value.vUndef, true);
+  assert.equal(done.value.t1, 1_700_000_000_000);
+  assert.equal(done.value.t2, 1_700_000_000_000);
+  assert.notEqual(done.value.r1, done.value.r2);
+  assert.deepEqual(done.logEntries, [{ level: "warn", text: "hop2" }]);
+});
+
+await test("edge cases: mixed async+sync same namespace, exit(null/0/false), and worker:true completion", async () => {
+  const seen = [];
+  const rt = Runtime.make({
+    globals: {
+      tools: {
+        fetch: async (k) => `val_${k}`,
+      },
+    },
+    syncFns: {
+      tools: {
+        emit: (m) => seen.push(m),
+      },
+    },
+  });
+  const mix = await rt.execute(`
+    tools.emit("before");
+    const v = await tools.fetch("x");
+    tools.emit("after:" + v);
+    return v;
+  `);
+  assert.equal(mix.ok, true);
+  assert.equal(mix.value, "val_x");
+  assert.deepEqual(seen, ["before", "after:val_x"]);
+
+  const exNull = await evalSync("exit(null);", { exit: true });
+  assert.equal(exNull.ok, true);
+  assert.equal(exNull.exited, true);
+  assert.equal(exNull.value, null);
+
+  const exZero = await evalSync("exit(0);", { exit: true });
+  assert.equal(exZero.ok, true);
+  assert.equal(exZero.exited, true);
+  assert.equal(exZero.value, 0);
+
+  const exFalse = await evalSync("exit(false);", { exit: true });
+  assert.equal(exFalse.ok, true);
+  assert.equal(exFalse.exited, true);
+  assert.equal(exFalse.value, false);
+
+  const workerOk = await rt.execute(`return await tools.fetch("w");`, { worker: true, timeoutMs: 2000 });
+  assert.equal(workerOk.ok, true);
+  assert.equal(workerOk.value, "val_w");
+});
+
+console.log(`\n${runtimeName}: ${passed} passed, ${failed} failed`);
+if (failed > 0) process.exit(1);

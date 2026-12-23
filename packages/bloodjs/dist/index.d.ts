@@ -6,6 +6,28 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
+export type LogLevel = "log" | "info" | "warn" | "error" | "debug";
+
+export interface LogEntry {
+  level: LogLevel;
+  text: string;
+}
+
+export type ErrorKind =
+  | "syntax"
+  | "memory"
+  | "timeout"
+  | "step_limit"
+  | "stalled"
+  | "runtime";
+
+export interface DeterminismOptions {
+  /** Fixed Unix epoch timestamp in ms for `Date.now()` and `new Date()`. */
+  nowMs?: number;
+  /** Deterministic seed for `Math.random()`. */
+  seed?: number;
+}
+
 export interface InitOptions {
   /** Optional pre-loaded `WebAssembly.Module` or `BufferSource` (e.g. Cloudflare Workers). */
   wasm?: WebAssembly.Module | BufferSource;
@@ -16,35 +38,71 @@ export interface EvalOptions extends InitOptions {
   maxSteps?: number;
   /** Maximum VM heap limit in bytes (default: 32 MiB). */
   maxMemoryBytes?: number;
+  /** Deterministic clock (`nowMs`) and PRNG (`seed`). */
+  determinism?: DeterminismOptions;
+  /** Wall-clock execution timeout in milliseconds (runs in a Worker thread in Node/Bun). */
+  timeoutMs?: number;
+  /** Optional external cancellation signal (runs in a Worker thread in Node/Bun). */
+  signal?: AbortSignal;
+  /**
+   * Force Worker-backed execution (`true`) or in-process execution (`false`).
+   * Defaults to automatic (uses Worker in Node/Bun when `timeoutMs` or `signal` is set).
+   */
+  worker?: boolean;
+  /** Enable uncatchable `exit(val)` global (`true` for `"exit"`, or a custom global name). */
+  exit?: boolean | string;
+  /** Optional globals to bind for `evalSync` (supports `undefined` and JSON values). */
+  globals?: Record<string, JsonValue | undefined>;
 }
 
 export type EvalResult<T = unknown> =
-  | { ok: true; value: T; logs: string[] }
-  | { ok: false; error: string; logs: string[] };
+  | {
+      ok: true;
+      value: T;
+      logs: string[];
+      logEntries: LogEntry[];
+      exited?: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+      errorKind: ErrorKind;
+      errorName: string;
+      errorMessage: string;
+      logs: string[];
+      logEntries: LogEntry[];
+    };
 
 export interface PendingHostCall {
   opId: number;
   fnId: number;
   fnName: string;
   promiseId: number;
-  args: JsonValue[];
+  sync?: boolean;
+  args: Array<JsonValue | undefined>;
 }
 
 export type HostCallResolution =
-  | { promiseId: number; ok: true; value?: JsonValue }
-  | { promiseId: number; ok: false; error: string };
+  | { promiseId: number; ok: true; value?: JsonValue | undefined }
+  | { promiseId: number; ok: false; error: string; errorName?: string };
 
 export interface SandboxStartOptions extends EvalOptions {
-  globals?: Record<string, JsonValue>;
+  globals?: Record<string, JsonValue | undefined>;
+  undefinedGlobals?: string[];
   namespaces?: Record<string, Array<[string, number]>>;
+  syncNamespaces?: Record<string, Array<[string, number]>>;
   asyncFns?: Array<[string, number]>;
+  syncFns?: Array<[string, number]>;
 }
 
 export type HostFn = (...args: any[]) => unknown | Promise<unknown>;
-export type RuntimeGlobals = Record<string, JsonValue | HostFn | Record<string, HostFn>>;
+export type SyncHostFn = (...args: any[]) => unknown;
+export type RuntimeGlobals = Record<string, JsonValue | undefined | HostFn | Record<string, HostFn>>;
+export type RuntimeSyncFns = Record<string, SyncHostFn | Record<string, SyncHostFn>>;
 
-export interface RuntimeOptions extends EvalOptions {
+export interface RuntimeOptions extends Omit<EvalOptions, "globals"> {
   globals?: RuntimeGlobals | (() => RuntimeGlobals);
+  syncFns?: RuntimeSyncFns | (() => RuntimeSyncFns);
 }
 
 export function init(wasmSource?: WebAssembly.Module | BufferSource): Promise<WebAssembly.Exports>;
@@ -55,10 +113,16 @@ export class Sandbox {
   readonly status: "pending" | "ok" | "rejected" | "error";
   readonly done: boolean;
   readonly ok: boolean;
+  readonly exited: boolean;
   readonly value: unknown;
   readonly error: string | undefined;
+  readonly errorKind: ErrorKind | undefined;
+  readonly errorName: string | undefined;
+  readonly errorMessage: string | undefined;
   readonly logs: string[];
+  readonly logEntries: LogEntry[];
   readonly pendingCalls: PendingHostCall[];
+  readonly syncCalls: PendingHostCall[];
 
   static start(code: string, options?: SandboxStartOptions): Promise<Sandbox>;
   static fromBytes(bytes: Uint8Array | ArrayBuffer, options?: InitOptions): Promise<Sandbox>;
@@ -69,7 +133,7 @@ export class Sandbox {
 
 export class Runtime {
   static make(options?: RuntimeOptions): Runtime;
-  execute<T = unknown>(code: string, overrides?: EvalOptions): Promise<EvalResult<T>>;
+  execute<T = unknown>(code: string, overrides?: Omit<EvalOptions, "globals">): Promise<EvalResult<T>>;
 }
 
 export function createRuntime(options?: RuntimeOptions): Runtime;
