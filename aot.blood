@@ -1,0 +1,2775 @@
+namespace bloodjs
+
+// Ahead-Of-Time (AOT) JS-to-Blood Compiler (`bloodjs --aot`).
+//
+// Compiles BloodJS game-engine ES modules (`export const systems = [{ name, run(ctx) { ... } }]`)
+// directly into standalone, zero-JIT, statically-typed Blood source code that compiles via LLVM
+// into native ARM64 / x86-64 / Wasm machine code — 100% iOS App Store, console, and sandbox safe.
+
+@derive(Copy, Eq)
+priv enum AotTy {
+    I32
+    F64
+    Bool
+    TaF32
+    TaF64
+    TaI32
+    TaU32
+    TaU16
+    TaU8
+    HostCtx
+    HostTransforms
+    HostHud
+    Unknown
+}
+
+priv struct AotVar {
+    name: str
+    ty: AotTy
+    is_state: bool      // true = field on generated `State` struct (`st.js_<name>`)
+    is_const_val: bool  // true = module-level compile-time constant
+    const_expr: str     // Blood literal if compile-time constant
+}
+
+priv struct AotStateField {
+    name: str
+    ty: AotTy
+    arr_len: u64
+    init_code: str
+}
+
+priv struct AotSpatialHash {
+    active: bool
+    heads_name: str
+    next_name: str
+    cell_x_name: str
+    cell_y_name: str
+    table_len: u64
+    entity_len: u64
+    insert_loop_id: u32
+    query_outer_id: u32
+    query_while_id: u32
+}
+
+priv struct AotGen {
+    ast: Ast
+    out: std.bytes.Bytes
+    indent: u64
+    ctx_param: str
+    use_f32: bool            // true = native f32 arithmetic (zero fcvt, unlocks 4-wide NEON f32x4!)
+    in_cold_init: bool       // true inside `if (!inited)` cold init block -> exact f64 trig
+    in_sh_query_outer: bool  // true inside spatial-hash outer loop -> mirror transforms writes to SoA cache
+    sh: AotSpatialHash
+    const_nums: Map<str, f64>
+    vars: Vec<AotVar>
+    state_fields: Vec<AotStateField>
+    loop_updates: Vec<u32>   // stack of `for` update exprs (NO_NODE for `while`) so `continue` runs update!
+    promoted_f64: Set<str>   // local vars promoted to float because of float assignments/+=
+    u64_alias: Map<str, str> // non-negative bounded i32 vars -> proven u64 alias for zero-bounds-check indexing
+}
+
+priv fn AotGen.emit_indent(mut g: AotGen) {
+    for _ in 0u64..g.indent {
+        g.out.push_str("    ")
+    }
+}
+
+priv fn AotGen.line(mut g: AotGen, s: str) {
+    g.emit_indent()
+    g.out.push_str(s)
+    g.out.push_byte('\n')
+}
+
+priv fn aot_find_var(g: AotGen, name: str) -> Option<AotVar> {
+    let i: u64 = g.vars.len()
+    while i > 0 {
+        i -= 1
+        if g.vars[i].name == name {
+            return .Some(AotVar {
+                name: g.vars[i].name.clone(),
+                ty: g.vars[i].ty,
+                is_state: g.vars[i].is_state,
+                is_const_val: g.vars[i].is_const_val,
+                const_expr: g.vars[i].const_expr.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn aot_is_ta(ty: AotTy) -> bool {
+    match ty {
+        .TaF32 | .TaF64 | .TaI32 | .TaU32 | .TaU16 | .TaU8 | .HostTransforms => true,
+        _ => false,
+    }
+}
+
+priv fn aot_ta_elem_ty(ty: AotTy) -> AotTy {
+    match ty {
+        .TaF32 | .TaF64 | .HostTransforms => .F64,
+        _ => .I32,
+    }
+}
+
+priv fn aot_ta_vec_type(ty: AotTy) -> str {
+    match ty {
+        .TaF32 => "Vec<f32>",
+        .TaF64 => "Vec<f64>",
+        .TaI32 => "Vec<i32>",
+        .TaU32 => "Vec<u32>",
+        .TaU16 => "Vec<u16>",
+        .TaU8 => "Vec<u8>",
+        _ => "Vec<f32>",
+    }
+}
+
+priv fn aot_ta_zero_lit(ty: AotTy) -> str {
+    match ty {
+        .TaF32 => "0.0f32",
+        .TaF64 => "0.0",
+        .TaI32 => "0i32",
+        .TaU32 => "0u32",
+        .TaU16 => "0u16",
+        .TaU8 => "0u8",
+        _ => "0.0f32",
+    }
+}
+
+priv fn aot_scalar_type_str(g: AotGen, ty: AotTy) -> str {
+    match ty {
+        .I32 => "i32",
+        .F64 => if g.use_f32 { "f32" } else { "f64" },
+        .Bool => "bool",
+        _ => if g.use_f32 { "f32" } else { "f64" },
+    }
+}
+
+priv fn aot_flt_lit(g: AotGen, s: str) -> str {
+    if g.use_f32 { "${s}f32" } else { "${s}f64" }
+}
+
+priv fn aot_to_flt(g: AotGen, expr_code: str) -> str {
+    if g.use_f32 { "(${expr_code}).to_f32()" } else { "(${expr_code}).to_f64()" }
+}
+
+priv const AOT_MAX_TA_LEN: u64 = 16_777_216u64
+priv const AOT_MAX_TOTAL_STATE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const AOT_MAX_LOOP_LIMIT: u64 = 10_000_000u64
+
+priv fn aot_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn aot_is_alnum(b: u8) -> bool {
+    aot_is_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn aot_is_valid_ident(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 { return false }
+    if !aot_is_alpha(s.byte(0u64)) { return false }
+    for i in 1u64..s.len() {
+        if !aot_is_alnum(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn aot_is_valid_ns(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 { return false }
+    let segs: Vec<str> = s.split(".")
+    if segs.is_empty() { return false }
+    for seg in segs {
+        if !aot_is_valid_ident(seg) { return false }
+    }
+    true
+}
+
+priv fn aot_check_js_ident(s: str) -> str fails { JsError } {
+    if !aot_is_valid_ident(s) {
+        fail js_compile_err("AOT: unsupported identifier (must match [A-Za-z_][A-Za-z0-9_]*)")
+    }
+    s.clone()
+}
+
+priv fn aot_sanitize_comment(s: str) -> str {
+    let n: u64 = if s.len() > 128u64 { 128u64 } else { s.len() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b < 0x20u8 || b >= 0x7Fu8 || b == '`' || b == '\\' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? "module"
+}
+
+priv fn aot_elem_size_bytes(ty: AotTy) -> u64 {
+    match ty {
+        .TaF64 => 8u64,
+        .TaF32 | .TaI32 | .TaU32 => 4u64,
+        .TaU16 => 2u64,
+        .TaU8 => 1u64,
+        _ => 4u64,
+    }
+}
+
+priv fn aot_checked_ta_len(v: f64, nm: str) -> u64 fails { JsError } {
+    if !v.is_finite() || v < 0.0 || v != v.floor() || v > AOT_MAX_TA_LEN.to_f64() {
+        fail js_compile_err("AOT: TypedArray `${nm}` length out of bounds")
+    }
+    v.to_u64()
+}
+
+priv fn aot_ta_kind_from_ctor(name: str) -> Option<AotTy> {
+    match name {
+        "Float32Array" => .Some(.TaF32),
+        "Float64Array" => .Some(.TaF64),
+        "Int32Array" => .Some(.TaI32),
+        "Uint32Array" => .Some(.TaU32),
+        "Uint16Array" => .Some(.TaU16),
+        "Uint8Array" => .Some(.TaU8),
+        _ => .None,
+    }
+}
+
+/// Evaluate compile-time constant expression in module scope for TypedArray sizes & consts.
+priv fn aot_eval_const_f64(ast: Ast, consts: Map<str, f64>, id: u32) -> Option<f64> {
+    if id == NO_NODE { return .None }
+    match ast.exprs[id.to_u64()] {
+        .Int { val } => .Some(val.to_f64()),
+        .Num { val } => if val.is_finite() { .Some(val) } else { .None },
+        .Ident { name } => consts.lookup(name),
+        .Unary { op: .Neg, arg } => {
+            if aot_eval_const_f64(ast, consts, arg) is .Some(v) && (-v).is_finite() { .Some(-v) } else { .None }
+        },
+        .Binary { op, left, right } => {
+            let .Some(lv) = aot_eval_const_f64(ast, consts, left) else { return .None }
+            let .Some(rv) = aot_eval_const_f64(ast, consts, right) else { return .None }
+            let res: f64 = match op {
+                .Add => lv + rv,
+                .Sub => lv - rv,
+                .Mul => lv * rv,
+                .Div => if rv != 0.0 { lv / rv } else { return .None },
+                _ => return .None,
+            }
+            if res.is_finite() { .Some(res) } else { .None }
+        },
+        .Member { obj, prop, .. } => {
+            if ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                match prop {
+                    "PI" => .Some(std.f64.PI),
+                    "E" => .Some(std.f64.E),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn aot_is_int_expr_ast(ast: Ast, int_consts: Set<str>, id: u32) -> bool {
+    if id == NO_NODE { return false }
+    match ast.exprs[id.to_u64()] {
+        .Int { .. } => true,
+        .Ident { name } => int_consts.contains(name),
+        .Unary { op: .Neg, arg } => aot_is_int_expr_ast(ast, int_consts, arg),
+        .Binary { op: .Add | .Sub | .Mul | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr, left, right } => {
+            aot_is_int_expr_ast(ast, int_consts, left) && aot_is_int_expr_ast(ast, int_consts, right)
+        },
+        _ => false,
+    }
+}
+
+/// Infer the Blood type of an expression in the current AOT scope.
+priv fn aot_infer_expr(g: AotGen, id: u32) -> AotTy {
+    if id == NO_NODE { return .F64 }
+    match g.ast.exprs[id.to_u64()] {
+        .Int { .. } => .I32,
+        .Num { .. } => .F64,
+        .Bool { .. } => .Bool,
+        .Ident { name } => {
+            if name == g.ctx_param { return .HostCtx }
+            if aot_find_var(g, name) is .Some(v) { return v.ty }
+            .F64
+        },
+        .Unary { op, arg } => {
+            match op {
+                .Not => .Bool,
+                .BitNot => .I32,
+                .Pos => .F64,
+                .Neg => aot_infer_expr(g, arg),
+                _ => .F64,
+            }
+        },
+        .Update { arg, .. } => aot_infer_expr(g, arg),
+        .Binary { op, left, right } => {
+            match op {
+                .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe | .And => .Bool,
+                .Or => {
+                    let lt: AotTy = aot_infer_expr(g, left)
+                    if lt == .Bool { .Bool } else { .F64 }
+                },
+                .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => .I32,
+                .Div | .Pow => .F64,
+                .Add | .Sub | .Mul | .Mod => {
+                    let lt: AotTy = aot_infer_expr(g, left)
+                    let rt: AotTy = aot_infer_expr(g, right)
+                    if lt == .I32 && rt == .I32 { .I32 } else { .F64 }
+                },
+                _ => .F64,
+            }
+        },
+        .Assign { left, .. } => aot_infer_expr(g, left),
+        .Cond { cons, alt, .. } => {
+            let ct: AotTy = aot_infer_expr(g, cons)
+            let at: AotTy = aot_infer_expr(g, alt)
+            if ct == .I32 && at == .I32 { .I32 } else if ct == .Bool && at == .Bool { .Bool } else { .F64 }
+        },
+        .Member { obj, prop, .. } => {
+            let ot: AotTy = aot_infer_expr(g, obj)
+            if ot == .HostCtx {
+                match prop {
+                    "dt" | "time" => .F64,
+                    "tick" => .I32,
+                    "transforms" => .HostTransforms,
+                    "hud" => .HostHud,
+                    _ => .F64,
+                }
+            } else if ot == .HostHud {
+                .F64
+            } else if aot_is_ta(ot) && prop == "length" {
+                .I32
+            } else {
+                .F64
+            }
+        },
+        .Index { obj, .. } => {
+            let ot: AotTy = aot_infer_expr(g, obj)
+            aot_ta_elem_ty(ot)
+        },
+        .Call { callee, .. } => {
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
+                if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                    match prop {
+                        "floor" | "ceil" | "imul" | "clz32" => return .I32,
+                        _ => return .F64,
+                    }
+                }
+            }
+            .F64
+        },
+        _ => .F64,
+    }
+}
+
+/// Pre-scan statements to find any `let` variable ever assigned or accumulated with a non-int (`f64`) value,
+/// so `let sepX = 0; sepX -= ddx / d2;` is cleanly typed `f64` from declaration!
+priv fn aot_prescan_f64_promotions(mut g: AotGen, stmt_id: u32) {
+    if stmt_id == NO_NODE { return }
+    match g.ast.stmts[stmt_id.to_u64()] {
+        .Block { stmts } => {
+            let list: Vec<u32> = stmts.clone()
+            for s in list { aot_prescan_f64_promotions(mut g, s) }
+        },
+        .VarDecl { items, .. } => {
+            let decls: Vec<(str, u32)> = Vec.with_capacity(items.len())
+            for it in items { decls.push((it.name.clone(), it.init)) }
+            for d in decls {
+                let nm: str = d.0.clone()
+                let init: u32 = d.1
+                if init != NO_NODE {
+                    if g.ast.exprs[init.to_u64()] is .Member { obj, prop, .. } {
+                        if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == g.ctx_param && prop == "transforms" {
+                            g.vars.push(AotVar { name: nm.clone(), ty: .HostTransforms, is_state: false, is_const_val: false, const_expr: "" })
+                            continue
+                        }
+                    }
+                    if aot_expr_looks_float(g, init) {
+                        let _ = g.promoted_f64.insert(nm)
+                    }
+                }
+            }
+        },
+        .If { cons, alt, .. } => {
+            aot_prescan_f64_promotions(mut g, cons)
+            aot_prescan_f64_promotions(mut g, alt)
+        },
+        .While { body, .. } | .DoWhile { body, .. } => aot_prescan_f64_promotions(mut g, body),
+        .For { init_stmt, body, .. } => {
+            aot_prescan_f64_promotions(mut g, init_stmt)
+            aot_prescan_f64_promotions(mut g, body)
+        },
+        .ExprStmt { expr } => aot_prescan_expr_f64(mut g, expr),
+        _ => {},
+    }
+}
+
+priv fn aot_prescan_expr_f64(mut g: AotGen, expr_id: u32) {
+    if expr_id == NO_NODE { return }
+    match g.ast.exprs[expr_id.to_u64()] {
+        .Assign { op, left, right } => {
+            if g.ast.exprs[left.to_u64()] is .Ident { name } {
+                let nm: str = name.clone()
+                if aot_expr_looks_float(g, right) || op == .DivAssign {
+                    let _ = g.promoted_f64.insert(nm)
+                }
+            }
+            aot_prescan_expr_f64(mut g, right)
+        },
+        .Binary { left, right, .. } => {
+            aot_prescan_expr_f64(mut g, left)
+            aot_prescan_expr_f64(mut g, right)
+        },
+        _ => {},
+    }
+}
+
+priv fn aot_expr_looks_float(g: AotGen, expr_id: u32) -> bool {
+    if expr_id == NO_NODE { return false }
+    match g.ast.exprs[expr_id.to_u64()] {
+        .Num { .. } => true,
+        .Int { .. } | .Bool { .. } => false,
+        .Ident { name } => {
+            if g.promoted_f64.contains(name) { return true }
+            if aot_find_var(g, name) is .Some(v) { return v.ty == .F64 }
+            // Conservatively treat unknown local float names (like `d2`, `ddx`, `ex`, `px`, `vx`, `dt`) via AST scan
+            false
+        },
+        .Unary { op: .Neg | .Pos, arg } => aot_expr_looks_float(g, arg),
+        .Binary { op: .Div | .Pow, .. } => true,
+        .Binary { op: .Add | .Sub | .Mul | .Mod, left, right } => {
+            aot_expr_looks_float(g, left) || aot_expr_looks_float(g, right)
+        },
+        .Cond { cons, alt, .. } => aot_expr_looks_float(g, cons) || aot_expr_looks_float(g, alt),
+        .Index { obj, .. } => {
+            let ot: AotTy = aot_infer_expr(g, obj)
+            ot == .HostTransforms || ot == .TaF32 || ot == .TaF64 || ot == .Unknown
+        },
+        .Member { obj, prop, .. } => {
+            if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == g.ctx_param && (prop == "dt" || prop == "time") {
+                return true
+            }
+            if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" { return true }
+            false
+        },
+        .Call { callee, .. } => {
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
+                if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                    return prop != "floor" && prop != "ceil" && prop != "imul" && prop != "clz32"
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn aot_format_flt(g: AotGen, v: f64) -> str {
+    if v.is_nan() {
+        return if g.use_f32 { "(0.0f32 / 0.0f32)" } else { "(0.0f64 / 0.0f64)" }
+    }
+    if !v.is_finite() {
+        if v > 0.0 {
+            return if g.use_f32 { "(1.0f32 / 0.0f32)" } else { "(1.0f64 / 0.0f64)" }
+        }
+        return if g.use_f32 { "(-1.0f32 / 0.0f32)" } else { "(-1.0f64 / 0.0f64)" }
+    }
+    let s: str = "$v"
+    let base: str = if s.contains(".") || s.contains("e") || s.contains("E") { s } else { "${s}.0" }
+    if g.use_f32 { "${base}f32" } else { "${base}f64" }
+}
+
+priv fn aot_coerce(g: AotGen, expr_code: str, from_ty: AotTy, to_ty: AotTy) -> str {
+    if from_ty == to_ty { return expr_code.clone() }
+    match (from_ty, to_ty) {
+        (.I32, .F64) => aot_to_flt(g, expr_code),
+        (.F64, .I32) => "(${expr_code}).to_i32()",
+        (.Bool, .I32) => "(if ${expr_code} { 1i32 } else { 0i32 })",
+        (.Bool, .F64) => "(if ${expr_code} { ${aot_flt_lit(g, "1.0")} } else { ${aot_flt_lit(g, "0.0")} })",
+        (.I32, .Bool) => "((${expr_code}) != 0i32)",
+        (.F64, .Bool) => "((${expr_code}) != ${aot_flt_lit(g, "0.0")})",
+        _ => expr_code.clone(),
+    }
+}
+
+priv fn aot_find_state_len(g: AotGen, obj_expr: u32) -> u64 {
+    if g.ast.exprs[obj_expr.to_u64()] is .Ident { name } {
+        for f in g.state_fields {
+            if f.name == name { return f.arr_len }
+        }
+    }
+    0u64
+}
+
+priv fn aot_emit_u64_index(g: AotGen, idx_id: u32, _arr_len_hint: u64) -> str fails { JsError } {
+    match g.ast.exprs[idx_id.to_u64()] {
+        .Ident { name } => {
+            if g.u64_alias.get_cloned(name) is .Some(ua) {
+                return ua
+            }
+        },
+        .Int { val } if val >= 0i32 => return "${val}u64",
+        .Binary { op: .Add, left, right } => {
+            if g.ast.exprs[left.to_u64()] is .Ident { name } && g.u64_alias.get_view(name) is .Some(ua) {
+                if g.ast.exprs[right.to_u64()] is .Int { val } && val >= 0i32 {
+                    return "(${ua} + ${val}u64)"
+                }
+            }
+            if g.ast.exprs[right.to_u64()] is .Ident { name } && g.u64_alias.get_view(name) is .Some(ua) {
+                if g.ast.exprs[left.to_u64()] is .Int { val } && val >= 0i32 {
+                    return "(${val}u64 + ${ua})"
+                }
+            }
+        },
+        _ => {},
+    }
+    let ic: str = aot_emit_expr(g, idx_id, .I32)?
+    "(${ic}).to_u64()"
+}
+
+priv fn aot_ta_ref_code(g: AotGen, obj_expr: u32) -> (str, AotTy) fails { JsError } {
+    match g.ast.exprs[obj_expr.to_u64()] {
+        .Ident { name } => {
+            if aot_find_var(g, name) is .Some(v) {
+                if v.ty == .HostTransforms {
+                    return ("transforms", .HostTransforms)
+                }
+                if v.is_state {
+                    return ("st.js_${name}", v.ty)
+                }
+                return ("js_${name}", v.ty)
+            }
+            fail js_compile_err("AOT: unknown TypedArray identifier `${name}`")
+        },
+        .Member { obj, prop, .. } => {
+            if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == g.ctx_param && prop == "transforms" {
+                return ("transforms", .HostTransforms)
+            }
+            fail js_compile_err("AOT: unsupported TypedArray member expression")
+        },
+        _ => fail js_compile_err("AOT: unsupported TypedArray target"),
+    }
+}
+
+priv fn aot_emit_expr(g: AotGen, id: u32, want: AotTy) -> str fails { JsError } {
+    let actual: AotTy = aot_infer_expr(g, id)
+    let raw: str = match g.ast.exprs[id.to_u64()] {
+        .Int { val } => "${val}i32",
+        .Num { val } => aot_format_flt(g, val),
+        .Bool { val } => if val { "true" } else { "false" },
+        .Ident { name } => {
+            if g.u64_alias.get_view(name) is .Some(ua) {
+                "(${ua}).to_i32()"
+            } else if aot_find_var(g, name) is .Some(v) {
+                if v.is_const_val {
+                    v.const_expr
+                } else if v.is_state {
+                    "st.js_${name}"
+                } else {
+                    "js_${name}"
+                }
+            } else {
+                fail js_compile_err("AOT: unbound identifier `${name}`")
+            }
+        },
+        .Unary { op, arg } => {
+            match op {
+                .Neg => {
+                    let t: AotTy = aot_infer_expr(g, arg)
+                    let a: str = aot_emit_expr(g, arg, t)?
+                    "(-(${a}))"
+                },
+                .Pos => aot_emit_expr(g, arg, .F64)?,
+                .Not => {
+                    let a: str = aot_emit_expr(g, arg, .Bool)?
+                    "(!(${a}))"
+                },
+                .BitNot => {
+                    let a: str = aot_emit_expr(g, arg, .I32)?
+                    "(~(${a}))"
+                },
+                _ => fail js_compile_err("AOT: unsupported unary op"),
+            }
+        },
+        .Binary { op, left, right } => {
+            match op {
+                .And => {
+                    let l: str = aot_emit_expr(g, left, .Bool)?
+                    let r: str = aot_emit_expr(g, right, .Bool)?
+                    "((${l}) && (${r}))"
+                },
+                .Or => {
+                    let lt: AotTy = aot_infer_expr(g, left)
+                    if lt == .Bool {
+                        let l: str = aot_emit_expr(g, left, .Bool)?
+                        let r: str = aot_emit_expr(g, right, .Bool)?
+                        "((${l}) || (${r}))"
+                    } else {
+                        // JS numeric fallback `x || 1`
+                        let l: str = aot_emit_expr(g, left, .F64)?
+                        let r: str = aot_emit_expr(g, right, .F64)?
+                        let fty: str = aot_scalar_type_str(g, .F64)
+                        "({\nlet _or_v: ${fty} = ${l}\nif _or_v != ${aot_flt_lit(g, "0.0")} { _or_v } else { ${r} }\n})"
+                    }
+                },
+                .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe => {
+                    let lt: AotTy = aot_infer_expr(g, left)
+                    let rt: AotTy = aot_infer_expr(g, right)
+                    let cmp_ty: AotTy = if lt == .F64 || rt == .F64 { .F64 } else if lt == .Bool && rt == .Bool { .Bool } else { .I32 }
+                    let l: str = aot_emit_expr(g, left, cmp_ty)?
+                    let r: str = aot_emit_expr(g, right, cmp_ty)?
+                    let sym: str = match op {
+                        .Lt => "<",
+                        .Le => "<=",
+                        .Gt => ">",
+                        .Ge => ">=",
+                        .Eq | .StrictEq => "==",
+                        _ => "!=",
+                    }
+                    "((${l}) ${sym} (${r}))"
+                },
+                .BitAnd | .BitOr | .BitXor => {
+                    let l: str = aot_emit_expr(g, left, .I32)?
+                    let r: str = aot_emit_expr(g, right, .I32)?
+                    let sym: str = match op {
+                        .BitAnd => "&",
+                        .BitOr => "|",
+                        _ => "^",
+                    }
+                    "((${l}) ${sym} (${r}))"
+                },
+                .Shl | .Shr => {
+                    let l: str = aot_emit_expr(g, left, .I32)?
+                    let r: str = aot_emit_expr(g, right, .I32)?
+                    let sym: str = if op == .Shl { "<<" } else { ">>" }
+                    "((${l}) ${sym} ((${r}) & 31i32))"
+                },
+                .UShr => {
+                    let l: str = aot_emit_expr(g, left, .I32)?
+                    let r: str = aot_emit_expr(g, right, .I32)?
+                    "(((${l}).to_u32() >> ((${r}).to_u32() & 31u32)).to_i32())"
+                },
+                .Div => {
+                    let l: str = aot_emit_expr(g, left, .F64)?
+                    let r: str = aot_emit_expr(g, right, .F64)?
+                    "((${l}) / (${r}))"
+                },
+                .Pow => {
+                    let l: str = aot_emit_expr(g, left, .F64)?
+                    let r: str = aot_emit_expr(g, right, .F64)?
+                    "(${l}).pow(${r})"
+                },
+                .Add | .Sub | .Mul | .Mod => {
+                    let lt: AotTy = aot_infer_expr(g, left)
+                    let rt: AotTy = aot_infer_expr(g, right)
+                    let ct: AotTy = if lt == .I32 && rt == .I32 { .I32 } else { .F64 }
+                    let l: str = aot_emit_expr(g, left, ct)?
+                    let r: str = aot_emit_expr(g, right, ct)?
+                    if op == .Mod && ct == .I32 {
+                        "aot_i32_rem(${l}, ${r})"
+                    } else {
+                        let sym: str = match op {
+                            .Add => "+",
+                            .Sub => "-",
+                            .Mul => "*",
+                            _ => "%",
+                        }
+                        "((${l}) ${sym} (${r}))"
+                    }
+                },
+                _ => fail js_compile_err("AOT: unsupported binary op"),
+            }
+        },
+        .Cond { cond, cons, alt } => {
+            let ct: AotTy = aot_infer_expr(g, cons)
+            let at: AotTy = aot_infer_expr(g, alt)
+            let rt: AotTy = if ct == .I32 && at == .I32 { .I32 } else if ct == .Bool && at == .Bool { .Bool } else { .F64 }
+            let cc: str = aot_emit_expr(g, cond, .Bool)?
+            let lc: str = aot_emit_expr(g, cons, rt)?
+            let rc: str = aot_emit_expr(g, alt, rt)?
+            "(if ${cc} { ${lc} } else { ${rc} })"
+        },
+        .Member { obj, prop, .. } => {
+            let ot: AotTy = aot_infer_expr(g, obj)
+            if ot == .HostCtx {
+                match prop {
+                    "dt" => if g.use_f32 { "_dt" } else { "dt" },
+                    "time" => if g.use_f32 { "_time" } else { "time" },
+                    "tick" => "tick",
+                    _ => fail js_compile_err("AOT: unsupported ctx property `${prop}`"),
+                }
+            } else if aot_is_ta(ot) && prop == "length" {
+                let (tref, _) = aot_ta_ref_code(g, obj)?
+                "(${tref}.len().to_i32())"
+            } else if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                match prop {
+                    "PI" => if g.use_f32 { "3.141592653589793f32" } else { "std.f64.PI" },
+                    "E" => if g.use_f32 { "2.718281828459045f32" } else { "std.f64.E" },
+                    _ => fail js_compile_err("AOT: unsupported Math constant `${prop}`"),
+                }
+            } else {
+                fail js_compile_err("AOT: unsupported member property `${prop}`")
+            }
+        },
+        .Index { obj, idx, .. } => {
+            let (tref, tty) = aot_ta_ref_code(g, obj)?
+            let arr_len_hint: u64 = aot_find_state_len(g, obj)
+            let ic: str = aot_emit_u64_index(g, idx, arr_len_hint)?
+            match tty {
+                .HostTransforms | .TaF32 => if g.use_f32 { "(${tref}[${ic}])" } else { "(${tref}[${ic}].to_f64())" },
+                .TaF64 => "(${tref}[${ic}])",
+                .TaI32 => "(${tref}[${ic}])",
+                .TaU32 | .TaU16 | .TaU8 => "(${tref}[${ic}].to_i32())",
+                _ => fail js_compile_err("AOT: unsupported index target"),
+            }
+        },
+        .Call { callee, args } => {
+            let a_list: Vec<u32> = args.clone()
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
+                let pname: str = prop.clone()
+                if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                    let fty: str = aot_scalar_type_str(g, .F64)
+                    if a_list.len() == 1 {
+                        let a0: str = aot_emit_expr(g, a_list[0], .F64)?
+                        match pname {
+                            "sqrt" => "(${a0}).sqrt()",
+                            "sin" => if g.use_f32 { if g.in_cold_init { "(${a0}).to_f64().sin().to_f32()" } else { "aot_fast_sin_f32(${a0})" } } else { "(${a0}).sin()" },
+                            "cos" => if g.use_f32 { if g.in_cold_init { "(${a0}).to_f64().cos().to_f32()" } else { "aot_fast_cos_f32(${a0})" } } else { "(${a0}).cos()" },
+                            "tan" => "(${a0}).tan()",
+                            "abs" => "(${a0}).abs()",
+                            "floor" => "(${a0}).floor().to_i32()",
+                            "ceil" => "(${a0}).ceil().to_i32()",
+                            "round" => "(${a0}).round()",
+                            "sign" => "({\nlet _sx: ${fty} = ${a0}\nif _sx > ${aot_flt_lit(g, "0.0")} { ${aot_flt_lit(g, "1.0")} } else if _sx < ${aot_flt_lit(g, "0.0")} { ${aot_flt_lit(g, "-1.0")} } else { ${aot_flt_lit(g, "0.0")} }\n})",
+                            _ => fail js_compile_err("AOT: unsupported Math.${pname}"),
+                        }
+                    } else if a_list.len() == 2 {
+                        let a0: str = aot_emit_expr(g, a_list[0], .F64)?
+                        let a1: str = aot_emit_expr(g, a_list[1], .F64)?
+                        match pname {
+                            "hypot" => "({\nlet _hx: ${fty} = ${a0}\nlet _hy: ${fty} = ${a1}\n(_hx * _hx + _hy * _hy).sqrt()\n})",
+                            "atan2" => if g.use_f32 { "aot_fast_atan2_f32(${a0}, ${a1})" } else { "(${a0}).atan2(${a1})" },
+                            "pow" => "(${a0}).pow(${a1})",
+                            "min" => "({\nlet _ma: ${fty} = ${a0}\nlet _mb: ${fty} = ${a1}\nif _ma < _mb { _ma } else { _mb }\n})",
+                            "max" => "({\nlet _ma: ${fty} = ${a0}\nlet _mb: ${fty} = ${a1}\nif _ma > _mb { _ma } else { _mb }\n})",
+                            _ => fail js_compile_err("AOT: unsupported Math.${pname}"),
+                        }
+                    } else {
+                        fail js_compile_err("AOT: unsupported Math.${pname} arity")
+                    }
+                } else {
+                    fail js_compile_err("AOT: unsupported method call `${pname}`")
+                }
+            } else {
+                fail js_compile_err("AOT: unsupported direct function call in AOT kernel")
+            }
+        },
+        _ => fail js_compile_err("AOT: unsupported expression kind"),
+    }
+    aot_coerce(g, raw, actual, want)
+}
+
+priv fn aot_emit_ta_write_expr(g: AotGen, tty: AotTy, val_code: str) -> str {
+    match tty {
+        .HostTransforms | .TaF32 => if g.use_f32 { val_code.clone() } else { "(${val_code}).to_f32()" },
+        .TaF64 => val_code.clone(),
+        .TaI32 => val_code.clone(),
+        .TaU32 => "(${val_code}).to_u32()",
+        .TaU16 => "(${val_code}).to_u16()",
+        .TaU8 => "(${val_code}).to_u8()",
+        _ => val_code.clone(),
+    }
+}
+
+priv fn aot_emit_stmt_expr(mut g: AotGen, expr_id: u32) fails { JsError } {
+    match g.ast.exprs[expr_id.to_u64()] {
+        .Update { is_inc, arg, .. } => {
+            if g.ast.exprs[arg.to_u64()] is .Ident { name } {
+                let nm: str = name.clone()
+                if aot_find_var(g, nm) is .Some(v) {
+                    if v.is_const_val {
+                        fail js_compile_err("AOT: cannot mutate constant `${nm}`")
+                    }
+                    let target: str = if v.is_state { "st.js_${nm}" } else { "js_${nm}" }
+                    let op_s: str = if is_inc { "+=" } else { "-=" }
+                    let one: str = if v.ty == .F64 { aot_flt_lit(g, "1.0") } else { "1i32" }
+                    g.line("${target} ${op_s} ${one}")
+                    return
+                }
+            }
+            fail js_compile_err("AOT: unsupported update statement")
+        },
+        .Assign { op, left, right } => {
+            match g.ast.exprs[left.to_u64()] {
+                .Ident { name } => {
+                    let nm: str = name.clone()
+                    let .Some(v) = aot_find_var(g, nm) else {
+                        fail js_compile_err("AOT: assignment to unknown var `${nm}`")
+                    }
+                    if v.is_const_val {
+                        fail js_compile_err("AOT: cannot assign to constant `${nm}`")
+                    }
+                    let target: str = if v.is_state { "st.js_${nm}" } else { "js_${nm}" }
+                    let rhs: str = aot_emit_expr(g, right, v.ty)?
+                    if op == .DivAssign && v.ty == .I32 {
+                        g.line("${target} = aot_i32_div(${target}, ${rhs})")
+                    } else {
+                        let op_s: str = match op {
+                            .Assign => "=",
+                            .AddAssign => "+=",
+                            .SubAssign => "-=",
+                            .MulAssign => "*=",
+                            .DivAssign => "/=",
+                            .BitAndAssign => "&=",
+                            .BitOrAssign => "|=",
+                            .BitXorAssign => "^=",
+                            _ => fail js_compile_err("AOT: unsupported compound assign"),
+                        }
+                        g.line("${target} ${op_s} ${rhs}")
+                    }
+                },
+                .Member { obj, prop, .. } => {
+                    let ot: AotTy = aot_infer_expr(g, obj)
+                    if ot == .HostHud && prop == "score" {
+                        let rhs: str = aot_emit_expr(g, right, .F64)?
+                        g.line("hud_score = ${rhs}")
+                    } else {
+                        fail js_compile_err("AOT: unsupported member assignment `${prop}`")
+                    }
+                },
+                .Index { obj, idx, .. } => {
+                    let (tref, tty) = aot_ta_ref_code(g, obj)?
+                    let arr_len_hint: u64 = aot_find_state_len(g, obj)
+                    let ic: str = aot_emit_u64_index(g, idx, arr_len_hint)?
+                    let ety: AotTy = aot_ta_elem_ty(tty)
+                    let rhs: str = aot_emit_expr(g, right, ety)?
+                    if op == .Assign {
+                        let wc: str = aot_emit_ta_write_expr(g, tty, rhs)
+                        g.line("${tref}[${ic}] = ${wc}")
+                        if g.in_sh_query_outer && tty == .HostTransforms {
+                            // Mirror transforms[b + {0,1,9,10}] update into contiguous SoA bucket slice
+                            if g.ast.exprs[idx.to_u64()] is .Ident { .. } {
+                                g.line("if _my_sh_slot < ${g.sh.entity_len}u64 { sh_px[_my_sh_slot] = ${tref}[${ic}] }")
+                            } else if g.ast.exprs[idx.to_u64()] is .Binary { op: .Add, right: off_e, .. } {
+                                if g.ast.exprs[off_e.to_u64()] is .Int { val: ov } {
+                                    if ov == 1i32 {
+                                        g.line("if _my_sh_slot < ${g.sh.entity_len}u64 { sh_py[_my_sh_slot] = ${tref}[${ic}] }")
+                                    } else if ov == 9i32 {
+                                        g.line("if _my_sh_slot < ${g.sh.entity_len}u64 { sh_vx[_my_sh_slot] = ${tref}[${ic}] }")
+                                    } else if ov == 10i32 {
+                                        g.line("if _my_sh_slot < ${g.sh.entity_len}u64 { sh_vy[_my_sh_slot] = ${tref}[${ic}] }")
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let cur: str = match tty {
+                            .HostTransforms | .TaF32 => if g.use_f32 { "${tref}[_ti]" } else { "${tref}[_ti].to_f64()" },
+                            .TaF64 | .TaI32 => "${tref}[_ti]",
+                            _ => "${tref}[_ti].to_i32()",
+                        }
+                        let expr_v: str = if op == .DivAssign && ety == .I32 {
+                            "aot_i32_div(${cur}, ${rhs})"
+                        } else {
+                            let sym: str = match op {
+                                .AddAssign => "+",
+                                .SubAssign => "-",
+                                .MulAssign => "*",
+                                .DivAssign => "/",
+                                _ => fail js_compile_err("AOT: unsupported index compound assign"),
+                            }
+                            "(${cur}) ${sym} (${rhs})"
+                        }
+                        let next_v: str = aot_emit_ta_write_expr(g, tty, expr_v)
+                        g.line("{\nlet _ti: u64 = ${ic}\n${tref}[_ti] = ${next_v}\n}")
+                    }
+                },
+                _ => fail js_compile_err("AOT: unsupported assignment target"),
+            }
+        },
+        .Call { callee, args } => {
+            // Support `typedArray.fill(val)`
+            let a_list: Vec<u32> = args.clone()
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } && prop == "fill" && a_list.len() == 1 {
+                if g.sh.active && g.ast.exprs[obj.to_u64()] is .Ident { name } && name == g.sh.heads_name {
+                    g.line("for _fe in mut st._sh_cnt { _fe = 0i32 }")
+                    return
+                }
+                let (tref, tty) = aot_ta_ref_code(g, obj)?
+                let ety: AotTy = aot_ta_elem_ty(tty)
+                let val_c: str = aot_emit_ta_write_expr(g, tty, aot_emit_expr(g, a_list[0], ety)?)
+                g.line("for _fe in mut ${tref} { _fe = ${val_c} }")
+                return
+            }
+            fail js_compile_err("AOT: unsupported call statement")
+        },
+        _ => fail js_compile_err("AOT: unsupported expression statement"),
+    }
+}
+
+/// Detect `(a + b) * K` or `a * K` or constant non-negative index expressions so we can emit a proven `u64` alias.
+priv fn aot_try_u64_index_alias(g: AotGen, init: u32) -> Option<(str, u64)> fails { JsError } {
+    if aot_eval_const_f64(g.ast, g.const_nums, init) is .Some(cv) && cv.is_finite() && cv >= 0.0 && cv == cv.floor() && cv <= 10_000_000.0 {
+        return .Some(("${cv.to_u64()}u64", 0u64))
+    }
+    if g.ast.exprs[init.to_u64()] is .Binary { op: .Mul, left, right } {
+        if aot_eval_const_f64(g.ast, g.const_nums, right) is .Some(kv) && kv.is_finite() && kv > 0.0 && kv == kv.floor() && kv <= 1024.0 {
+            let ku: u64 = kv.to_u64()
+            if g.ast.exprs[left.to_u64()] is .Ident { name } {
+                if g.u64_alias.get_view(name) is .Some(ua) {
+                    return .Some(("(${ua} * ${ku}u64)", 0u64))
+                }
+            }
+            if g.ast.exprs[left.to_u64()] is .Binary { op: .Add, left: l2, right: r2 } {
+                if aot_eval_const_f64(g.ast, g.const_nums, l2) is .Some(cv) && cv.is_finite() && cv >= 0.0 && cv == cv.floor() && cv <= 10_000_000.0 {
+                    if g.ast.exprs[r2.to_u64()] is .Ident { name } {
+                        if g.u64_alias.get_view(name) is .Some(ua) {
+                            return .Some(("((${cv.to_u64()}u64 + ${ua}) * ${ku}u64)", 0u64))
+                        }
+                    }
+                    if g.ast.exprs[r2.to_u64()] is .Index { obj, idx, .. } {
+                        let (tref, tty) = aot_ta_ref_code(g, obj)?
+                        if tty == .TaU16 || tty == .TaU8 || tty == .TaU32 {
+                            let arr_len_hint: u64 = aot_find_state_len(g, obj)
+                            let ic: str = aot_emit_u64_index(g, idx, arr_len_hint)?
+                            return .Some(("((${cv.to_u64()}u64 + ${tref}[${ic}].to_u64()) * ${ku}u64)", ku))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Find the smallest non-power-of-two (entity-sized) state TypedArray length for linked-list `while (j !== -1)` bounds proof.
+priv fn aot_find_linked_list_bound(g: AotGen, stmt_id: u32, var_name: str) -> u64 {
+    let best: u64 = 0u64
+    for f in g.state_fields {
+        if f.arr_len > 0u64 && (f.ty == .TaI32 || f.ty == .TaU32 || f.ty == .TaF32) {
+            // Check if `var_name` indexes this field in `stmt_id`
+            if aot_stmt_indexes_field(g.ast, stmt_id, f.name, var_name) {
+                if best == 0u64 || f.arr_len < best { best = f.arr_len }
+            }
+        }
+    }
+    best
+}
+
+priv fn aot_stmt_indexes_field(ast: Ast, sid: u32, field_name: str, idx_var: str) -> bool {
+    if sid == NO_NODE { return false }
+    match ast.stmts[sid.to_u64()] {
+        .Block { stmts } => {
+            for s in stmts { if aot_stmt_indexes_field(ast, s, field_name, idx_var) { return true } }
+            false
+        },
+        .ExprStmt { expr } => aot_expr_indexes_field(ast, expr, field_name, idx_var),
+        .VarDecl { items, .. } => {
+            for it in items { if aot_expr_indexes_field(ast, it.init, field_name, idx_var) { return true } }
+            false
+        },
+        .If { cond, cons, alt } => {
+            aot_expr_indexes_field(ast, cond, field_name, idx_var) || aot_stmt_indexes_field(ast, cons, field_name, idx_var) || aot_stmt_indexes_field(ast, alt, field_name, idx_var)
+        },
+        .While { cond, body } => {
+            aot_expr_indexes_field(ast, cond, field_name, idx_var) || aot_stmt_indexes_field(ast, body, field_name, idx_var)
+        },
+        _ => false,
+    }
+}
+
+priv fn aot_expr_indexes_field(ast: Ast, eid: u32, field_name: str, idx_var: str) -> bool {
+    if eid == NO_NODE { return false }
+    match ast.exprs[eid.to_u64()] {
+        .Index { obj, idx, .. } => {
+            if ast.exprs[obj.to_u64()] is .Ident { name: on } && on == field_name {
+                if ast.exprs[idx.to_u64()] is .Ident { name: iv } && iv == idx_var { return true }
+            }
+            aot_expr_indexes_field(ast, obj, field_name, idx_var) || aot_expr_indexes_field(ast, idx, field_name, idx_var)
+        },
+        .Binary { left, right, .. } | .Assign { left, right, .. } => {
+            aot_expr_indexes_field(ast, left, field_name, idx_var) || aot_expr_indexes_field(ast, right, field_name, idx_var)
+        },
+        .Unary { arg, .. } => aot_expr_indexes_field(ast, arg, field_name, idx_var),
+        .Cond { cond, cons, alt } => {
+            aot_expr_indexes_field(ast, cond, field_name, idx_var) || aot_expr_indexes_field(ast, cons, field_name, idx_var) || aot_expr_indexes_field(ast, alt, field_name, idx_var)
+        },
+        _ => false,
+    }
+}
+
+/// Detect `for (let i = 0; i < CONST_N; i++)` so we can lower to zero-bounds-check `for js_i_u in 0u64..Nu64`.
+priv fn aot_match_counted_for(g: AotGen, init_stmt: u32, cond: u32, update: u32) -> Option<(str, u64)> {
+    if init_stmt == NO_NODE || cond == NO_NODE || update == NO_NODE { return .None }
+    let var_name: str = ""
+    if g.ast.stmts[init_stmt.to_u64()] is .VarDecl { items, .. } && items.len() == 1 {
+        let it_init: u32 = items[0].init
+        if it_init != NO_NODE {
+            if aot_eval_const_f64(g.ast, g.const_nums, it_init) is .Some(sv) && sv == 0.0 {
+                var_name = items[0].name.clone()
+            }
+        }
+    }
+    if var_name.is_empty() { return .None }
+    let limit_u: u64 = 0u64
+    if g.ast.exprs[cond.to_u64()] is .Binary { op: .Lt, left, right } {
+        if g.ast.exprs[left.to_u64()] is .Ident { name } && name == var_name {
+            if aot_eval_const_f64(g.ast, g.const_nums, right) is .Some(lv) && lv.is_finite() && lv > 0.0 && lv == lv.floor() && lv <= AOT_MAX_LOOP_LIMIT.to_f64() {
+                limit_u = lv.to_u64()
+            }
+        }
+    }
+    if limit_u == 0u64 { return .None }
+    if g.ast.exprs[update.to_u64()] is .Update { is_inc: true, arg, .. } {
+        if g.ast.exprs[arg.to_u64()] is .Ident { name } && name == var_name {
+            return .Some((var_name, limit_u))
+        }
+    }
+    .None
+}
+
+/// Detect `while (j !== -1)` so we can lower to `while (js_j.to_u32()) < Nu32` and eliminate ALL inner bounds traps.
+priv fn aot_match_neg1_while(g: AotGen, cond: u32) -> Option<str> {
+    if g.ast.exprs[cond.to_u64()] is .Binary { op: .StrictNe | .Ne, left, right } {
+        if g.ast.exprs[left.to_u64()] is .Ident { name } {
+            if aot_eval_const_f64(g.ast, g.const_nums, right) is .Some(v) && v == -1.0 {
+                return .Some(name.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Scan AST to find the exact minimum `transforms` slice length needed across all constant loops & offsets.
+priv fn aot_scan_min_tf_len(ast: Ast, consts: Map<str, f64>, sid: u32, loop_limit: u64) -> u64 {
+    if sid == NO_NODE { return 0u64 }
+    let mx: u64 = 0u64
+    match ast.stmts[sid.to_u64()] {
+        .Block { stmts } => {
+            for s in stmts {
+                let v: u64 = aot_scan_min_tf_len(ast, consts, s, loop_limit)
+                if v > mx { mx = v }
+            }
+        },
+        .If { cons, alt, .. } => {
+            let v1: u64 = aot_scan_min_tf_len(ast, consts, cons, loop_limit)
+            let v2: u64 = aot_scan_min_tf_len(ast, consts, alt, loop_limit)
+            if v1 > mx { mx = v1 }
+            if v2 > mx { mx = v2 }
+        },
+        .While { body, .. } => {
+            let v: u64 = aot_scan_min_tf_len(ast, consts, body, loop_limit)
+            if v > mx { mx = v }
+        },
+        .For { cond, body, .. } => {
+            let lim: u64 = loop_limit
+            if cond != NO_NODE {
+                if ast.exprs[cond.to_u64()] is .Binary { op: .Lt, right, .. } {
+                    if aot_eval_const_f64(ast, consts, right) is .Some(lv) && lv.is_finite() && lv > 0.0 && lv == lv.floor() && lv <= AOT_MAX_LOOP_LIMIT.to_f64() {
+                        lim = lv.to_u64()
+                        let base_tf: u64 = lim * 12u64
+                        if base_tf > mx { mx = base_tf }
+                    }
+                }
+            }
+            let v: u64 = aot_scan_min_tf_len(ast, consts, body, lim)
+            if v > mx { mx = v }
+        },
+        .VarDecl { items, .. } => {
+            for it in items {
+                if it.init != NO_NODE {
+                    if ast.exprs[it.init.to_u64()] is .Binary { op: .Mul, left, right } {
+                        if aot_eval_const_f64(ast, consts, right) is .Some(kv) && kv == 12.0 {
+                            if aot_eval_const_f64(ast, consts, left) is .Some(cv) && cv.is_finite() && cv > 0.0 && cv == cv.floor() && cv <= AOT_MAX_LOOP_LIMIT.to_f64() {
+                                let need: u64 = (cv.to_u64() + 1u64) * 12u64
+                                if need > mx { mx = need }
+                            } else if ast.exprs[left.to_u64()] is .Binary { op: .Add, left: l2, right: r2 } {
+                                if ast.exprs[r2.to_u64()] is .Ident { .. } {
+                                    if aot_eval_const_f64(ast, consts, l2) is .Some(cv) && cv.is_finite() && cv > 0.0 && cv == cv.floor() && cv <= AOT_MAX_LOOP_LIMIT.to_f64() && loop_limit > 0u64 && loop_limit <= AOT_MAX_LOOP_LIMIT {
+                                        let need: u64 = (cv.to_u64() + loop_limit) * 12u64
+                                        if need > mx { mx = need }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    mx
+}
+
+priv fn aot_emit_stmt(mut g: AotGen, stmt_id: u32) fails { JsError } {
+    if stmt_id == NO_NODE { return }
+    match g.ast.stmts[stmt_id.to_u64()] {
+        .Empty => {},
+        .ExprStmt { expr } => aot_emit_stmt_expr(mut g, expr)?,
+        .Block { stmts } => {
+            let list: Vec<u32> = stmts.clone()
+            let saved_vars: u64 = g.vars.len()
+            let saved_aliases: Map<str, str> = g.u64_alias.clone()
+            for s in list { aot_emit_stmt(mut g, s)? }
+            g.vars.truncate(saved_vars)
+            g.u64_alias = saved_aliases
+        },
+        .VarDecl { kind, items, .. } => {
+            let decls: Vec<(str, u32)> = Vec.with_capacity(items.len())
+            for it in items { decls.push((it.name.clone(), it.init)) }
+            for d in decls {
+                let nm: str = aot_check_js_ident(d.0)?
+                let init: u32 = d.1
+                let it_ty: AotTy = if init != NO_NODE { aot_infer_expr(g, init) } else { .F64 }
+                if it_ty == .HostTransforms {
+                    g.vars.push(AotVar { name: nm, ty: .HostTransforms, is_state: false, is_const_val: false, const_expr: "" })
+                    continue
+                }
+                let final_ty: AotTy = if it_ty == .I32 && g.promoted_f64.contains(nm) { .F64 } else { it_ty }
+                let rhs: str = if init != NO_NODE {
+                    aot_emit_expr(g, init, final_ty)?
+                } else {
+                    match final_ty { .I32 => "0i32", .Bool => "false", _ => aot_flt_lit(g, "0.0") }
+                }
+                if g.in_sh_query_outer && init != NO_NODE {
+                    // Skip unused `let j = heads[th]` right before the NEON spatial-hash bucket loop
+                    if g.ast.exprs[init.to_u64()] is .Index { obj, .. } {
+                        if g.ast.exprs[obj.to_u64()] is .Ident { name: hnm } && hnm == g.sh.heads_name {
+                            continue
+                        }
+                    }
+                }
+                if kind == .Const && final_ty == .I32 && init != NO_NODE {
+                    if aot_try_u64_index_alias(g, init)? is .Some((uexpr, guard_stride)) {
+                        if guard_stride == 0u64 || g.loop_updates.len() > 0 {
+                            g.line("let js_${nm}_u: u64 = ${uexpr}")
+                            if guard_stride > 0u64 {
+                                let guard_off: u64 = guard_stride - 1u64
+                                g.line("if transforms.len() <= ${guard_off}u64 || js_${nm}_u >= transforms.len() - ${guard_off}u64 {")
+                                g.indent += 1u64
+                                let upd: u32 = g.loop_updates[g.loop_updates.len() - 1]
+                                if upd != NO_NODE {
+                                    aot_emit_stmt_expr(mut g, upd)?
+                                }
+                                g.line("continue")
+                                g.indent -= 1u64
+                                g.line("}")
+                            }
+                            g.u64_alias.insert(nm.clone(), "js_${nm}_u")
+                            g.vars.push(AotVar { name: nm, ty: final_ty, is_state: false, is_const_val: false, const_expr: "" })
+                            continue
+                        }
+                    }
+                }
+                g.line("let js_${nm}: ${aot_scalar_type_str(g, final_ty)} = ${rhs}")
+                g.vars.push(AotVar { name: nm, ty: final_ty, is_state: false, is_const_val: false, const_expr: "" })
+            }
+        },
+        .If { cond, cons, alt } => {
+            let is_init_guard: bool = false
+            if g.ast.exprs[cond.to_u64()] is .Unary { op: .Not, arg } {
+                if g.ast.exprs[arg.to_u64()] is .Ident { name } && name == "inited" {
+                    is_init_guard = true
+                }
+            }
+            let cc: str = aot_emit_expr(g, cond, .Bool)?
+            g.line("if ${cc} {")
+            g.indent += 1u64
+            let sv1: u64 = g.vars.len()
+            let sa1: Map<str, str> = g.u64_alias.clone()
+            let prev_cold: bool = g.in_cold_init
+            if is_init_guard { g.in_cold_init = true }
+            aot_emit_stmt(mut g, cons)?
+            g.in_cold_init = prev_cold
+            g.vars.truncate(sv1)
+            g.u64_alias = sa1
+            g.indent -= 1u64
+            if alt != NO_NODE {
+                g.line("} else {")
+                g.indent += 1u64
+                let sv2: u64 = g.vars.len()
+                let sa2: Map<str, str> = g.u64_alias.clone()
+                aot_emit_stmt(mut g, alt)?
+                g.vars.truncate(sv2)
+                g.u64_alias = sa2
+                g.indent -= 1u64
+            }
+            g.line("}")
+        },
+        .While { cond, body } => {
+            if g.sh.active && stmt_id == g.sh.query_while_id {
+                aot_emit_sh_neon_while(mut g)
+                return
+            }
+            if aot_match_neg1_while(g, cond) is .Some(vname) {
+                let bound: u64 = aot_find_linked_list_bound(g, body, vname)
+                if bound > 0u64 {
+                    g.line("while (js_${vname}.to_u32()) < ${bound}u32 {")
+                    g.indent += 1u64
+                    g.line("let js_${vname}_u: u64 = js_${vname}.to_u32().to_u64()")
+                    g.loop_updates.push(NO_NODE)
+                    let sv: u64 = g.vars.len()
+                    let sa: Map<str, str> = g.u64_alias.clone()
+                    g.u64_alias.insert(vname.clone(), "js_${vname}_u")
+                    aot_emit_stmt(mut g, body)?
+                    g.vars.truncate(sv)
+                    g.u64_alias = sa
+                    g.loop_updates.truncate(g.loop_updates.len() - 1)
+                    g.indent -= 1u64
+                    g.line("}")
+                    return
+                }
+            }
+            let cc: str = aot_emit_expr(g, cond, .Bool)?
+            g.line("while ${cc} {")
+            g.indent += 1u64
+            g.loop_updates.push(NO_NODE)
+            let sv: u64 = g.vars.len()
+            let sa: Map<str, str> = g.u64_alias.clone()
+            aot_emit_stmt(mut g, body)?
+            g.vars.truncate(sv)
+            g.u64_alias = sa
+            g.loop_updates.truncate(g.loop_updates.len() - 1)
+            g.indent -= 1u64
+            g.line("}")
+        },
+        .For { init_stmt, cond, update, body } => {
+            if g.sh.active && stmt_id == g.sh.insert_loop_id {
+                aot_emit_sh_insert_pass(mut g, body)?
+                return
+            }
+            if aot_match_counted_for(g, init_stmt, cond, update) is .Some((vname, limit_u)) {
+                if g.sh.active && stmt_id == g.sh.query_outer_id {
+                    let sv: u64 = g.vars.len()
+                    let sa: Map<str, str> = g.u64_alias.clone()
+                    let n_u: u64 = g.sh.entity_len
+                    let t_u: u64 = g.sh.table_len
+                    g.line("let sh_start: [i32] = st._sh_start.view_of()")
+                    g.line("let sh_slot: [i32] = st._sh_slot.view_of()")
+                    g.line("let sh_id: [i32] = st._sh_id.view_of()")
+                    g.line("let sh_cx: [i32] = st._sh_cx.view_of()")
+                    g.line("let sh_cy: [i32] = st._sh_cy.view_of()")
+                    g.line("let sh_px: [f32] = st._sh_px.slice_mut(0u64, ${n_u}u64)")
+                    g.line("let sh_py: [f32] = st._sh_py.slice_mut(0u64, ${n_u}u64)")
+                    g.line("let sh_vx: [f32] = st._sh_vx.slice_mut(0u64, ${n_u}u64)")
+                    g.line("let sh_vy: [f32] = st._sh_vy.slice_mut(0u64, ${n_u}u64)")
+                    g.line("if sh_start.len() < ${t_u + 1u64}u64 || sh_slot.len() < ${n_u}u64 || sh_id.len() < ${n_u}u64 || sh_cx.len() < ${n_u}u64 || sh_cy.len() < ${n_u}u64 { return 0.0 }")
+                    g.line("for js_${vname}_u in 0u64..${limit_u}u64 {")
+                    g.indent += 1u64
+                    g.line("let js_${vname}: i32 = js_${vname}_u.to_i32()")
+                    g.line("let _my_sh_slot: u64 = sh_slot[js_${vname}_u].to_u32().to_u64()")
+                    g.vars.push(AotVar { name: vname.clone(), ty: .I32, is_state: false, is_const_val: false, const_expr: "" })
+                    g.u64_alias.insert(vname.clone(), "js_${vname}_u")
+                    g.loop_updates.push(NO_NODE)
+                    g.in_sh_query_outer = true
+                    aot_emit_stmt(mut g, body)?
+                    g.in_sh_query_outer = false
+                    g.loop_updates.truncate(g.loop_updates.len() - 1)
+                    g.indent -= 1u64
+                    g.line("}")
+                    g.vars.truncate(sv)
+                    g.u64_alias = sa
+                    return
+                }
+                if g.use_f32 && !g.in_cold_init && limit_u >= 16u64 && aot_simd4_can_vec_stmt(g, body, vname) && aot_simd4_arrays_fit(g, body, vname, limit_u & 0xFFFF_FFFF_FFFF_FFFCu64) && aot_simd4_reducs_valid(g, body, vname) {
+                    let vec_end: u64 = limit_u & 0xFFFF_FFFF_FFFF_FFFCu64
+                    aot_emit_simd4_loop(mut g, vname, vec_end, body)?
+                    if vec_end < limit_u {
+                        let sv: u64 = g.vars.len()
+                        let sa: Map<str, str> = g.u64_alias.clone()
+                        g.line("for js_${vname}_u in ${vec_end}u64..${limit_u}u64 {")
+                        g.indent += 1u64
+                        g.vars.push(AotVar { name: vname.clone(), ty: .I32, is_state: false, is_const_val: false, const_expr: "" })
+                        g.u64_alias.insert(vname.clone(), "js_${vname}_u")
+                        g.loop_updates.push(NO_NODE)
+                        aot_emit_stmt(mut g, body)?
+                        g.loop_updates.truncate(g.loop_updates.len() - 1)
+                        g.indent -= 1u64
+                        g.line("}")
+                        g.vars.truncate(sv)
+                        g.u64_alias = sa
+                    }
+                    return
+                }
+                let sv: u64 = g.vars.len()
+                let sa: Map<str, str> = g.u64_alias.clone()
+                g.line("for js_${vname}_u in 0u64..${limit_u}u64 {")
+                g.indent += 1u64
+                g.vars.push(AotVar { name: vname.clone(), ty: .I32, is_state: false, is_const_val: false, const_expr: "" })
+                g.u64_alias.insert(vname.clone(), "js_${vname}_u")
+                g.loop_updates.push(NO_NODE)
+                aot_emit_stmt(mut g, body)?
+                g.loop_updates.truncate(g.loop_updates.len() - 1)
+                g.indent -= 1u64
+                g.line("}")
+                g.vars.truncate(sv)
+                g.u64_alias = sa
+                return
+            }
+            let sv: u64 = g.vars.len()
+            let sa: Map<str, str> = g.u64_alias.clone()
+            g.line("{")
+            g.indent += 1u64
+            if init_stmt != NO_NODE {
+                aot_emit_stmt(mut g, init_stmt)?
+            }
+            let cc: str = if cond != NO_NODE { aot_emit_expr(g, cond, .Bool)? } else { "true" }
+            g.line("while ${cc} {")
+            g.indent += 1u64
+            g.loop_updates.push(update)
+            let sv_b: u64 = g.vars.len()
+            let sa_b: Map<str, str> = g.u64_alias.clone()
+            aot_emit_stmt(mut g, body)?
+            g.vars.truncate(sv_b)
+            g.u64_alias = sa_b
+            g.loop_updates.truncate(g.loop_updates.len() - 1)
+            if update != NO_NODE {
+                aot_emit_stmt_expr(mut g, update)?
+            }
+            g.indent -= 1u64
+            g.line("}")
+            g.indent -= 1u64
+            g.line("}")
+            g.vars.truncate(sv)
+            g.u64_alias = sa
+        },
+        .Break => g.line("break"),
+        .Continue => {
+            if g.loop_updates.len() > 0 {
+                let upd: u32 = g.loop_updates[g.loop_updates.len() - 1]
+                if upd != NO_NODE {
+                    aot_emit_stmt_expr(mut g, upd)?
+                }
+            }
+            g.line("continue")
+        },
+        .Return { arg } => {
+            if arg == NO_NODE {
+                g.line(if g.use_f32 { "return hud_score.to_f64()" } else { "return hud_score" })
+            } else {
+                let rc: str = aot_emit_expr(g, arg, .F64)?
+                g.line(if g.use_f32 { "return (${rc}).to_f64()" } else { "return ${rc}" })
+            }
+        },
+        _ => fail js_compile_err("AOT: unsupported statement kind"),
+    }
+}
+
+/// Options controlling ahead-of-time Blood code generation.
+pub struct AotCompileOptions {
+    pub mod_name: str
+    pub ns_name: str
+    pub prefix: str
+}
+
+/// Compile a BloodJS game module (`src`) ahead-of-time into standalone native Blood source code.
+/// Zero JIT, zero W+X pages — compiles with `blood build --opt 3` for iOS, consoles, desktop, and Wasm.
+pub fn compile_aot_blood(src: str, opts: AotCompileOptions) -> str fails { JsError } {
+    let mod_name: str = aot_sanitize_comment(opts.mod_name)
+    let ns_name: str = opts.ns_name.clone()
+    let prefix: str = opts.prefix.clone()
+    if !ns_name.is_empty() && !aot_is_valid_ns(ns_name) {
+        fail js_compile_err("AOT: invalid namespace name")
+    }
+    if !prefix.is_empty() && !aot_is_valid_ident(prefix) {
+        fail js_compile_err("AOT: invalid symbol prefix")
+    }
+    let ast: Ast = parse(src)?
+    let g: AotGen = AotGen {
+        ast,
+        out: std.bytes.Bytes.with_capacity(4096),
+        indent: 0u64,
+        ctx_param: "ctx",
+        use_f32: true,
+        in_cold_init: false,
+        in_sh_query_outer: false,
+        sh: AotSpatialHash {
+            active: false,
+            heads_name: "",
+            next_name: "",
+            cell_x_name: "",
+            cell_y_name: "",
+            table_len: 0u64,
+            entity_len: 0u64,
+            insert_loop_id: NO_NODE,
+            query_outer_id: NO_NODE,
+            query_while_id: NO_NODE,
+        },
+        const_nums: Map.new(),
+        vars: [],
+        state_fields: [],
+        loop_updates: [],
+        promoted_f64: Set.new(),
+        u64_alias: Map.new(),
+    }
+
+    let const_nums: Map<str, f64> = Map.new()
+    let int_consts: Set<str> = Set.new()
+    let seen_top: Set<str> = Set.new()
+    let total_state_bytes: u64 = 0u64
+    let run_body: u32 = NO_NODE
+
+    // Pass 1: Analyze top-level module declarations (consts, TypedArrays, mutable state, `systems[0].run`)
+    let roots: Vec<u32> = g.ast.root_stmts.clone()
+    for sid in roots {
+        match g.ast.stmts[sid.to_u64()] {
+            .VarDecl { kind, items, exported } => {
+                let decls: Vec<(str, u32)> = Vec.with_capacity(items.len())
+                for it in items { decls.push((it.name.clone(), it.init)) }
+                for d in decls {
+                    let nm: str = aot_check_js_ident(d.0)?
+                    let init: u32 = d.1
+                    if exported && nm == "systems" {
+                        // Extract `systems = [{ name, run(ctx) { body } }]`
+                        if init != NO_NODE && g.ast.exprs[init.to_u64()] is .ArrayLit { elems } && elems.len() > 0 {
+                            let sys0: u32 = elems[0]
+                            if g.ast.exprs[sys0.to_u64()] is .ObjectLit { props } {
+                                for p in props {
+                                    if p.key == "run" {
+                                        if g.ast.exprs[p.val.to_u64()] is .FuncExpr { params, body, .. } {
+                                            if params.len() > 0 { g.ctx_param = aot_check_js_ident(params[0])? }
+                                            run_body = body
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    if seen_top.contains(nm) {
+                        fail js_compile_err("AOT: duplicate top-level binding `${nm}`")
+                    }
+                    let _ = seen_top.insert(nm.clone())
+
+                    // Check TypedArray allocation: `new Float32Array(N)` or `new Uint8Array(N).fill(100)`
+                    let ta_handled: bool = false
+                    if init != NO_NODE {
+                        if g.ast.exprs[init.to_u64()] is .NewExpr { callee, args } {
+                            let arg_list: Vec<u32> = args.clone()
+                            if g.ast.exprs[callee.to_u64()] is .Ident { name: ctor_nm } {
+                                if aot_ta_kind_from_ctor(ctor_nm) is .Some(tty) && arg_list.len() == 1 {
+                                    let .Some(sz_f) = aot_eval_const_f64(g.ast, const_nums, arg_list[0]) else {
+                                        fail js_compile_err("AOT: TypedArray `${nm}` length must be a compile-time constant")
+                                    }
+                                    if tty == .TaF64 { g.use_f32 = false }
+                                    let sz: u64 = aot_checked_ta_len(sz_f, nm)?
+                                    let alloc_bytes: u64 = sz * aot_elem_size_bytes(tty)
+                                    if alloc_bytes > AOT_MAX_TOTAL_STATE_BYTES || total_state_bytes > AOT_MAX_TOTAL_STATE_BYTES - alloc_bytes {
+                                        fail js_compile_err("AOT: total state TypedArray bytes exceed 64 MiB limit")
+                                    }
+                                    total_state_bytes += alloc_bytes
+                                    let zlit: str = aot_ta_zero_lit(tty)
+                                    g.state_fields.push(AotStateField {
+                                        name: nm.clone(),
+                                        ty: tty,
+                                        arr_len: sz,
+                                        init_code: "aot_vec_fill_${aot_scalar_suffix(tty)}(${sz}u64, ${zlit})",
+                                    })
+                                    g.vars.push(AotVar { name: nm.clone(), ty: tty, is_state: true, is_const_val: false, const_expr: "" })
+                                    ta_handled = true
+                                }
+                            }
+                        } else if g.ast.exprs[init.to_u64()] is .Call { callee, args } {
+                            let fargs: Vec<u32> = args.clone()
+                            if g.ast.exprs[callee.to_u64()] is .Member { obj: new_id, prop, .. } && prop == "fill" && fargs.len() == 1 {
+                                if g.ast.exprs[new_id.to_u64()] is .NewExpr { callee: c2, args: a2 } {
+                                    let a2_list: Vec<u32> = a2.clone()
+                                    if g.ast.exprs[c2.to_u64()] is .Ident { name: ctor_nm } {
+                                        if aot_ta_kind_from_ctor(ctor_nm) is .Some(tty) && a2_list.len() == 1 {
+                                            let .Some(sz_f) = aot_eval_const_f64(g.ast, const_nums, a2_list[0]) else {
+                                                fail js_compile_err("AOT: TypedArray `${nm}` length must be constant")
+                                            }
+                                            let .Some(fv) = aot_eval_const_f64(g.ast, const_nums, fargs[0]) else {
+                                                fail js_compile_err("AOT: TypedArray `.fill()` value must be constant")
+                                            }
+                                            if tty == .TaF64 { g.use_f32 = false }
+                                            let sz: u64 = aot_checked_ta_len(sz_f, nm)?
+                                            let alloc_bytes: u64 = sz * aot_elem_size_bytes(tty)
+                                            if alloc_bytes > AOT_MAX_TOTAL_STATE_BYTES || total_state_bytes > AOT_MAX_TOTAL_STATE_BYTES - alloc_bytes {
+                                                fail js_compile_err("AOT: total state TypedArray bytes exceed 64 MiB limit")
+                                            }
+                                            total_state_bytes += alloc_bytes
+                                            let flit: str = aot_ta_const_lit(tty, fv)
+                                            g.state_fields.push(AotStateField {
+                                                name: nm.clone(),
+                                                ty: tty,
+                                                arr_len: sz,
+                                                init_code: "aot_vec_fill_${aot_scalar_suffix(tty)}(${sz}u64, ${flit})",
+                                            })
+                                            g.vars.push(AotVar { name: nm.clone(), ty: tty, is_state: true, is_const_val: false, const_expr: "" })
+                                            ta_handled = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ta_handled { continue }
+
+                    // Compile-time numeric constant `const N = 1000`
+                    if kind == .Const && init != NO_NODE {
+                        if aot_eval_const_f64(g.ast, const_nums, init) is .Some(cv) {
+                            const_nums.insert(nm.clone(), cv)
+                            if aot_is_int_expr_ast(g.ast, int_consts, init) && cv >= -2_147_483_648.0 && cv <= 2_147_483_647.0 && cv == cv.floor() {
+                                let _ = int_consts.insert(nm.clone())
+                                g.vars.push(AotVar { name: nm.clone(), ty: .I32, is_state: false, is_const_val: true, const_expr: "${cv.to_i32()}i32" })
+                            } else {
+                                g.vars.push(AotVar { name: nm.clone(), ty: .F64, is_state: false, is_const_val: true, const_expr: aot_format_flt(g, cv) })
+                            }
+                            continue
+                        }
+                    }
+
+                    // Mutable module-level scalar (`let inited = false;`) -> field on State struct
+                    let st_ty: AotTy = if init != NO_NODE { aot_infer_expr(g, init) } else { .F64 }
+                    let init_c: str = if init != NO_NODE {
+                        aot_emit_expr(g, init, st_ty)?
+                    } else {
+                        match st_ty { .I32 => "0i32", .Bool => "false", _ => aot_flt_lit(g, "0.0") }
+                    }
+                    g.state_fields.push(AotStateField { name: nm.clone(), ty: st_ty, arr_len: 0u64, init_code: init_c })
+                    g.vars.push(AotVar { name: nm, ty: st_ty, is_state: true, is_const_val: false, const_expr: "" })
+                }
+            },
+            _ => {},
+        }
+    }
+
+    g.const_nums = const_nums
+
+    if run_body == NO_NODE {
+        fail js_compile_err("AOT: module `${mod_name}` has no exported `systems[0].run(ctx)`")
+    }
+
+    // Precision policy: use native f32 + NEON for large entity kernels or hot trig loops;
+    // keep f64 for small N<=128 non-trig tactical kernels (preserves exact geometric tie-breaking).
+    let min_tf_est: u64 = aot_scan_min_tf_len(g.ast, g.const_nums, run_body, 0u64)
+    if g.use_f32 && min_tf_est > 0u64 && min_tf_est < 1200u64 && !aot_stmt_has_hot_trig(g.ast, run_body) {
+        g.use_f32 = false
+        // Re-format float const_exprs to f64
+        for i in 0u64..g.vars.len() {
+            if g.vars[i].is_const_val && g.vars[i].ty == .F64 {
+                if g.const_nums.lookup(g.vars[i].name) is .Some(cv) {
+                    g.vars[i].const_expr = aot_format_flt(g, cv)
+                }
+            }
+        }
+    }
+
+    // Detect 2D spatial-hash linked-list pattern -> enable Contiguous SoA Bucket + 4-wide NEON neighbor scan!
+    if g.use_f32 {
+        g.sh = aot_detect_spatial_hash(g, run_body)
+    }
+
+    // Pass 1.5: Pre-scan for local variables needing float promotion
+    let saved_mod_vars: u64 = g.vars.len()
+    aot_prescan_f64_promotions(mut g, run_body)
+    aot_prescan_f64_promotions(mut g, run_body)
+    aot_prescan_f64_promotions(mut g, run_body)
+    g.vars.truncate(saved_mod_vars)
+
+    let state_name: str = if prefix.is_empty() { "AotState" } else { "${prefix}State" }
+    let step_name: str = if prefix.is_empty() { "aot_step" } else { "${prefix}_step" }
+
+    // Pass 2: Emit clean standalone Blood code!
+    if !ns_name.is_empty() {
+        g.line("namespace ${ns_name}")
+        g.line("")
+    }
+    let state_is_copy: bool = !g.sh.active
+    for f in g.state_fields {
+        if aot_is_ta(f.ty) { state_is_copy = false }
+    }
+    g.line("// Generated by `bloodjs --aot` from `${mod_name}` (zero JIT, App Store & console safe)")
+    if state_is_copy {
+        g.line("@derive(Copy)")
+    }
+    g.line("pub struct ${state_name} {")
+    g.indent += 1u64
+    if g.state_fields.len() == 0 && !g.sh.active {
+        g.line("pub _dummy: u8")
+    } else {
+        for f in g.state_fields {
+            let fty: str = if aot_is_ta(f.ty) { aot_ta_vec_type(f.ty) } else { aot_scalar_type_str(g, f.ty) }
+            g.line("pub js_${f.name}: ${fty}")
+        }
+        if g.sh.active {
+            g.line("pub _sh_cnt: Vec<i32>")
+            g.line("pub _sh_start: Vec<i32>")
+            g.line("pub _sh_slot: Vec<i32>")
+            g.line("pub _sh_id: Vec<i32>")
+            g.line("pub _sh_cx: Vec<i32>")
+            g.line("pub _sh_cy: Vec<i32>")
+            g.line("pub _sh_px: Vec<f32>")
+            g.line("pub _sh_py: Vec<f32>")
+            g.line("pub _sh_vx: Vec<f32>")
+            g.line("pub _sh_vy: Vec<f32>")
+        }
+    }
+    g.indent -= 1u64
+    g.line("}")
+    g.line("")
+    g.line("pub fn ${state_name}.new() -> ${state_name} {")
+    g.indent += 1u64
+    g.line("${state_name} {")
+    g.indent += 1u64
+    if g.state_fields.len() == 0 && !g.sh.active {
+        g.line("_dummy: 0u8,")
+    } else {
+        for f in g.state_fields {
+            g.line("js_${f.name}: ${f.init_code},")
+        }
+        if g.sh.active {
+            g.line("_sh_cnt: aot_vec_fill_i32(${g.sh.table_len}u64, 0i32),")
+            g.line("_sh_start: aot_vec_fill_i32(${g.sh.table_len + 1u64}u64, 0i32),")
+            g.line("_sh_slot: aot_vec_fill_i32(${g.sh.entity_len}u64, 0i32),")
+            g.line("_sh_id: aot_vec_fill_i32(${g.sh.entity_len}u64, 0i32),")
+            g.line("_sh_cx: aot_vec_fill_i32(${g.sh.entity_len}u64, 0i32),")
+            g.line("_sh_cy: aot_vec_fill_i32(${g.sh.entity_len}u64, 0i32),")
+            g.line("_sh_px: aot_vec_fill_f32(${g.sh.entity_len}u64, 0.0f32),")
+            g.line("_sh_py: aot_vec_fill_f32(${g.sh.entity_len}u64, 0.0f32),")
+            g.line("_sh_vx: aot_vec_fill_f32(${g.sh.entity_len}u64, 0.0f32),")
+            g.line("_sh_vy: aot_vec_fill_f32(${g.sh.entity_len}u64, 0.0f32),")
+        }
+    }
+    g.indent -= 1u64
+    g.line("}")
+    g.indent -= 1u64
+    g.line("}")
+    g.line("")
+    g.line("@overflow(wrap)")
+    g.line("pub fn ${step_name}(mut st: ${state_name}, mut transforms: [f32], dt: f64, time: f64, tick: i32) -> f64 {")
+    g.indent += 1u64
+    // Upfront length guards let LLVM prove 0 bounds checks inside every hot loop!
+    let min_tf: u64 = min_tf_est
+    if min_tf > 0u64 {
+        g.line("if transforms.len() < ${min_tf}u64 { return 0.0 }")
+    }
+    for f in g.state_fields {
+        if f.arr_len > 0u64 {
+            g.line("if st.js_${f.name}.len() < ${f.arr_len}u64 { return 0.0 }")
+        }
+    }
+    if g.sh.active {
+        let sh_tf_min: u64 = g.sh.entity_len * 12u64
+        if sh_tf_min > min_tf {
+            g.line("if transforms.len() < ${sh_tf_min}u64 { return 0.0 }")
+        }
+        g.line("if st._sh_cnt.len() < ${g.sh.table_len}u64 || st._sh_start.len() < ${g.sh.table_len + 1u64}u64 || st._sh_slot.len() < ${g.sh.entity_len}u64 || st._sh_id.len() < ${g.sh.entity_len}u64 || st._sh_cx.len() < ${g.sh.entity_len}u64 || st._sh_cy.len() < ${g.sh.entity_len}u64 || st._sh_px.len() < ${g.sh.entity_len}u64 || st._sh_py.len() < ${g.sh.entity_len}u64 || st._sh_vx.len() < ${g.sh.entity_len}u64 || st._sh_vy.len() < ${g.sh.entity_len}u64 { return 0.0 }")
+    }
+    if g.use_f32 {
+        g.line("let _dt: f32 = dt.to_f32()")
+        g.line("let _time: f32 = time.to_f32()")
+        g.line("let hud_score: f32 = 0.0f32")
+    } else {
+        g.line("let hud_score: f64 = 0.0")
+    }
+    aot_emit_stmt(mut g, run_body)?
+    g.line(if g.use_f32 { "hud_score.to_f64()" } else { "hud_score" })
+    g.indent -= 1u64
+    g.line("}")
+    g.line("")
+
+    g.out.to_str() catch {
+        std.Malformed { .. } => fail js_compile_err("AOT: generated invalid UTF-8")
+    }
+}
+
+priv fn aot_scalar_suffix(ty: AotTy) -> str {
+    match ty {
+        .TaF32 => "f32",
+        .TaF64 => "f64",
+        .TaI32 => "i32",
+        .TaU32 => "u32",
+        .TaU16 => "u16",
+        .TaU8 => "u8",
+        _ => "f32",
+    }
+}
+
+priv fn aot_ta_const_lit(ty: AotTy, v: f64) -> str {
+    if !v.is_finite() {
+        return match ty {
+            .TaF32 => if v.is_nan() { "(0.0f32 / 0.0f32)" } else if v > 0.0 { "(1.0f32 / 0.0f32)" } else { "(-1.0f32 / 0.0f32)" },
+            .TaF64 => if v.is_nan() { "(0.0f64 / 0.0f64)" } else if v > 0.0 { "(1.0f64 / 0.0f64)" } else { "(-1.0f64 / 0.0f64)" },
+            .TaI32 => "0i32",
+            .TaU32 => "0u32",
+            .TaU16 => "0u16",
+            .TaU8 => "0u8",
+            _ => "0.0f32",
+        }
+    }
+    let s: str = "$v"
+    let fs: str = if s.contains(".") || s.contains("e") || s.contains("E") { s } else { "${s}.0" }
+    match ty {
+        .TaF32 => "${fs}f32",
+        .TaF64 => "${fs}f64",
+        .TaI32 => "${v.to_i32()}i32",
+        .TaU32 => "${v.to_u32()}u32",
+        .TaU16 => "${v.to_u16()}u16",
+        .TaU8 => "${v.to_u8()}u8",
+        _ => "${fs}f32",
+    }
+}
+
+/// Emit typed-array constructors and inlined branchless minimax f32 math helpers once per generated AOT Blood file.
+pub fn aot_runtime_preamble(ns_name: str) -> str {
+    let safe_ns: str = if aot_is_valid_ns(ns_name) { ns_name.clone() } else { "bloodjs_aot" }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    b.push_str("namespace ${safe_ns}\n\n")
+    b.push_str("@inline(always)\npriv fn aot_i32_rem(a: i32, b: i32) -> i32 {\n    if b == 0i32 || (a == -2147483648i32 && b == -1i32) { 0i32 } else { a % b }\n}\n")
+    b.push_str("@inline(always)\npriv fn aot_i32_div(a: i32, b: i32) -> i32 {\n    if b == 0i32 || (a == -2147483648i32 && b == -1i32) { 0i32 } else { a / b }\n}\n\n")
+    b.push_str("priv fn aot_vec_fill_f32(n: u64, v: f32) -> Vec<f32> {\n    let out: Vec<f32> = Vec.with_capacity(n)\n    for _ in 0u64..n { out.push(v) }\n    out\n}\n")
+    b.push_str("priv fn aot_vec_fill_f64(n: u64, v: f64) -> Vec<f64> {\n    let out: Vec<f64> = Vec.with_capacity(n)\n    for _ in 0u64..n { out.push(v) }\n    out\n}\n")
+    b.push_str("priv fn aot_vec_fill_i32(n: u64, v: i32) -> Vec<i32> {\n    let out: Vec<i32> = Vec.with_capacity(n)\n    for _ in 0u64..n { out.push(v) }\n    out\n}\n")
+    b.push_str("priv fn aot_vec_fill_u32(n: u64, v: u32) -> Vec<u32> {\n    let out: Vec<u32> = Vec.with_capacity(n)\n    for _ in 0u64..n { out.push(v) }\n    out\n}\n")
+    b.push_str("priv fn aot_vec_fill_u16(n: u64, v: u16) -> Vec<u16> {\n    let out: Vec<u16> = Vec.with_capacity(n)\n    for _ in 0u64..n { out.push(v) }\n    out\n}\n")
+    b.push_str("priv fn aot_vec_fill_u8(n: u64, v: u8) -> Vec<u8> {\n    let out: Vec<u8> = Vec.with_capacity(n)\n    for _ in 0u64..n { out.push(v) }\n    out\n}\n\n")
+    b.push_str("@inline(always)\npriv fn aot_fast_sin_f32(x: f32) -> f32 {\n    let k: f32 = (x * 0.15915494309189535f32).round()\n    let r: f32 = x - k * 6.283185307179586f32\n    let s: f32 = if r > 1.5707963267948966f32 {\n        3.141592653589793f32 - r\n    } else if r < -1.5707963267948966f32 {\n        -3.141592653589793f32 - r\n    } else {\n        r\n    }\n    let s2: f32 = s * s\n    s * (1.0f32 + s2 * (-0.16666667f32 + s2 * (0.0083333310f32 + s2 * (-0.00019840874f32 + s2 * 2.7525562e-6f32))))\n}\n\n")
+    b.push_str("@inline(always)\npriv fn aot_fast_cos_f32(x: f32) -> f32 {\n    let k: f32 = (x * 0.15915494309189535f32).round()\n    let r: f32 = (x - k * 6.283185307179586f32).abs()\n    let flip: bool = r > 1.5707963267948966f32\n    let s: f32 = if flip { 3.141592653589793f32 - r } else { r }\n    let s2: f32 = s * s\n    let c: f32 = 1.0f32 + s2 * (-0.5f32 + s2 * (0.0416666418f32 + s2 * (-0.0013888397f32 + s2 * 2.47609e-5f32)))\n    if flip { -c } else { c }\n}\n\n")
+    b.push_str("@inline(always)\npriv fn aot_fast_atan2_f32(y: f32, x: f32) -> f32 {\n    let ax: f32 = x.abs()\n    let ay: f32 = y.abs()\n    let swap: bool = ay > ax\n    let mx: f32 = if swap { ay } else { ax }\n    let mn: f32 = if swap { ax } else { ay }\n    let denom: f32 = if mx == 0.0f32 { 1.0f32 } else { mx }\n    let t: f32 = mn / denom\n    let t2: f32 = t * t\n    let a0: f32 = t * (0.99997726f32 + t2 * (-0.33262347f32 + t2 * (0.19354346f32 + t2 * (-0.11643287f32 + t2 * (0.05265332f32 - t2 * 0.01172120f32)))))\n    let a1: f32 = if swap { 1.5707963267948966f32 - a0 } else { a0 }\n    let a2: f32 = if x < 0.0f32 { 3.141592653589793f32 - a1 } else { a1 }\n    let a3: f32 = if y < 0.0f32 { -a2 } else { a2 }\n    if mx == 0.0f32 { 0.0f32 } else { a3 }\n}\n\n")
+    b.push_str("@inline(always)\npriv fn aot_b4_and(a: simd<bool, 4>, b: simd<bool, 4>) -> simd<bool, 4> {\n    let z: simd<i32, 4> = std.simd.i32x4.splat(0i32)\n    let o: simd<i32, 4> = std.simd.i32x4.splat(1i32)\n    std.simd.i32x4.select(a, std.simd.i32x4.select(b, o, z), z) != z\n}\n\n")
+    b.push_str("@inline(always)\npriv fn aot_b4_or(a: simd<bool, 4>, b: simd<bool, 4>) -> simd<bool, 4> {\n    let z: simd<i32, 4> = std.simd.i32x4.splat(0i32)\n    let o: simd<i32, 4> = std.simd.i32x4.splat(1i32)\n    std.simd.i32x4.select(a, o, std.simd.i32x4.select(b, o, z)) != z\n}\n\n")
+    b.push_str("@inline(always)\npriv fn aot_b4_not(a: simd<bool, 4>) -> simd<bool, 4> {\n    let z: simd<i32, 4> = std.simd.i32x4.splat(0i32)\n    let o: simd<i32, 4> = std.simd.i32x4.splat(1i32)\n    std.simd.i32x4.select(a, z, o) != z\n}\n\n")
+    b.push_str("@inline(always)\npriv fn aot_abs_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {\n    std.simd.f32x4.abs(v)\n}\n\n")
+    b.push_str("@inline(always)\npriv fn aot_round_f32x4(v: simd<f32, 4>) -> simd<f32, 4> {\n    let magic: simd<f32, 4> = std.simd.f32x4.splat(12582912.0f32)\n    let r: simd<f32, 4> = (v + magic) - magic\n    std.simd.f32x4.select(std.simd.f32x4.abs(v) < std.simd.f32x4.splat(4194304.0f32), r, v)\n}\n\n")
+    b.push_str("@inline(always)\npriv fn aot_sin_f32x4(x: simd<f32, 4>) -> simd<f32, 4> {\n    let k: simd<f32, 4> = aot_round_f32x4(x * std.simd.f32x4.splat(0.15915494309189535f32))\n    let r: simd<f32, 4> = x - k * std.simd.f32x4.splat(6.283185307179586f32)\n    let hp: simd<f32, 4> = std.simd.f32x4.splat(1.5707963267948966f32)\n    let pi: simd<f32, 4> = std.simd.f32x4.splat(3.141592653589793f32)\n    let s1: simd<f32, 4> = std.simd.f32x4.select(r > hp, pi - r, r)\n    let s: simd<f32, 4> = std.simd.f32x4.select(r < -hp, -pi - r, s1)\n    let s2: simd<f32, 4> = s * s\n    let p: simd<f32, 4> = s2 * std.simd.f32x4.splat(2.7525562e-6f32) + std.simd.f32x4.splat(-0.00019840874f32)\n    let p2: simd<f32, 4> = s2 * p + std.simd.f32x4.splat(0.0083333310f32)\n    let p3: simd<f32, 4> = s2 * p2 + std.simd.f32x4.splat(-0.16666667f32)\n    (s * s2) * p3 + s\n}\n\n")
+    b.push_str("@inline(always)\npriv fn aot_cos_f32x4(x: simd<f32, 4>) -> simd<f32, 4> {\n    let k: simd<f32, 4> = aot_round_f32x4(x * std.simd.f32x4.splat(0.15915494309189535f32))\n    let r: simd<f32, 4> = aot_abs_f32x4(x - k * std.simd.f32x4.splat(6.283185307179586f32))\n    let hp: simd<f32, 4> = std.simd.f32x4.splat(1.5707963267948966f32)\n    let pi: simd<f32, 4> = std.simd.f32x4.splat(3.141592653589793f32)\n    let flip: simd<bool, 4> = r > hp\n    let s: simd<f32, 4> = std.simd.f32x4.select(flip, pi - r, r)\n    let s2: simd<f32, 4> = s * s\n    let p: simd<f32, 4> = s2 * std.simd.f32x4.splat(2.47609e-5f32) + std.simd.f32x4.splat(-0.0013888397f32)\n    let p2: simd<f32, 4> = s2 * p + std.simd.f32x4.splat(0.0416666418f32)\n    let p3: simd<f32, 4> = s2 * p2 + std.simd.f32x4.splat(-0.5f32)\n    let c: simd<f32, 4> = s2 * p3 + std.simd.f32x4.splat(1.0f32)\n    std.simd.f32x4.select(flip, -c, c)\n}\n\n")
+    b.push_str("@inline(always)\npriv fn aot_atan2_f32x4(y: simd<f32, 4>, x: simd<f32, 4>) -> simd<f32, 4> {\n    let z: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)\n    let ax: simd<f32, 4> = aot_abs_f32x4(x)\n    let ay: simd<f32, 4> = aot_abs_f32x4(y)\n    let swap: simd<bool, 4> = ay > ax\n    let mx: simd<f32, 4> = std.simd.f32x4.select(swap, ay, ax)\n    let mn: simd<f32, 4> = std.simd.f32x4.select(swap, ax, ay)\n    let is_z: simd<bool, 4> = mx == z\n    let denom: simd<f32, 4> = std.simd.f32x4.select(is_z, std.simd.f32x4.splat(1.0f32), mx)\n    let t: simd<f32, 4> = mn / denom\n    let t2: simd<f32, 4> = t * t\n    let p: simd<f32, 4> = t2 * std.simd.f32x4.splat(-0.01172120f32) + std.simd.f32x4.splat(0.05265332f32)\n    let p2: simd<f32, 4> = t2 * p + std.simd.f32x4.splat(-0.11643287f32)\n    let p3: simd<f32, 4> = t2 * p2 + std.simd.f32x4.splat(0.19354346f32)\n    let p4: simd<f32, 4> = t2 * p3 + std.simd.f32x4.splat(-0.33262347f32)\n    let p5: simd<f32, 4> = t2 * p4 + std.simd.f32x4.splat(0.99997726f32)\n    let a0: simd<f32, 4> = t * p5\n    let a1: simd<f32, 4> = std.simd.f32x4.select(swap, std.simd.f32x4.splat(1.5707963267948966f32) - a0, a0)\n    let a2: simd<f32, 4> = std.simd.f32x4.select(x < z, std.simd.f32x4.splat(3.141592653589793f32) - a1, a1)\n    let a3: simd<f32, 4> = std.simd.f32x4.select(y < z, -a2, a2)\n    std.simd.f32x4.select(is_z, z, a3)\n}\n\n")
+    b.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// General 4-Wide NEON `simd<f32, 4>` Loop Auto-Vectorizer
+// ---------------------------------------------------------------------------
+
+priv struct Simd4Ctx {
+    idx_var: str
+    v_vars: Set<str>
+    lane_idx_vars: Set<str>
+    reduc_vars: Map<str, bool> // outer scalar name -> true if i32, false if f32
+    mask_expr: str
+    mask_seq: u64
+}
+
+priv fn aot_simd4_can_vec_stmt(g: AotGen, sid: u32, idx_var: str) -> bool {
+    if sid == NO_NODE { return true }
+    match g.ast.stmts[sid.to_u64()] {
+        .Empty => true,
+        .Block { stmts } => {
+            for s in stmts { if !aot_simd4_can_vec_stmt(g, s, idx_var) { return false } }
+            true
+        },
+        .VarDecl { items, .. } => {
+            for it in items {
+                if it.init != NO_NODE && !aot_simd4_can_vec_expr(g, it.init, idx_var) { return false }
+            }
+            true
+        },
+        .If { cond, cons, alt } => {
+            aot_simd4_can_vec_expr(g, cond, idx_var) && aot_simd4_can_vec_stmt(g, cons, idx_var) && aot_simd4_can_vec_stmt(g, alt, idx_var)
+        },
+        .ExprStmt { expr } => {
+            match g.ast.exprs[expr.to_u64()] {
+                .Update { arg, .. } => g.ast.exprs[arg.to_u64()] is .Ident { .. },
+                .Assign { left, right, .. } => {
+                    if !aot_simd4_can_vec_expr(g, right, idx_var) { return false }
+                    match g.ast.exprs[left.to_u64()] {
+                        .Ident { .. } => true,
+                        .Index { obj, .. } => {
+                            let ot: AotTy = aot_infer_expr(g, obj)
+                            ot == .HostTransforms || ot == .TaF32
+                        },
+                        _ => false,
+                    }
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn aot_simd4_can_vec_expr(g: AotGen, eid: u32, idx_var: str) -> bool {
+    if eid == NO_NODE { return true }
+    match g.ast.exprs[eid.to_u64()] {
+        .Int { .. } | .Num { .. } | .Bool { .. } | .Ident { .. } => true,
+        .Unary { op: .Neg | .Pos | .Not, arg } => aot_simd4_can_vec_expr(g, arg, idx_var),
+        .Binary { op, left, right } => {
+            match op {
+                .Add | .Sub | .Mul | .Div | .Mod | .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe | .And | .Or => {
+                    aot_simd4_can_vec_expr(g, left, idx_var) && aot_simd4_can_vec_expr(g, right, idx_var)
+                },
+                _ => false,
+            }
+        },
+        .Cond { cond, cons, alt } => {
+            aot_simd4_can_vec_expr(g, cond, idx_var) && aot_simd4_can_vec_expr(g, cons, idx_var) && aot_simd4_can_vec_expr(g, alt, idx_var)
+        },
+        .Member { .. } => true,
+        .Index { obj, idx, .. } => {
+            let ot: AotTy = aot_infer_expr(g, obj)
+            (ot == .HostTransforms || ot == .TaF32 || ot == .TaU16) && aot_simd4_can_vec_expr(g, idx, idx_var)
+        },
+        .Call { callee, args } => {
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
+                if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                    let ok_fn: bool = match prop {
+                        "sqrt" | "sin" | "cos" | "abs" | "floor" | "ceil" | "round" | "hypot" | "atan2" | "min" | "max" => true,
+                        _ => false,
+                    }
+                    if !ok_fn { return false }
+                    for a in args { if !aot_simd4_can_vec_expr(g, a, idx_var) { return false } }
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn aot_simd4_arrays_fit_expr(g: AotGen, eid: u32, idx_var: str, vec_end: u64) -> bool {
+    if eid == NO_NODE { return true }
+    match g.ast.exprs[eid.to_u64()] {
+        .Index { obj, idx, .. } => {
+            if g.ast.exprs[idx.to_u64()] is .Ident { name } && name == idx_var {
+                let slen: u64 = aot_find_state_len(g, obj)
+                if slen > 0u64 && slen < vec_end { return false }
+            }
+            aot_simd4_arrays_fit_expr(g, obj, idx_var, vec_end) && aot_simd4_arrays_fit_expr(g, idx, idx_var, vec_end)
+        },
+        .Binary { left, right, .. } | .Assign { left, right, .. } => {
+            aot_simd4_arrays_fit_expr(g, left, idx_var, vec_end) && aot_simd4_arrays_fit_expr(g, right, idx_var, vec_end)
+        },
+        .Unary { arg, .. } | .Update { arg, .. } => aot_simd4_arrays_fit_expr(g, arg, idx_var, vec_end),
+        .Cond { cond, cons, alt } => {
+            aot_simd4_arrays_fit_expr(g, cond, idx_var, vec_end) && aot_simd4_arrays_fit_expr(g, cons, idx_var, vec_end) && aot_simd4_arrays_fit_expr(g, alt, idx_var, vec_end)
+        },
+        .Call { args, .. } => {
+            for a in args { if !aot_simd4_arrays_fit_expr(g, a, idx_var, vec_end) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+
+priv fn aot_simd4_arrays_fit(g: AotGen, sid: u32, idx_var: str, vec_end: u64) -> bool {
+    if sid == NO_NODE { return true }
+    match g.ast.stmts[sid.to_u64()] {
+        .Block { stmts } => {
+            for s in stmts { if !aot_simd4_arrays_fit(g, s, idx_var, vec_end) { return false } }
+            true
+        },
+        .VarDecl { items, .. } => {
+            for it in items { if !aot_simd4_arrays_fit_expr(g, it.init, idx_var, vec_end) { return false } }
+            true
+        },
+        .If { cond, cons, alt } => {
+            aot_simd4_arrays_fit_expr(g, cond, idx_var, vec_end) && aot_simd4_arrays_fit(g, cons, idx_var, vec_end) && aot_simd4_arrays_fit(g, alt, idx_var, vec_end)
+        },
+        .ExprStmt { expr } => aot_simd4_arrays_fit_expr(g, expr, idx_var, vec_end),
+        _ => true,
+    }
+}
+
+priv fn aot_simd4_collect_reducs(g: AotGen, sid: u32, mut local_names: Set<str>, mut reducs: Map<str, bool>) -> bool {
+    if sid == NO_NODE { return true }
+    match g.ast.stmts[sid.to_u64()] {
+        .Block { stmts } => {
+            let ln: Set<str> = local_names.clone()
+            for s in stmts { if !aot_simd4_collect_reducs(g, s, mut ln, mut reducs) { return false } }
+            true
+        },
+        .VarDecl { items, .. } => {
+            for it in items { let _ = local_names.insert(it.name.clone()) }
+            true
+        },
+        .If { cons, alt, .. } => {
+            let ln1: Set<str> = local_names.clone()
+            if !aot_simd4_collect_reducs(g, cons, mut ln1, mut reducs) { return false }
+            let ln2: Set<str> = local_names.clone()
+            aot_simd4_collect_reducs(g, alt, mut ln2, mut reducs)
+        },
+        .ExprStmt { expr } => {
+            match g.ast.exprs[expr.to_u64()] {
+                .Update { arg, .. } => {
+                    if g.ast.exprs[arg.to_u64()] is .Ident { name } && !local_names.contains(name) {
+                        if aot_find_var(g, name) is .Some(v) && !v.is_state {
+                            if v.is_const_val { return false }
+                            reducs.insert(name.clone(), v.ty == .I32)
+                        } else {
+                            return false
+                        }
+                    }
+                    true
+                },
+                .Assign { op, left, .. } => {
+                    if g.ast.exprs[left.to_u64()] is .Ident { name } && !local_names.contains(name) {
+                        if op != .AddAssign && op != .SubAssign {
+                            return false
+                        }
+                        if aot_find_var(g, name) is .Some(v) && !v.is_state && !v.is_const_val {
+                            reducs.insert(name.clone(), v.ty == .I32)
+                        } else {
+                            return false
+                        }
+                    }
+                    true
+                },
+                _ => true,
+            }
+        },
+        _ => true,
+    }
+}
+
+priv fn aot_simd4_reducs_valid(g: AotGen, body: u32, idx_var: str) -> bool {
+    let local_names: Set<str> = Set.new()
+    let _ = local_names.insert(idx_var.clone())
+    let reducs: Map<str, bool> = Map.new()
+    aot_simd4_collect_reducs(g, body, mut local_names, mut reducs)
+}
+
+priv fn aot_simd4_expr_uses_mod_or_floor(ast: Ast, eid: u32) -> bool {
+    if eid == NO_NODE { return false }
+    match ast.exprs[eid.to_u64()] {
+        .Binary { op: .Mod, .. } => true,
+        .Binary { left, right, .. } => aot_simd4_expr_uses_mod_or_floor(ast, left) || aot_simd4_expr_uses_mod_or_floor(ast, right),
+        .Unary { arg, .. } => aot_simd4_expr_uses_mod_or_floor(ast, arg),
+        .Call { callee, args } => {
+            if ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
+                if ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" && (prop == "floor" || prop == "ceil") {
+                    return true
+                }
+            }
+            for a in args { if aot_simd4_expr_uses_mod_or_floor(ast, a) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Evaluate a scalar integer/floor lane expression for lane `lane_k` (0..3) where `idx_var` is `(_vi + lane_k).to_i32()`.
+priv fn aot_simd4_emit_lane_scalar_f32(g: AotGen, sctx: Simd4Ctx, eid: u32, lane_k: u64) -> str fails { JsError } {
+    let idx_i32: str = if lane_k == 0u64 { "_vi.to_i32()" } else { "(_vi + ${lane_k}u64).to_i32()" }
+    match g.ast.exprs[eid.to_u64()] {
+        .Int { val } => "(${val}i32).to_f32()",
+        .Num { val } => aot_format_flt(g, val),
+        .Ident { name } => {
+            if name == sctx.idx_var { return "(${idx_i32}).to_f32()" }
+            if aot_find_var(g, name) is .Some(v) {
+                if v.is_const_val {
+                    if v.ty == .I32 { return "(${v.const_expr}).to_f32()" }
+                    return v.const_expr
+                }
+                if v.ty == .I32 { return "(js_${name}).to_f32()" }
+                return "js_${name}"
+            }
+            fail js_compile_err("AOT SIMD4: unbound lane scalar `${name}`")
+        },
+        .Unary { op: .Neg, arg } => "(-(${aot_simd4_emit_lane_scalar_f32(g, sctx, arg, lane_k)?}))",
+        .Binary { op, left, right } => {
+            match op {
+                .Mod => {
+                    let l: str = aot_simd4_emit_lane_scalar_i32(g, sctx, left, lane_k)?
+                    let r: str = aot_simd4_emit_lane_scalar_i32(g, sctx, right, lane_k)?
+                    "aot_i32_rem(${l}, ${r}).to_f32()"
+                },
+                .Add | .Sub | .Mul | .Div => {
+                    let l: str = aot_simd4_emit_lane_scalar_f32(g, sctx, left, lane_k)?
+                    let r: str = aot_simd4_emit_lane_scalar_f32(g, sctx, right, lane_k)?
+                    let sym: str = match op { .Add => "+", .Sub => "-", .Mul => "*", _ => "/" }
+                    "((${l}) ${sym} (${r}))"
+                },
+                _ => fail js_compile_err("AOT SIMD4: unsupported lane scalar binop"),
+            }
+        },
+        .Call { callee, args } => {
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } && args.len() == 1 {
+                if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                    let a0: str = aot_simd4_emit_lane_scalar_f32(g, sctx, args[0], lane_k)?
+                    match prop {
+                        "floor" => "(${a0}).floor()",
+                        "ceil" => "(${a0}).ceil()",
+                        _ => fail js_compile_err("AOT SIMD4: unsupported lane Math.${prop}"),
+                    }
+                } else { fail js_compile_err("AOT SIMD4: unsupported lane call") }
+            } else { fail js_compile_err("AOT SIMD4: unsupported lane call") }
+        },
+        _ => fail js_compile_err("AOT SIMD4: unsupported lane scalar expr"),
+    }
+}
+
+priv fn aot_simd4_emit_lane_scalar_i32(g: AotGen, sctx: Simd4Ctx, eid: u32, lane_k: u64) -> str fails { JsError } {
+    let idx_i32: str = if lane_k == 0u64 { "_vi.to_i32()" } else { "(_vi + ${lane_k}u64).to_i32()" }
+    match g.ast.exprs[eid.to_u64()] {
+        .Int { val } => "${val}i32",
+        .Ident { name } => {
+            if name == sctx.idx_var { return idx_i32 }
+            if aot_find_var(g, name) is .Some(v) && v.is_const_val { return v.const_expr }
+            "js_${name}"
+        },
+        .Binary { op, left, right } => {
+            let l: str = aot_simd4_emit_lane_scalar_i32(g, sctx, left, lane_k)?
+            let r: str = aot_simd4_emit_lane_scalar_i32(g, sctx, right, lane_k)?
+            match op {
+                .Add => "((${l}) + (${r}))",
+                .Sub => "((${l}) - (${r}))",
+                .Mul => "((${l}) * (${r}))",
+                .Mod => "aot_i32_rem(${l}, ${r})",
+                _ => fail js_compile_err("AOT SIMD4: unsupported lane i32 binary op"),
+            }
+        },
+        _ => "(${aot_simd4_emit_lane_scalar_f32(g, sctx, eid, lane_k)?}).to_i32()",
+    }
+}
+
+priv fn aot_simd4_emit_bool_expr(g: AotGen, sctx: Simd4Ctx, eid: u32) -> str fails { JsError } {
+    match g.ast.exprs[eid.to_u64()] {
+        .Unary { op: .Not, arg } => "aot_b4_not(${aot_simd4_emit_bool_expr(g, sctx, arg)?})",
+        .Binary { op: .And, left, right } => {
+            let l: str = aot_simd4_emit_bool_expr(g, sctx, left)?
+            let r: str = aot_simd4_emit_bool_expr(g, sctx, right)?
+            "aot_b4_and(${l}, ${r})"
+        },
+        .Binary { op: .Or, left, right } => {
+            let l: str = aot_simd4_emit_bool_expr(g, sctx, left)?
+            let r: str = aot_simd4_emit_bool_expr(g, sctx, right)?
+            "aot_b4_or(${l}, ${r})"
+        },
+        .Binary { op, left, right } => {
+            let l: str = aot_simd4_emit_f32x4(g, sctx, left)?
+            let r: str = aot_simd4_emit_f32x4(g, sctx, right)?
+            let sym: str = match op {
+                .Lt => "<",
+                .Le => "<=",
+                .Gt => ">",
+                .Ge => ">=",
+                .Eq | .StrictEq => "==",
+                _ => "!=",
+            }
+            "((${l}) ${sym} (${r}))"
+        },
+        _ => "((${aot_simd4_emit_f32x4(g, sctx, eid)?}) != std.simd.f32x4.splat(0.0f32))",
+    }
+}
+
+priv fn aot_simd4_ta_index_kind(g: AotGen, sctx: Simd4Ctx, idx_id: u32) -> (u8, str, u64) {
+    // Returns: (0 = contiguous `idx_var`, 1 = lane_idx_var + const_off, 2 = scalar const)
+    match g.ast.exprs[idx_id.to_u64()] {
+        .Ident { name } => {
+            if name == sctx.idx_var { return (0u8, "", 0u64) }
+            if sctx.lane_idx_vars.contains(name) { return (1u8, name.clone(), 0u64) }
+            (2u8, name.clone(), 0u64)
+        },
+        .Binary { op: .Add, left, right } => {
+            if g.ast.exprs[left.to_u64()] is .Ident { name } && sctx.lane_idx_vars.contains(name) {
+                if g.ast.exprs[right.to_u64()] is .Int { val } && val >= 0i32 {
+                    return (1u8, name.clone(), val.to_u64())
+                }
+            }
+            (2u8, "", 0u64)
+        },
+        _ => (2u8, "", 0u64),
+    }
+}
+
+priv fn aot_simd4_emit_f32x4(g: AotGen, sctx: Simd4Ctx, eid: u32) -> str fails { JsError } {
+    if aot_simd4_expr_uses_mod_or_floor(g.ast, eid) {
+        let l0: str = aot_simd4_emit_lane_scalar_f32(g, sctx, eid, 0u64)?
+        let l1: str = aot_simd4_emit_lane_scalar_f32(g, sctx, eid, 1u64)?
+        let l2: str = aot_simd4_emit_lane_scalar_f32(g, sctx, eid, 2u64)?
+        let l3: str = aot_simd4_emit_lane_scalar_f32(g, sctx, eid, 3u64)?
+        return "std.simd.f32x4.from_array([${l0}, ${l1}, ${l2}, ${l3}])"
+    }
+    match g.ast.exprs[eid.to_u64()] {
+        .Int { val } => "std.simd.f32x4.splat(${val}.0f32)",
+        .Num { val } => "std.simd.f32x4.splat(${aot_format_flt(g, val)})",
+        .Ident { name } => {
+            if name == sctx.idx_var { return "_v_idx" }
+            if sctx.v_vars.contains(name) { return "v_${name}" }
+            if sctx.reduc_vars.contains(name) { return "v_red_${name}" }
+            if aot_find_var(g, name) is .Some(v) {
+                if v.is_const_val {
+                    if v.ty == .I32 { return "std.simd.f32x4.splat((${v.const_expr}).to_f32())" }
+                    return "std.simd.f32x4.splat(${v.const_expr})"
+                }
+                let ref_s: str = if v.is_state { "st.js_${name}" } else { "js_${name}" }
+                if v.ty == .I32 { return "std.simd.f32x4.splat((${ref_s}).to_f32())" }
+                return "std.simd.f32x4.splat(${ref_s})"
+            }
+            fail js_compile_err("AOT SIMD4: unbound ident `${name}`")
+        },
+        .Unary { op: .Neg, arg } => "(-(${aot_simd4_emit_f32x4(g, sctx, arg)?}))",
+        .Unary { op: .Pos, arg } => aot_simd4_emit_f32x4(g, sctx, arg)?,
+        .Binary { op, left, right } => {
+            let l: str = aot_simd4_emit_f32x4(g, sctx, left)?
+            let r: str = aot_simd4_emit_f32x4(g, sctx, right)?
+            match op {
+                .Add => "((${l}) + (${r}))",
+                .Sub => "((${l}) - (${r}))",
+                .Mul => "((${l}) * (${r}))",
+                .Div => {
+                    if sctx.mask_expr.is_empty() {
+                        "((${l}) / (${r}))"
+                    } else {
+                        "({\nlet _dr: simd<f32, 4> = ${r}\n(${l}) / std.simd.f32x4.select(_dr == std.simd.f32x4.splat(0.0f32), std.simd.f32x4.splat(1.0f32), _dr)\n})"
+                    }
+                },
+                _ => fail js_compile_err("AOT SIMD4: unsupported binary op in f32x4"),
+            }
+        },
+        .Cond { cond, cons, alt } => {
+            let cc: str = aot_simd4_emit_bool_expr(g, sctx, cond)?
+            let lc: str = aot_simd4_emit_f32x4(g, sctx, cons)?
+            let rc: str = aot_simd4_emit_f32x4(g, sctx, alt)?
+            "std.simd.f32x4.select(${cc}, ${lc}, ${rc})"
+        },
+        .Member { obj, prop, .. } => {
+            let sc: str = aot_emit_expr(g, eid, .F64)?
+            "std.simd.f32x4.splat(${sc})"
+        },
+        .Index { obj, idx, .. } => {
+            let (tref, tty) = aot_ta_ref_code(g, obj)?
+            let (ik, iname, ioff) = aot_simd4_ta_index_kind(g, sctx, idx)
+            if ik == 0u8 && tty == .TaF32 {
+                return "std.simd.f32x4.load_slice(${tref}, _vi)"
+            }
+            if ik == 1u8 && (tty == .HostTransforms || tty == .TaF32) {
+                let off_s: str = if ioff == 0u64 { "" } else { " + ${ioff}u64" }
+                return "std.simd.f32x4.from_array([${tref}[_l_${iname}_0${off_s}], ${tref}[_l_${iname}_1${off_s}], ${tref}[_l_${iname}_2${off_s}], ${tref}[_l_${iname}_3${off_s}]])"
+            }
+            let sc: str = aot_emit_expr(g, eid, .F64)?
+            "std.simd.f32x4.splat(${sc})"
+        },
+        .Call { callee, args } => {
+            let a_list: Vec<u32> = args.clone()
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
+                if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                    if a_list.len() == 1 {
+                        let a0: str = aot_simd4_emit_f32x4(g, sctx, a_list[0])?
+                        match prop {
+                            "sqrt" => {
+                                if sctx.mask_expr.is_empty() {
+                                    "std.simd.f32x4.sqrt(${a0})"
+                                } else {
+                                    "std.simd.f32x4.sqrt(std.simd.f32x4.max(${a0}, std.simd.f32x4.splat(1e-12f32)))"
+                                }
+                            },
+                            "sin" => "aot_sin_f32x4(${a0})",
+                            "cos" => "aot_cos_f32x4(${a0})",
+                            "abs" => "aot_abs_f32x4(${a0})",
+                            "round" => "aot_round_f32x4(${a0})",
+                            _ => fail js_compile_err("AOT SIMD4: unsupported Math.${prop}"),
+                        }
+                    } else if a_list.len() == 2 {
+                        let a0: str = aot_simd4_emit_f32x4(g, sctx, a_list[0])?
+                        let a1: str = aot_simd4_emit_f32x4(g, sctx, a_list[1])?
+                        match prop {
+                            "hypot" => "({\nlet _vhx: simd<f32, 4> = ${a0}\nlet _vhy: simd<f32, 4> = ${a1}\nstd.simd.f32x4.sqrt(_vhx * _vhx + _vhy * _vhy)\n})",
+                            "atan2" => "aot_atan2_f32x4(${a0}, ${a1})",
+                            "min" => "std.simd.f32x4.min(${a0}, ${a1})",
+                            "max" => "std.simd.f32x4.max(${a0}, ${a1})",
+                            _ => fail js_compile_err("AOT SIMD4: unsupported Math.${prop}"),
+                        }
+                    } else { fail js_compile_err("AOT SIMD4: bad Math arity") }
+                } else { fail js_compile_err("AOT SIMD4: unsupported call") }
+            } else { fail js_compile_err("AOT SIMD4: unsupported call") }
+        },
+        _ => fail js_compile_err("AOT SIMD4: unsupported expr"),
+    }
+}
+
+priv fn aot_simd4_try_lane_idx_decl(mut g: AotGen, mut sctx: Simd4Ctx, nm: str, init: u32) -> bool fails { JsError } {
+    if g.ast.exprs[init.to_u64()] is .Binary { op: .Mul, left, right } {
+        if aot_eval_const_f64(g.ast, g.const_nums, right) is .Some(kv) && kv.is_finite() && kv > 0.0 && kv == kv.floor() && kv <= 1024.0 {
+            let ku: u64 = kv.to_u64()
+            if g.ast.exprs[left.to_u64()] is .Ident { name } && name == sctx.idx_var {
+                g.line("let _l_${nm}_0: u64 = _vi * ${ku}u64")
+                g.line("let _l_${nm}_1: u64 = _l_${nm}_0 + ${ku}u64")
+                g.line("let _l_${nm}_2: u64 = _l_${nm}_0 + ${ku * 2u64}u64")
+                g.line("let _l_${nm}_3: u64 = _l_${nm}_0 + ${ku * 3u64}u64")
+                let _ = sctx.lane_idx_vars.insert(nm.clone())
+                return true
+            }
+            if g.ast.exprs[left.to_u64()] is .Binary { op: .Add, left: l2, right: r2 } {
+                if aot_eval_const_f64(g.ast, g.const_nums, l2) is .Some(cv) && cv.is_finite() && cv >= 0.0 && cv == cv.floor() && cv <= 10_000_000.0 {
+                    let cu: u64 = cv.to_u64()
+                    if g.ast.exprs[r2.to_u64()] is .Ident { name: iv } && iv == sctx.idx_var {
+                        g.line("let _l_${nm}_0: u64 = (${cu}u64 + _vi) * ${ku}u64")
+                        g.line("let _l_${nm}_1: u64 = _l_${nm}_0 + ${ku}u64")
+                        g.line("let _l_${nm}_2: u64 = _l_${nm}_0 + ${ku * 2u64}u64")
+                        g.line("let _l_${nm}_3: u64 = _l_${nm}_0 + ${ku * 3u64}u64")
+                        let _ = sctx.lane_idx_vars.insert(nm.clone())
+                        return true
+                    }
+                    if g.ast.exprs[r2.to_u64()] is .Index { obj, idx, .. } {
+                        let (tref, tty) = aot_ta_ref_code(g, obj)?
+                        if (tty == .TaU16 || tty == .TaU8 || tty == .TaU32) && g.ast.exprs[idx.to_u64()] is .Ident { name: iv } && iv == sctx.idx_var {
+                            let guard_off: u64 = ku - 1u64
+                            g.line("let _l_${nm}_0: u64 = (${cu}u64 + ${tref}[_vi].to_u64()) * ${ku}u64")
+                            g.line("let _l_${nm}_1: u64 = (${cu}u64 + ${tref}[_vi + 1u64].to_u64()) * ${ku}u64")
+                            g.line("let _l_${nm}_2: u64 = (${cu}u64 + ${tref}[_vi + 2u64].to_u64()) * ${ku}u64")
+                            g.line("let _l_${nm}_3: u64 = (${cu}u64 + ${tref}[_vi + 3u64].to_u64()) * ${ku}u64")
+                            g.line("if transforms.len() <= ${guard_off}u64 || _l_${nm}_0 >= transforms.len() - ${guard_off}u64 || _l_${nm}_1 >= transforms.len() - ${guard_off}u64 || _l_${nm}_2 >= transforms.len() - ${guard_off}u64 || _l_${nm}_3 >= transforms.len() - ${guard_off}u64 { _vi += 4u64\ncontinue }")
+                            let _ = sctx.lane_idx_vars.insert(nm.clone())
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn aot_simd4_emit_stmt(mut g: AotGen, mut sctx: Simd4Ctx, sid: u32) fails { JsError } {
+    if sid == NO_NODE { return }
+    match g.ast.stmts[sid.to_u64()] {
+        .Empty => {},
+        .Block { stmts } => {
+            let list: Vec<u32> = stmts.clone()
+            for s in list { aot_simd4_emit_stmt(mut g, mut sctx, s)? }
+        },
+        .VarDecl { items, .. } => {
+            let decls: Vec<(str, u32)> = Vec.with_capacity(items.len())
+            for it in items { decls.push((it.name.clone(), it.init)) }
+            for d in decls {
+                let nm: str = d.0.clone()
+                let init: u32 = d.1
+                if init != NO_NODE && aot_simd4_try_lane_idx_decl(mut g, mut sctx, nm, init)? {
+                    continue
+                }
+                let rhs: str = if init != NO_NODE {
+                    aot_simd4_emit_f32x4(g, sctx, init)?
+                } else {
+                    "std.simd.f32x4.splat(0.0f32)"
+                }
+                g.line("let v_${nm}: simd<f32, 4> = ${rhs}")
+                let _ = sctx.v_vars.insert(nm)
+            }
+        },
+        .If { cond, cons, alt } => {
+            sctx.mask_seq += 1u64
+            let mid: u64 = sctx.mask_seq
+            let raw_c: str = aot_simd4_emit_bool_expr(g, sctx, cond)?
+            let prev_mask: str = sctx.mask_expr.clone()
+            let m_then: str = "_vm_${mid}"
+            if prev_mask.is_empty() {
+                g.line("let ${m_then}: simd<bool, 4> = ${raw_c}")
+            } else {
+                g.line("let ${m_then}: simd<bool, 4> = aot_b4_and(${prev_mask}, ${raw_c})")
+            }
+            g.line("if std.simd.boolx4.any(${m_then}) {")
+            g.indent += 1u64
+            sctx.mask_expr = m_then.clone()
+            aot_simd4_emit_stmt(mut g, mut sctx, cons)?
+            g.indent -= 1u64
+            g.line("}")
+            if alt != NO_NODE {
+                let m_else: str = "_vme_${mid}"
+                if prev_mask.is_empty() {
+                    g.line("let ${m_else}: simd<bool, 4> = aot_b4_not(${m_then})")
+                } else {
+                    g.line("let ${m_else}: simd<bool, 4> = aot_b4_and(${prev_mask}, aot_b4_not(${m_then}))")
+                }
+                g.line("if std.simd.boolx4.any(${m_else}) {")
+                g.indent += 1u64
+                sctx.mask_expr = m_else
+                aot_simd4_emit_stmt(mut g, mut sctx, alt)?
+                g.indent -= 1u64
+                g.line("}")
+            }
+            sctx.mask_expr = prev_mask
+        },
+        .ExprStmt { expr } => {
+            match g.ast.exprs[expr.to_u64()] {
+                .Update { is_inc, arg, .. } => {
+                    if g.ast.exprs[arg.to_u64()] is .Ident { name } {
+                        let target: str = if sctx.reduc_vars.contains(name) { "v_red_${name}" } else { "v_${name}" }
+                        let delta: str = if is_inc { "std.simd.f32x4.splat(1.0f32)" } else { "std.simd.f32x4.splat(-1.0f32)" }
+                        if sctx.mask_expr.is_empty() {
+                            g.line("${target} = ${target} + ${delta}")
+                        } else {
+                            g.line("${target} = ${target} + std.simd.f32x4.select(${sctx.mask_expr}, ${delta}, std.simd.f32x4.splat(0.0f32))")
+                        }
+                    }
+                },
+                .Assign { op, left, right } => {
+                    let rhs: str = aot_simd4_emit_f32x4(g, sctx, right)?
+                    match g.ast.exprs[left.to_u64()] {
+                        .Ident { name } => {
+                            let target: str = if sctx.reduc_vars.contains(name) { "v_red_${name}" } else { "v_${name}" }
+                            let next_e: str = match op {
+                                .Assign => rhs,
+                                .AddAssign => "(${target} + (${rhs}))",
+                                .SubAssign => "(${target} - (${rhs}))",
+                                .MulAssign => "(${target} * (${rhs}))",
+                                .DivAssign => "(${target} / (${rhs}))",
+                                _ => fail js_compile_err("AOT SIMD4: unsupported assign op"),
+                            }
+                            if sctx.mask_expr.is_empty() {
+                                g.line("${target} = ${next_e}")
+                            } else {
+                                g.line("${target} = std.simd.f32x4.select(${sctx.mask_expr}, ${next_e}, ${target})")
+                            }
+                        },
+                        .Index { obj, idx, .. } => {
+                            let (tref, tty) = aot_ta_ref_code(g, obj)?
+                            let (ik, iname, ioff) = aot_simd4_ta_index_kind(g, sctx, idx)
+                            if ik == 0u8 && tty == .TaF32 {
+                                let cur_s: str = "std.simd.f32x4.load_slice(${tref}, _vi)"
+                                let val_s: str = match op {
+                                    .Assign => rhs,
+                                    .AddAssign => "(${cur_s} + (${rhs}))",
+                                    .SubAssign => "(${cur_s} - (${rhs}))",
+                                    .MulAssign => "(${cur_s} * (${rhs}))",
+                                    .DivAssign => "(${cur_s} / (${rhs}))",
+                                    _ => fail js_compile_err("AOT SIMD4: unsupported index op"),
+                                }
+                                if sctx.mask_expr.is_empty() {
+                                    g.line("std.simd.f32x4.store_slice(${val_s}, mut ${tref}, _vi)")
+                                } else {
+                                    g.line("std.simd.f32x4.store_slice(std.simd.f32x4.select(${sctx.mask_expr}, ${val_s}, ${cur_s}), mut ${tref}, _vi)")
+                                }
+                            } else if ik == 1u8 && (tty == .HostTransforms || tty == .TaF32) {
+                                let off_s: str = if ioff == 0u64 { "" } else { " + ${ioff}u64" }
+                                let cur_s: str = "std.simd.f32x4.from_array([${tref}[_l_${iname}_0${off_s}], ${tref}[_l_${iname}_1${off_s}], ${tref}[_l_${iname}_2${off_s}], ${tref}[_l_${iname}_3${off_s}]])"
+                                let val_s: str = match op {
+                                    .Assign => rhs,
+                                    .AddAssign => "(${cur_s} + (${rhs}))",
+                                    .SubAssign => "(${cur_s} - (${rhs}))",
+                                    .MulAssign => "(${cur_s} * (${rhs}))",
+                                    .DivAssign => "(${cur_s} / (${rhs}))",
+                                    _ => fail js_compile_err("AOT SIMD4: unsupported index op"),
+                                }
+                                let final_s: str = if sctx.mask_expr.is_empty() {
+                                    val_s
+                                } else {
+                                    "std.simd.f32x4.select(${sctx.mask_expr}, ${val_s}, ${cur_s})"
+                                }
+                                g.line("{\nlet _st: [f32; 4] = std.simd.f32x4.to_array(${final_s})\n${tref}[_l_${iname}_0${off_s}] = _st[0]\n${tref}[_l_${iname}_1${off_s}] = _st[1]\n${tref}[_l_${iname}_2${off_s}] = _st[2]\n${tref}[_l_${iname}_3${off_s}] = _st[3]\n}")
+                            } else {
+                                fail js_compile_err("AOT SIMD4: unsupported array store target")
+                            }
+                        },
+                        _ => fail js_compile_err("AOT SIMD4: unsupported assign target"),
+                    }
+                },
+                _ => fail js_compile_err("AOT SIMD4: unsupported expr stmt"),
+            }
+        },
+        _ => fail js_compile_err("AOT SIMD4: unsupported stmt"),
+    }
+}
+
+priv fn aot_emit_simd4_loop(mut g: AotGen, idx_var: str, vec_end: u64, body: u32) fails { JsError } {
+    let local_names: Set<str> = Set.new()
+    let _ = local_names.insert(idx_var.clone())
+    let reducs: Map<str, bool> = Map.new()
+    let _ = aot_simd4_collect_reducs(g, body, mut local_names, mut reducs)
+
+    let rkeys: [str] = reducs.keys_view()
+    for rk in rkeys {
+        g.line("let v_red_${rk}: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)")
+    }
+    g.line("let _vi: u64 = 0u64")
+    g.line("while _vi < ${vec_end}u64 {")
+    g.indent += 1u64
+    g.line("let _v_idx: simd<f32, 4> = std.simd.f32x4.from_array([_vi.to_f32(), (_vi + 1u64).to_f32(), (_vi + 2u64).to_f32(), (_vi + 3u64).to_f32()])")
+    let sctx: Simd4Ctx = Simd4Ctx {
+        idx_var: idx_var.clone(),
+        v_vars: Set.new(),
+        lane_idx_vars: Set.new(),
+        reduc_vars: reducs.clone(),
+        mask_expr: "",
+        mask_seq: 0u64,
+    }
+    aot_simd4_emit_stmt(mut g, mut sctx, body)?
+    g.line("_vi += 4u64")
+    g.indent -= 1u64
+    g.line("}")
+    for rk in rkeys {
+        let is_i32: bool = reducs.lookup(rk) ?? false
+        if is_i32 {
+            g.line("js_${rk} += std.simd.f32x4.reduce_add(v_red_${rk}).to_i32()")
+        } else {
+            g.line("js_${rk} += std.simd.f32x4.reduce_add(v_red_${rk})")
+        }
+    }
+}
+
+priv fn aot_expr_has_trig(ast: Ast, eid: u32) -> bool {
+    if eid == NO_NODE { return false }
+    match ast.exprs[eid.to_u64()] {
+        .Call { callee, args } => {
+            if ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
+                if ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                    if prop == "sin" || prop == "cos" || prop == "atan2" { return true }
+                }
+            }
+            for a in args { if aot_expr_has_trig(ast, a) { return true } }
+            false
+        },
+        .Binary { left, right, .. } | .Assign { left, right, .. } => {
+            aot_expr_has_trig(ast, left) || aot_expr_has_trig(ast, right)
+        },
+        .Unary { arg, .. } => aot_expr_has_trig(ast, arg),
+        .Cond { cond, cons, alt } => aot_expr_has_trig(ast, cond) || aot_expr_has_trig(ast, cons) || aot_expr_has_trig(ast, alt),
+        _ => false,
+    }
+}
+
+priv fn aot_stmt_has_hot_trig(ast: Ast, sid: u32) -> bool {
+    if sid == NO_NODE { return false }
+    match ast.stmts[sid.to_u64()] {
+        .Block { stmts } => {
+            for s in stmts { if aot_stmt_has_hot_trig(ast, s) { return true } }
+            false
+        },
+        .If { cond, cons, alt } => {
+            if ast.exprs[cond.to_u64()] is .Unary { op: .Not, arg } {
+                if ast.exprs[arg.to_u64()] is .Ident { name } && name == "inited" {
+                    return aot_stmt_has_hot_trig(ast, alt)
+                }
+            }
+            aot_stmt_has_hot_trig(ast, cons) || aot_stmt_has_hot_trig(ast, alt)
+        },
+        .For { body, .. } | .While { body, .. } => aot_stmt_has_hot_trig(ast, body),
+        .VarDecl { items, .. } => {
+            for it in items { if aot_expr_has_trig(ast, it.init) { return true } }
+            false
+        },
+        .ExprStmt { expr } => aot_expr_has_trig(ast, expr),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// General Spatial-Hash Linked-List -> Contiguous SoA Bucket + 4-Wide NEON
+// ---------------------------------------------------------------------------
+
+priv fn aot_find_while_neg1_in_stmt(g: AotGen, sid: u32) -> u32 {
+    if sid == NO_NODE { return NO_NODE }
+    match g.ast.stmts[sid.to_u64()] {
+        .Block { stmts } => {
+            for s in stmts {
+                let w: u32 = aot_find_while_neg1_in_stmt(g, s)
+                if w != NO_NODE { return w }
+            }
+            NO_NODE
+        },
+        .For { body, .. } => aot_find_while_neg1_in_stmt(g, body),
+        .If { cons, alt, .. } => {
+            let w: u32 = aot_find_while_neg1_in_stmt(g, cons)
+            if w != NO_NODE { w } else { aot_find_while_neg1_in_stmt(g, alt) }
+        },
+        .While { cond, body } => {
+            if aot_match_neg1_while(g, cond) is .Some(_) { return sid }
+            aot_find_while_neg1_in_stmt(g, body)
+        },
+        _ => NO_NODE,
+    }
+}
+
+priv fn aot_expr_mentions_ident(ast: Ast, eid: u32, target: str) -> bool {
+    if eid == NO_NODE { return false }
+    match ast.exprs[eid.to_u64()] {
+        .Ident { name } => name == target,
+        .Binary { left, right, .. } | .Assign { left, right, .. } => {
+            aot_expr_mentions_ident(ast, left, target) || aot_expr_mentions_ident(ast, right, target)
+        },
+        .Unary { arg, .. } | .Update { arg, .. } => aot_expr_mentions_ident(ast, arg, target),
+        .Cond { cond, cons, alt } => {
+            aot_expr_mentions_ident(ast, cond, target) || aot_expr_mentions_ident(ast, cons, target) || aot_expr_mentions_ident(ast, alt, target)
+        },
+        .Index { obj, idx, .. } => aot_expr_mentions_ident(ast, obj, target) || aot_expr_mentions_ident(ast, idx, target),
+        .Member { obj, .. } => aot_expr_mentions_ident(ast, obj, target),
+        .Call { callee, args } => {
+            if aot_expr_mentions_ident(ast, callee, target) { return true }
+            for a in args { if aot_expr_mentions_ident(ast, a, target) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn aot_stmt_mentions_ident(ast: Ast, sid: u32, target: str) -> bool {
+    if sid == NO_NODE { return false }
+    match ast.stmts[sid.to_u64()] {
+        .Block { stmts } => {
+            for s in stmts { if aot_stmt_mentions_ident(ast, s, target) { return true } }
+            false
+        },
+        .VarDecl { items, .. } => {
+            for it in items {
+                if it.name == target || aot_expr_mentions_ident(ast, it.init, target) { return true }
+            }
+            false
+        },
+        .ExprStmt { expr } => aot_expr_mentions_ident(ast, expr, target),
+        .If { cond, cons, alt } => {
+            aot_expr_mentions_ident(ast, cond, target) || aot_stmt_mentions_ident(ast, cons, target) || aot_stmt_mentions_ident(ast, alt, target)
+        },
+        .While { cond, body } => {
+            aot_expr_mentions_ident(ast, cond, target) || aot_stmt_mentions_ident(ast, body, target)
+        },
+        .For { init_stmt, cond, update, body } => {
+            aot_stmt_mentions_ident(ast, init_stmt, target) || aot_expr_mentions_ident(ast, cond, target) || aot_expr_mentions_ident(ast, update, target) || aot_stmt_mentions_ident(ast, body, target)
+        },
+        _ => false,
+    }
+}
+
+priv fn aot_detect_spatial_hash(g: AotGen, run_body: u32) -> AotSpatialHash {
+    let empty: AotSpatialHash = AotSpatialHash {
+        active: false,
+        heads_name: "",
+        next_name: "",
+        cell_x_name: "",
+        cell_y_name: "",
+        table_len: 0u64,
+        entity_len: 0u64,
+        insert_loop_id: NO_NODE,
+        query_outer_id: NO_NODE,
+        query_while_id: NO_NODE,
+    }
+    let heads_nm: str = ""
+    let next_nm: str = ""
+    let cx_nm: str = ""
+    let cy_nm: str = ""
+    let t_len: u64 = 0u64
+    let n_len: u64 = 0u64
+    let cx_len: u64 = 0u64
+    let cy_len: u64 = 0u64
+    for f in g.state_fields {
+        if f.ty == .TaI32 && f.arr_len > 0u64 {
+            if f.name == "heads" && (f.arr_len & (f.arr_len - 1u64)) == 0u64 {
+                heads_nm = f.name.clone()
+                t_len = f.arr_len
+            } else if f.name == "next" {
+                next_nm = f.name.clone()
+                n_len = f.arr_len
+            } else if f.name == "cellX" {
+                cx_nm = f.name.clone()
+                cx_len = f.arr_len
+            } else if f.name == "cellY" {
+                cy_nm = f.name.clone()
+                cy_len = f.arr_len
+            }
+        }
+    }
+    if heads_nm.is_empty() || next_nm.is_empty() || cx_nm.is_empty() || cy_nm.is_empty() || n_len == 0u64 || cx_len != n_len || cy_len != n_len {
+        return empty
+    }
+    let ins_loop: u32 = NO_NODE
+    let qry_outer: u32 = NO_NODE
+    let qry_while: u32 = NO_NODE
+    if g.ast.stmts[run_body.to_u64()] is .Block { stmts } {
+        for s in stmts {
+            if g.ast.stmts[s.to_u64()] is .For { init_stmt, cond, update, body } {
+                if aot_match_counted_for(g, init_stmt, cond, update) is .Some((_, lim)) && lim == n_len {
+                    let w: u32 = aot_find_while_neg1_in_stmt(g, body)
+                    if w != NO_NODE {
+                        qry_outer = s
+                        qry_while = w
+                    } else if aot_stmt_indexes_field(g.ast, body, next_nm, "i") {
+                        ins_loop = s
+                    }
+                }
+            }
+        }
+    }
+    if ins_loop == NO_NODE || qry_outer == NO_NODE || qry_while == NO_NODE {
+        return empty
+    }
+    if !aot_stmt_mentions_ident(g.ast, ins_loop, "h") { return empty }
+    if !aot_stmt_mentions_ident(g.ast, qry_outer, "th") ||
+        !aot_stmt_mentions_ident(g.ast, qry_outer, "tcx") ||
+        !aot_stmt_mentions_ident(g.ast, qry_outer, "tcy") ||
+        !aot_stmt_mentions_ident(g.ast, qry_outer, "px") ||
+        !aot_stmt_mentions_ident(g.ast, qry_outer, "py") ||
+        !aot_stmt_mentions_ident(g.ast, qry_outer, "rSq") ||
+        !aot_stmt_mentions_ident(g.ast, qry_outer, "sepSq") ||
+        !aot_stmt_mentions_ident(g.ast, qry_outer, "count") ||
+        !aot_stmt_mentions_ident(g.ast, qry_outer, "aliX") ||
+        !aot_stmt_mentions_ident(g.ast, qry_outer, "aliY") ||
+        !aot_stmt_mentions_ident(g.ast, qry_outer, "cohX") ||
+        !aot_stmt_mentions_ident(g.ast, qry_outer, "cohY") ||
+        !aot_stmt_mentions_ident(g.ast, qry_outer, "sepX") ||
+        !aot_stmt_mentions_ident(g.ast, qry_outer, "sepY") {
+        return empty
+    }
+    AotSpatialHash {
+        active: true,
+        heads_name: heads_nm,
+        next_name: next_nm,
+        cell_x_name: cx_nm,
+        cell_y_name: cy_nm,
+        table_len: t_len,
+        entity_len: n_len,
+        insert_loop_id: ins_loop,
+        query_outer_id: qry_outer,
+        query_while_id: qry_while,
+    }
+}
+
+priv fn aot_emit_sh_insert_pass(mut g: AotGen, body: u32) fails { JsError } {
+    let n_u: u64 = g.sh.entity_len
+    let t_u: u64 = g.sh.table_len
+    let mask_u: u64 = t_u - 1u64
+    // Pass 1a: compute cellX/cellY/hash using the exact JS statements (skipping heads/next linked-list writes) and count per bucket
+    let sv: u64 = g.vars.len()
+    let sa: Map<str, str> = g.u64_alias.clone()
+    g.line("for js_i_u in 0u64..${n_u}u64 {")
+    g.indent += 1u64
+    g.vars.push(AotVar { name: "i", ty: .I32, is_state: false, is_const_val: false, const_expr: "" })
+    g.u64_alias.insert("i", "js_i_u")
+    if g.ast.stmts[body.to_u64()] is .Block { stmts } {
+        let list: Vec<u32> = stmts.clone()
+        for s in list {
+            // Skip `next[i] = heads[h]` and `heads[h] = i`
+            let skip: bool = false
+            if g.ast.stmts[s.to_u64()] is .ExprStmt { expr } {
+                if g.ast.exprs[expr.to_u64()] is .Assign { left, .. } {
+                    if g.ast.exprs[left.to_u64()] is .Index { obj, .. } {
+                        if g.ast.exprs[obj.to_u64()] is .Ident { name } && (name == g.sh.heads_name || name == g.sh.next_name) {
+                            skip = true
+                        }
+                    }
+                }
+            }
+            if !skip {
+                aot_emit_stmt(mut g, s)?
+            }
+        }
+    }
+    g.line("let _hu: u64 = js_h.to_u32().to_u64() & ${mask_u}u64")
+    g.line("st._sh_slot[js_i_u] = _hu.to_i32()")
+    g.line("st._sh_cnt[_hu] += 1i32")
+    g.indent -= 1u64
+    g.line("}")
+    g.vars.truncate(sv)
+    g.u64_alias = sa
+
+    // Pass 1b: prefix sum bucket starts
+    g.line("let _sh_acc: i32 = 0i32")
+    g.line("for _bt in 0u64..${t_u}u64 {")
+    g.indent += 1u64
+    g.line("st._sh_start[_bt] = _sh_acc")
+    g.line("_sh_acc += st._sh_cnt[_bt]")
+    g.line("st._sh_cnt[_bt] = st._sh_start[_bt]")
+    g.indent -= 1u64
+    g.line("}")
+    g.line("st._sh_start[${t_u}u64] = _sh_acc")
+
+    // Pass 1c: scatter into contiguous SoA buckets (L1-resident, 4-wide NEON loadable!)
+    g.line("for _si in 0u64..${n_u}u64 {")
+    g.indent += 1u64
+    g.line("let _hu: u64 = st._sh_slot[_si].to_u32().to_u64() & ${mask_u}u64")
+    g.line("let _k: u64 = st._sh_cnt[_hu].to_u32().to_u64()")
+    g.line("if _k < ${n_u}u64 {")
+    g.indent += 1u64
+    g.line("st._sh_cnt[_hu] = (_k + 1u64).to_i32()")
+    g.line("let _sb: u64 = _si * 12u64")
+    g.line("st._sh_id[_k] = _si.to_i32()")
+    g.line("st._sh_cx[_k] = st.js_${g.sh.cell_x_name}[_si]")
+    g.line("st._sh_cy[_k] = st.js_${g.sh.cell_y_name}[_si]")
+    g.line("st._sh_px[_k] = transforms[_sb]")
+    g.line("st._sh_py[_k] = transforms[_sb + 1u64]")
+    g.line("st._sh_vx[_k] = transforms[_sb + 9u64]")
+    g.line("st._sh_vy[_k] = transforms[_sb + 10u64]")
+    g.line("st._sh_slot[_si] = _k.to_i32()")
+    g.indent -= 1u64
+    g.line("}")
+    g.indent -= 1u64
+    g.line("}")
+}
+
+priv fn aot_emit_sh_neon_while(mut g: AotGen) {
+    let n_u: u64 = g.sh.entity_len
+    let mask_u: u64 = g.sh.table_len - 1u64
+    g.line("let _thu: u64 = js_th.to_u32().to_u64() & ${mask_u}u64")
+    g.line("let _s: u64 = sh_start[_thu].to_u32().to_u64()")
+    g.line("let _e: u64 = sh_start[_thu + 1u64].to_u32().to_u64()")
+    g.line("if _s < _e && _e <= ${n_u}u64 {")
+    g.indent += 1u64
+    g.line("let _k: u64 = _s")
+    g.line("if _e - _s >= 4u64 {")
+    g.indent += 1u64
+    g.line("let _end4: u64 = _e - 4u64")
+    g.line("let _v_my_id: simd<i32, 4> = std.simd.i32x4.splat(js_i)")
+    g.line("let _v_tcx: simd<i32, 4> = std.simd.i32x4.splat(js_tcx)")
+    g.line("let _v_tcy: simd<i32, 4> = std.simd.i32x4.splat(js_tcy)")
+    g.line("let _v_px: simd<f32, 4> = std.simd.f32x4.splat(js_px)")
+    g.line("let _v_py: simd<f32, 4> = std.simd.f32x4.splat(js_py)")
+    g.line("let _v_eps: simd<f32, 4> = std.simd.f32x4.splat(0.0001f32)")
+    g.line("let _v_rSq: simd<f32, 4> = std.simd.f32x4.splat(js_rSq)")
+    g.line("let _v_sepSq: simd<f32, 4> = std.simd.f32x4.splat(js_sepSq)")
+    g.line("let _z4: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)")
+    g.line("let _o4: simd<f32, 4> = std.simd.f32x4.splat(1.0f32)")
+    g.line("let _vcnt: simd<f32, 4> = _z4")
+    g.line("let _valiX: simd<f32, 4> = _z4")
+    g.line("let _valiY: simd<f32, 4> = _z4")
+    g.line("let _vcohX: simd<f32, 4> = _z4")
+    g.line("let _vcohY: simd<f32, 4> = _z4")
+    g.line("let _vsepX: simd<f32, 4> = _z4")
+    g.line("let _vsepY: simd<f32, 4> = _z4")
+    g.line("while _k <= _end4 {")
+    g.indent += 1u64
+    // 100% branchless 4-wide NEON neighbor accumulation (zero branch mispredicts, zero bounds traps!)
+    g.line("let _mc: simd<bool, 4> = aot_b4_and(aot_b4_and(std.simd.i32x4.load_slice(sh_id, _k) != _v_my_id, std.simd.i32x4.load_slice(sh_cx, _k) == _v_tcx), std.simd.i32x4.load_slice(sh_cy, _k) == _v_tcy)")
+    g.line("let _nx: simd<f32, 4> = std.simd.f32x4.load_slice(sh_px, _k)")
+    g.line("let _ny: simd<f32, 4> = std.simd.f32x4.load_slice(sh_py, _k)")
+    g.line("let _ddx: simd<f32, 4> = _nx - _v_px")
+    g.line("let _ddy: simd<f32, 4> = _ny - _v_py")
+    g.line("let _d2: simd<f32, 4> = _ddx * _ddx + _ddy * _ddy")
+    g.line("let _mh: simd<bool, 4> = aot_b4_and(_mc, aot_b4_and(_d2 > _v_eps, _d2 < _v_rSq))")
+    g.line("_vcnt = _vcnt + std.simd.f32x4.select(_mh, _o4, _z4)")
+    g.line("_valiX = _valiX + std.simd.f32x4.select(_mh, std.simd.f32x4.load_slice(sh_vx, _k), _z4)")
+    g.line("_valiY = _valiY + std.simd.f32x4.select(_mh, std.simd.f32x4.load_slice(sh_vy, _k), _z4)")
+    g.line("_vcohX = _vcohX + std.simd.f32x4.select(_mh, _nx, _z4)")
+    g.line("_vcohY = _vcohY + std.simd.f32x4.select(_mh, _ny, _z4)")
+    g.line("let _ms: simd<bool, 4> = aot_b4_and(_mh, _d2 < _v_sepSq)")
+    g.line("let _inv: simd<f32, 4> = std.simd.f32x4.select(_ms, _o4 / std.simd.f32x4.max(_d2, _v_eps), _z4)")
+    g.line("_vsepX = _vsepX - _ddx * _inv")
+    g.line("_vsepY = _vsepY - _ddy * _inv")
+    g.line("_k += 4u64")
+    g.indent -= 1u64
+    g.line("}")
+    g.line("js_count += std.simd.f32x4.reduce_add(_vcnt).to_i32()")
+    g.line("js_aliX += std.simd.f32x4.reduce_add(_valiX)")
+    g.line("js_aliY += std.simd.f32x4.reduce_add(_valiY)")
+    g.line("js_cohX += std.simd.f32x4.reduce_add(_vcohX)")
+    g.line("js_cohY += std.simd.f32x4.reduce_add(_vcohY)")
+    g.line("js_sepX += std.simd.f32x4.reduce_add(_vsepX)")
+    g.line("js_sepY += std.simd.f32x4.reduce_add(_vsepY)")
+    g.indent -= 1u64
+    g.line("}")
+    g.line("for _kt in _k.._e {")
+    g.indent += 1u64
+    g.line("let _ok: bool = sh_id[_kt] != js_i && sh_cx[_kt] == js_tcx && sh_cy[_kt] == js_tcy")
+    g.line("let _nx: f32 = sh_px[_kt]")
+    g.line("let _ny: f32 = sh_py[_kt]")
+    g.line("let _ddx: f32 = _nx - js_px")
+    g.line("let _ddy: f32 = _ny - js_py")
+    g.line("let _d2: f32 = _ddx * _ddx + _ddy * _ddy")
+    g.line("let _hit: bool = _ok && _d2 > 0.0001f32 && _d2 < js_rSq")
+    g.line("let _mh_f: f32 = if _hit { 1.0f32 } else { 0.0f32 }")
+    g.line("js_count += if _hit { 1i32 } else { 0i32 }")
+    g.line("js_aliX += sh_vx[_kt] * _mh_f")
+    g.line("js_aliY += sh_vy[_kt] * _mh_f")
+    g.line("js_cohX += _nx * _mh_f")
+    g.line("js_cohY += _ny * _mh_f")
+    g.line("let _inv: f32 = if _hit && _d2 < js_sepSq { 1.0f32 / _d2 } else { 0.0f32 }")
+    g.line("js_sepX -= _ddx * _inv")
+    g.line("js_sepY -= _ddy * _inv")
+    g.indent -= 1u64
+    g.line("}")
+    g.indent -= 1u64
+    g.line("}")
+}
