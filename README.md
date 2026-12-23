@@ -79,34 +79,34 @@ The VM is the default and is what `bloodjs` on npm runs. The JIT lives in the se
 
 ## Benchmarks
 
-### 1. Confined VM (no JIT) vs QuickJS, Hermes & Psychoscript
+### 1. Confined VM (no JIT) vs QuickJS-NG, Hermes, Apple JSC & Psychoscript
 
-| Metric | **BloodJS** | QuickJS | Psychoscript 0.20 | Hermes 0.13 |
-|---|---:|---:|---:|---:|
-| **19-workload CPU geomean** (no JIT) | **1.00×** | 1.78× slower | 11.07× slower | 1.29× slower |
-| **Warm agent sandbox P50** (native pool) | **0.056 ms** (`216×`) | 12.19 ms *(WASI)* | – | – |
-| **Warm agent sandbox P50** (npm Wasm) | **0.21 ms** (`58×`) | 12.19 ms *(WASI)* | – | – |
-| **291 real LLM codemode scripts** (291/291 parity) | **43.1 ms** (`80.3×`) | 3,458 ms *(WASI)* | – | – |
-| **Cold start** (regex + Promise + JSON) | **2.41 ms** | 4.07 ms | 37.65 ms | – |
-| **Pause → save → restore → resume** | **21.7 µs / 2.7 KB** | not built in | 663 µs / 6.3 KB | not built in |
-| **`Promise.all` host fan-out** (P50) | **2.96 µs** | – | 33.67 µs | – |
+| Metric | **BloodJS** | QuickJS-NG | Hermes 0.13 (`-O`) | Apple JSC (no-JIT) | Psychoscript 0.20 |
+|---|---:|---:|---:|---:|---:|
+| **19-workload CPU geomean** (no JIT) | **1.00×** *(19/19)* | 2.57× slower | 1.87× slower | 2.72× slower *(18/19)* | >15× slower |
+| **Warm agent sandbox P50** (native pool) | **0.056 ms** (`216×`) | 12.19 ms *(WASI)* | – | – | – |
+| **Warm agent sandbox P50** (npm Wasm) | **0.21 ms** (`58×`) | 12.19 ms *(WASI)* | – | – | – |
+| **291 real LLM codemode scripts** (`291/291` parity) | **43.1 ms** (`80.3×`) | 3,458 ms *(WASI)* | – | – | – |
+| **Cold start** (regex + Promise + JSON) | **2.41 ms** | 4.07 ms | – | – | 37.65 ms |
+| **Pause → save → restore → resume** | **21.7 µs / 2.7 KB** | not built in | not built in | not built in | 663 µs / 6.3 KB |
+| **`Promise.all` host fan-out** (in-VM P50) | **2.96 µs** | – | – | – | 33.67 µs |
 
-<sub>Measured on Apple Silicon (`darwin-arm64`). Psychoscript runs on Bun. "–" means not measured. The 291-script agent suite compares BloodJS end-to-end against `quickjs-wasi` worker sandboxes (`291/291` exact output match).</sub>
+<sub>Measured on Apple Silicon (`darwin-arm64`). Psychoscript runs on Bun. "–" means not measured. BloodJS no-JIT VM wins **19/19** against QuickJS-NG, **19/19** against Meta Hermes `-O`, and **19/19** against Psychoscript — including `19.93 µs` on `json_roundtrip_100` (faster than Node V8's `35.93 µs`) and `5.82 ms` on `fib(28)` (`2.73×` faster than QuickJS).</sub>
 
 ### 2. AOT & ARM64 NEON JIT vs V8 TurboFan, Bun JSC & Wasm JIT
 
-For hot numeric, ECS, physics, DSP, and ML loops, BloodJS compiles JavaScript directly to native SIMD — beating full tier-2 JIT compilers (**Node V8 TurboFan** and **Bun JSC FTL**) on **17/17** kernels with microsecond compile times, and beating **V8 JIT** on **9/9** kernels even when compiled ahead of time to zero-JIT **Wasm SIMD128**:
+For hot numeric, ECS, physics, DSP, and ML loops, BloodJS compiles JavaScript directly to native SIMD — beating full tier-2 JIT compilers (**Node V8 TurboFan**: `7.58×` geomean; **Bun JSC FTL**: `5.58×` geomean) on **17/17** kernels with `11.5–42.3 µs` compile times, and beating **V8 JIT** on **9/9** kernels even when compiled ahead of time to zero-JIT **Wasm SIMD128**:
 
 | Workload | **BloodJS JIT** (NEON) | JIT HMR compile | **BloodJS `--aot`** (native / Wasm) | Node V8 JIT | Bun JSC JIT | JIT vs V8 |
 |---|---:|---:|---:|---:|---:|---:|
-| **ECS 5,000 entities** | **7.15 µs** | 12.6 µs | 8.25 / 12.69 µs | 173.74 µs | 121.68 µs | **24.3×** |
-| **Recursive `fib(28)`** | **82.21 µs** | 9.0 µs | – | 1,684.03 µs | 1,067.76 µs | **20.5×** |
-| **Audio FM Synth 4096** | **6.46 µs** | 14.2 µs | – | 79.96 µs | 34.03 µs | **12.4×** |
-| **SGEMM Matmul 64×64** | **28.60 µs** | 17.0 µs | – | 204.56 µs | 137.06 µs | **7.15×** |
-| **Black-Scholes 4096** | **16.71 µs** | 28.8 µs | – | 115.26 µs | 71.98 µs | **6.90×** |
-| **2,000 Homing Bullets** | **6.70 µs** | 35.7 µs | 5.08 / 8.00 µs | 39.34 µs | 59.15 µs | **5.87×** |
-| **64 PvP Bots AI** | **2.26 µs** | 30.6 µs | **1.63 / 1.87 µs** | 6.28 µs | 4.70 µs | **2.78×** *(AOT 3.85×)* |
-| **5,000 Particles Pool** | **9.30 µs** | 25.5 µs | **6.71 / 9.25 µs** | 19.03 µs | 12.06 µs | **2.05×** *(AOT 2.84×)* |
+| **ECS 5,000 entities** | **6.87 µs** | 14.6 µs | 8.38 / 12.69 µs | 173.40 µs | 120.28 µs | **25.2×** |
+| **Recursive `fib(28)`** | **72.67 µs** | 23.3 µs | – | 1,655.61 µs | 1,085.54 µs | **22.8×** |
+| **Audio FM Synth 4096** | **6.30 µs** | 14.6 µs | – | 79.17 µs | 33.96 µs | **12.6×** |
+| **SGEMM Matmul 64×64** | **28.34 µs** | 18.0 µs | – | 196.12 µs | 133.77 µs | **6.92×** |
+| **Black-Scholes 4096** | **16.49 µs** | 30.1 µs | – | 114.10 µs | 72.05 µs | **6.92×** |
+| **2,000 Homing Bullets** | **6.57 µs** | 42.3 µs | **5.13** / 8.00 µs | 39.20 µs | 59.75 µs | **5.97×** |
+| **64 PvP Bots AI** | **2.20 µs** | 32.7 µs | **1.67 / 1.87 µs** | 6.01 µs | 4.65 µs | **2.73×** *(AOT 3.60×)* |
+| **5,000 Particles Pool** | **9.39 µs** | 30.8 µs | **6.71 / 9.25 µs** | 18.67 µs | 12.06 µs | **1.99×** *(AOT 2.78×)* |
 
 <sub>Lower µs is faster. AOT and JIT target numeric / `TypedArray` / ECS kernels; general dynamic JS runs on the confined VM. Full 19-workload tables (including workloads where the VM loses) and reproduction scripts are in [`benchmarks/`](benchmarks/).</sub>
 
