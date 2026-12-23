@@ -12,6 +12,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, "..");
 const workloadScript = resolve(__dirname, "zomi_workloads.js");
 const bloodjsBin = resolve(rootDir, "bloodjs");
+const bloodjsJitBin = resolve(rootDir, "bloodjs-jit");
 
 function findBin(candidates) {
   for (const c of candidates) {
@@ -31,6 +32,21 @@ function runJsEngine(label, bin, args) {
   const line = stdout.split("\n").find((l) => l.startsWith("BENCH_JSON "));
   if (!line) throw new Error(`${label} did not emit BENCH_JSON:\n${stdout}`);
   return JSON.parse(line.slice("BENCH_JSON ".length));
+}
+
+function parseBloodJsJit() {
+  if (!existsSync(bloodjsJitBin)) return null;
+  const out = execFileSync(bloodjsJitBin, [], { encoding: "utf8", cwd: rootDir });
+  const p50 = {};
+  const hmrUs = {};
+  for (const line of out.split("\n")) {
+    const m = line.match(/^JIT_ROW\s+(\S+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+(true|false)/);
+    if (m) {
+      p50[m[1]] = Number(m[2]);
+      hmrUs[m[1]] = Number(m[4]);
+    }
+  }
+  return { p50, hmrUs };
 }
 
 function parseBloodJsQuick() {
@@ -149,6 +165,11 @@ for (const spec of classicBloodJsSpecs) {
   console.error(`bloodjs classic ${spec.name}: ${r.p50_us} us (score=${r.score})`);
 }
 
+const bjsJit = parseBloodJsJit();
+if (bjsJit) {
+  results.engines.bloodjs_jit = bjsJit.p50;
+  results.bloodjs_jit_hmr_us = bjsJit.hmrUs;
+}
 results.engines.bloodjs_aot = bjsZomi.aot;
 results.engines.bloodjs_vm = {
   ...bjsZomi.interp,

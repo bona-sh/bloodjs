@@ -1,0 +1,728 @@
+namespace bloodjs_jit
+
+// General-purpose JS integer & TypedArray function ARM64 JIT compiler.
+// Compiles JS functions (`function fib(n) { ... }`, `function sieve(n) { ... }`, etc.)
+// directly from BloodJS AST into native ARM64 machine code in < 50 us.
+
+@derive(Copy, Eq)
+priv enum FnVarKind {
+    Int64
+    TaU8
+    TaI32
+}
+
+priv struct FnLocal {
+    name: str
+    kind: FnVarKind
+    slot_off: u32   // positive byte offset from frame base (sp + slot_off)
+    reg: u32        // >= 19 if pinned in callee-saved x19..x26, else 0 (stack-homed)
+    ta_len_off: u32 // stack offset storing TypedArray length (if TaU8/TaI32)
+}
+
+@derive(Copy)
+priv struct FnLoopLabels {
+    break_lbl: u64
+    cont_lbl: u64
+}
+
+priv struct FnJitGen {
+    ast: bloodjs.Ast
+    a: Arm64Asm
+    fn_name: str
+    fn_entry: u64
+    epilogue_lbl: u64
+    locals: Vec<FnLocal>
+    loops: Vec<FnLoopLabels>
+    next_slot: u32
+    next_pin_reg: u32
+    has_calls: bool
+    has_ta_allocs: bool
+    frame_size: u32
+    temp_stack_depth: u32
+}
+
+priv fn FnJitGen.find_local(g: FnJitGen, name: str) -> Option<FnLocal> {
+    let i: u64 = g.locals.len()
+    while i > 0u64 {
+        i -= 1u64
+        if g.locals[i].name == name {
+            return .Some(FnLocal {
+                name: g.locals[i].name.clone(),
+                kind: g.locals[i].kind,
+                slot_off: g.locals[i].slot_off,
+                reg: g.locals[i].reg,
+                ta_len_off: g.locals[i].ta_len_off,
+            })
+        }
+    }
+    .None
+}
+
+priv fn FnJitGen.alloc_local(mut g: FnJitGen, name: str, kind: FnVarKind) -> FnLocal fails { bloodjs.JsError } {
+    if g.next_slot + 16u32 > g.frame_size {
+        fail bloodjs.js_compile_err("JIT fn: local stack frame exceeded")
+    }
+    let reg: u32 = if kind == .Int64 && g.next_pin_reg <= 26u32 {
+        let r: u32 = g.next_pin_reg
+        g.next_pin_reg += 1u32
+        r
+    } else if (kind == .TaU8 || kind == .TaI32) && g.next_pin_reg <= 26u32 {
+        let r: u32 = g.next_pin_reg
+        g.next_pin_reg += 1u32
+        r
+    } else {
+        0u32
+    }
+    let slot_off: u32 = g.next_slot
+    g.next_slot += 8u32
+    let ta_len_off: u32 = if kind != .Int64 {
+        let lo: u32 = g.next_slot
+        g.next_slot += 8u32
+        lo
+    } else {
+        0u32
+    }
+    let loc: FnLocal = FnLocal { name: name.clone(), kind, slot_off, reg, ta_len_off }
+    g.locals.push(FnLocal { name: name.clone(), kind, slot_off, reg, ta_len_off })
+    loc
+}
+
+priv fn fn_ast_has_calls_or_ta_expr(ast: bloodjs.Ast, eid: u32) -> (bool, bool) {
+    if eid == bloodjs.NO_NODE { return (false, false) }
+    match ast.exprs[eid.to_u64()] {
+        .Call { callee, args } => {
+            let hc: bool = true
+            let ht: bool = false
+            // Check `.fill(...)` which we lower inline without a call
+            if ast.exprs[callee.to_u64()] is .Member { prop, .. } && prop == "fill" {
+                hc = false
+            }
+            for a in args {
+                let (c2, t2) = fn_ast_has_calls_or_ta_expr(ast, a)
+                if c2 { hc = true }
+                if t2 { ht = true }
+            }
+            (hc, ht)
+        },
+        .NewExpr { .. } => (true, true),
+        .Binary { left, right, .. } | .Assign { left, right, .. } => {
+            let (c1, t1) = fn_ast_has_calls_or_ta_expr(ast, left)
+            let (c2, t2) = fn_ast_has_calls_or_ta_expr(ast, right)
+            (c1 || c2, t1 || t2)
+        },
+        .Unary { arg, .. } | .Update { arg, .. } => fn_ast_has_calls_or_ta_expr(ast, arg),
+        .Cond { cond, cons, alt } => {
+            let (c1, t1) = fn_ast_has_calls_or_ta_expr(ast, cond)
+            let (c2, t2) = fn_ast_has_calls_or_ta_expr(ast, cons)
+            let (c3, t3) = fn_ast_has_calls_or_ta_expr(ast, alt)
+            (c1 || c2 || c3, t1 || t2 || t3)
+        },
+        .Index { obj, idx, .. } => {
+            let (c1, t1) = fn_ast_has_calls_or_ta_expr(ast, obj)
+            let (c2, t2) = fn_ast_has_calls_or_ta_expr(ast, idx)
+            (c1 || c2, t1 || t2)
+        },
+        _ => (false, false),
+    }
+}
+
+priv fn fn_ast_has_calls_or_ta_stmt(ast: bloodjs.Ast, sid: u32) -> (bool, bool) {
+    if sid == bloodjs.NO_NODE { return (false, false) }
+    match ast.stmts[sid.to_u64()] {
+        .Block { stmts } => {
+            let hc: bool = false
+            let ht: bool = false
+            for s in stmts {
+                let (c2, t2) = fn_ast_has_calls_or_ta_stmt(ast, s)
+                if c2 { hc = true }
+                if t2 { ht = true }
+            }
+            (hc, ht)
+        },
+        .VarDecl { items, .. } => {
+            let hc: bool = false
+            let ht: bool = false
+            for it in items {
+                let (c2, t2) = fn_ast_has_calls_or_ta_expr(ast, it.init)
+                if c2 { hc = true }
+                if t2 { ht = true }
+            }
+            (hc, ht)
+        },
+        .ExprStmt { expr } | .Return { arg: expr } => fn_ast_has_calls_or_ta_expr(ast, expr),
+        .If { cond, cons, alt } => {
+            let (c1, t1) = fn_ast_has_calls_or_ta_expr(ast, cond)
+            let (c2, t2) = fn_ast_has_calls_or_ta_stmt(ast, cons)
+            let (c3, t3) = fn_ast_has_calls_or_ta_stmt(ast, alt)
+            (c1 || c2 || c3, t1 || t2 || t3)
+        },
+        .While { cond, body } => {
+            let (c1, t1) = fn_ast_has_calls_or_ta_expr(ast, cond)
+            let (c2, t2) = fn_ast_has_calls_or_ta_stmt(ast, body)
+            (c1 || c2, t1 || t2)
+        },
+        .For { init_stmt, cond, update, body } => {
+            let (c1, t1) = fn_ast_has_calls_or_ta_stmt(ast, init_stmt)
+            let (c2, t2) = fn_ast_has_calls_or_ta_expr(ast, cond)
+            let (c3, t3) = fn_ast_has_calls_or_ta_expr(ast, update)
+            let (c4, t4) = fn_ast_has_calls_or_ta_stmt(ast, body)
+            (c1 || c2 || c3 || c4, t1 || t2 || t3 || t4)
+        },
+        _ => (false, false),
+    }
+}
+
+// Emit an integer expression, leaving the i64 result in `dst_reg` (caller-saved x0..x15).
+// Uses `dst_reg + 1`..`15` as scratch when needed.
+priv fn fn_emit_expr(mut g: FnJitGen, eid: u32, dst: u32) fails { bloodjs.JsError } {
+    if dst > 14u32 {
+        fail bloodjs.js_compile_err("JIT fn: expression register depth exceeded")
+    }
+    match g.ast.exprs[eid.to_u64()] {
+        .Int { val } => {
+            if val >= 0i32 && val <= 65535i32 {
+                g.a.movz_x(dst, val.to_u32(), 0u32)
+            } else {
+                g.a.mov_imm64(dst, val.to_i64().to_u64())
+            }
+        },
+        .Num { val } => {
+            if !val.is_finite() || val != val.floor() {
+                fail bloodjs.js_compile_err("JIT fn: non-integer float literal not supported in i64 JIT")
+            }
+            g.a.mov_imm64(dst, val.to_i64().to_u64())
+        },
+        .Bool { val } => {
+            g.a.movz_x(dst, if val { 1u32 } else { 0u32 }, 0u32)
+        },
+        .Ident { name } => {
+            let .Some(loc) = g.find_local(name) else {
+                fail bloodjs.js_compile_err("JIT fn: unknown identifier `${name}`")
+            }
+            if loc.reg >= 19u32 {
+                g.a.mov_x(dst, loc.reg)
+            } else {
+                g.a.ldr_x_imm(dst, SP, loc.slot_off)
+            }
+        },
+        .Unary { op, arg } => {
+            fn_emit_expr(mut g, arg, dst)?
+            match op {
+                .Neg => g.a.sub_x(dst, XZR, dst),
+                .Pos => {},
+                .Not => {
+                    g.a.cmp_x_imm(dst, 0u32)
+                    g.a.movz_x(dst, 1u32, 0u32)
+                    g.a.csel_x(dst, dst, XZR, COND_EQ)
+                },
+                _ => fail bloodjs.js_compile_err("JIT fn: unsupported unary op"),
+            }
+        },
+        .Binary { op, left, right } => {
+            // Fast path: `x - imm` or `x + imm`
+            if (op == .Add || op == .Sub) {
+                if g.ast.exprs[right.to_u64()] is .Int { val } && val >= 0i32 && val <= 4095i32 {
+                    fn_emit_expr(mut g, left, dst)?
+                    if op == .Add {
+                        g.a.add_x_imm(dst, dst, val.to_u32())
+                    } else {
+                        g.a.sub_x_imm(dst, dst, val.to_u32())
+                    }
+                    return
+                }
+            }
+            // If RHS contains a recursive call (e.g. `fib(n-1) + fib(n-2)`), save LHS in callee-saved/stack slot!
+            let (rhs_calls, _) = fn_ast_has_calls_or_ta_expr(g.ast, right)
+            if rhs_calls {
+                fn_emit_expr(mut g, left, dst)?
+                let tmp_off: u32 = g.next_slot + g.temp_stack_depth * 8u32
+                if tmp_off + 8u32 > g.frame_size {
+                    fail bloodjs.js_compile_err("JIT fn: spill frame exceeded")
+                }
+                g.a.str_x_imm(dst, SP, tmp_off)
+                g.temp_stack_depth += 1u32
+                fn_emit_expr(mut g, right, dst + 1u32)?
+                g.temp_stack_depth -= 1u32
+                g.a.ldr_x_imm(dst, SP, tmp_off)
+            } else {
+                fn_emit_expr(mut g, left, dst)?
+                fn_emit_expr(mut g, right, dst + 1u32)?
+            }
+            let r: u32 = dst + 1u32
+            match op {
+                .Add => g.a.add_x(dst, dst, r),
+                .Sub => g.a.sub_x(dst, dst, r),
+                .Mul => g.a.mul_x(dst, dst, r),
+                .Div => g.a.sdiv_x(dst, dst, r),
+                .Mod => {
+                    g.a.sdiv_x(15u32, dst, r)
+                    g.a.msub_x(dst, 15u32, r, dst)
+                },
+                .BitAnd => g.a.and_x(dst, dst, r),
+                .BitOr => g.a.orr_x(dst, dst, r),
+                .BitXor => g.a.eor_x(dst, dst, r),
+                .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe => {
+                    g.a.cmp_x(dst, r)
+                    let cond: u32 = match op {
+                        .Lt => COND_LT,
+                        .Le => COND_LE,
+                        .Gt => COND_GT,
+                        .Ge => COND_GE,
+                        .Eq | .StrictEq => COND_EQ,
+                        _ => COND_NE,
+                    }
+                    g.a.movz_x(dst, 1u32, 0u32)
+                    g.a.csel_x(dst, dst, XZR, cond)
+                },
+                _ => fail bloodjs.js_compile_err("JIT fn: unsupported binary op"),
+            }
+        },
+        .Index { obj, idx, .. } => {
+            if g.ast.exprs[obj.to_u64()] is .Ident { name } {
+                let .Some(loc) = g.find_local(name) else {
+                    fail bloodjs.js_compile_err("JIT fn: unknown array `${name}`")
+                }
+                fn_emit_expr(mut g, idx, dst)?
+                let base_r: u32 = if loc.reg >= 19u32 {
+                    loc.reg
+                } else {
+                    g.a.ldr_x_imm(15u32, SP, loc.slot_off)
+                    15u32
+                }
+                match loc.kind {
+                    .TaU8 => g.a.ldrb_reg(dst, base_r, dst),
+                    .TaI32 => g.a.ldrsw_reg_lsl2(dst, base_r, dst),
+                    _ => fail bloodjs.js_compile_err("JIT fn: indexing non-TypedArray"),
+                }
+                return
+            }
+            fail bloodjs.js_compile_err("JIT fn: unsupported index base")
+        },
+        .Call { callee, args } => {
+            let a_list: Vec<u32> = args.clone()
+            if g.ast.exprs[callee.to_u64()] is .Ident { name } && name == g.fn_name && a_list.len() <= 2u64 {
+                if a_list.len() == 1u64 {
+                    fn_emit_expr(mut g, a_list[0], 0u32)?
+                } else if a_list.len() == 2u64 {
+                    fn_emit_expr(mut g, a_list[0], 0u32)?
+                    let tmp_off: u32 = g.next_slot + g.temp_stack_depth * 8u32
+                    g.a.str_x_imm(0u32, SP, tmp_off)
+                    g.temp_stack_depth += 1u32
+                    fn_emit_expr(mut g, a_list[1], 1u32)?
+                    g.temp_stack_depth -= 1u32
+                    g.a.ldr_x_imm(0u32, SP, tmp_off)
+                }
+                g.a.bl(g.fn_entry)
+                if dst != 0u32 {
+                    g.a.mov_x(dst, 0u32)
+                }
+                return
+            }
+            fail bloodjs.js_compile_err("JIT fn: unsupported call expression")
+        },
+        _ => fail bloodjs.js_compile_err("JIT fn: unsupported expression kind"),
+    }
+}
+
+// Emit branch to `false_lbl` if `cond_id` evaluates to false (fuses comparisons directly into `cmp + b.cond`!).
+priv fn fn_emit_branch_if_false(mut g: FnJitGen, cond_id: u32, false_lbl: u64) fails { bloodjs.JsError } {
+    if g.ast.exprs[cond_id.to_u64()] is .Binary { op, left, right } {
+        match op {
+            .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe => {
+                if g.ast.exprs[right.to_u64()] is .Int { val } && val >= 0i32 && val <= 4095i32 {
+                    fn_emit_expr(mut g, left, 9u32)?
+                    g.a.cmp_x_imm(9u32, val.to_u32())
+                } else {
+                    fn_emit_expr(mut g, left, 9u32)?
+                    fn_emit_expr(mut g, right, 10u32)?
+                    g.a.cmp_x(9u32, 10u32)
+                }
+                let inv_cond: u32 = match op {
+                    .Lt => COND_GE,
+                    .Le => COND_GT,
+                    .Gt => COND_LE,
+                    .Ge => COND_LT,
+                    .Eq | .StrictEq => COND_NE,
+                    _ => COND_EQ,
+                }
+                g.a.b_cond(inv_cond, false_lbl)
+                return
+            },
+            _ => {},
+        }
+    }
+    fn_emit_expr(mut g, cond_id, 9u32)?
+    g.a.cbz_x(9u32, false_lbl)
+}
+
+priv fn fn_emit_stmt_expr(mut g: FnJitGen, eid: u32) fails { bloodjs.JsError } {
+    match g.ast.exprs[eid.to_u64()] {
+        .Update { is_inc, arg, .. } => {
+            if g.ast.exprs[arg.to_u64()] is .Ident { name } {
+                let .Some(loc) = g.find_local(name) else {
+                    fail bloodjs.js_compile_err("JIT fn: unknown update var `${name}`")
+                }
+                if loc.reg >= 19u32 {
+                    if is_inc { g.a.add_x_imm(loc.reg, loc.reg, 1u32) } else { g.a.sub_x_imm(loc.reg, loc.reg, 1u32) }
+                } else {
+                    g.a.ldr_x_imm(9u32, SP, loc.slot_off)
+                    if is_inc { g.a.add_x_imm(9u32, 9u32, 1u32) } else { g.a.sub_x_imm(9u32, 9u32, 1u32) }
+                    g.a.str_x_imm(9u32, SP, loc.slot_off)
+                }
+                return
+            }
+            fail bloodjs.js_compile_err("JIT fn: unsupported update target")
+        },
+        .Assign { op, left, right } => {
+            match g.ast.exprs[left.to_u64()] {
+                .Ident { name } => {
+                    let .Some(loc) = g.find_local(name) else {
+                        fail bloodjs.js_compile_err("JIT fn: unknown assign var `${name}`")
+                    }
+                    fn_emit_expr(mut g, right, 9u32)?
+                    if op == .Assign {
+                        if loc.reg >= 19u32 {
+                            g.a.mov_x(loc.reg, 9u32)
+                        } else {
+                            g.a.str_x_imm(9u32, SP, loc.slot_off)
+                        }
+                    } else {
+                        let dst_r: u32 = if loc.reg >= 19u32 {
+                            loc.reg
+                        } else {
+                            g.a.ldr_x_imm(10u32, SP, loc.slot_off)
+                            10u32
+                        }
+                        match op {
+                            .AddAssign => g.a.add_x(dst_r, dst_r, 9u32),
+                            .SubAssign => g.a.sub_x(dst_r, dst_r, 9u32),
+                            .MulAssign => g.a.mul_x(dst_r, dst_r, 9u32),
+                            _ => fail bloodjs.js_compile_err("JIT fn: unsupported compound assign"),
+                        }
+                        if loc.reg < 19u32 {
+                            g.a.str_x_imm(10u32, SP, loc.slot_off)
+                        }
+                    }
+                },
+                .Index { obj, idx, .. } => {
+                    if g.ast.exprs[obj.to_u64()] is .Ident { name } {
+                        let .Some(loc) = g.find_local(name) else {
+                            fail bloodjs.js_compile_err("JIT fn: unknown array `${name}`")
+                        }
+                        fn_emit_expr(mut g, idx, 9u32)?
+                        if op != .Assign {
+                            fail bloodjs.js_compile_err("JIT fn: unsupported compound array assign")
+                        }
+                        let base_r: u32 = if loc.reg >= 19u32 {
+                            loc.reg
+                        } else {
+                            g.a.ldr_x_imm(11u32, SP, loc.slot_off)
+                            11u32
+                        }
+                        let val_r: u32 = if g.ast.exprs[right.to_u64()] is .Int { val } && val == 0i32 {
+                            XZR
+                        } else {
+                            fn_emit_expr(mut g, right, 10u32)?
+                            10u32
+                        }
+                        match loc.kind {
+                            .TaU8 => g.a.strb_reg(val_r, base_r, 9u32),
+                            .TaI32 => g.a.str_w_reg_lsl2(val_r, base_r, 9u32),
+                            _ => fail bloodjs.js_compile_err("JIT fn: non-TA index store"),
+                        }
+                        return
+                    }
+                    fail bloodjs.js_compile_err("JIT fn: unsupported index assign")
+                },
+                _ => fail bloodjs.js_compile_err("JIT fn: unsupported assign target"),
+            }
+        },
+        .Call { callee, args } => {
+            // Support `flags.fill(val)` inline!
+            let a_list: Vec<u32> = args.clone()
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } && prop == "fill" && a_list.len() == 1u64 {
+                if g.ast.exprs[obj.to_u64()] is .Ident { name } {
+                    let .Some(loc) = g.find_local(name) else {
+                        fail bloodjs.js_compile_err("JIT fn: unknown array `${name}`")
+                    }
+                    fn_emit_expr(mut g, a_list[0], 10u32)?
+                    let base_r: u32 = if loc.reg >= 19u32 {
+                        loc.reg
+                    } else {
+                        g.a.ldr_x_imm(11u32, SP, loc.slot_off)
+                        11u32
+                    }
+                    g.a.ldr_x_imm(12u32, SP, loc.ta_len_off) // length
+                    g.a.movz_x(13u32, 0u32, 0u32)            // idx = 0
+                    if loc.kind == .TaU8 {
+                        // Fast 8-byte wide fill loop (8x fewer iterations!)
+                        g.a.mov_imm64(14u32, 0xFFu64)
+                        g.a.and_x(10u32, 10u32, 14u32)
+                        g.a.mov_imm64(14u32, 0x0101_0101_0101_0101u64)
+                        g.a.mul_x(14u32, 10u32, 14u32) // broadcast byte to all 8 bytes!
+                        g.a.sub_x_imm(15u32, 12u32, 8u32)
+                        let lp8: u64 = g.a.new_label()
+                        let tail: u64 = g.a.new_label()
+                        g.a.cmp_x_imm(12u32, 8u32)
+                        g.a.b_cond(COND_LT, tail)
+                        g.a.bind(lp8)
+                        g.a.cmp_x(13u32, 15u32)
+                        g.a.b_cond(COND_GT, tail)
+                        // str x14, [base_r, x13] (unscaled reg offset: 0xF820_6800)
+                        g.a.emit(0xF820_6800u32 | ((13u32 & 31u32) << 16u32) | ((base_r & 31u32) << 5u32) | 14u32)
+                        g.a.add_x_imm(13u32, 13u32, 8u32)
+                        g.a.b(lp8)
+                        g.a.bind(tail)
+                    }
+                    let lp: u64 = g.a.new_label()
+                    let done: u64 = g.a.new_label()
+                    g.a.bind(lp)
+                    g.a.cmp_x(13u32, 12u32)
+                    g.a.b_cond(COND_GE, done)
+                    match loc.kind {
+                        .TaU8 => g.a.strb_reg(10u32, base_r, 13u32),
+                        .TaI32 => g.a.str_w_reg_lsl2(10u32, base_r, 13u32),
+                        _ => fail bloodjs.js_compile_err("JIT fn: unsupported fill target"),
+                    }
+                    g.a.add_x_imm(13u32, 13u32, 1u32)
+                    g.a.b(lp)
+                    g.a.bind(done)
+                    return
+                }
+            }
+            fail bloodjs.js_compile_err("JIT fn: unsupported call stmt")
+        },
+        _ => fail bloodjs.js_compile_err("JIT fn: unsupported expr stmt"),
+    }
+}
+
+priv fn fn_emit_stmt(mut g: FnJitGen, sid: u32, scratch_ta_addr: u64, scratch_ta_cap: u64) fails { bloodjs.JsError } {
+    if sid == bloodjs.NO_NODE { return }
+    match g.ast.stmts[sid.to_u64()] {
+        .Empty => {},
+        .Block { stmts } => {
+            let list: Vec<u32> = stmts.clone()
+            let saved: u64 = g.locals.len()
+            for s in list {
+                fn_emit_stmt(mut g, s, scratch_ta_addr, scratch_ta_cap)?
+            }
+            g.locals.truncate(saved)
+        },
+        .VarDecl { items, .. } => {
+            let decls: Vec<(str, u32)> = Vec.with_capacity(items.len())
+            for it in items { decls.push((it.name.clone(), it.init)) }
+            for d in decls {
+                let nm: str = d.0.clone()
+                let init: u32 = d.1
+                // Check `new Uint8Array(N)` / `new Int32Array(N)` backed by pre-allocated scratch arena (zero malloc!)
+                if init != bloodjs.NO_NODE && g.ast.exprs[init.to_u64()] is .NewExpr { callee, args } {
+                    let a_list: Vec<u32> = args.clone()
+                    if g.ast.exprs[callee.to_u64()] is .Ident { name: ctor } && a_list.len() == 1u64 {
+                        if ctor == "Uint8Array" || ctor == "Int32Array" {
+                            if scratch_ta_addr == 0u64 {
+                                fail bloodjs.js_compile_err("JIT fn: TypedArray scratch buffer not provided")
+                            }
+                            let kind: FnVarKind = if ctor == "Uint8Array" { .TaU8 } else { .TaI32 }
+                            let elem_sz: u64 = if ctor == "Uint8Array" { 1u64 } else { 4u64 }
+                            let loc: FnLocal = g.alloc_local(nm, kind)?
+                            fn_emit_expr(mut g, a_list[0], 9u32)?
+                            // Clamp/guard length against scratch_ta_cap
+                            let cap_elems: u64 = scratch_ta_cap / elem_sz
+                            g.a.mov_imm64(10u32, cap_elems)
+                            g.a.cmp_x(9u32, 10u32)
+                            g.a.csel_x(9u32, 10u32, 9u32, COND_HI)
+                            g.a.str_x_imm(9u32, SP, loc.ta_len_off)
+                            if loc.reg >= 19u32 {
+                                g.a.mov_imm64(loc.reg, scratch_ta_addr)
+                            } else {
+                                g.a.mov_imm64(10u32, scratch_ta_addr)
+                                g.a.str_x_imm(10u32, SP, loc.slot_off)
+                            }
+                            continue
+                        }
+                    }
+                }
+                let loc: FnLocal = g.alloc_local(nm, .Int64)?
+                if init != bloodjs.NO_NODE {
+                    fn_emit_expr(mut g, init, 9u32)?
+                } else {
+                    g.a.movz_x(9u32, 0u32, 0u32)
+                }
+                if loc.reg >= 19u32 {
+                    g.a.mov_x(loc.reg, 9u32)
+                } else {
+                    g.a.str_x_imm(9u32, SP, loc.slot_off)
+                }
+            }
+        },
+        .ExprStmt { expr } => fn_emit_stmt_expr(mut g, expr)?,
+        .If { cond, cons, alt } => {
+            let else_lbl: u64 = g.a.new_label()
+            let end_lbl: u64 = g.a.new_label()
+            fn_emit_branch_if_false(mut g, cond, else_lbl)?
+            fn_emit_stmt(mut g, cons, scratch_ta_addr, scratch_ta_cap)?
+            if alt != bloodjs.NO_NODE {
+                g.a.b(end_lbl)
+                g.a.bind(else_lbl)
+                fn_emit_stmt(mut g, alt, scratch_ta_addr, scratch_ta_cap)?
+                g.a.bind(end_lbl)
+            } else {
+                g.a.bind(else_lbl)
+            }
+        },
+        .While { cond, body } => {
+            let lp_lbl: u64 = g.a.new_label()
+            let end_lbl: u64 = g.a.new_label()
+            g.loops.push(FnLoopLabels { break_lbl: end_lbl, cont_lbl: lp_lbl })
+            g.a.bind(lp_lbl)
+            fn_emit_branch_if_false(mut g, cond, end_lbl)?
+            fn_emit_stmt(mut g, body, scratch_ta_addr, scratch_ta_cap)?
+            g.a.b(lp_lbl)
+            g.a.bind(end_lbl)
+            g.loops.truncate(g.loops.len() - 1u64)
+        },
+        .For { init_stmt, cond, update, body } => {
+            let saved: u64 = g.locals.len()
+            if init_stmt != bloodjs.NO_NODE {
+                fn_emit_stmt(mut g, init_stmt, scratch_ta_addr, scratch_ta_cap)?
+            }
+            let lp_lbl: u64 = g.a.new_label()
+            let cont_lbl: u64 = g.a.new_label()
+            let end_lbl: u64 = g.a.new_label()
+            g.loops.push(FnLoopLabels { break_lbl: end_lbl, cont_lbl })
+            g.a.bind(lp_lbl)
+            if cond != bloodjs.NO_NODE {
+                fn_emit_branch_if_false(mut g, cond, end_lbl)?
+            }
+            fn_emit_stmt(mut g, body, scratch_ta_addr, scratch_ta_cap)?
+            g.a.bind(cont_lbl)
+            if update != bloodjs.NO_NODE {
+                fn_emit_stmt_expr(mut g, update)?
+            }
+            g.a.b(lp_lbl)
+            g.a.bind(end_lbl)
+            g.loops.truncate(g.loops.len() - 1u64)
+            g.locals.truncate(saved)
+        },
+        .Break => {
+            if g.loops.is_empty() { fail bloodjs.js_compile_err("JIT fn: break outside loop") }
+            g.a.b(g.loops[g.loops.len() - 1u64].break_lbl)
+        },
+        .Continue => {
+            if g.loops.is_empty() { fail bloodjs.js_compile_err("JIT fn: continue outside loop") }
+            g.a.b(g.loops[g.loops.len() - 1u64].cont_lbl)
+        },
+        .Return { arg } => {
+            if arg != bloodjs.NO_NODE {
+                fn_emit_expr(mut g, arg, 0u32)?
+            } else {
+                g.a.movz_x(0u32, 0u32, 0u32)
+            }
+            g.a.b(g.epilogue_lbl)
+        },
+        _ => fail bloodjs.js_compile_err("JIT fn: unsupported statement kind"),
+    }
+}
+
+/// Compile a standalone JS integer/TypedArray function `fn_name` directly to native ARM64 machine code!
+pub fn compile_jit_fn_i64(src: str, fn_name: str, scratch_ta_addr: u64, scratch_ta_cap: u64) -> JitCode needs { JitMem } fails { bloodjs.JsError } {
+    let ast: bloodjs.Ast = bloodjs.parse(src)?
+    let target_params: Vec<str> = []
+    let target_body: u32 = bloodjs.NO_NODE
+    for sid in ast.root_stmts {
+        if ast.stmts[sid.to_u64()] is .FuncDecl { name, params, body, .. } && name == fn_name {
+            target_params = params.clone()
+            target_body = body
+            break
+        }
+    }
+    if target_body == bloodjs.NO_NODE {
+        fail bloodjs.js_compile_err("JIT fn: function `${fn_name}` not found")
+    }
+    if target_params.len() > 2u64 {
+        fail bloodjs.js_compile_err("JIT fn: max 2 params supported")
+    }
+
+    let (has_calls, has_ta) = fn_ast_has_calls_or_ta_stmt(ast, target_body)
+    let a: Arm64Asm = Arm64Asm.new()
+    let fn_entry: u64 = a.new_label()
+    let epilogue_lbl: u64 = a.new_label()
+
+    // Fast-path recursive leaf guard: check simple `if (n <= K) return n;` before saving frame!
+    let frame_size: u32 = 160u32 // 16-byte aligned: 80B callee-saved regs + 80B locals/spills
+    let g: FnJitGen = FnJitGen {
+        ast,
+        a,
+        fn_name: fn_name.clone(),
+        fn_entry,
+        epilogue_lbl,
+        locals: [],
+        loops: [],
+        next_slot: 80u32,
+        next_pin_reg: 19u32,
+        has_calls,
+        has_ta_allocs: has_ta,
+        frame_size,
+        temp_stack_depth: 0u32,
+    }
+
+    g.a.bind(fn_entry)
+
+    // Ultra-fast base-case early return BEFORE frame setup for recursive functions like `fib(n)`!
+    let skip_first_stmt: bool = false
+    if target_params.len() == 1u64 && g.ast.stmts[target_body.to_u64()] is .Block { stmts } && stmts.len() >= 2u64 {
+        let s0: u32 = stmts[0]
+        if g.ast.stmts[s0.to_u64()] is .If { cond, cons, alt } && alt == bloodjs.NO_NODE {
+            if g.ast.exprs[cond.to_u64()] is .Binary { op: .Le, left, right } {
+                if g.ast.exprs[left.to_u64()] is .Ident { name: ln } && ln == target_params[0] {
+                    if g.ast.exprs[right.to_u64()] is .Int { val: kval } && kval >= 0i32 && kval <= 4095i32 {
+                        if g.ast.stmts[cons.to_u64()] is .Return { arg } && arg != bloodjs.NO_NODE {
+                            if g.ast.exprs[arg.to_u64()] is .Ident { name: rn } && rn == target_params[0] {
+                                let slow_lbl: u64 = g.a.new_label()
+                                g.a.cmp_x_imm(0u32, kval.to_u32())
+                                g.a.b_cond(COND_GT, slow_lbl)
+                                g.a.ret()
+                                g.a.bind(slow_lbl)
+                                skip_first_stmt = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Standard compact ARM64 prologue (uses stp_x_pre / ldp_x_post + saves x19..x26)
+    g.a.stp_x_pre(FP, LR, SP, -160i32)
+    g.a.stp_x_off(19u32, 20u32, SP, 16i32)
+    g.a.stp_x_off(21u32, 22u32, SP, 32i32)
+    g.a.stp_x_off(23u32, 24u32, SP, 48i32)
+    g.a.stp_x_off(25u32, 26u32, SP, 64i32)
+
+    // Bind parameters x0, x1 into pinned callee-saved regs x19, x20
+    for pi in 0u64..target_params.len() {
+        let loc: FnLocal = g.alloc_local(target_params[pi].clone(), .Int64)?
+        g.a.mov_x(loc.reg, pi.to_u32())
+    }
+
+    if skip_first_stmt && g.ast.stmts[target_body.to_u64()] is .Block { stmts } {
+        let list: Vec<u32> = stmts.clone()
+        for si in 1u64..list.len() {
+            fn_emit_stmt(mut g, list[si], scratch_ta_addr, scratch_ta_cap)?
+        }
+    } else {
+        fn_emit_stmt(mut g, target_body, scratch_ta_addr, scratch_ta_cap)?
+    }
+
+    g.a.movz_x(0u32, 0u32, 0u32)
+    g.a.bind(epilogue_lbl)
+    g.a.ldp_x_off(25u32, 26u32, SP, 64i32)
+    g.a.ldp_x_off(23u32, 24u32, SP, 48i32)
+    g.a.ldp_x_off(21u32, 22u32, SP, 32i32)
+    g.a.ldp_x_off(19u32, 20u32, SP, 16i32)
+    g.a.ldp_x_post(FP, LR, SP, 160i32)
+    g.a.ret()
+
+    g.a.resolve_fixups()?
+    JitCode.publish(g.a.code)?
+}

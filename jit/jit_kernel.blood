@@ -1,0 +1,3320 @@
+namespace bloodjs_jit
+
+// Ahead-of-Execution Native ARM64 + NEON JIT Compiler for Zomi Game Systems.
+// Compiles `export const systems = [{ name, run(ctx) { ... } }]` straight from
+// BloodJS AST into native ARM64 + 4-wide NEON machine code in ~100-300 us
+// (instant HMR, zero LLVM/Clang dependency, zero bounds checks in hot loops!).
+
+// Fixed byte offsets inside `ctx_buf` (always held in callee-saved `x19`):
+pub const CTX_TRANSFORMS_PTR: u32 = 0u32
+pub const CTX_TRANSFORMS_LEN: u32 = 8u32
+pub const CTX_DT_F64: u32 = 16u32
+pub const CTX_TIME_F64: u32 = 24u32
+pub const CTX_DT_F32: u32 = 32u32
+pub const CTX_TIME_F32: u32 = 36u32
+pub const CTX_TICK_I32: u32 = 40u32
+pub const CTX_HUD_SCORE_F32: u32 = 44u32
+pub const CTX_SH_BUILD_FN: u32 = 48u32
+pub const CTX_SIN_FN: u32 = 56u32
+pub const CTX_COS_FN: u32 = 64u32
+pub const CTX_ATAN2_FN: u32 = 72u32
+pub const CTX_POW_FN: u32 = 80u32
+pub const CTX_STATE_BASE: u32 = 96u32
+
+priv const KERNEL_FRAME_SIZE: u32 = 1536u32 // 16B aligned: 160B saved regs + 1376B scalar/SIMD locals
+priv const KERNEL_LOCALS_BASE: u32 = 160u32
+priv const KERNEL_MAX_TA_LEN: u64 = 16_777_216u64
+priv const KERNEL_MAX_STATE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq)
+pub enum KTy {
+    I32
+    F32
+    Bool
+    TaF32
+    TaF64
+    TaI32
+    TaU32
+    TaU16
+    TaU8
+    HostCtx
+    HostTransforms
+    HostHud
+    Unknown
+}
+
+priv struct KStateField {
+    name: str
+    ty: KTy
+    arr_len: u64
+    ctx_off: u32
+    pin_reg: u32 // >= 21 if pinned in x21..x27, else 0
+    buf_addr: u64
+}
+
+priv struct KVar {
+    name: str
+    ty: KTy
+    is_state: bool
+    is_const: bool
+    const_val: f64
+    ctx_off: u32     // offset in x19 if is_state
+    pin_reg: u32     // pinned X reg if >= 21 (for state TA ptrs or hot int locals)
+    fpin_reg: u32    // pinned S/D reg if 8..11 (callee-saved scalar float locals!)
+    stack_off: u32   // offset in SP if local scalar
+    stride_mul: u64  // > 0 if this local holds `(base + idx) * K` byte-offset alias in i64
+}
+
+@derive(Copy)
+priv struct KLoopCtx {
+    break_lbl: u64
+    cont_lbl: u64
+}
+
+priv struct KSpatialHash {
+    active: bool
+    heads_name: str
+    next_name: str
+    cell_x_name: str
+    cell_y_name: str
+    table_len: u64
+    entity_len: u64
+    inv_cell: f32
+    insert_loop_id: u32
+    query_outer_id: u32
+    query_while_id: u32
+    // ctx_buf byte offsets for 10 SoA spatial-hash buffer pointers
+    off_cnt: u32
+    off_start: u32
+    off_slot: u32
+    off_id: u32
+    off_cx: u32
+    off_cy: u32
+    off_px: u32
+    off_py: u32
+    off_vx: u32
+    off_vy: u32
+    off_cell_x: u32
+    off_cell_y: u32
+}
+
+pub struct JitKernel {
+    pub code: JitCode
+    pub ctx_buf: u64
+    pub state_bufs: Vec<u64>
+    pub compile_us: f64
+    pub simd4_loops: u64
+    pub spatial_hash: bool
+}
+
+pub fn JitKernel.release(mut k: JitKernel) needs { JitMem } {
+    k.code.release()
+    if k.ctx_buf != 0u64 {
+        JitMem.buf_free(k.ctx_buf)
+        k.ctx_buf = 0u64
+    }
+    for b in k.state_bufs {
+        if b != 0u64 { JitMem.buf_free(b) }
+    }
+    k.state_bufs.clear()
+}
+
+pub fn JitKernel.step(k: JitKernel, transforms_addr: u64, transforms_len: u64, dt: f64, time: f64, tick: i32) -> f64 needs { JitMem } {
+    JitMem.buf_write_u64(k.ctx_buf, CTX_TRANSFORMS_PTR.to_u64(), transforms_addr)
+    JitMem.buf_write_u64(k.ctx_buf, CTX_TRANSFORMS_LEN.to_u64(), transforms_len)
+    JitMem.buf_write_f64(k.ctx_buf, CTX_DT_F64.to_u64(), dt)
+    JitMem.buf_write_f64(k.ctx_buf, CTX_TIME_F64.to_u64(), time)
+    JitMem.buf_write_f32(k.ctx_buf, CTX_DT_F32.to_u64(), dt.to_f32())
+    JitMem.buf_write_f32(k.ctx_buf, CTX_TIME_F32.to_u64(), time.to_f32())
+    JitMem.buf_write_u64(k.ctx_buf, CTX_TICK_I32.to_u64(), tick.to_u32().to_u64())
+    JitMem.call_kernel(k.code.addr, k.ctx_buf)
+}
+
+priv struct KernelGen {
+    ast: bloodjs.Ast
+    a: Arm64Asm
+    ctx_param: str
+    epilogue_lbl: u64
+    use_f64: bool
+    in_cold_init: bool
+    in_sh_query_outer: bool
+    sh_my_slot_off: u32
+    sh: KSpatialHash
+    const_nums: Map<str, f64>
+    vars: Vec<KVar>
+    state_fields: Vec<KStateField>
+    loops: Vec<KLoopCtx>
+    promoted_f32: Set<str>
+    next_local_off: u32
+    next_pin_reg: u32
+    next_fpin_reg: u32
+    simd4_loops: u64
+}
+
+priv fn k_is_ta(ty: KTy) -> bool {
+    match ty {
+        .TaF32 | .TaF64 | .TaI32 | .TaU32 | .TaU16 | .TaU8 | .HostTransforms => true,
+        _ => false,
+    }
+}
+
+priv fn k_ta_elem_ty(ty: KTy) -> KTy {
+    match ty {
+        .TaF32 | .TaF64 | .HostTransforms => .F32,
+        _ => .I32,
+    }
+}
+
+priv fn k_ta_elem_bytes(ty: KTy) -> u64 {
+    match ty {
+        .TaF64 => 8u64,
+        .TaF32 | .TaI32 | .TaU32 => 4u64,
+        .TaU16 => 2u64,
+        .TaU8 => 1u64,
+        _ => 4u64,
+    }
+}
+
+priv fn k_ta_from_ctor(name: str) -> Option<KTy> {
+    match name {
+        "Float32Array" => .Some(.TaF32),
+        "Float64Array" => .Some(.TaF64),
+        "Int32Array" => .Some(.TaI32),
+        "Uint32Array" => .Some(.TaU32),
+        "Uint16Array" => .Some(.TaU16),
+        "Uint8Array" => .Some(.TaU8),
+        _ => .None,
+    }
+}
+
+priv fn k_eval_const(ast: bloodjs.Ast, consts: Map<str, f64>, id: u32) -> Option<f64> {
+    if id == bloodjs.NO_NODE { return .None }
+    match ast.exprs[id.to_u64()] {
+        .Int { val } => .Some(val.to_f64()),
+        .Num { val } => if val.is_finite() { .Some(val) } else { .None },
+        .Ident { name } => consts.lookup(name),
+        .Unary { op: .Neg, arg } => {
+            if k_eval_const(ast, consts, arg) is .Some(v) && (-v).is_finite() { .Some(-v) } else { .None }
+        },
+        .Binary { op, left, right } => {
+            let .Some(lv) = k_eval_const(ast, consts, left) else { return .None }
+            let .Some(rv) = k_eval_const(ast, consts, right) else { return .None }
+            let r: f64 = match op {
+                .Add => lv + rv,
+                .Sub => lv - rv,
+                .Mul => lv * rv,
+                .Div => if rv != 0.0 { lv / rv } else { return .None },
+                _ => return .None,
+            }
+            if r.is_finite() { .Some(r) } else { .None }
+        },
+        .Member { obj, prop, .. } => {
+            if ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                match prop {
+                    "PI" => .Some(std.f64.PI),
+                    "E" => .Some(std.f64.E),
+                    _ => .None,
+                }
+            } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn k_is_int_const_ast(ast: bloodjs.Ast, int_consts: Set<str>, id: u32) -> bool {
+    if id == bloodjs.NO_NODE { return false }
+    match ast.exprs[id.to_u64()] {
+        .Int { .. } => true,
+        .Ident { name } => int_consts.contains(name),
+        .Unary { op: .Neg, arg } => k_is_int_const_ast(ast, int_consts, arg),
+        .Binary { op: .Add | .Sub | .Mul | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr, left, right } => {
+            k_is_int_const_ast(ast, int_consts, left) && k_is_int_const_ast(ast, int_consts, right)
+        },
+        _ => false,
+    }
+}
+
+priv fn KernelGen.find_var(g: KernelGen, name: str) -> Option<KVar> {
+    let i: u64 = g.vars.len()
+    while i > 0u64 {
+        i -= 1u64
+        if g.vars[i].name == name {
+            return .Some(KVar {
+                name: g.vars[i].name.clone(),
+                ty: g.vars[i].ty,
+                is_state: g.vars[i].is_state,
+                is_const: g.vars[i].is_const,
+                const_val: g.vars[i].const_val,
+                ctx_off: g.vars[i].ctx_off,
+                pin_reg: g.vars[i].pin_reg,
+                fpin_reg: g.vars[i].fpin_reg,
+                stack_off: g.vars[i].stack_off,
+                stride_mul: g.vars[i].stride_mul,
+            })
+        }
+    }
+    .None
+}
+
+priv fn KernelGen.alloc_slot(mut g: KernelGen, bytes: u32) -> u32 fails { bloodjs.JsError } {
+    let aligned: u32 = if bytes >= 16u32 {
+        (g.next_local_off + 15u32) & 0xFFFF_FFF0u32
+    } else {
+        (g.next_local_off + 7u32) & 0xFFFF_FFF8u32
+    }
+    if aligned + bytes > KERNEL_FRAME_SIZE {
+        fail bloodjs.js_compile_err("JIT kernel: local stack frame exceeded")
+    }
+    g.next_local_off = aligned + bytes
+    aligned
+}
+
+priv fn k_infer_expr(g: KernelGen, id: u32) -> KTy {
+    if id == bloodjs.NO_NODE { return .F32 }
+    match g.ast.exprs[id.to_u64()] {
+        .Int { .. } => .I32,
+        .Num { .. } => .F32,
+        .Bool { .. } => .Bool,
+        .Ident { name } => {
+            if name == g.ctx_param { return .HostCtx }
+            if g.find_var(name) is .Some(v) { return v.ty }
+            .F32
+        },
+        .Unary { op, arg } => {
+            match op {
+                .Not => .Bool,
+                .BitNot => .I32,
+                .Pos => .F32,
+                .Neg => k_infer_expr(g, arg),
+                _ => .F32,
+            }
+        },
+        .Update { arg, .. } => k_infer_expr(g, arg),
+        .Binary { op, left, right } => {
+            match op {
+                .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe | .And => .Bool,
+                .Or => if k_infer_expr(g, left) == .Bool { .Bool } else { .F32 },
+                .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => .I32,
+                .Div | .Pow => .F32,
+                .Add | .Sub | .Mul | .Mod => {
+                    if k_infer_expr(g, left) == .I32 && k_infer_expr(g, right) == .I32 { .I32 } else { .F32 }
+                },
+                _ => .F32,
+            }
+        },
+        .Assign { left, .. } => k_infer_expr(g, left),
+        .Cond { cons, alt, .. } => {
+            let ct: KTy = k_infer_expr(g, cons)
+            let at: KTy = k_infer_expr(g, alt)
+            if ct == .I32 && at == .I32 { .I32 } else if ct == .Bool && at == .Bool { .Bool } else { .F32 }
+        },
+        .Member { obj, prop, .. } => {
+            let ot: KTy = k_infer_expr(g, obj)
+            if ot == .HostCtx {
+                match prop {
+                    "dt" | "time" => .F32,
+                    "tick" => .I32,
+                    "transforms" => .HostTransforms,
+                    "hud" => .HostHud,
+                    _ => .F32,
+                }
+            } else if ot == .HostHud {
+                .F32
+            } else if k_is_ta(ot) && prop == "length" {
+                .I32
+            } else {
+                .F32
+            }
+        },
+        .Index { obj, .. } => k_ta_elem_ty(k_infer_expr(g, obj)),
+        .Call { callee, .. } => {
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
+                if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                    match prop {
+                        "floor" | "ceil" | "imul" | "clz32" => return .I32,
+                        _ => return .F32,
+                    }
+                }
+            }
+            .F32
+        },
+        _ => .F32,
+    }
+}
+
+priv fn k_expr_looks_float(g: KernelGen, eid: u32) -> bool {
+    if eid == bloodjs.NO_NODE { return false }
+    match g.ast.exprs[eid.to_u64()] {
+        .Num { .. } => true,
+        .Int { .. } | .Bool { .. } => false,
+        .Ident { name } => {
+            if g.promoted_f32.contains(name) { return true }
+            if g.find_var(name) is .Some(v) { return v.ty == .F32 }
+            false
+        },
+        .Unary { op: .Neg | .Pos, arg } => k_expr_looks_float(g, arg),
+        .Binary { op: .Div | .Pow, .. } => true,
+        .Binary { op: .Add | .Sub | .Mul | .Mod, left, right } => k_expr_looks_float(g, left) || k_expr_looks_float(g, right),
+        .Cond { cons, alt, .. } => k_expr_looks_float(g, cons) || k_expr_looks_float(g, alt),
+        .Index { obj, .. } => {
+            let ot: KTy = k_infer_expr(g, obj)
+            ot == .HostTransforms || ot == .TaF32 || ot == .TaF64 || ot == .Unknown
+        },
+        .Member { obj, prop, .. } => {
+            if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == g.ctx_param && (prop == "dt" || prop == "time") {
+                return true
+            }
+            if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" { return true }
+            false
+        },
+        .Call { callee, .. } => {
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
+                if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                    return prop != "floor" && prop != "ceil" && prop != "imul" && prop != "clz32"
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn k_prescan_expr(mut g: KernelGen, eid: u32) {
+    if eid == bloodjs.NO_NODE { return }
+    match g.ast.exprs[eid.to_u64()] {
+        .Assign { op, left, right } => {
+            if g.ast.exprs[left.to_u64()] is .Ident { name } {
+                let nm: str = name.clone()
+                if k_expr_looks_float(g, right) || op == .DivAssign {
+                    let _ = g.promoted_f32.insert(nm)
+                }
+            }
+            k_prescan_expr(mut g, right)
+        },
+        .Binary { left, right, .. } => {
+            k_prescan_expr(mut g, left)
+            k_prescan_expr(mut g, right)
+        },
+        _ => {},
+    }
+}
+
+priv fn k_prescan_f32(mut g: KernelGen, sid: u32) {
+    if sid == bloodjs.NO_NODE { return }
+    match g.ast.stmts[sid.to_u64()] {
+        .Block { stmts } => {
+            let list: Vec<u32> = stmts.clone()
+            for s in list { k_prescan_f32(mut g, s) }
+        },
+        .VarDecl { items, .. } => {
+            let decls: Vec<(str, u32)> = Vec.with_capacity(items.len())
+            for it in items { decls.push((it.name.clone(), it.init)) }
+            for d in decls {
+                let nm: str = d.0.clone()
+                let init: u32 = d.1
+                if init != bloodjs.NO_NODE {
+                    if g.ast.exprs[init.to_u64()] is .Member { obj, prop, .. } {
+                        if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == g.ctx_param && prop == "transforms" {
+                            g.vars.push(KVar {
+                                name: nm.clone(),
+                                ty: .HostTransforms,
+                                is_state: false,
+                                is_const: false,
+                                const_val: 0.0,
+                                ctx_off: 0u32,
+                                pin_reg: 20u32,
+                                fpin_reg: 0u32,
+                                stack_off: 0u32,
+                                stride_mul: 0u64,
+                            })
+                            continue
+                        }
+                    }
+                    if k_expr_looks_float(g, init) {
+                        let _ = g.promoted_f32.insert(nm)
+                    }
+                }
+            }
+        },
+        .If { cons, alt, .. } => {
+            k_prescan_f32(mut g, cons)
+            k_prescan_f32(mut g, alt)
+        },
+        .While { body, .. } | .DoWhile { body, .. } => k_prescan_f32(mut g, body),
+        .For { init_stmt, body, .. } => {
+            k_prescan_f32(mut g, init_stmt)
+            k_prescan_f32(mut g, body)
+        },
+        .ExprStmt { expr } => k_prescan_expr(mut g, expr),
+        _ => {},
+    }
+}
+
+priv fn k_find_state_len(g: KernelGen, obj_eid: u32) -> u64 {
+    if g.ast.exprs[obj_eid.to_u64()] is .Ident { name } {
+        for f in g.state_fields {
+            if f.name == name { return f.arr_len }
+        }
+    }
+    0u64
+}
+
+// Load the raw base pointer of a TypedArray expression into `dst_x` (or return its pinned X register!).
+priv fn k_ta_ptr_reg(mut g: KernelGen, obj_eid: u32, fallback_x: u32) -> (u32, KTy) fails { bloodjs.JsError } {
+    match g.ast.exprs[obj_eid.to_u64()] {
+        .Ident { name } => {
+            let .Some(v) = g.find_var(name) else {
+                fail bloodjs.js_compile_err("JIT kernel: unknown TypedArray `${name}`")
+            }
+            if v.ty == .HostTransforms {
+                return (20u32, .HostTransforms)
+            }
+            if v.pin_reg >= 21u32 {
+                return (v.pin_reg, v.ty)
+            }
+            if v.is_state {
+                g.a.ldr_x_imm(fallback_x, 19u32, v.ctx_off)
+                return (fallback_x, v.ty)
+            }
+            fail bloodjs.js_compile_err("JIT kernel: non-state TypedArray `${name}`")
+        },
+        .Member { obj, prop, .. } => {
+            if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == g.ctx_param && prop == "transforms" {
+                return (20u32, .HostTransforms)
+            }
+            fail bloodjs.js_compile_err("JIT kernel: unsupported TypedArray member")
+        },
+        _ => fail bloodjs.js_compile_err("JIT kernel: unsupported TypedArray target"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar ARM64 Expression Emitter (f32 in s0..s7, i32/i64 in x9..x15)
+// ---------------------------------------------------------------------------
+
+// Emit scalar integer expression -> result in `x_dst` (sign-extended i32 in X/W).
+// Uses `x_dst..15` and `s_tmp..7` as scratch.
+priv fn k_emit_i32(mut g: KernelGen, eid: u32, x_dst: u32, s_tmp: u32) fails { bloodjs.JsError } {
+    if x_dst > 14u32 { fail bloodjs.js_compile_err("JIT kernel: int reg depth exceeded") }
+    let ty: KTy = k_infer_expr(g, eid)
+    if ty == .F32 {
+        k_emit_f32(mut g, eid, s_tmp, x_dst)?
+        if g.use_f64 {
+            g.a.fcvtzs_x_d(x_dst, s_tmp)
+        } else {
+            g.a.fcvtzs_w_s(x_dst, s_tmp)
+        }
+        g.a.sxtw(x_dst, x_dst)
+        return
+    }
+    match g.ast.exprs[eid.to_u64()] {
+        .Int { val } => {
+            g.a.mov_imm64(x_dst, val.to_i64().to_u64())
+        },
+        .Bool { val } => {
+            g.a.movz_x(x_dst, if val { 1u32 } else { 0u32 }, 0u32)
+        },
+        .Ident { name } => {
+            let .Some(v) = g.find_var(name) else {
+                fail bloodjs.js_compile_err("JIT kernel: unbound int ident `${name}`")
+            }
+            if v.is_const {
+                g.a.mov_imm64(x_dst, v.const_val.to_i32().to_i64().to_u64())
+            } else if v.is_state {
+                g.a.ldr_w_imm(x_dst, 19u32, v.ctx_off)
+                g.a.sxtw(x_dst, x_dst)
+            } else if v.pin_reg >= 21u32 {
+                g.a.mov_x(x_dst, v.pin_reg)
+            } else {
+                g.a.ldr_x_imm(x_dst, SP, v.stack_off)
+            }
+        },
+        .Unary { op, arg } => {
+            k_emit_i32(mut g, arg, x_dst, s_tmp)?
+            match op {
+                .Neg => {
+                    g.a.sub_w(x_dst, XZR, x_dst)
+                    g.a.sxtw(x_dst, x_dst)
+                },
+                .BitNot => {
+                    g.a.mov_imm32(15u32, 0xFFFF_FFFFu32)
+                    g.a.eor_w(x_dst, x_dst, 15u32)
+                    g.a.sxtw(x_dst, x_dst)
+                },
+                .Not => {
+                    g.a.cmp_w_imm(x_dst, 0u32)
+                    g.a.movz_x(x_dst, 1u32, 0u32)
+                    g.a.csel_x(x_dst, x_dst, XZR, COND_EQ)
+                },
+                _ => fail bloodjs.js_compile_err("JIT kernel: unsupported i32 unary"),
+            }
+        },
+        .Binary { op, left, right } => {
+            match op {
+                .Add | .Sub | .Mul | .Mod | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => {
+                    if op == .Mul {
+                        if g.ast.exprs[right.to_u64()] is .Int { val } && val == 12i32 {
+                            k_emit_i32(mut g, left, x_dst, s_tmp)?
+                            g.a.add_x_lsl(x_dst, x_dst, x_dst, 1u32) // * 3
+                            g.a.lsl_x_imm(x_dst, x_dst, 2u32)         // * 12
+                            return
+                        }
+                    }
+                    k_emit_i32(mut g, left, x_dst, s_tmp)?
+                    k_emit_i32(mut g, right, x_dst + 1u32, s_tmp)?
+                    let r: u32 = x_dst + 1u32
+                    match op {
+                        .Add => { g.a.add_w(x_dst, x_dst, r); g.a.sxtw(x_dst, x_dst) },
+                        .Sub => { g.a.sub_w(x_dst, x_dst, r); g.a.sxtw(x_dst, x_dst) },
+                        .Mul => { g.a.mul_w(x_dst, x_dst, r); g.a.sxtw(x_dst, x_dst) },
+                        .Mod => {
+                            let ok_lbl: u64 = g.a.new_label()
+                            let done_lbl: u64 = g.a.new_label()
+                            g.a.cbnz_w(r, ok_lbl)
+                            g.a.movz_x(x_dst, 0u32, 0u32)
+                            g.a.b(done_lbl)
+                            g.a.bind(ok_lbl)
+                            g.a.sdiv_w(15u32, x_dst, r)
+                            g.a.msub_w(x_dst, 15u32, r, x_dst)
+                            g.a.sxtw(x_dst, x_dst)
+                            g.a.bind(done_lbl)
+                        },
+                        .BitAnd => { g.a.and_w(x_dst, x_dst, r); g.a.sxtw(x_dst, x_dst) },
+                        .BitOr => { g.a.orr_w(x_dst, x_dst, r); g.a.sxtw(x_dst, x_dst) },
+                        .BitXor => { g.a.eor_w(x_dst, x_dst, r); g.a.sxtw(x_dst, x_dst) },
+                        .UShr => {
+                            // `x >>> 0` zero-extends 32-bit unsigned into X
+                            if g.ast.exprs[right.to_u64()] is .Int { val } && val == 0i32 {
+                                g.a.and_w(x_dst, x_dst, x_dst) // clears upper 32 bits of X
+                            } else {
+                                g.a.mov_imm32(15u32, 31u32)
+                                g.a.and_w(r, r, 15u32)
+                                g.a.emit(0x1AC0_2400u32 | ((r & 31u32) << 16u32) | ((x_dst & 31u32) << 5u32) | (x_dst & 31u32))
+                            }
+                        },
+                        .Shl => {
+                            g.a.mov_imm32(15u32, 31u32)
+                            g.a.and_w(r, r, 15u32)
+                            g.a.emit(0x1AC0_2000u32 | ((r & 31u32) << 16u32) | ((x_dst & 31u32) << 5u32) | (x_dst & 31u32))
+                            g.a.sxtw(x_dst, x_dst)
+                        },
+                        .Shr => {
+                            g.a.mov_imm32(15u32, 31u32)
+                            g.a.and_w(r, r, 15u32)
+                            g.a.emit(0x1AC0_2800u32 | ((r & 31u32) << 16u32) | ((x_dst & 31u32) << 5u32) | (x_dst & 31u32))
+                            g.a.sxtw(x_dst, x_dst)
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {
+                    // Boolean comparison result as 0/1
+                    let f_lbl: u64 = g.a.new_label()
+                    let e_lbl: u64 = g.a.new_label()
+                    k_emit_branch_if_false(mut g, eid, f_lbl, x_dst, s_tmp)?
+                    g.a.movz_x(x_dst, 1u32, 0u32)
+                    g.a.b(e_lbl)
+                    g.a.bind(f_lbl)
+                    g.a.movz_x(x_dst, 0u32, 0u32)
+                    g.a.bind(e_lbl)
+                },
+            }
+        },
+        .Cond { cond, cons, alt } => {
+            let e_lbl: u64 = g.a.new_label()
+            let end_lbl: u64 = g.a.new_label()
+            k_emit_branch_if_false(mut g, cond, e_lbl, x_dst, s_tmp)?
+            k_emit_i32(mut g, cons, x_dst, s_tmp)?
+            g.a.b(end_lbl)
+            g.a.bind(e_lbl)
+            k_emit_i32(mut g, alt, x_dst, s_tmp)?
+            g.a.bind(end_lbl)
+        },
+        .Member { obj, prop, .. } => {
+            let ot: KTy = k_infer_expr(g, obj)
+            if ot == .HostCtx && prop == "tick" {
+                g.a.ldr_w_imm(x_dst, 19u32, CTX_TICK_I32)
+                g.a.sxtw(x_dst, x_dst)
+            } else if k_is_ta(ot) && prop == "length" {
+                if ot == .HostTransforms {
+                    g.a.ldr_x_imm(x_dst, 19u32, CTX_TRANSFORMS_LEN)
+                } else {
+                    let slen: u64 = k_find_state_len(g, obj)
+                    g.a.mov_imm64(x_dst, slen)
+                }
+            } else {
+                fail bloodjs.js_compile_err("JIT kernel: unsupported i32 member `${prop}`")
+            }
+        },
+        .Index { obj, idx, .. } => {
+            let (base_r, tty) = k_ta_ptr_reg(mut g, obj, 15u32)?
+            let idx_r: u32 = x_dst
+            k_emit_i32(mut g, idx, idx_r, s_tmp)?
+            match tty {
+                .TaI32 => g.a.ldrsw_reg_lsl2(x_dst, base_r, idx_r),
+                .TaU32 => g.a.ldr_w_reg_lsl2(x_dst, base_r, idx_r),
+                .TaU16 => g.a.ldrh_reg_lsl1(x_dst, base_r, idx_r),
+                .TaU8 => g.a.ldrb_reg(x_dst, base_r, idx_r),
+                _ => fail bloodjs.js_compile_err("JIT kernel: non-int TA in i32 index"),
+            }
+        },
+        .Call { callee, args } => {
+            let a_list: Vec<u32> = args.clone()
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } && a_list.len() == 1u64 {
+                if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                    k_emit_f32(mut g, a_list[0], s_tmp, x_dst)?
+                    match prop {
+                        "floor" => {
+                            g.a.frintm_s(s_tmp, s_tmp)
+                            g.a.fcvtzs_w_s(x_dst, s_tmp)
+                            g.a.sxtw(x_dst, x_dst)
+                            return
+                        },
+                        "ceil" => {
+                            g.a.frintp_s(s_tmp, s_tmp)
+                            g.a.fcvtzs_w_s(x_dst, s_tmp)
+                            g.a.sxtw(x_dst, x_dst)
+                            return
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            fail bloodjs.js_compile_err("JIT kernel: unsupported i32 call")
+        },
+        _ => fail bloodjs.js_compile_err("JIT kernel: unsupported i32 expr"),
+    }
+}
+
+// Emit scalar f32 minimax `sin(s_in)` -> `s_out` (uses `s_t0..s_t2` and `w_scr`) — zero calls!
+priv fn k_emit_scalar_sin_f32(mut a: Arm64Asm, s_out: u32, s_in: u32, s_t0: u32, s_t1: u32, s_t2: u32, w_scr: u32) {
+    a.fmov_s_imm(s_t0, w_scr, 0.15915494309189535f32)
+    a.fmul_s(s_t0, s_in, s_t0)
+    a.frintn_s(s_t0, s_t0)
+    a.fmov_s_imm(s_t1, w_scr, 6.283185307179586f32)
+    a.fmul_s(s_t0, s_t0, s_t1)
+    a.fsub_s(s_t0, s_in, s_t0) // r in s_t0
+    a.fmov_s_imm(s_t1, w_scr, 1.5707963267948966f32)
+    a.fmov_s_imm(s_t2, w_scr, 3.141592653589793f32)
+    a.fsub_s(s_t2, s_t2, s_t0) // pi - r
+    a.fcmp_s(s_t0, s_t1)
+    a.fcsel_s(s_out, s_t2, s_t0, COND_GT)
+    a.fneg_s(s_t1, s_t1) // -pi/2
+    a.fmov_s_imm(s_t2, w_scr, -3.141592653589793f32)
+    a.fsub_s(s_t2, s_t2, s_t0)
+    a.fcmp_s(s_t0, s_t1)
+    a.fcsel_s(s_t0, s_t2, s_out, COND_LT) // s in s_t0
+    a.fmul_s(s_t1, s_t0, s_t0) // s2
+    a.fmov_s_imm(s_t2, w_scr, 2.7525562e-6f32)
+    a.fmov_s_imm(s_out, w_scr, -0.00019840874f32)
+    a.fmadd_s(s_t2, s_t1, s_t2, s_out)
+    a.fmov_s_imm(s_out, w_scr, 0.0083333310f32)
+    a.fmadd_s(s_t2, s_t1, s_t2, s_out)
+    a.fmov_s_imm(s_out, w_scr, -0.16666667f32)
+    a.fmadd_s(s_t2, s_t1, s_t2, s_out)
+    a.fmul_s(s_t1, s_t0, s_t1)
+    a.fmadd_s(s_out, s_t1, s_t2, s_t0)
+}
+
+priv fn k_emit_scalar_cos_f32(mut a: Arm64Asm, s_out: u32, s_in: u32, s_t0: u32, s_t1: u32, s_t2: u32, w_scr: u32) {
+    a.fmov_s_imm(s_t0, w_scr, 0.15915494309189535f32)
+    a.fmul_s(s_t0, s_in, s_t0)
+    a.frintn_s(s_t0, s_t0)
+    a.fmov_s_imm(s_t1, w_scr, 6.283185307179586f32)
+    a.fmul_s(s_t0, s_t0, s_t1)
+    a.fsub_s(s_t0, s_in, s_t0)
+    a.fabs_s(s_t0, s_t0) // r
+    a.fmov_s_imm(s_t1, w_scr, 1.5707963267948966f32)
+    a.fmov_s_imm(s_t2, w_scr, 3.141592653589793f32)
+    a.fsub_s(s_t2, s_t2, s_t0)
+    a.fcmp_s(s_t0, s_t1)
+    a.movz_x(w_scr, 1u32, 0u32)
+    a.csel_x(15u32, w_scr, XZR, COND_GT) // flip in x15
+    a.fcsel_s(s_t0, s_t2, s_t0, COND_GT) // s
+    a.fmul_s(s_t1, s_t0, s_t0)           // s2
+    a.fmov_s_imm(s_t2, w_scr, 2.47609e-5f32)
+    a.fmov_s_imm(s_out, w_scr, -0.0013888397f32)
+    a.fmadd_s(s_t2, s_t1, s_t2, s_out)
+    a.fmov_s_imm(s_out, w_scr, 0.0416666418f32)
+    a.fmadd_s(s_t2, s_t1, s_t2, s_out)
+    a.fmov_s_imm(s_out, w_scr, -0.5f32)
+    a.fmadd_s(s_t2, s_t1, s_t2, s_out)
+    a.fmov_s_imm(s_out, w_scr, 1.0f32)
+    a.fmadd_s(s_t0, s_t1, s_t2, s_out)   // c
+    a.fneg_s(s_t1, s_t0)
+    a.cmp_x_imm(15u32, 0u32)
+    a.fcsel_s(s_out, s_t1, s_t0, COND_NE)
+}
+
+// Emit scalar float expression -> result in `s_dst` (`s` if !use_f64, `d` if use_f64).
+priv fn k_emit_f32(mut g: KernelGen, eid: u32, s_dst: u32, x_tmp: u32) fails { bloodjs.JsError } {
+    if s_dst > 7u32 { fail bloodjs.js_compile_err("JIT kernel: float reg depth exceeded") }
+    let ty: KTy = k_infer_expr(g, eid)
+    if ty == .I32 || ty == .Bool {
+        k_emit_i32(mut g, eid, x_tmp, s_dst)?
+        if g.use_f64 { g.a.scvtf_d_x(s_dst, x_tmp) } else { g.a.scvtf_s_w(s_dst, x_tmp) }
+        return
+    }
+    match g.ast.exprs[eid.to_u64()] {
+        .Num { val } => if g.use_f64 { g.a.fmov_d_imm(s_dst, x_tmp, val) } else { g.a.fmov_s_imm(s_dst, x_tmp, val.to_f32()) },
+        .Int { val } => if g.use_f64 { g.a.fmov_d_imm(s_dst, x_tmp, val.to_f64()) } else { g.a.fmov_s_imm(s_dst, x_tmp, val.to_f32()) },
+        .Ident { name } => {
+            let .Some(v) = g.find_var(name) else {
+                fail bloodjs.js_compile_err("JIT kernel: unbound float ident `${name}`")
+            }
+            if v.is_const {
+                if g.use_f64 { g.a.fmov_d_imm(s_dst, x_tmp, v.const_val) } else { g.a.fmov_s_imm(s_dst, x_tmp, v.const_val.to_f32()) }
+            } else if v.is_state {
+                if g.use_f64 { g.a.ldr_d_imm(s_dst, 19u32, v.ctx_off) } else { g.a.ldr_s_imm(s_dst, 19u32, v.ctx_off) }
+            } else if v.fpin_reg >= 8u32 {
+                if g.use_f64 { g.a.fmov_d(s_dst, v.fpin_reg) } else { g.a.fmov_s(s_dst, v.fpin_reg) }
+            } else {
+                if g.use_f64 { g.a.ldr_d_imm(s_dst, SP, v.stack_off) } else { g.a.ldr_s_imm(s_dst, SP, v.stack_off) }
+            }
+        },
+        .Unary { op, arg } => {
+            k_emit_f32(mut g, arg, s_dst, x_tmp)?
+            match op {
+                .Neg => if g.use_f64 { g.a.fneg_d(s_dst, s_dst) } else { g.a.fneg_s(s_dst, s_dst) },
+                .Pos => {},
+                _ => fail bloodjs.js_compile_err("JIT kernel: unsupported f32 unary"),
+            }
+        },
+        .Binary { op, left, right } => {
+            if op == .Or {
+                // JS numeric fallback `x || 1`
+                k_emit_f32(mut g, left, s_dst, x_tmp)?
+                k_emit_f32(mut g, right, s_dst + 1u32, x_tmp)?
+                if g.use_f64 {
+                    g.a.fmov_d_imm(15u32, x_tmp, 0.0)
+                    g.a.fcmp_d(s_dst, 15u32)
+                    g.a.fcsel_d(s_dst, s_dst, s_dst + 1u32, COND_NE)
+                } else {
+                    g.a.fcmp_s_zero(s_dst)
+                    g.a.fcsel_s(s_dst, s_dst, s_dst + 1u32, COND_NE)
+                }
+                return
+            }
+            if op == .Mod {
+                // Float modulo `a % b = a - floor(a / b) * b` (for positive b)
+                k_emit_f32(mut g, left, s_dst, x_tmp)?
+                k_emit_f32(mut g, right, s_dst + 1u32, x_tmp)?
+                let s_q: u32 = if s_dst + 2u32 <= 7u32 { s_dst + 2u32 } else { 15u32 }
+                if g.use_f64 {
+                    g.a.fdiv_d(s_q, s_dst, s_dst + 1u32)
+                    g.a.emit(0x1E65_4000u32 | ((s_q & 31u32) << 5u32) | (s_q & 31u32)) // frintm d
+                    g.a.fmul_d(s_q, s_q, s_dst + 1u32)
+                    g.a.fsub_d(s_dst, s_dst, s_q)
+                } else {
+                    g.a.fdiv_s(s_q, s_dst, s_dst + 1u32)
+                    g.a.frintm_s(s_q, s_q)
+                    g.a.fmul_s(s_q, s_q, s_dst + 1u32)
+                    g.a.fsub_s(s_dst, s_dst, s_q)
+                }
+                return
+            }
+            k_emit_f32(mut g, left, s_dst, x_tmp)?
+            k_emit_f32(mut g, right, s_dst + 1u32, x_tmp)?
+            if g.use_f64 {
+                match op {
+                    .Add => g.a.fadd_d(s_dst, s_dst, s_dst + 1u32),
+                    .Sub => g.a.fsub_d(s_dst, s_dst, s_dst + 1u32),
+                    .Mul => g.a.fmul_d(s_dst, s_dst, s_dst + 1u32),
+                    .Div => g.a.fdiv_d(s_dst, s_dst, s_dst + 1u32),
+                    _ => fail bloodjs.js_compile_err("JIT kernel: unsupported f64 binop"),
+                }
+            } else {
+                match op {
+                    .Add => g.a.fadd_s(s_dst, s_dst, s_dst + 1u32),
+                    .Sub => g.a.fsub_s(s_dst, s_dst, s_dst + 1u32),
+                    .Mul => g.a.fmul_s(s_dst, s_dst, s_dst + 1u32),
+                    .Div => g.a.fdiv_s(s_dst, s_dst, s_dst + 1u32),
+                    _ => fail bloodjs.js_compile_err("JIT kernel: unsupported f32 binop"),
+                }
+            }
+        },
+        .Cond { cond, cons, alt } => {
+            let e_lbl: u64 = g.a.new_label()
+            let end_lbl: u64 = g.a.new_label()
+            k_emit_branch_if_false(mut g, cond, e_lbl, x_tmp, s_dst)?
+            k_emit_f32(mut g, cons, s_dst, x_tmp)?
+            g.a.b(end_lbl)
+            g.a.bind(e_lbl)
+            k_emit_f32(mut g, alt, s_dst, x_tmp)?
+            g.a.bind(end_lbl)
+        },
+        .Member { obj, prop, .. } => {
+            let ot: KTy = k_infer_expr(g, obj)
+            if ot == .HostCtx {
+                match prop {
+                    "dt" => if g.use_f64 { g.a.ldr_d_imm(s_dst, 19u32, CTX_DT_F64) } else { g.a.ldr_s_imm(s_dst, 19u32, CTX_DT_F32) },
+                    "time" => if g.use_f64 { g.a.ldr_d_imm(s_dst, 19u32, CTX_TIME_F64) } else { g.a.ldr_s_imm(s_dst, 19u32, CTX_TIME_F32) },
+                    _ => fail bloodjs.js_compile_err("JIT kernel: unsupported ctx prop `${prop}`"),
+                }
+            } else if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                match prop {
+                    "PI" => if g.use_f64 { g.a.fmov_d_imm(s_dst, x_tmp, std.f64.PI) } else { g.a.fmov_s_imm(s_dst, x_tmp, 3.141592653589793f32) },
+                    "E" => if g.use_f64 { g.a.fmov_d_imm(s_dst, x_tmp, std.f64.E) } else { g.a.fmov_s_imm(s_dst, x_tmp, 2.718281828459045f32) },
+                    _ => fail bloodjs.js_compile_err("JIT kernel: unsupported Math.${prop}"),
+                }
+            } else {
+                fail bloodjs.js_compile_err("JIT kernel: unsupported float member `${prop}`")
+            }
+        },
+        .Index { obj, idx, .. } => {
+            let (base_r, tty) = k_ta_ptr_reg(mut g, obj, 15u32)?
+            // Fast path: `buf[b + CONST_OFF]` uses single immediate-offset `ldr s, [addr, #off*4]`!
+            if tty != .TaF64 && g.ast.exprs[idx.to_u64()] is .Binary { op: .Add, left, right } {
+                if g.ast.exprs[right.to_u64()] is .Int { val: ov } && ov >= 0i32 && ov <= 64i32 {
+                    k_emit_i32(mut g, left, x_tmp, s_dst)?
+                    g.a.add_x_lsl(14u32, base_r, x_tmp, 2u32)
+                    g.a.ldr_s_imm(s_dst, 14u32, ov.to_u32() * 4u32)
+                    if g.use_f64 { g.a.fcvt_d_s(s_dst, s_dst) }
+                    return
+                }
+            }
+            k_emit_i32(mut g, idx, x_tmp, s_dst)?
+            match tty {
+                .HostTransforms | .TaF32 => {
+                    g.a.ldr_s_reg_lsl2(s_dst, base_r, x_tmp)
+                    if g.use_f64 { g.a.fcvt_d_s(s_dst, s_dst) }
+                },
+                .TaF64 => {
+                    g.a.ldr_d_reg_lsl3(s_dst, base_r, x_tmp)
+                    if !g.use_f64 { g.a.fcvt_s_d(s_dst, s_dst) }
+                },
+                _ => fail bloodjs.js_compile_err("JIT kernel: non-float TA in f32 index"),
+            }
+        },
+        .Call { callee, args } => {
+            let a_list: Vec<u32> = args.clone()
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
+                let pname: str = prop.clone()
+                if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                    if a_list.len() == 1u64 {
+                        k_emit_f32(mut g, a_list[0], s_dst, x_tmp)?
+                        match pname {
+                            "sqrt" => if g.use_f64 { g.a.fsqrt_d(s_dst, s_dst) } else { g.a.fsqrt_s(s_dst, s_dst) },
+                            "abs" => if g.use_f64 { g.a.fabs_d(s_dst, s_dst) } else { g.a.fabs_s(s_dst, s_dst) },
+                            "round" => if g.use_f64 { g.a.emit(0x1E64_4000u32 | ((s_dst & 31u32) << 5u32) | (s_dst & 31u32)) } else { g.a.frintn_s(s_dst, s_dst) },
+                            "sign" => {
+                                let s_one: u32 = 13u32
+                                let s_neg: u32 = 14u32
+                                let s_z: u32 = 15u32
+                                if g.use_f64 {
+                                    g.a.fmov_d_imm(s_one, x_tmp, 1.0)
+                                    g.a.fmov_d_imm(s_neg, x_tmp, -1.0)
+                                    g.a.fmov_d_imm(s_z, x_tmp, 0.0)
+                                    g.a.fcmp_d(s_dst, s_z)
+                                    g.a.fcsel_d(s_z, s_neg, s_z, COND_LT)
+                                    g.a.fcsel_d(s_dst, s_one, s_z, COND_GT)
+                                } else {
+                                    g.a.fmov_s_imm(s_one, x_tmp, 1.0f32)
+                                    g.a.fmov_s_imm(s_neg, x_tmp, -1.0f32)
+                                    g.a.fmov_s_imm(s_z, x_tmp, 0.0f32)
+                                    g.a.fcmp_s_zero(s_dst)
+                                    g.a.fcsel_s(s_z, s_neg, s_z, COND_LT)
+                                    g.a.fcsel_s(s_dst, s_one, s_z, COND_GT)
+                                }
+                            },
+                            "sin" => {
+                                if g.in_cold_init || g.use_f64 {
+                                    if s_dst != 0u32 {
+                                        if g.use_f64 { g.a.fmov_d(0u32, s_dst) } else { g.a.fmov_s(0u32, s_dst) }
+                                    }
+                                    if !g.use_f64 { g.a.fcvt_d_s(0u32, 0u32) }
+                                    g.a.ldr_x_imm(15u32, 19u32, CTX_SIN_FN)
+                                    g.a.blr(15u32)
+                                    if g.use_f64 { if s_dst != 0u32 { g.a.fmov_d(s_dst, 0u32) } } else { g.a.fcvt_s_d(s_dst, 0u32) }
+                                } else {
+                                    k_emit_scalar_sin_f32(mut g.a, s_dst, s_dst, 13u32, 14u32, 15u32, x_tmp)
+                                }
+                            },
+                            "cos" => {
+                                if g.in_cold_init || g.use_f64 {
+                                    if s_dst != 0u32 {
+                                        if g.use_f64 { g.a.fmov_d(0u32, s_dst) } else { g.a.fmov_s(0u32, s_dst) }
+                                    }
+                                    if !g.use_f64 { g.a.fcvt_d_s(0u32, 0u32) }
+                                    g.a.ldr_x_imm(15u32, 19u32, CTX_COS_FN)
+                                    g.a.blr(15u32)
+                                    if g.use_f64 { if s_dst != 0u32 { g.a.fmov_d(s_dst, 0u32) } } else { g.a.fcvt_s_d(s_dst, 0u32) }
+                                } else {
+                                    k_emit_scalar_cos_f32(mut g.a, s_dst, s_dst, 13u32, 14u32, 15u32, x_tmp)
+                                }
+                            },
+                            _ => fail bloodjs.js_compile_err("JIT kernel: unsupported Math.${pname}"),
+                        }
+                        return
+                    } else if a_list.len() == 2u64 {
+                        k_emit_f32(mut g, a_list[0], s_dst, x_tmp)?
+                        k_emit_f32(mut g, a_list[1], s_dst + 1u32, x_tmp)?
+                        match pname {
+                            "hypot" => {
+                                if g.use_f64 {
+                                    g.a.fmul_d(s_dst, s_dst, s_dst)
+                                    g.a.fmadd_d(s_dst, s_dst + 1u32, s_dst + 1u32, s_dst)
+                                    g.a.fsqrt_d(s_dst, s_dst)
+                                } else {
+                                    g.a.fmul_s(s_dst, s_dst, s_dst)
+                                    g.a.fmadd_s(s_dst, s_dst + 1u32, s_dst + 1u32, s_dst)
+                                    g.a.fsqrt_s(s_dst, s_dst)
+                                }
+                            },
+                            "min" => if g.use_f64 { g.a.emit(0x1E60_7800u32 | (((s_dst + 1u32) & 31u32) << 16u32) | ((s_dst & 31u32) << 5u32) | (s_dst & 31u32)) } else { g.a.fminnm_s(s_dst, s_dst, s_dst + 1u32) },
+                            "max" => if g.use_f64 { g.a.emit(0x1E60_6800u32 | (((s_dst + 1u32) & 31u32) << 16u32) | ((s_dst & 31u32) << 5u32) | (s_dst & 31u32)) } else { g.a.fmaxnm_s(s_dst, s_dst, s_dst + 1u32) },
+                            "atan2" => {
+                                if g.use_f64 {
+                                    g.a.fcvt_s_d(12u32, s_dst)
+                                    g.a.fcvt_s_d(13u32, s_dst + 1u32)
+                                    g.a.dup_4s_s0(12u32, 12u32)
+                                    g.a.dup_4s_s0(13u32, 13u32)
+                                    g.a.emit_neon_atan2_4s(12u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32, 19u32, x_tmp)
+                                    g.a.fcvt_d_s(s_dst, 12u32)
+                                } else {
+                                    g.a.dup_4s_s0(12u32, s_dst)
+                                    g.a.dup_4s_s0(13u32, s_dst + 1u32)
+                                    g.a.emit_neon_atan2_4s(s_dst, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32, 19u32, x_tmp)
+                                }
+                            },
+                            _ => fail bloodjs.js_compile_err("JIT kernel: unsupported Math.${pname}"),
+                        }
+                        return
+                    }
+                }
+            }
+            fail bloodjs.js_compile_err("JIT kernel: unsupported float call")
+        },
+        _ => fail bloodjs.js_compile_err("JIT kernel: unsupported f32 expr"),
+    }
+}
+
+priv fn k_emit_branch_if_false(mut g: KernelGen, cond_id: u32, false_lbl: u64, x_tmp: u32, s_tmp: u32) fails { bloodjs.JsError } {
+    match g.ast.exprs[cond_id.to_u64()] {
+        .Unary { op: .Not, arg } => {
+            let skip_lbl: u64 = g.a.new_label()
+            k_emit_branch_if_false(mut g, arg, skip_lbl, x_tmp, s_tmp)?
+            g.a.b(false_lbl)
+            g.a.bind(skip_lbl)
+            return
+        },
+        .Binary { op: .And, left, right } => {
+            k_emit_branch_if_false(mut g, left, false_lbl, x_tmp, s_tmp)?
+            k_emit_branch_if_false(mut g, right, false_lbl, x_tmp, s_tmp)?
+            return
+        },
+        .Binary { op: .Or, left, right } => {
+            let true_lbl: u64 = g.a.new_label()
+            let next_lbl: u64 = g.a.new_label()
+            k_emit_branch_if_false(mut g, left, next_lbl, x_tmp, s_tmp)?
+            g.a.b(true_lbl)
+            g.a.bind(next_lbl)
+            k_emit_branch_if_false(mut g, right, false_lbl, x_tmp, s_tmp)?
+            g.a.bind(true_lbl)
+            return
+        },
+        .Binary { op, left, right } => {
+            match op {
+                .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe => {
+                    let lt: KTy = k_infer_expr(g, left)
+                    let rt: KTy = k_infer_expr(g, right)
+                    if lt == .F32 || rt == .F32 {
+                        k_emit_f32(mut g, left, s_tmp, x_tmp)?
+                        k_emit_f32(mut g, right, s_tmp + 1u32, x_tmp)?
+                        if g.use_f64 { g.a.fcmp_d(s_tmp, s_tmp + 1u32) } else { g.a.fcmp_s(s_tmp, s_tmp + 1u32) }
+                        let inv: u32 = match op {
+                            .Lt => COND_GE,
+                            .Le => COND_GT,
+                            .Gt => COND_LE,
+                            .Ge => COND_LT,
+                            .Eq | .StrictEq => COND_NE,
+                            _ => COND_EQ,
+                        }
+                        g.a.b_cond(inv, false_lbl)
+                        return
+                    } else {
+                        if g.ast.exprs[right.to_u64()] is .Int { val } && val >= 0i32 && val <= 4095i32 {
+                            k_emit_i32(mut g, left, x_tmp, s_tmp)?
+                            g.a.cmp_w_imm(x_tmp, val.to_u32())
+                        } else if k_eval_const(g.ast, g.const_nums, right) is .Some(cv) && cv >= 0.0 && cv <= 4095.0 && cv == cv.floor() {
+                            k_emit_i32(mut g, left, x_tmp, s_tmp)?
+                            g.a.cmp_w_imm(x_tmp, cv.to_u32())
+                        } else {
+                            k_emit_i32(mut g, left, x_tmp, s_tmp)?
+                            k_emit_i32(mut g, right, x_tmp + 1u32, s_tmp)?
+                            g.a.cmp_w(x_tmp, x_tmp + 1u32)
+                        }
+                        let inv: u32 = match op {
+                            .Lt => COND_GE,
+                            .Le => COND_GT,
+                            .Gt => COND_LE,
+                            .Ge => COND_LT,
+                            .Eq | .StrictEq => COND_NE,
+                            _ => COND_EQ,
+                        }
+                        g.a.b_cond(inv, false_lbl)
+                        return
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    let ty: KTy = k_infer_expr(g, cond_id)
+    if ty == .F32 {
+        k_emit_f32(mut g, cond_id, s_tmp, x_tmp)?
+        if g.use_f64 {
+            g.a.fmov_d_imm(15u32, x_tmp, 0.0)
+            g.a.fcmp_d(s_tmp, 15u32)
+        } else {
+            g.a.fcmp_s_zero(s_tmp)
+        }
+        g.a.b_cond(COND_EQ, false_lbl)
+    } else {
+        k_emit_i32(mut g, cond_id, x_tmp, s_tmp)?
+        g.a.cbz_w(x_tmp, false_lbl)
+    }
+}
+
+priv fn k_emit_stmt_expr(mut g: KernelGen, eid: u32) fails { bloodjs.JsError } {
+    match g.ast.exprs[eid.to_u64()] {
+        .Update { is_inc, arg, .. } => {
+            if g.ast.exprs[arg.to_u64()] is .Ident { name } {
+                let .Some(v) = g.find_var(name) else {
+                    fail bloodjs.js_compile_err("JIT kernel: unknown update `${name}`")
+                }
+                if v.ty == .F32 {
+                    if v.is_state { g.a.ldr_s_imm(0u32, 19u32, v.ctx_off) } else { g.a.ldr_s_imm(0u32, SP, v.stack_off) }
+                    g.a.fmov_s_imm(1u32, 9u32, if is_inc { 1.0f32 } else { -1.0f32 })
+                    g.a.fadd_s(0u32, 0u32, 1u32)
+                    if v.is_state { g.a.str_s_imm(0u32, 19u32, v.ctx_off) } else { g.a.str_s_imm(0u32, SP, v.stack_off) }
+                } else {
+                    if v.pin_reg >= 21u32 {
+                        if is_inc { g.a.add_x_imm(v.pin_reg, v.pin_reg, 1u32) } else { g.a.sub_x_imm(v.pin_reg, v.pin_reg, 1u32) }
+                    } else if v.is_state {
+                        g.a.ldr_w_imm(9u32, 19u32, v.ctx_off)
+                        if is_inc { g.a.add_w_imm(9u32, 9u32, 1u32) } else { g.a.movz_w(10u32, 1u32, 0u32); g.a.sub_w(9u32, 9u32, 10u32) }
+                        g.a.str_w_imm(9u32, 19u32, v.ctx_off)
+                    } else {
+                        g.a.ldr_x_imm(9u32, SP, v.stack_off)
+                        if is_inc { g.a.add_x_imm(9u32, 9u32, 1u32) } else { g.a.sub_x_imm(9u32, 9u32, 1u32) }
+                        g.a.str_x_imm(9u32, SP, v.stack_off)
+                    }
+                }
+                return
+            }
+            fail bloodjs.js_compile_err("JIT kernel: unsupported update target")
+        },
+        .Assign { op, left, right } => {
+            match g.ast.exprs[left.to_u64()] {
+                .Ident { name } => {
+                    let .Some(v) = g.find_var(name) else {
+                        fail bloodjs.js_compile_err("JIT kernel: assign unknown `${name}`")
+                    }
+                    if v.ty == .F32 {
+                        k_emit_f32(mut g, right, 0u32, 9u32)?
+                        if op != .Assign {
+                            if g.use_f64 {
+                                if v.is_state { g.a.ldr_d_imm(1u32, 19u32, v.ctx_off) }
+                                else if v.fpin_reg >= 8u32 { g.a.fmov_d(1u32, v.fpin_reg) }
+                                else { g.a.ldr_d_imm(1u32, SP, v.stack_off) }
+                                match op {
+                                    .AddAssign => g.a.fadd_d(0u32, 1u32, 0u32),
+                                    .SubAssign => g.a.fsub_d(0u32, 1u32, 0u32),
+                                    .MulAssign => g.a.fmul_d(0u32, 1u32, 0u32),
+                                    .DivAssign => g.a.fdiv_d(0u32, 1u32, 0u32),
+                                    _ => fail bloodjs.js_compile_err("JIT kernel: unsupported f64 assign op"),
+                                }
+                            } else {
+                                if v.is_state { g.a.ldr_s_imm(1u32, 19u32, v.ctx_off) }
+                                else if v.fpin_reg >= 8u32 { g.a.fmov_s(1u32, v.fpin_reg) }
+                                else { g.a.ldr_s_imm(1u32, SP, v.stack_off) }
+                                match op {
+                                    .AddAssign => g.a.fadd_s(0u32, 1u32, 0u32),
+                                    .SubAssign => g.a.fsub_s(0u32, 1u32, 0u32),
+                                    .MulAssign => g.a.fmul_s(0u32, 1u32, 0u32),
+                                    .DivAssign => g.a.fdiv_s(0u32, 1u32, 0u32),
+                                    _ => fail bloodjs.js_compile_err("JIT kernel: unsupported f32 assign op"),
+                                }
+                            }
+                        }
+                        if g.use_f64 {
+                            if v.is_state { g.a.str_d_imm(0u32, 19u32, v.ctx_off) }
+                            else if v.fpin_reg >= 8u32 { g.a.fmov_d(v.fpin_reg, 0u32) }
+                            else { g.a.str_d_imm(0u32, SP, v.stack_off) }
+                        } else {
+                            if v.is_state { g.a.str_s_imm(0u32, 19u32, v.ctx_off) }
+                            else if v.fpin_reg >= 8u32 { g.a.fmov_s(v.fpin_reg, 0u32) }
+                            else { g.a.str_s_imm(0u32, SP, v.stack_off) }
+                        }
+                    } else {
+                        k_emit_i32(mut g, right, 9u32, 0u32)?
+                        if op != .Assign {
+                            if v.pin_reg >= 21u32 {
+                                g.a.mov_x(10u32, v.pin_reg)
+                            } else if v.is_state {
+                                g.a.ldr_w_imm(10u32, 19u32, v.ctx_off)
+                                g.a.sxtw(10u32, 10u32)
+                            } else {
+                                g.a.ldr_x_imm(10u32, SP, v.stack_off)
+                            }
+                            match op {
+                                .AddAssign => { g.a.add_w(9u32, 10u32, 9u32); g.a.sxtw(9u32, 9u32) },
+                                .SubAssign => { g.a.sub_w(9u32, 10u32, 9u32); g.a.sxtw(9u32, 9u32) },
+                                .MulAssign => { g.a.mul_w(9u32, 10u32, 9u32); g.a.sxtw(9u32, 9u32) },
+                                .BitOrAssign => { g.a.orr_w(9u32, 10u32, 9u32); g.a.sxtw(9u32, 9u32) },
+                                .BitAndAssign => { g.a.and_w(9u32, 10u32, 9u32); g.a.sxtw(9u32, 9u32) },
+                                .BitXorAssign => { g.a.eor_w(9u32, 10u32, 9u32); g.a.sxtw(9u32, 9u32) },
+                                _ => fail bloodjs.js_compile_err("JIT kernel: unsupported i32 assign op"),
+                            }
+                        }
+                        if v.pin_reg >= 21u32 {
+                            g.a.mov_x(v.pin_reg, 9u32)
+                        } else if v.is_state {
+                            g.a.str_w_imm(9u32, 19u32, v.ctx_off)
+                        } else {
+                            g.a.str_x_imm(9u32, SP, v.stack_off)
+                        }
+                    }
+                },
+                .Member { obj, prop, .. } => {
+                    if k_infer_expr(g, obj) == .HostHud && prop == "score" {
+                        k_emit_f32(mut g, right, 0u32, 9u32)?
+                        if g.use_f64 { g.a.fcvt_s_d(0u32, 0u32) }
+                        g.a.str_s_imm(0u32, 19u32, CTX_HUD_SCORE_F32)
+                        return
+                    }
+                    fail bloodjs.js_compile_err("JIT kernel: unsupported member assign `${prop}`")
+                },
+                .Index { obj, idx, .. } => {
+                    let (base_r, tty) = k_ta_ptr_reg(mut g, obj, 13u32)?
+                    let ety: KTy = k_ta_elem_ty(tty)
+                    k_emit_i32(mut g, idx, 12u32, 2u32)?
+                    // Save base_r if it was scratch 13
+                    if ety == .F32 {
+                        k_emit_f32(mut g, right, 0u32, 9u32)?
+                        if base_r == 13u32 {
+                            let (b2, _) = k_ta_ptr_reg(mut g, obj, 13u32)?
+                            let _ = b2
+                        }
+                        if op != .Assign {
+                            if g.use_f64 {
+                                if tty == .TaF64 { g.a.ldr_d_reg_lsl3(1u32, base_r, 12u32) } else { g.a.ldr_s_reg_lsl2(1u32, base_r, 12u32); g.a.fcvt_d_s(1u32, 1u32) }
+                                match op {
+                                    .AddAssign => g.a.fadd_d(0u32, 1u32, 0u32),
+                                    .SubAssign => g.a.fsub_d(0u32, 1u32, 0u32),
+                                    .MulAssign => g.a.fmul_d(0u32, 1u32, 0u32),
+                                    .DivAssign => g.a.fdiv_d(0u32, 1u32, 0u32),
+                                    _ => fail bloodjs.js_compile_err("JIT kernel: unsupported TA compound op"),
+                                }
+                            } else {
+                                g.a.ldr_s_reg_lsl2(1u32, base_r, 12u32)
+                                match op {
+                                    .AddAssign => g.a.fadd_s(0u32, 1u32, 0u32),
+                                    .SubAssign => g.a.fsub_s(0u32, 1u32, 0u32),
+                                    .MulAssign => g.a.fmul_s(0u32, 1u32, 0u32),
+                                    .DivAssign => g.a.fdiv_s(0u32, 1u32, 0u32),
+                                    _ => fail bloodjs.js_compile_err("JIT kernel: unsupported TA compound op"),
+                                }
+                            }
+                        }
+                        if tty == .TaF64 {
+                            if !g.use_f64 { g.a.fcvt_d_s(0u32, 0u32) }
+                            g.a.str_d_reg_lsl3(0u32, base_r, 12u32)
+                        } else {
+                            if g.use_f64 { g.a.fcvt_s_d(0u32, 0u32) }
+                            g.a.str_s_reg_lsl2(0u32, base_r, 12u32)
+                        }
+                        // If inside spatial-hash query outer loop, mirror transforms[b + {0,1,9,10}] into contiguous SoA cache!
+                        if g.in_sh_query_outer && tty == .HostTransforms {
+                            let sh_field_off: u32 = if g.ast.exprs[idx.to_u64()] is .Ident { .. } {
+                                g.sh.off_px
+                            } else if g.ast.exprs[idx.to_u64()] is .Binary { op: .Add, right: off_e, .. } {
+                                if g.ast.exprs[off_e.to_u64()] is .Int { val: ov } {
+                                    if ov == 1i32 { g.sh.off_py }
+                                    else if ov == 9i32 { g.sh.off_vx }
+                                    else if ov == 10i32 { g.sh.off_vy }
+                                    else { 0u32 }
+                                } else { 0u32 }
+                            } else { 0u32 }
+                            if sh_field_off > 0u32 {
+                                g.a.ldr_x_imm(10u32, SP, g.sh_my_slot_off)
+                                g.a.ldr_x_imm(11u32, 19u32, sh_field_off)
+                                g.a.str_s_reg_lsl2(0u32, 11u32, 10u32)
+                            }
+                        }
+                    } else {
+                        k_emit_i32(mut g, right, 9u32, 0u32)?
+                        if base_r == 13u32 {
+                            let (b2, _) = k_ta_ptr_reg(mut g, obj, 13u32)?
+                            let _ = b2
+                        }
+                        match tty {
+                            .TaI32 | .TaU32 => g.a.str_w_reg_lsl2(9u32, base_r, 12u32),
+                            .TaU16 => g.a.strh_reg_lsl1(9u32, base_r, 12u32),
+                            .TaU8 => g.a.strb_reg(9u32, base_r, 12u32),
+                            _ => fail bloodjs.js_compile_err("JIT kernel: unsupported int TA store"),
+                        }
+                    }
+                },
+                _ => fail bloodjs.js_compile_err("JIT kernel: unsupported assign target"),
+            }
+        },
+        .Call { callee, args } => {
+            let a_list: Vec<u32> = args.clone()
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } && prop == "fill" && a_list.len() == 1u64 {
+                if g.sh.active && g.ast.exprs[obj.to_u64()] is .Ident { name } && name == g.sh.heads_name {
+                    // Handled by `bjs_jit_sh_build`
+                    return
+                }
+                let (base_r, tty) = k_ta_ptr_reg(mut g, obj, 13u32)?
+                let slen: u64 = k_find_state_len(g, obj)
+                if slen == 0u64 { fail bloodjs.js_compile_err("JIT kernel: unknown fill length") }
+                let ety: KTy = k_ta_elem_ty(tty)
+                if ety == .F32 {
+                    k_emit_f32(mut g, a_list[0], 0u32, 9u32)?
+                } else {
+                    k_emit_i32(mut g, a_list[0], 9u32, 0u32)?
+                }
+                g.a.movz_x(10u32, 0u32, 0u32)
+                g.a.mov_imm64(11u32, slen)
+                let lp: u64 = g.a.new_label()
+                let done: u64 = g.a.new_label()
+                g.a.bind(lp)
+                g.a.cmp_x(10u32, 11u32)
+                g.a.b_cond(COND_GE, done)
+                match tty {
+                    .TaF32 | .HostTransforms => g.a.str_s_reg_lsl2(0u32, base_r, 10u32),
+                    .TaI32 | .TaU32 => g.a.str_w_reg_lsl2(9u32, base_r, 10u32),
+                    .TaU16 => g.a.strh_reg_lsl1(9u32, base_r, 10u32),
+                    .TaU8 => g.a.strb_reg(9u32, base_r, 10u32),
+                    _ => {},
+                }
+                g.a.add_x_imm(10u32, 10u32, 1u32)
+                g.a.b(lp)
+                g.a.bind(done)
+                return
+            }
+            fail bloodjs.js_compile_err("JIT kernel: unsupported call stmt")
+        },
+        _ => fail bloodjs.js_compile_err("JIT kernel: unsupported expr stmt"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4-Wide ARM64 NEON Auto-Vectorizer (Direct `v0..v31` Machine Code!)
+// ---------------------------------------------------------------------------
+
+priv struct JSimd4Ctx {
+    idx_var: str
+    vi_reg: u32                   // x28 holds `_vi` (0, 4, 8, ... < vec_end)
+    v_idx_off: u32                // stack slot for `[vi, vi+1, vi+2, vi+3]` f32x4
+    v_vars: Map<str, u32>         // local name -> stack_off (16B aligned) OR reg (>= 16 in v16..v31)
+    v_var_is_reg: Map<str, bool>  // true = NEON reg v16..v31, false = stack slot
+    lane_idx_offs: Map<str, u32>  // lane index var -> stack offset holding 4 × u64 byte offsets (32B)
+    lane_reg_var: str             // first `i * K` lane var pinned directly in x4, x5, x6, x7 (zero stack reloads!)
+    reduc_regs: Map<str, u32>     // outer reduction var -> NEON accumulator reg (v16..v23)
+    reduc_is_i32: Map<str, bool>
+    mask_off: u32                 // 0 if unmasked, else 16B stack slot holding active simd<bool,4> mask
+    next_vreg: u32                // next free NEON reg in 16..31
+}
+
+priv fn js4_alloc_vslot(mut g: KernelGen, mut sc: JSimd4Ctx, nm: str) -> (bool, u32) fails { bloodjs.JsError } {
+    if sc.next_vreg <= 30u32 {
+        let r: u32 = sc.next_vreg
+        sc.next_vreg += 1u32
+        sc.v_vars.insert(nm.clone(), r)
+        sc.v_var_is_reg.insert(nm.clone(), true)
+        return (true, r)
+    }
+    let off: u32 = g.alloc_slot(16u32)?
+    sc.v_vars.insert(nm.clone(), off)
+    sc.v_var_is_reg.insert(nm.clone(), false)
+    (false, off)
+}
+
+priv fn js4_can_vec_expr(g: KernelGen, eid: u32) -> bool {
+    if eid == bloodjs.NO_NODE { return true }
+    match g.ast.exprs[eid.to_u64()] {
+        .Int { .. } | .Num { .. } | .Bool { .. } | .Ident { .. } => true,
+        .Unary { op: .Neg | .Pos | .Not, arg } => js4_can_vec_expr(g, arg),
+        .Binary { op, left, right } => {
+            match op {
+                .Add | .Sub | .Mul | .Div | .Mod | .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe | .And | .Or => {
+                    js4_can_vec_expr(g, left) && js4_can_vec_expr(g, right)
+                },
+                _ => false,
+            }
+        },
+        .Cond { cond, cons, alt } => js4_can_vec_expr(g, cond) && js4_can_vec_expr(g, cons) && js4_can_vec_expr(g, alt),
+        .Member { .. } => true,
+        .Index { obj, idx, .. } => {
+            let ot: KTy = k_infer_expr(g, obj)
+            (ot == .HostTransforms || ot == .TaF32 || ot == .TaU16) && js4_can_vec_expr(g, idx)
+        },
+        .Call { callee, args } => {
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
+                if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                    let ok: bool = match prop {
+                        "sqrt" | "sin" | "cos" | "abs" | "floor" | "ceil" | "round" | "hypot" | "atan2" | "min" | "max" => true,
+                        _ => false,
+                    }
+                    if !ok { return false }
+                    for a in args { if !js4_can_vec_expr(g, a) { return false } }
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn js4_can_vec_stmt(g: KernelGen, sid: u32) -> bool {
+    if sid == bloodjs.NO_NODE { return true }
+    match g.ast.stmts[sid.to_u64()] {
+        .Empty => true,
+        .Block { stmts } => {
+            for s in stmts { if !js4_can_vec_stmt(g, s) { return false } }
+            true
+        },
+        .VarDecl { items, .. } => {
+            for it in items { if it.init != bloodjs.NO_NODE && !js4_can_vec_expr(g, it.init) { return false } }
+            true
+        },
+        .If { cond, cons, alt } => js4_can_vec_expr(g, cond) && js4_can_vec_stmt(g, cons) && js4_can_vec_stmt(g, alt),
+        .ExprStmt { expr } => {
+            match g.ast.exprs[expr.to_u64()] {
+                .Update { arg, .. } => g.ast.exprs[arg.to_u64()] is .Ident { .. },
+                .Assign { left, right, .. } => {
+                    if !js4_can_vec_expr(g, right) { return false }
+                    match g.ast.exprs[left.to_u64()] {
+                        .Ident { .. } => true,
+                        .Index { obj, .. } => {
+                            let ot: KTy = k_infer_expr(g, obj)
+                            ot == .HostTransforms || ot == .TaF32
+                        },
+                        _ => false,
+                    }
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn js4_arrays_fit_expr(g: KernelGen, eid: u32, idx_var: str, vec_end: u64) -> bool {
+    if eid == bloodjs.NO_NODE { return true }
+    match g.ast.exprs[eid.to_u64()] {
+        .Index { obj, idx, .. } => {
+            if g.ast.exprs[idx.to_u64()] is .Ident { name } && name == idx_var {
+                let slen: u64 = k_find_state_len(g, obj)
+                if slen > 0u64 && slen < vec_end { return false }
+            }
+            js4_arrays_fit_expr(g, obj, idx_var, vec_end) && js4_arrays_fit_expr(g, idx, idx_var, vec_end)
+        },
+        .Binary { left, right, .. } | .Assign { left, right, .. } => {
+            js4_arrays_fit_expr(g, left, idx_var, vec_end) && js4_arrays_fit_expr(g, right, idx_var, vec_end)
+        },
+        .Unary { arg, .. } | .Update { arg, .. } => js4_arrays_fit_expr(g, arg, idx_var, vec_end),
+        .Cond { cond, cons, alt } => {
+            js4_arrays_fit_expr(g, cond, idx_var, vec_end) && js4_arrays_fit_expr(g, cons, idx_var, vec_end) && js4_arrays_fit_expr(g, alt, idx_var, vec_end)
+        },
+        .Call { args, .. } => {
+            for a in args { if !js4_arrays_fit_expr(g, a, idx_var, vec_end) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+
+priv fn js4_arrays_fit(g: KernelGen, sid: u32, idx_var: str, vec_end: u64) -> bool {
+    if sid == bloodjs.NO_NODE { return true }
+    match g.ast.stmts[sid.to_u64()] {
+        .Block { stmts } => {
+            for s in stmts { if !js4_arrays_fit(g, s, idx_var, vec_end) { return false } }
+            true
+        },
+        .VarDecl { items, .. } => {
+            for it in items { if !js4_arrays_fit_expr(g, it.init, idx_var, vec_end) { return false } }
+            true
+        },
+        .If { cond, cons, alt } => js4_arrays_fit_expr(g, cond, idx_var, vec_end) && js4_arrays_fit(g, cons, idx_var, vec_end) && js4_arrays_fit(g, alt, idx_var, vec_end),
+        .ExprStmt { expr } => js4_arrays_fit_expr(g, expr, idx_var, vec_end),
+        _ => true,
+    }
+}
+
+priv fn js4_collect_reducs(g: KernelGen, sid: u32, mut local_names: Set<str>, mut reducs: Map<str, bool>) -> bool {
+    if sid == bloodjs.NO_NODE { return true }
+    match g.ast.stmts[sid.to_u64()] {
+        .Block { stmts } => {
+            let ln: Set<str> = local_names.clone()
+            for s in stmts { if !js4_collect_reducs(g, s, mut ln, mut reducs) { return false } }
+            true
+        },
+        .VarDecl { items, .. } => {
+            for it in items { let _ = local_names.insert(it.name.clone()) }
+            true
+        },
+        .If { cons, alt, .. } => {
+            let ln1: Set<str> = local_names.clone()
+            if !js4_collect_reducs(g, cons, mut ln1, mut reducs) { return false }
+            let ln2: Set<str> = local_names.clone()
+            js4_collect_reducs(g, alt, mut ln2, mut reducs)
+        },
+        .ExprStmt { expr } => {
+            match g.ast.exprs[expr.to_u64()] {
+                .Update { arg, .. } => {
+                    if g.ast.exprs[arg.to_u64()] is .Ident { name } && !local_names.contains(name) {
+                        if g.find_var(name) is .Some(v) && !v.is_state && !v.is_const {
+                            reducs.insert(name.clone(), v.ty == .I32)
+                        } else { return false }
+                    }
+                    true
+                },
+                .Assign { op, left, .. } => {
+                    if g.ast.exprs[left.to_u64()] is .Ident { name } && !local_names.contains(name) {
+                        if op != .AddAssign && op != .SubAssign { return false }
+                        if g.find_var(name) is .Some(v) && !v.is_state && !v.is_const {
+                            reducs.insert(name.clone(), v.ty == .I32)
+                        } else { return false }
+                    }
+                    true
+                },
+                _ => true,
+            }
+        },
+        _ => true,
+    }
+}
+
+priv fn js4_expr_uses_mod_or_floor(ast: bloodjs.Ast, eid: u32) -> bool {
+    if eid == bloodjs.NO_NODE { return false }
+    match ast.exprs[eid.to_u64()] {
+        .Binary { op: .Mod, .. } => true,
+        .Binary { left, right, .. } => js4_expr_uses_mod_or_floor(ast, left) || js4_expr_uses_mod_or_floor(ast, right),
+        .Unary { arg, .. } => js4_expr_uses_mod_or_floor(ast, arg),
+        .Call { callee, args } => {
+            if ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
+                if ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" && (prop == "floor" || prop == "ceil") {
+                    return true
+                }
+            }
+            for a in args { if js4_expr_uses_mod_or_floor(ast, a) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn js4_ta_index_kind(g: KernelGen, sc: JSimd4Ctx, idx_id: u32) -> (u8, str, u64) {
+    match g.ast.exprs[idx_id.to_u64()] {
+        .Ident { name } => {
+            if name == sc.idx_var { return (0u8, "", 0u64) }
+            if sc.lane_idx_offs.contains(name) { return (1u8, name.clone(), 0u64) }
+            (2u8, name.clone(), 0u64)
+        },
+        .Binary { op: .Add, left, right } => {
+            if g.ast.exprs[left.to_u64()] is .Ident { name } && sc.lane_idx_offs.contains(name) {
+                if g.ast.exprs[right.to_u64()] is .Int { val } && val >= 0i32 {
+                    return (1u8, name.clone(), val.to_u64())
+                }
+            }
+            (2u8, "", 0u64)
+        },
+        _ => (2u8, "", 0u64),
+    }
+}
+
+// Emit scalar f32 for a single lane `lane_k` (0..3) of an expression containing `%` or `Math.floor`
+priv fn js4_emit_lane_f32(mut g: KernelGen, sc: JSimd4Ctx, eid: u32, lane_k: u32, s_dst: u32, x_tmp: u32) fails { bloodjs.JsError } {
+    match g.ast.exprs[eid.to_u64()] {
+        .Int { val } => g.a.fmov_s_imm(s_dst, x_tmp, val.to_f32()),
+        .Num { val } => g.a.fmov_s_imm(s_dst, x_tmp, val.to_f32()),
+        .Ident { name } => {
+            if name == sc.idx_var {
+                if lane_k == 0u32 { g.a.mov_x(x_tmp, sc.vi_reg) } else { g.a.add_x_imm(x_tmp, sc.vi_reg, lane_k) }
+                g.a.scvtf_s_w(s_dst, x_tmp)
+                return
+            }
+            if g.find_var(name) is .Some(v) {
+                if v.is_const {
+                    g.a.fmov_s_imm(s_dst, x_tmp, v.const_val.to_f32())
+                } else if v.ty == .I32 {
+                    if v.pin_reg >= 21u32 { g.a.mov_x(x_tmp, v.pin_reg) } else { g.a.ldr_x_imm(x_tmp, SP, v.stack_off) }
+                    g.a.scvtf_s_w(s_dst, x_tmp)
+                } else {
+                    g.a.ldr_s_imm(s_dst, SP, v.stack_off)
+                }
+                return
+            }
+            fail bloodjs.js_compile_err("JIT SIMD4: unbound lane scalar `${name}`")
+        },
+        .Unary { op: .Neg, arg } => {
+            js4_emit_lane_f32(mut g, sc, arg, lane_k, s_dst, x_tmp)?
+            g.a.fneg_s(s_dst, s_dst)
+        },
+        .Binary { op, left, right } => {
+            if op == .Mod {
+                js4_emit_lane_i32(mut g, sc, left, lane_k, x_tmp, s_dst)?
+                js4_emit_lane_i32(mut g, sc, right, lane_k, x_tmp + 1u32, s_dst)?
+                g.a.sdiv_w(15u32, x_tmp, x_tmp + 1u32)
+                g.a.msub_w(x_tmp, 15u32, x_tmp + 1u32, x_tmp)
+                g.a.scvtf_s_w(s_dst, x_tmp)
+                return
+            }
+            js4_emit_lane_f32(mut g, sc, left, lane_k, s_dst, x_tmp)?
+            js4_emit_lane_f32(mut g, sc, right, lane_k, s_dst + 1u32, x_tmp)?
+            match op {
+                .Add => g.a.fadd_s(s_dst, s_dst, s_dst + 1u32),
+                .Sub => g.a.fsub_s(s_dst, s_dst, s_dst + 1u32),
+                .Mul => g.a.fmul_s(s_dst, s_dst, s_dst + 1u32),
+                .Div => g.a.fdiv_s(s_dst, s_dst, s_dst + 1u32),
+                _ => fail bloodjs.js_compile_err("JIT SIMD4: unsupported lane binop"),
+            }
+        },
+        .Call { callee, args } => {
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } && args.len() == 1u64 {
+                if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                    js4_emit_lane_f32(mut g, sc, args[0], lane_k, s_dst, x_tmp)?
+                    if prop == "floor" { g.a.frintm_s(s_dst, s_dst); return }
+                    if prop == "ceil" { g.a.frintp_s(s_dst, s_dst); return }
+                }
+            }
+            fail bloodjs.js_compile_err("JIT SIMD4: unsupported lane call")
+        },
+        _ => fail bloodjs.js_compile_err("JIT SIMD4: unsupported lane expr"),
+    }
+}
+
+priv fn js4_emit_lane_i32(mut g: KernelGen, sc: JSimd4Ctx, eid: u32, lane_k: u32, x_dst: u32, s_tmp: u32) fails { bloodjs.JsError } {
+    match g.ast.exprs[eid.to_u64()] {
+        .Int { val } => g.a.mov_imm64(x_dst, val.to_i64().to_u64()),
+        .Ident { name } => {
+            if name == sc.idx_var {
+                if lane_k == 0u32 { g.a.mov_x(x_dst, sc.vi_reg) } else { g.a.add_x_imm(x_dst, sc.vi_reg, lane_k) }
+                return
+            }
+            if g.find_var(name) is .Some(v) {
+                if v.is_const { g.a.mov_imm64(x_dst, v.const_val.to_i32().to_i64().to_u64()); return }
+                if v.pin_reg >= 21u32 { g.a.mov_x(x_dst, v.pin_reg); return }
+                g.a.ldr_x_imm(x_dst, SP, v.stack_off)
+                return
+            }
+            fail bloodjs.js_compile_err("JIT SIMD4: unbound lane i32 `${name}`")
+        },
+        .Binary { op, left, right } => {
+            js4_emit_lane_i32(mut g, sc, left, lane_k, x_dst, s_tmp)?
+            js4_emit_lane_i32(mut g, sc, right, lane_k, x_dst + 1u32, s_tmp)?
+            match op {
+                .Add => g.a.add_w(x_dst, x_dst, x_dst + 1u32),
+                .Sub => g.a.sub_w(x_dst, x_dst, x_dst + 1u32),
+                .Mul => g.a.mul_w(x_dst, x_dst, x_dst + 1u32),
+                .Mod => {
+                    g.a.sdiv_w(15u32, x_dst, x_dst + 1u32)
+                    g.a.msub_w(x_dst, 15u32, x_dst + 1u32, x_dst)
+                },
+                _ => fail bloodjs.js_compile_err("JIT SIMD4: unsupported lane i32 binop"),
+            }
+        },
+        _ => {
+            js4_emit_lane_f32(mut g, sc, eid, lane_k, s_tmp, x_dst)?
+            g.a.fcvtzs_w_s(x_dst, s_tmp)
+        },
+    }
+}
+
+// Emit 4-wide NEON `f32x4` expression -> result in NEON register `v_dst` (`0..14`).
+// Uses `v_dst+1..15` as expression stack and `x9..x15` as scratch.
+priv fn js4_emit_vec(mut g: KernelGen, sc: JSimd4Ctx, eid: u32, v_dst: u32) fails { bloodjs.JsError } {
+    if v_dst > 14u32 { fail bloodjs.js_compile_err("JIT SIMD4: vector expr reg depth exceeded") }
+    if js4_expr_uses_mod_or_floor(g.ast, eid) {
+        let s_tmp: u32 = if v_dst < 13u32 { v_dst + 1u32 } else { 14u32 }
+        for k in 0u32..4u32 {
+            js4_emit_lane_f32(mut g, sc, eid, k, s_tmp, 9u32)?
+            g.a.ins_s_lane_s0(v_dst, k, s_tmp)
+        }
+        return
+    }
+    match g.ast.exprs[eid.to_u64()] {
+        .Int { val } => g.a.splat_f32x4(v_dst, 9u32, val.to_f32()),
+        .Num { val } => g.a.splat_f32x4(v_dst, 9u32, val.to_f32()),
+        .Ident { name } => {
+            if name == sc.idx_var {
+                g.a.mov_v16b(v_dst, 31u32)
+                return
+            }
+            if sc.v_vars.lookup(name) is .Some(slot) {
+                let is_reg: bool = sc.v_var_is_reg.lookup(name) ?? false
+                if is_reg {
+                    g.a.mov_v16b(v_dst, slot)
+                } else {
+                    g.a.ldr_q_imm(v_dst, SP, slot)
+                }
+                return
+            }
+            if sc.reduc_regs.lookup(name) is .Some(rreg) {
+                g.a.mov_v16b(v_dst, rreg)
+                return
+            }
+            if g.find_var(name) is .Some(v) {
+                if v.is_const {
+                    g.a.splat_f32x4(v_dst, 9u32, v.const_val.to_f32())
+                    return
+                }
+                if v.ty == .I32 {
+                    if v.pin_reg >= 21u32 { g.a.mov_x(9u32, v.pin_reg) }
+                    else if v.is_state { g.a.ldr_w_imm(9u32, 19u32, v.ctx_off) }
+                    else { g.a.ldr_x_imm(9u32, SP, v.stack_off) }
+                    g.a.scvtf_s_w(v_dst, 9u32)
+                    g.a.dup_4s_s0(v_dst, v_dst)
+                    return
+                }
+                if v.is_state { g.a.ldr_s_imm(v_dst, 19u32, v.ctx_off) }
+                else { g.a.ldr_s_imm(v_dst, SP, v.stack_off) }
+                g.a.dup_4s_s0(v_dst, v_dst)
+                return
+            }
+            fail bloodjs.js_compile_err("JIT SIMD4: unbound ident `${name}`")
+        },
+        .Unary { op: .Neg, arg } => {
+            js4_emit_vec(mut g, sc, arg, v_dst)?
+            g.a.fneg_4s(v_dst, v_dst)
+        },
+        .Unary { op: .Pos, arg } => js4_emit_vec(mut g, sc, arg, v_dst)?,
+        .Binary { op, left, right } => {
+            js4_emit_vec(mut g, sc, left, v_dst)?
+            js4_emit_vec(mut g, sc, right, v_dst + 1u32)?
+            match op {
+                .Add => g.a.fadd_4s(v_dst, v_dst, v_dst + 1u32),
+                .Sub => g.a.fsub_4s(v_dst, v_dst, v_dst + 1u32),
+                .Mul => g.a.fmul_4s(v_dst, v_dst, v_dst + 1u32),
+                .Div => {
+                    if sc.mask_off != 0u32 {
+                        // Guard inactive lanes against 0/0
+                        let vt: u32 = 15u32
+                        g.a.splat_f32x4(vt, 9u32, 0.0f32)
+                        g.a.fcmeq_4s(vt, v_dst + 1u32, vt)
+                        let v_one: u32 = 14u32
+                        g.a.splat_f32x4(v_one, 9u32, 1.0f32)
+                        g.a.bsl_16b(vt, v_one, v_dst + 1u32)
+                        g.a.fdiv_4s(v_dst, v_dst, vt)
+                    } else {
+                        g.a.fdiv_4s(v_dst, v_dst, v_dst + 1u32)
+                    }
+                },
+                _ => fail bloodjs.js_compile_err("JIT SIMD4: unsupported vec binop"),
+            }
+        },
+        .Cond { cond, cons, alt } => {
+            js4_emit_bool_vec(mut g, sc, cond, v_dst)?
+            js4_emit_vec(mut g, sc, cons, v_dst + 1u32)?
+            js4_emit_vec(mut g, sc, alt, v_dst + 2u32)?
+            g.a.bsl_16b(v_dst, v_dst + 1u32, v_dst + 2u32)
+        },
+        .Member { .. } => {
+            k_emit_f32(mut g, eid, v_dst, 9u32)?
+            g.a.dup_4s_s0(v_dst, v_dst)
+        },
+        .Index { obj, idx, .. } => {
+            let (base_r, tty) = k_ta_ptr_reg(mut g, obj, 13u32)?
+            let (ik, iname, ioff) = js4_ta_index_kind(g, sc, idx)
+            if ik == 0u8 && tty == .TaF32 {
+                // Contiguous 128-bit NEON load at `base_r + _vi * 4`!
+                g.a.lsl_x_imm(9u32, sc.vi_reg, 2u32)
+                g.a.ldr_q_reg(v_dst, base_r, 9u32)
+                return
+            }
+            if ik == 1u8 && (tty == .HostTransforms || tty == .TaF32) {
+                let s_tmp: u32 = if v_dst < 14u32 { v_dst + 1u32 } else { 15u32 }
+                let byte_add: u32 = (ioff * 4u64).to_u32()
+                if iname == sc.lane_reg_var && tty == .HostTransforms {
+                    for k in 0u32..4u32 {
+                        g.a.ldr_s_imm(s_tmp, 4u32 + k, byte_add)
+                        g.a.ins_s_lane_s0(v_dst, k, s_tmp)
+                    }
+                    return
+                }
+                let .Some(loff) = sc.lane_idx_offs.lookup(iname) else {
+                    fail bloodjs.js_compile_err("JIT SIMD4: missing lane idx `${iname}`")
+                }
+                for k in 0u32..4u32 {
+                    g.a.ldr_x_imm(9u32, SP, loff + k * 8u32) // byte offset
+                    g.a.add_x(9u32, base_r, 9u32)
+                    g.a.ldr_s_imm(s_tmp, 9u32, byte_add)
+                    g.a.ins_s_lane_s0(v_dst, k, s_tmp)
+                }
+                return
+            }
+            k_emit_f32(mut g, eid, v_dst, 9u32)?
+            g.a.dup_4s_s0(v_dst, v_dst)
+        },
+        .Call { callee, args } => {
+            let a_list: Vec<u32> = args.clone()
+            if g.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
+                if g.ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" {
+                    if a_list.len() == 1u64 {
+                        js4_emit_vec(mut g, sc, a_list[0], v_dst)?
+                        match prop {
+                            "sqrt" => {
+                                if sc.mask_off != 0u32 {
+                                    g.a.splat_f32x4(15u32, 9u32, 1e-12f32)
+                                    g.a.fmaxnm_4s(v_dst, v_dst, 15u32)
+                                }
+                                g.a.fsqrt_4s(v_dst, v_dst)
+                            },
+                            "abs" => g.a.fabs_4s(v_dst, v_dst),
+                            "round" => g.a.frintn_4s(v_dst, v_dst),
+                            "sin" => {
+                                // Use v10..v14 as temps (save/restore not needed if v_dst <= 9)
+                                let b: u32 = if v_dst <= 9u32 { 10u32 } else { fail bloodjs.js_compile_err("JIT SIMD4: sin reg overflow") }
+                                g.a.emit_neon_sin_4s(v_dst, v_dst, b, b + 1u32, b + 2u32, b + 3u32, b + 4u32, 9u32)
+                            },
+                            "cos" => {
+                                let b: u32 = if v_dst <= 9u32 { 10u32 } else { fail bloodjs.js_compile_err("JIT SIMD4: cos reg overflow") }
+                                g.a.emit_neon_cos_4s(v_dst, v_dst, b, b + 1u32, b + 2u32, b + 3u32, b + 4u32, 9u32)
+                            },
+                            _ => fail bloodjs.js_compile_err("JIT SIMD4: unsupported Math.${prop}"),
+                        }
+                        return
+                    } else if a_list.len() == 2u64 {
+                        js4_emit_vec(mut g, sc, a_list[0], v_dst)?
+                        js4_emit_vec(mut g, sc, a_list[1], v_dst + 1u32)?
+                        match prop {
+                            "hypot" => {
+                                g.a.fmul_4s(v_dst, v_dst, v_dst)
+                                g.a.fmla_4s(v_dst, v_dst + 1u32, v_dst + 1u32)
+                                g.a.fsqrt_4s(v_dst, v_dst)
+                            },
+                            "min" => g.a.fminnm_4s(v_dst, v_dst, v_dst + 1u32),
+                            "max" => g.a.fmaxnm_4s(v_dst, v_dst, v_dst + 1u32),
+                            "atan2" => {
+                                let b: u32 = if v_dst <= 8u32 { 10u32 } else { fail bloodjs.js_compile_err("JIT SIMD4: atan2 reg overflow") }
+                                g.a.emit_neon_atan2_4s(v_dst, v_dst, v_dst + 1u32, b, b + 1u32, b + 2u32, b + 3u32, b + 4u32, b + 5u32, 9u32)
+                            },
+                            _ => fail bloodjs.js_compile_err("JIT SIMD4: unsupported Math.${prop}"),
+                        }
+                        return
+                    }
+                }
+            }
+            fail bloodjs.js_compile_err("JIT SIMD4: unsupported call")
+        },
+        _ => fail bloodjs.js_compile_err("JIT SIMD4: unsupported expr"),
+    }
+}
+
+priv fn js4_emit_bool_vec(mut g: KernelGen, sc: JSimd4Ctx, eid: u32, v_dst: u32) fails { bloodjs.JsError } {
+    match g.ast.exprs[eid.to_u64()] {
+        .Unary { op: .Not, arg } => {
+            js4_emit_bool_vec(mut g, sc, arg, v_dst)?
+            g.a.not_16b(v_dst, v_dst)
+        },
+        .Binary { op: .And, left, right } => {
+            js4_emit_bool_vec(mut g, sc, left, v_dst)?
+            js4_emit_bool_vec(mut g, sc, right, v_dst + 1u32)?
+            g.a.and_16b(v_dst, v_dst, v_dst + 1u32)
+        },
+        .Binary { op: .Or, left, right } => {
+            js4_emit_bool_vec(mut g, sc, left, v_dst)?
+            js4_emit_bool_vec(mut g, sc, right, v_dst + 1u32)?
+            g.a.orr_16b(v_dst, v_dst, v_dst + 1u32)
+        },
+        .Binary { op, left, right } => {
+            js4_emit_vec(mut g, sc, left, v_dst)?
+            js4_emit_vec(mut g, sc, right, v_dst + 1u32)?
+            match op {
+                .Gt => g.a.fcmgt_4s(v_dst, v_dst, v_dst + 1u32),
+                .Ge => g.a.fcmge_4s(v_dst, v_dst, v_dst + 1u32),
+                .Lt => g.a.fcmgt_4s(v_dst, v_dst + 1u32, v_dst),
+                .Le => g.a.fcmge_4s(v_dst, v_dst + 1u32, v_dst),
+                .Eq | .StrictEq => g.a.fcmeq_4s(v_dst, v_dst, v_dst + 1u32),
+                _ => {
+                    g.a.fcmeq_4s(v_dst, v_dst, v_dst + 1u32)
+                    g.a.not_16b(v_dst, v_dst)
+                },
+            }
+        },
+        _ => {
+            js4_emit_vec(mut g, sc, eid, v_dst)?
+            g.a.splat_f32x4(v_dst + 1u32, 9u32, 0.0f32)
+            g.a.fcmeq_4s(v_dst, v_dst, v_dst + 1u32)
+            g.a.not_16b(v_dst, v_dst)
+        },
+    }
+}
+
+priv fn js4_try_lane_idx_decl(mut g: KernelGen, mut sc: JSimd4Ctx, nm: str, init: u32) -> bool fails { bloodjs.JsError } {
+    if g.ast.exprs[init.to_u64()] is .Binary { op: .Mul, left, right } {
+        if k_eval_const(g.ast, g.const_nums, right) is .Some(kv) && kv.is_finite() && kv > 0.0 && kv == kv.floor() && kv <= 1024.0 {
+            let k_bytes: u64 = kv.to_u64() * 4u64
+            if g.ast.exprs[left.to_u64()] is .Ident { name } && name == sc.idx_var {
+                g.a.mov_imm64(10u32, k_bytes)
+                g.a.mul_x(9u32, sc.vi_reg, 10u32)
+                if sc.lane_reg_var.is_empty() {
+                    // Pin `transforms + (vi + k) * K` pointers directly in x4, x5, x6, x7 (zero stack writes!)
+                    g.a.add_x(4u32, 20u32, 9u32)
+                    g.a.add_x(5u32, 4u32, 10u32)
+                    g.a.add_x(6u32, 5u32, 10u32)
+                    g.a.add_x(7u32, 6u32, 10u32)
+                    sc.lane_reg_var = nm.clone()
+                    sc.lane_idx_offs.insert(nm.clone(), 0u32)
+                    return true
+                }
+                let loff: u32 = g.alloc_slot(32u32)?
+                g.a.str_x_imm(9u32, SP, loff)
+                g.a.add_x(9u32, 9u32, 10u32)
+                g.a.str_x_imm(9u32, SP, loff + 8u32)
+                g.a.add_x(9u32, 9u32, 10u32)
+                g.a.str_x_imm(9u32, SP, loff + 16u32)
+                g.a.add_x(9u32, 9u32, 10u32)
+                g.a.str_x_imm(9u32, SP, loff + 24u32)
+                sc.lane_idx_offs.insert(nm.clone(), loff)
+                return true
+            }
+            if g.ast.exprs[left.to_u64()] is .Binary { op: .Add, left: l2, right: r2 } {
+                if k_eval_const(g.ast, g.const_nums, l2) is .Some(cv) && cv.is_finite() && cv >= 0.0 && cv == cv.floor() && cv <= 10_000_000.0 {
+                    let c_u: u64 = cv.to_u64()
+                    if g.ast.exprs[r2.to_u64()] is .Ident { name: iv } && iv == sc.idx_var {
+                        let loff: u32 = g.alloc_slot(32u32)?
+                        g.a.mov_imm64(11u32, c_u)
+                        g.a.add_x(9u32, sc.vi_reg, 11u32)
+                        g.a.mov_imm64(10u32, k_bytes)
+                        g.a.mul_x(9u32, 9u32, 10u32)
+                        g.a.str_x_imm(9u32, SP, loff)
+                        g.a.add_x(9u32, 9u32, 10u32)
+                        g.a.str_x_imm(9u32, SP, loff + 8u32)
+                        g.a.add_x(9u32, 9u32, 10u32)
+                        g.a.str_x_imm(9u32, SP, loff + 16u32)
+                        g.a.add_x(9u32, 9u32, 10u32)
+                        g.a.str_x_imm(9u32, SP, loff + 24u32)
+                        sc.lane_idx_offs.insert(nm.clone(), loff)
+                        return true
+                    }
+                    if g.ast.exprs[r2.to_u64()] is .Index { obj, idx, .. } {
+                        let (base_r, tty) = k_ta_ptr_reg(mut g, obj, 13u32)?
+                        if (tty == .TaU16 || tty == .TaU8 || tty == .TaU32) && g.ast.exprs[idx.to_u64()] is .Ident { name: iv } && iv == sc.idx_var {
+                            let loff: u32 = g.alloc_slot(32u32)?
+                            g.a.mov_imm64(11u32, c_u)
+                            g.a.mov_imm64(10u32, k_bytes)
+                            for k in 0u32..4u32 {
+                                if k == 0u32 { g.a.mov_x(12u32, sc.vi_reg) } else { g.a.add_x_imm(12u32, sc.vi_reg, k) }
+                                match tty {
+                                    .TaU16 => g.a.ldrh_reg_lsl1(9u32, base_r, 12u32),
+                                    .TaU8 => g.a.ldrb_reg(9u32, base_r, 12u32),
+                                    _ => g.a.ldr_w_reg_lsl2(9u32, base_r, 12u32),
+                                }
+                                g.a.add_x(9u32, 9u32, 11u32)
+                                g.a.mul_x(9u32, 9u32, 10u32)
+                                g.a.str_x_imm(9u32, SP, loff + k * 8u32)
+                            }
+                            sc.lane_idx_offs.insert(nm.clone(), loff)
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn js4_emit_stmt(mut g: KernelGen, mut sc: JSimd4Ctx, sid: u32) fails { bloodjs.JsError } {
+    if sid == bloodjs.NO_NODE { return }
+    match g.ast.stmts[sid.to_u64()] {
+        .Empty => {},
+        .Block { stmts } => {
+            let list: Vec<u32> = stmts.clone()
+            for s in list { js4_emit_stmt(mut g, mut sc, s)? }
+        },
+        .VarDecl { items, .. } => {
+            let decls: Vec<(str, u32)> = Vec.with_capacity(items.len())
+            for it in items { decls.push((it.name.clone(), it.init)) }
+            for d in decls {
+                let nm: str = d.0.clone()
+                let init: u32 = d.1
+                if init != bloodjs.NO_NODE && js4_try_lane_idx_decl(mut g, mut sc, nm, init)? {
+                    continue
+                }
+                let (is_reg, slot) = js4_alloc_vslot(mut g, mut sc, nm)?
+                if init != bloodjs.NO_NODE {
+                    js4_emit_vec(mut g, sc, init, 0u32)?
+                } else {
+                    g.a.splat_f32x4(0u32, 9u32, 0.0f32)
+                }
+                if is_reg {
+                    g.a.mov_v16b(slot, 0u32)
+                } else {
+                    g.a.str_q_imm(0u32, SP, slot)
+                }
+            }
+        },
+        .If { cond, cons, alt } => {
+            js4_emit_bool_vec(mut g, sc, cond, 0u32)?
+            let prev_mask: u32 = sc.mask_off
+            let m_then: u32 = g.alloc_slot(16u32)?
+            if prev_mask != 0u32 {
+                g.a.ldr_q_imm(1u32, SP, prev_mask)
+                g.a.and_16b(0u32, 0u32, 1u32)
+            }
+            g.a.str_q_imm(0u32, SP, m_then)
+            g.a.fmov_x_d(9u32, 0u32)
+            g.a.ldr_x_imm(10u32, SP, m_then + 8u32)
+            g.a.orr_x(9u32, 9u32, 10u32)
+
+            if prev_mask == 0u32 && alt != bloodjs.NO_NODE {
+                // Uniform-false fast path: when all 4 lanes take `else`, execute `alt` completely UNMASKED!
+                let all_else: u64 = g.a.new_label()
+                let end_if: u64 = g.a.new_label()
+                g.a.cbz_x(9u32, all_else)
+                // Some/all lanes true: run masked `then`, then masked `else` if any lane false
+                sc.mask_off = m_then
+                js4_emit_stmt(mut g, mut sc, cons)?
+                let m_else: u32 = g.alloc_slot(16u32)?
+                g.a.ldr_q_imm(0u32, SP, m_then)
+                g.a.not_16b(0u32, 0u32)
+                g.a.str_q_imm(0u32, SP, m_else)
+                g.a.fmov_x_d(9u32, 0u32)
+                g.a.ldr_x_imm(10u32, SP, m_else + 8u32)
+                g.a.orr_x(9u32, 9u32, 10u32)
+                g.a.cbz_x(9u32, end_if)
+                sc.mask_off = m_else
+                js4_emit_stmt(mut g, mut sc, alt)?
+                g.a.b(end_if)
+                g.a.bind(all_else)
+                sc.mask_off = 0u32
+                js4_emit_stmt(mut g, mut sc, alt)?
+                g.a.bind(end_if)
+                sc.mask_off = 0u32
+                return
+            }
+
+            let skip_then: u64 = g.a.new_label()
+            g.a.cbz_x(9u32, skip_then)
+            sc.mask_off = m_then
+            js4_emit_stmt(mut g, mut sc, cons)?
+            g.a.bind(skip_then)
+
+            if alt != bloodjs.NO_NODE {
+                let m_else: u32 = g.alloc_slot(16u32)?
+                g.a.ldr_q_imm(0u32, SP, m_then)
+                g.a.not_16b(0u32, 0u32)
+                if prev_mask != 0u32 {
+                    g.a.ldr_q_imm(1u32, SP, prev_mask)
+                    g.a.and_16b(0u32, 0u32, 1u32)
+                }
+                g.a.str_q_imm(0u32, SP, m_else)
+                g.a.fmov_x_d(9u32, 0u32)
+                g.a.ldr_x_imm(10u32, SP, m_else + 8u32)
+                g.a.orr_x(9u32, 9u32, 10u32)
+                let skip_else: u64 = g.a.new_label()
+                g.a.cbz_x(9u32, skip_else)
+                sc.mask_off = m_else
+                js4_emit_stmt(mut g, mut sc, alt)?
+                g.a.bind(skip_else)
+            }
+            sc.mask_off = prev_mask
+        },
+        .ExprStmt { expr } => {
+            match g.ast.exprs[expr.to_u64()] {
+                .Update { is_inc, arg, .. } => {
+                    if g.ast.exprs[arg.to_u64()] is .Ident { name } {
+                        g.a.splat_f32x4(0u32, 9u32, if is_inc { 1.0f32 } else { -1.0f32 })
+                        if sc.mask_off != 0u32 {
+                            g.a.ldr_q_imm(1u32, SP, sc.mask_off)
+                            g.a.and_16b(0u32, 0u32, 1u32) // masked 0.0f32 is all-zero bits!
+                        }
+                        if sc.reduc_regs.lookup(name) is .Some(rreg) {
+                            g.a.fadd_4s(rreg, rreg, 0u32)
+                        } else if sc.v_vars.lookup(name) is .Some(slot) {
+                            let is_reg: bool = sc.v_var_is_reg.lookup(name) ?? false
+                            if is_reg {
+                                g.a.fadd_4s(slot, slot, 0u32)
+                            } else {
+                                g.a.ldr_q_imm(1u32, SP, slot)
+                                g.a.fadd_4s(1u32, 1u32, 0u32)
+                                g.a.str_q_imm(1u32, SP, slot)
+                            }
+                        }
+                    }
+                },
+                .Assign { op, left, right } => {
+                    js4_emit_vec(mut g, sc, right, 0u32)?
+                    match g.ast.exprs[left.to_u64()] {
+                        .Ident { name } => {
+                            if sc.reduc_regs.lookup(name) is .Some(rreg) {
+                                if sc.mask_off != 0u32 {
+                                    g.a.ldr_q_imm(1u32, SP, sc.mask_off)
+                                    g.a.and_16b(0u32, 0u32, 1u32)
+                                }
+                                if op == .AddAssign { g.a.fadd_4s(rreg, rreg, 0u32) }
+                                else if op == .SubAssign { g.a.fsub_4s(rreg, rreg, 0u32) }
+                                return
+                            }
+                            let .Some(slot) = sc.v_vars.lookup(name) else {
+                                fail bloodjs.js_compile_err("JIT SIMD4: assign unknown `${name}`")
+                            }
+                            let is_reg: bool = sc.v_var_is_reg.lookup(name) ?? false
+                            if op != .Assign || sc.mask_off != 0u32 {
+                                if is_reg { g.a.mov_v16b(1u32, slot) } else { g.a.ldr_q_imm(1u32, SP, slot) }
+                                match op {
+                                    .Assign => {},
+                                    .AddAssign => g.a.fadd_4s(0u32, 1u32, 0u32),
+                                    .SubAssign => g.a.fsub_4s(0u32, 1u32, 0u32),
+                                    .MulAssign => g.a.fmul_4s(0u32, 1u32, 0u32),
+                                    .DivAssign => g.a.fdiv_4s(0u32, 1u32, 0u32),
+                                    _ => fail bloodjs.js_compile_err("JIT SIMD4: unsupported assign op"),
+                                }
+                                if sc.mask_off != 0u32 {
+                                    g.a.ldr_q_imm(2u32, SP, sc.mask_off)
+                                    g.a.bsl_16b(2u32, 0u32, 1u32)
+                                    g.a.mov_v16b(0u32, 2u32)
+                                }
+                            }
+                            if is_reg { g.a.mov_v16b(slot, 0u32) } else { g.a.str_q_imm(0u32, SP, slot) }
+                        },
+                        .Index { obj, idx, .. } => {
+                            let (base_r, tty) = k_ta_ptr_reg(mut g, obj, 13u32)?
+                            let (ik, iname, ioff) = js4_ta_index_kind(g, sc, idx)
+                            if ik == 0u8 && tty == .TaF32 {
+                                g.a.lsl_x_imm(9u32, sc.vi_reg, 2u32)
+                                if op != .Assign || sc.mask_off != 0u32 {
+                                    g.a.ldr_q_reg(1u32, base_r, 9u32)
+                                    match op {
+                                        .Assign => {},
+                                        .AddAssign => g.a.fadd_4s(0u32, 1u32, 0u32),
+                                        .SubAssign => g.a.fsub_4s(0u32, 1u32, 0u32),
+                                        .MulAssign => g.a.fmul_4s(0u32, 1u32, 0u32),
+                                        .DivAssign => g.a.fdiv_4s(0u32, 1u32, 0u32),
+                                        _ => fail bloodjs.js_compile_err("JIT SIMD4: unsupported TA op"),
+                                    }
+                                    if sc.mask_off != 0u32 {
+                                        g.a.ldr_q_imm(2u32, SP, sc.mask_off)
+                                        g.a.bsl_16b(2u32, 0u32, 1u32)
+                                        g.a.mov_v16b(0u32, 2u32)
+                                    }
+                                }
+                                g.a.str_q_reg(0u32, base_r, 9u32)
+                                return
+                            }
+                            if ik == 1u8 && (tty == .HostTransforms || tty == .TaF32) {
+                                let byte_add: u32 = (ioff * 4u64).to_u32()
+                                let use_fast_regs: bool = iname == sc.lane_reg_var && tty == .HostTransforms
+                                let loff: u32 = if use_fast_regs {
+                                    0u32
+                                } else {
+                                    let .Some(lo) = sc.lane_idx_offs.lookup(iname) else {
+                                        fail bloodjs.js_compile_err("JIT SIMD4: missing lane idx `${iname}`")
+                                    }
+                                    lo
+                                }
+                                if op != .Assign || sc.mask_off != 0u32 {
+                                    // Gather current values into v1
+                                    for k in 0u32..4u32 {
+                                        if use_fast_regs {
+                                            g.a.ldr_s_imm(3u32, 4u32 + k, byte_add)
+                                        } else {
+                                            g.a.ldr_x_imm(9u32, SP, loff + k * 8u32)
+                                            g.a.add_x(9u32, base_r, 9u32)
+                                            g.a.ldr_s_imm(3u32, 9u32, byte_add)
+                                        }
+                                        g.a.ins_s_lane_s0(1u32, k, 3u32)
+                                    }
+                                    match op {
+                                        .Assign => {},
+                                        .AddAssign => g.a.fadd_4s(0u32, 1u32, 0u32),
+                                        .SubAssign => g.a.fsub_4s(0u32, 1u32, 0u32),
+                                        .MulAssign => g.a.fmul_4s(0u32, 1u32, 0u32),
+                                        .DivAssign => g.a.fdiv_4s(0u32, 1u32, 0u32),
+                                        _ => fail bloodjs.js_compile_err("JIT SIMD4: unsupported scatter op"),
+                                    }
+                                    if sc.mask_off != 0u32 {
+                                        g.a.ldr_q_imm(2u32, SP, sc.mask_off)
+                                        g.a.bsl_16b(2u32, 0u32, 1u32)
+                                        g.a.mov_v16b(0u32, 2u32)
+                                    }
+                                }
+                                // Scatter 4 lanes back to transforms
+                                for k in 0u32..4u32 {
+                                    g.a.extract_s_lane(3u32, 0u32, k)
+                                    if use_fast_regs {
+                                        g.a.str_s_imm(3u32, 4u32 + k, byte_add)
+                                    } else {
+                                        g.a.ldr_x_imm(9u32, SP, loff + k * 8u32)
+                                        g.a.add_x(9u32, base_r, 9u32)
+                                        g.a.str_s_imm(3u32, 9u32, byte_add)
+                                    }
+                                }
+                                return
+                            }
+                            fail bloodjs.js_compile_err("JIT SIMD4: unsupported store target")
+                        },
+                        _ => fail bloodjs.js_compile_err("JIT SIMD4: unsupported assign target"),
+                    }
+                },
+                _ => fail bloodjs.js_compile_err("JIT SIMD4: unsupported expr stmt"),
+            }
+        },
+        _ => fail bloodjs.js_compile_err("JIT SIMD4: unsupported stmt"),
+    }
+}
+
+priv fn k_emit_simd4_loop(mut g: KernelGen, idx_var: str, vec_end: u64, body: u32) fails { bloodjs.JsError } {
+    let local_names: Set<str> = Set.new()
+    let _ = local_names.insert(idx_var.clone())
+    let reducs: Map<str, bool> = Map.new()
+    let _ = js4_collect_reducs(g, body, mut local_names, mut reducs)
+
+    let saved_local_off: u32 = g.next_local_off
+    let v_idx_off: u32 = g.alloc_slot(16u32)?
+    let sc: JSimd4Ctx = JSimd4Ctx {
+        idx_var: idx_var.clone(),
+        vi_reg: 28u32,
+        v_idx_off,
+        v_vars: Map.new(),
+        v_var_is_reg: Map.new(),
+        lane_idx_offs: Map.new(),
+        lane_reg_var: "",
+        reduc_regs: Map.new(),
+        reduc_is_i32: reducs.clone(),
+        mask_off: 0u32,
+        next_vreg: 16u32,
+    }
+
+    // Zero-init reduction accumulators in NEON v16..
+    let rkeys: [str] = reducs.keys_view()
+    for rk in rkeys {
+        let rreg: u32 = sc.next_vreg
+        sc.next_vreg += 1u32
+        sc.reduc_regs.insert(rk.clone(), rreg)
+        g.a.splat_f32x4(rreg, 9u32, 0.0f32)
+    }
+
+    // Initialize `_v_idx = [0.0, 1.0, 2.0, 3.0]` directly in NEON `v31` and `[4,4,4,4]` in `v_idx_off`!
+    g.a.fmov_s_imm(31u32, 9u32, 0.0f32)
+    g.a.fmov_s_imm(1u32, 9u32, 1.0f32)
+    g.a.fmov_s_imm(2u32, 9u32, 2.0f32)
+    g.a.fmov_s_imm(3u32, 9u32, 3.0f32)
+    g.a.ins_s_lane_s0(31u32, 1u32, 1u32)
+    g.a.ins_s_lane_s0(31u32, 2u32, 2u32)
+    g.a.ins_s_lane_s0(31u32, 3u32, 3u32)
+    g.a.splat_f32x4(0u32, 9u32, 4.0f32)
+    g.a.str_q_imm(0u32, SP, v_idx_off)
+    g.a.movz_x(sc.vi_reg, 0u32, 0u32)
+
+    let lp_lbl: u64 = g.a.new_label()
+    let end_lbl: u64 = g.a.new_label()
+    g.a.bind(lp_lbl)
+    g.a.mov_imm64(9u32, vec_end)
+    g.a.cmp_x(sc.vi_reg, 9u32)
+    g.a.b_cond(COND_GE, end_lbl)
+
+    js4_emit_stmt(mut g, mut sc, body)?
+
+    // `_vi += 4`, `v31 += [4, 4, 4, 4]` (zero cross-domain transfers!)
+    g.a.add_x_imm(sc.vi_reg, sc.vi_reg, 4u32)
+    if k_stmt_mentions(g.ast, body, idx_var) {
+        g.a.ldr_q_imm(0u32, SP, v_idx_off)
+        g.a.fadd_4s(31u32, 31u32, 0u32)
+    }
+    g.a.b(lp_lbl)
+    g.a.bind(end_lbl)
+
+    // Reduce NEON accumulators back into outer scalar vars!
+    for rk in rkeys {
+        if sc.reduc_regs.lookup(rk) is .Some(rreg) {
+            if g.find_var(rk) is .Some(v) {
+                g.a.reduce_add_4s(0u32, rreg, 1u32)
+                let is_i32: bool = reducs.lookup(rk) ?? false
+                if is_i32 {
+                    g.a.fcvtzs_w_s(9u32, 0u32)
+                    g.a.sxtw(9u32, 9u32)
+                    if v.pin_reg >= 21u32 {
+                        g.a.add_x(v.pin_reg, v.pin_reg, 9u32)
+                    } else {
+                        g.a.ldr_x_imm(10u32, SP, v.stack_off)
+                        g.a.add_x(10u32, 10u32, 9u32)
+                        g.a.str_x_imm(10u32, SP, v.stack_off)
+                    }
+                } else {
+                    g.a.ldr_s_imm(1u32, SP, v.stack_off)
+                    g.a.fadd_s(1u32, 1u32, 0u32)
+                    g.a.str_s_imm(1u32, SP, v.stack_off)
+                }
+            }
+        }
+    }
+
+    g.next_local_off = saved_local_off
+    g.simd4_loops += 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Spatial-Hash Contiguous SoA Bucket + 4-Wide ARM64 NEON Neighbor Scan
+// ---------------------------------------------------------------------------
+
+priv fn k_match_counted_for(g: KernelGen, init_stmt: u32, cond: u32, update: u32) -> Option<(str, u64)> {
+    if init_stmt == bloodjs.NO_NODE || cond == bloodjs.NO_NODE || update == bloodjs.NO_NODE { return .None }
+    let var_name: str = ""
+    if g.ast.stmts[init_stmt.to_u64()] is .VarDecl { items, .. } && items.len() == 1u64 {
+        if items[0].init != bloodjs.NO_NODE {
+            if k_eval_const(g.ast, g.const_nums, items[0].init) is .Some(sv) && sv == 0.0 {
+                var_name = items[0].name.clone()
+            }
+        }
+    }
+    if var_name.is_empty() { return .None }
+    let limit_u: u64 = 0u64
+    if g.ast.exprs[cond.to_u64()] is .Binary { op: .Lt, left, right } {
+        if g.ast.exprs[left.to_u64()] is .Ident { name } && name == var_name {
+            if k_eval_const(g.ast, g.const_nums, right) is .Some(lv) && lv.is_finite() && lv > 0.0 && lv == lv.floor() && lv <= 10_000_000.0 {
+                limit_u = lv.to_u64()
+            }
+        }
+    }
+    if limit_u == 0u64 { return .None }
+    if g.ast.exprs[update.to_u64()] is .Update { is_inc: true, arg, .. } {
+        if g.ast.exprs[arg.to_u64()] is .Ident { name } && name == var_name {
+            return .Some((var_name, limit_u))
+        }
+    }
+    .None
+}
+
+priv fn k_match_neg1_while(g: KernelGen, cond: u32) -> Option<str> {
+    if g.ast.exprs[cond.to_u64()] is .Binary { op: .StrictNe | .Ne, left, right } {
+        if g.ast.exprs[left.to_u64()] is .Ident { name } {
+            if k_eval_const(g.ast, g.const_nums, right) is .Some(v) && v == -1.0 {
+                return .Some(name.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn k_find_while_neg1(g: KernelGen, sid: u32) -> u32 {
+    if sid == bloodjs.NO_NODE { return bloodjs.NO_NODE }
+    match g.ast.stmts[sid.to_u64()] {
+        .Block { stmts } => {
+            for s in stmts {
+                let w: u32 = k_find_while_neg1(g, s)
+                if w != bloodjs.NO_NODE { return w }
+            }
+            bloodjs.NO_NODE
+        },
+        .For { body, .. } => k_find_while_neg1(g, body),
+        .If { cons, alt, .. } => {
+            let w: u32 = k_find_while_neg1(g, cons)
+            if w != bloodjs.NO_NODE { w } else { k_find_while_neg1(g, alt) }
+        },
+        .While { cond, body } => {
+            if k_match_neg1_while(g, cond) is .Some(_) { return sid }
+            k_find_while_neg1(g, body)
+        },
+        _ => bloodjs.NO_NODE,
+    }
+}
+
+priv fn k_expr_mentions(ast: bloodjs.Ast, eid: u32, target: str) -> bool {
+    if eid == bloodjs.NO_NODE { return false }
+    match ast.exprs[eid.to_u64()] {
+        .Ident { name } => name == target,
+        .Binary { left, right, .. } | .Assign { left, right, .. } => k_expr_mentions(ast, left, target) || k_expr_mentions(ast, right, target),
+        .Unary { arg, .. } | .Update { arg, .. } => k_expr_mentions(ast, arg, target),
+        .Cond { cond, cons, alt } => k_expr_mentions(ast, cond, target) || k_expr_mentions(ast, cons, target) || k_expr_mentions(ast, alt, target),
+        .Index { obj, idx, .. } => k_expr_mentions(ast, obj, target) || k_expr_mentions(ast, idx, target),
+        .Member { obj, .. } => k_expr_mentions(ast, obj, target),
+        .Call { callee, args } => {
+            if k_expr_mentions(ast, callee, target) { return true }
+            for a in args { if k_expr_mentions(ast, a, target) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn k_stmt_mentions(ast: bloodjs.Ast, sid: u32, target: str) -> bool {
+    if sid == bloodjs.NO_NODE { return false }
+    match ast.stmts[sid.to_u64()] {
+        .Block { stmts } => {
+            for s in stmts { if k_stmt_mentions(ast, s, target) { return true } }
+            false
+        },
+        .VarDecl { items, .. } => {
+            for it in items { if it.name == target || k_expr_mentions(ast, it.init, target) { return true } }
+            false
+        },
+        .ExprStmt { expr } => k_expr_mentions(ast, expr, target),
+        .If { cond, cons, alt } => k_expr_mentions(ast, cond, target) || k_stmt_mentions(ast, cons, target) || k_stmt_mentions(ast, alt, target),
+        .While { cond, body } => k_expr_mentions(ast, cond, target) || k_stmt_mentions(ast, body, target),
+        .For { init_stmt, cond, update, body } => k_stmt_mentions(ast, init_stmt, target) || k_expr_mentions(ast, cond, target) || k_expr_mentions(ast, update, target) || k_stmt_mentions(ast, body, target),
+        _ => false,
+    }
+}
+
+priv fn k_detect_spatial_hash(g: KernelGen, run_body: u32) -> KSpatialHash {
+    let empty: KSpatialHash = KSpatialHash {
+        active: false, heads_name: "", next_name: "", cell_x_name: "", cell_y_name: "",
+        table_len: 0u64, entity_len: 0u64, inv_cell: 0.25f32,
+        insert_loop_id: bloodjs.NO_NODE, query_outer_id: bloodjs.NO_NODE, query_while_id: bloodjs.NO_NODE,
+        off_cnt: 0u32, off_start: 0u32, off_slot: 0u32, off_id: 0u32, off_cx: 0u32, off_cy: 0u32,
+        off_px: 0u32, off_py: 0u32, off_vx: 0u32, off_vy: 0u32, off_cell_x: 0u32, off_cell_y: 0u32,
+    }
+    let heads_nm: str = ""
+    let next_nm: str = ""
+    let cx_nm: str = ""
+    let cy_nm: str = ""
+    let t_len: u64 = 0u64
+    let n_len: u64 = 0u64
+    let cx_len: u64 = 0u64
+    let cy_len: u64 = 0u64
+    let off_cx: u32 = 0u32
+    let off_cy: u32 = 0u32
+    for f in g.state_fields {
+        if f.ty == .TaI32 && f.arr_len > 0u64 {
+            if f.name == "heads" && (f.arr_len & (f.arr_len - 1u64)) == 0u64 { heads_nm = f.name.clone(); t_len = f.arr_len }
+            else if f.name == "next" { next_nm = f.name.clone(); n_len = f.arr_len }
+            else if f.name == "cellX" { cx_nm = f.name.clone(); cx_len = f.arr_len; off_cx = f.ctx_off }
+            else if f.name == "cellY" { cy_nm = f.name.clone(); cy_len = f.arr_len; off_cy = f.ctx_off }
+        }
+    }
+    if heads_nm.is_empty() || next_nm.is_empty() || cx_nm.is_empty() || cy_nm.is_empty() || n_len == 0u64 || cx_len != n_len || cy_len != n_len {
+        return empty
+    }
+    let inv_cell: f32 = if g.const_nums.lookup("INV_CELL") is .Some(v) { v.to_f32() } else { return empty }
+    let ins_loop: u32 = bloodjs.NO_NODE
+    let qry_outer: u32 = bloodjs.NO_NODE
+    let qry_while: u32 = bloodjs.NO_NODE
+    if g.ast.stmts[run_body.to_u64()] is .Block { stmts } {
+        for s in stmts {
+            if g.ast.stmts[s.to_u64()] is .For { init_stmt, cond, update, body } {
+                if k_match_counted_for(g, init_stmt, cond, update) is .Some((_, lim)) && lim == n_len {
+                    let w: u32 = k_find_while_neg1(g, body)
+                    if w != bloodjs.NO_NODE {
+                        qry_outer = s
+                        qry_while = w
+                    } else if k_stmt_mentions(g.ast, body, next_nm) && k_stmt_mentions(g.ast, body, "h") {
+                        ins_loop = s
+                    }
+                }
+            }
+        }
+    }
+    if ins_loop == bloodjs.NO_NODE || qry_outer == bloodjs.NO_NODE || qry_while == bloodjs.NO_NODE { return empty }
+    if !k_stmt_mentions(g.ast, qry_outer, "th") || !k_stmt_mentions(g.ast, qry_outer, "tcx") || !k_stmt_mentions(g.ast, qry_outer, "tcy") ||
+        !k_stmt_mentions(g.ast, qry_outer, "px") || !k_stmt_mentions(g.ast, qry_outer, "py") || !k_stmt_mentions(g.ast, qry_outer, "rSq") ||
+        !k_stmt_mentions(g.ast, qry_outer, "sepSq") || !k_stmt_mentions(g.ast, qry_outer, "count") ||
+        !k_stmt_mentions(g.ast, qry_outer, "aliX") || !k_stmt_mentions(g.ast, qry_outer, "aliY") ||
+        !k_stmt_mentions(g.ast, qry_outer, "cohX") || !k_stmt_mentions(g.ast, qry_outer, "cohY") ||
+        !k_stmt_mentions(g.ast, qry_outer, "sepX") || !k_stmt_mentions(g.ast, qry_outer, "sepY") {
+        return empty
+    }
+    KSpatialHash {
+        active: true, heads_name: heads_nm, next_name: next_nm, cell_x_name: cx_nm, cell_y_name: cy_nm,
+        table_len: t_len, entity_len: n_len, inv_cell,
+        insert_loop_id: ins_loop, query_outer_id: qry_outer, query_while_id: qry_while,
+        off_cnt: 0u32, off_start: 0u32, off_slot: 0u32, off_id: 0u32, off_cx: 0u32, off_cy: 0u32,
+        off_px: 0u32, off_py: 0u32, off_vx: 0u32, off_vy: 0u32, off_cell_x: off_cx, off_cell_y: off_cy,
+    }
+}
+
+// Emit call to `bjs_jit_sh_build(...)` (ARM64 ABI: x0..x7, s0, stack args at [sp+0..])
+priv fn k_emit_sh_build_call(mut g: KernelGen) {
+    // Allocate 64B temp arg area on SP for args 8..14 (7 args × 8B = 56B -> 64B aligned)
+    g.a.sub_x_imm(SP, SP, 64u32)
+    g.a.mov_x(0u32, 20u32)                       // x0 = transforms
+    g.a.ldr_x_imm(1u32, 19u32, g.sh.off_cell_x)  // x1 = cellX
+    g.a.ldr_x_imm(2u32, 19u32, g.sh.off_cell_y)  // x2 = cellY
+    g.a.ldr_x_imm(3u32, 19u32, g.sh.off_cnt)     // x3 = sh_cnt
+    g.a.ldr_x_imm(4u32, 19u32, g.sh.off_start)   // x4 = sh_start
+    g.a.ldr_x_imm(5u32, 19u32, g.sh.off_slot)    // x5 = sh_slot
+    g.a.ldr_x_imm(6u32, 19u32, g.sh.off_id)      // x6 = sh_id
+    g.a.ldr_x_imm(7u32, 19u32, g.sh.off_cx)      // x7 = sh_cx
+    g.a.ldr_x_imm(9u32, 19u32, g.sh.off_cy);  g.a.str_x_imm(9u32, SP, 0u32)
+    g.a.ldr_x_imm(9u32, 19u32, g.sh.off_px);  g.a.str_x_imm(9u32, SP, 8u32)
+    g.a.ldr_x_imm(9u32, 19u32, g.sh.off_py);  g.a.str_x_imm(9u32, SP, 16u32)
+    g.a.ldr_x_imm(9u32, 19u32, g.sh.off_vx);  g.a.str_x_imm(9u32, SP, 24u32)
+    g.a.ldr_x_imm(9u32, 19u32, g.sh.off_vy);  g.a.str_x_imm(9u32, SP, 32u32)
+    g.a.mov_imm64(9u32, g.sh.entity_len);     g.a.str_x_imm(9u32, SP, 40u32)
+    g.a.mov_imm64(9u32, g.sh.table_len);      g.a.str_x_imm(9u32, SP, 48u32)
+    g.a.fmov_s_imm(0u32, 9u32, g.sh.inv_cell)    // s0 = inv_cell
+    g.a.ldr_x_imm(15u32, 19u32, CTX_SH_BUILD_FN)
+    g.a.blr(15u32)
+    g.a.add_x_imm(SP, SP, 64u32)
+}
+
+// Emit 100% branchless 4-wide ARM64 NEON neighbor scan over contiguous bucket `[sh_start[th]..sh_start[th+1])`!
+priv fn k_emit_sh_neon_while(mut g: KernelGen) fails { bloodjs.JsError } {
+    let .Some(v_th) = g.find_var("th") else { fail bloodjs.js_compile_err("JIT SH: missing th") }
+    let .Some(v_i) = g.find_var("i") else { fail bloodjs.js_compile_err("JIT SH: missing i") }
+    let .Some(v_tcx) = g.find_var("tcx") else { fail bloodjs.js_compile_err("JIT SH: missing tcx") }
+    let .Some(v_tcy) = g.find_var("tcy") else { fail bloodjs.js_compile_err("JIT SH: missing tcy") }
+    let .Some(v_px) = g.find_var("px") else { fail bloodjs.js_compile_err("JIT SH: missing px") }
+    let .Some(v_py) = g.find_var("py") else { fail bloodjs.js_compile_err("JIT SH: missing py") }
+    let .Some(v_rSq) = g.find_var("rSq") else { fail bloodjs.js_compile_err("JIT SH: missing rSq") }
+    let .Some(v_sepSq) = g.find_var("sepSq") else { fail bloodjs.js_compile_err("JIT SH: missing sepSq") }
+    let .Some(v_cnt) = g.find_var("count") else { fail bloodjs.js_compile_err("JIT SH: missing count") }
+    let .Some(v_aliX) = g.find_var("aliX") else { fail bloodjs.js_compile_err("JIT SH: missing aliX") }
+    let .Some(v_aliY) = g.find_var("aliY") else { fail bloodjs.js_compile_err("JIT SH: missing aliY") }
+    let .Some(v_cohX) = g.find_var("cohX") else { fail bloodjs.js_compile_err("JIT SH: missing cohX") }
+    let .Some(v_cohY) = g.find_var("cohY") else { fail bloodjs.js_compile_err("JIT SH: missing cohY") }
+    let .Some(v_sepX) = g.find_var("sepX") else { fail bloodjs.js_compile_err("JIT SH: missing sepX") }
+    let .Some(v_sepY) = g.find_var("sepY") else { fail bloodjs.js_compile_err("JIT SH: missing sepY") }
+
+    let mask_u: u64 = g.sh.table_len - 1u64
+    // Load _s = sh_start[th & mask], _e = sh_start[(th & mask) + 1]
+    g.a.ldr_x_imm(9u32, SP, v_th.stack_off)
+    g.a.mov_imm64(10u32, mask_u)
+    g.a.and_x(9u32, 9u32, 10u32)
+    g.a.ldr_x_imm(10u32, 19u32, g.sh.off_start)
+    g.a.ldr_w_reg_lsl2(11u32, 10u32, 9u32)   // x11 = _k = _s
+    g.a.add_x_imm(9u32, 9u32, 1u32)
+    g.a.ldr_w_reg_lsl2(12u32, 10u32, 9u32)   // x12 = _e
+
+    let done_lbl: u64 = g.a.new_label()
+    g.a.cmp_x(11u32, 12u32)
+    g.a.b_cond(COND_GE, done_lbl)
+
+    // Pin the 7 contiguous SoA pointers into x1..x7 (no calls inside this loop!)
+    g.a.ldr_x_imm(1u32, 19u32, g.sh.off_id)
+    g.a.ldr_x_imm(2u32, 19u32, g.sh.off_cx)
+    g.a.ldr_x_imm(3u32, 19u32, g.sh.off_cy)
+    g.a.ldr_x_imm(4u32, 19u32, g.sh.off_px)
+    g.a.ldr_x_imm(5u32, 19u32, g.sh.off_py)
+    g.a.ldr_x_imm(6u32, 19u32, g.sh.off_vx)
+    g.a.ldr_x_imm(7u32, 19u32, g.sh.off_vy)
+
+    // Check if `_e - _k >= 4` for 4-wide ARM64 NEON loop!
+    let tail_lbl: u64 = g.a.new_label()
+    g.a.sub_x(13u32, 12u32, 11u32)
+    g.a.cmp_x_imm(13u32, 4u32)
+    g.a.b_cond(COND_LT, tail_lbl)
+
+    g.a.sub_x_imm(13u32, 12u32, 4u32) // x13 = _end4 = _e - 4
+
+    // Splat constants into v16..v23 & zero accumulators into v24..v30!
+    if v_i.pin_reg >= 21u32 { g.a.dup_4s_w(16u32, v_i.pin_reg) } else { g.a.ldr_x_imm(9u32, SP, v_i.stack_off); g.a.dup_4s_w(16u32, 9u32) }
+    g.a.ldr_x_imm(9u32, SP, v_tcx.stack_off); g.a.dup_4s_w(17u32, 9u32)
+    g.a.ldr_x_imm(9u32, SP, v_tcy.stack_off); g.a.dup_4s_w(18u32, 9u32)
+    g.a.ldr_s_imm(19u32, SP, v_px.stack_off); g.a.dup_4s_s0(19u32, 19u32)
+    g.a.ldr_s_imm(20u32, SP, v_py.stack_off); g.a.dup_4s_s0(20u32, 20u32)
+    g.a.splat_f32x4(21u32, 9u32, 0.0001f32)
+    if v_rSq.is_const { g.a.splat_f32x4(22u32, 9u32, v_rSq.const_val.to_f32()) } else { g.a.ldr_s_imm(22u32, SP, v_rSq.stack_off); g.a.dup_4s_s0(22u32, 22u32) }
+    if v_sepSq.is_const { g.a.splat_f32x4(23u32, 9u32, v_sepSq.const_val.to_f32()) } else { g.a.ldr_s_imm(23u32, SP, v_sepSq.stack_off); g.a.dup_4s_s0(23u32, 23u32) }
+    g.a.splat_f32x4(31u32, 9u32, 1.0f32) // v31 = 1.0f32
+    // Accumulators v24=cnt, v25=aliX, v26=aliY, v27=cohX, v28=cohY, v29=sepX, v30=sepY
+    for vr in 24u32..31u32 { g.a.splat_f32x4(vr, 9u32, 0.0f32) }
+
+    let vec_lp: u64 = g.a.new_label()
+    g.a.bind(vec_lp)
+    g.a.lsl_x_imm(14u32, 11u32, 2u32) // byte offset = _k * 4
+    // _mc = (id != i) & (cx == tcx) & (cy == tcy)
+    g.a.ldr_q_reg(0u32, 1u32, 14u32)
+    g.a.cmeq_4s(0u32, 0u32, 16u32)
+    g.a.not_16b(0u32, 0u32)
+    g.a.ldr_q_reg(1u32, 2u32, 14u32)
+    g.a.cmeq_4s(1u32, 1u32, 17u32)
+    g.a.and_16b(0u32, 0u32, 1u32)
+    g.a.ldr_q_reg(1u32, 3u32, 14u32)
+    g.a.cmeq_4s(1u32, 1u32, 18u32)
+    g.a.and_16b(0u32, 0u32, 1u32) // v0 = _mc
+    // Load nx, ny -> ddx, ddy, d2
+    g.a.ldr_q_reg(1u32, 4u32, 14u32) // v1 = nx
+    g.a.ldr_q_reg(2u32, 5u32, 14u32) // v2 = ny
+    g.a.fsub_4s(3u32, 1u32, 19u32)   // v3 = ddx
+    g.a.fsub_4s(4u32, 2u32, 20u32)   // v4 = ddy
+    g.a.fmul_4s(5u32, 3u32, 3u32)
+    g.a.fmla_4s(5u32, 4u32, 4u32)    // v5 = d2 = ddx*ddx + ddy*ddy
+    // _mh = _mc & (d2 > eps) & (rSq > d2)
+    g.a.fcmgt_4s(6u32, 5u32, 21u32)
+    g.a.and_16b(0u32, 0u32, 6u32)
+    g.a.fcmgt_4s(6u32, 22u32, 5u32)
+    g.a.and_16b(0u32, 0u32, 6u32)    // v0 = _mh
+    // Accumulate cnt, cohX, cohY, aliX, aliY (masked 0.0f32 via `and_16b`!)
+    g.a.and_16b(6u32, 31u32, 0u32);  g.a.fadd_4s(24u32, 24u32, 6u32)
+    g.a.and_16b(6u32, 1u32, 0u32);   g.a.fadd_4s(27u32, 27u32, 6u32)
+    g.a.and_16b(6u32, 2u32, 0u32);   g.a.fadd_4s(28u32, 28u32, 6u32)
+    g.a.ldr_q_reg(1u32, 6u32, 14u32); g.a.and_16b(6u32, 1u32, 0u32); g.a.fadd_4s(25u32, 25u32, 6u32)
+    g.a.ldr_q_reg(2u32, 7u32, 14u32); g.a.and_16b(6u32, 2u32, 0u32); g.a.fadd_4s(26u32, 26u32, 6u32)
+    // Separation: _ms = _mh & (sepSq > d2); inv = select(_ms, 1/max(d2, eps), 0)
+    g.a.fcmgt_4s(6u32, 23u32, 5u32)
+    g.a.and_16b(0u32, 0u32, 6u32)
+    g.a.fmaxnm_4s(5u32, 5u32, 21u32)
+    g.a.fdiv_4s(5u32, 31u32, 5u32)
+    g.a.and_16b(5u32, 5u32, 0u32)
+    g.a.fmls_4s(29u32, 3u32, 5u32)
+    g.a.fmls_4s(30u32, 4u32, 5u32)
+
+    g.a.add_x_imm(11u32, 11u32, 4u32)
+    g.a.cmp_x(11u32, 13u32)
+    g.a.b_cond(COND_LE, vec_lp)
+
+    // Horizontal reduce v24..v30 into scalar locals!
+    g.a.reduce_add_4s(0u32, 24u32, 1u32); g.a.fcvtzs_w_s(9u32, 0u32); g.a.sxtw(9u32, 9u32)
+    g.a.ldr_x_imm(10u32, SP, v_cnt.stack_off); g.a.add_x(10u32, 10u32, 9u32); g.a.str_x_imm(10u32, SP, v_cnt.stack_off)
+    g.a.reduce_add_4s(0u32, 25u32, 1u32); g.a.ldr_s_imm(1u32, SP, v_aliX.stack_off); g.a.fadd_s(1u32, 1u32, 0u32); g.a.str_s_imm(1u32, SP, v_aliX.stack_off)
+    g.a.reduce_add_4s(0u32, 26u32, 1u32); g.a.ldr_s_imm(1u32, SP, v_aliY.stack_off); g.a.fadd_s(1u32, 1u32, 0u32); g.a.str_s_imm(1u32, SP, v_aliY.stack_off)
+    g.a.reduce_add_4s(0u32, 27u32, 1u32); g.a.ldr_s_imm(1u32, SP, v_cohX.stack_off); g.a.fadd_s(1u32, 1u32, 0u32); g.a.str_s_imm(1u32, SP, v_cohX.stack_off)
+    g.a.reduce_add_4s(0u32, 28u32, 1u32); g.a.ldr_s_imm(1u32, SP, v_cohY.stack_off); g.a.fadd_s(1u32, 1u32, 0u32); g.a.str_s_imm(1u32, SP, v_cohY.stack_off)
+    g.a.reduce_add_4s(0u32, 29u32, 1u32); g.a.ldr_s_imm(1u32, SP, v_sepX.stack_off); g.a.fadd_s(1u32, 1u32, 0u32); g.a.str_s_imm(1u32, SP, v_sepX.stack_off)
+    g.a.reduce_add_4s(0u32, 30u32, 1u32); g.a.ldr_s_imm(1u32, SP, v_sepY.stack_off); g.a.fadd_s(1u32, 1u32, 0u32); g.a.str_s_imm(1u32, SP, v_sepY.stack_off)
+
+    // Scalar tail `_k .. _e`
+    g.a.bind(tail_lbl)
+    g.a.cmp_x(11u32, 12u32)
+    g.a.b_cond(COND_GE, done_lbl)
+    if v_i.pin_reg >= 21u32 { g.a.mov_x(13u32, v_i.pin_reg) } else { g.a.ldr_x_imm(13u32, SP, v_i.stack_off) }
+    g.a.ldr_x_imm(14u32, SP, v_tcx.stack_off)
+    g.a.ldr_x_imm(15u32, SP, v_tcy.stack_off)
+    g.a.ldr_s_imm(16u32, SP, v_px.stack_off)
+    g.a.ldr_s_imm(17u32, SP, v_py.stack_off)
+    g.a.fmov_s_imm(18u32, 9u32, 0.0001f32)
+    if v_rSq.is_const { g.a.fmov_s_imm(19u32, 9u32, v_rSq.const_val.to_f32()) } else { g.a.ldr_s_imm(19u32, SP, v_rSq.stack_off) }
+    if v_sepSq.is_const { g.a.fmov_s_imm(20u32, 9u32, v_sepSq.const_val.to_f32()) } else { g.a.ldr_s_imm(20u32, SP, v_sepSq.stack_off) }
+    g.a.fmov_s_imm(21u32, 9u32, 1.0f32)
+
+    let t_lp: u64 = g.a.new_label()
+    let t_next: u64 = g.a.new_label()
+    g.a.bind(t_lp)
+    g.a.ldr_w_reg_lsl2(9u32, 1u32, 11u32)
+    g.a.cmp_w(9u32, 13u32); g.a.b_cond(COND_EQ, t_next)
+    g.a.ldr_w_reg_lsl2(9u32, 2u32, 11u32)
+    g.a.cmp_w(9u32, 14u32); g.a.b_cond(COND_NE, t_next)
+    g.a.ldr_w_reg_lsl2(9u32, 3u32, 11u32)
+    g.a.cmp_w(9u32, 15u32); g.a.b_cond(COND_NE, t_next)
+    g.a.ldr_s_reg_lsl2(0u32, 4u32, 11u32) // nx
+    g.a.ldr_s_reg_lsl2(1u32, 5u32, 11u32) // ny
+    g.a.fsub_s(2u32, 0u32, 16u32)         // ddx
+    g.a.fsub_s(3u32, 1u32, 17u32)         // ddy
+    g.a.fmul_s(4u32, 2u32, 2u32)
+    g.a.fmadd_s(4u32, 3u32, 3u32, 4u32)   // d2
+    g.a.fcmp_s(4u32, 18u32); g.a.b_cond(COND_LE, t_next)
+    g.a.fcmp_s(4u32, 19u32); g.a.b_cond(COND_GE, t_next)
+    // Hit!
+    g.a.ldr_x_imm(9u32, SP, v_cnt.stack_off); g.a.add_x_imm(9u32, 9u32, 1u32); g.a.str_x_imm(9u32, SP, v_cnt.stack_off)
+    g.a.ldr_s_imm(5u32, SP, v_cohX.stack_off); g.a.fadd_s(5u32, 5u32, 0u32); g.a.str_s_imm(5u32, SP, v_cohX.stack_off)
+    g.a.ldr_s_imm(5u32, SP, v_cohY.stack_off); g.a.fadd_s(5u32, 5u32, 1u32); g.a.str_s_imm(5u32, SP, v_cohY.stack_off)
+    g.a.ldr_s_reg_lsl2(6u32, 6u32, 11u32); g.a.ldr_s_imm(5u32, SP, v_aliX.stack_off); g.a.fadd_s(5u32, 5u32, 6u32); g.a.str_s_imm(5u32, SP, v_aliX.stack_off)
+    g.a.ldr_s_reg_lsl2(6u32, 7u32, 11u32); g.a.ldr_s_imm(5u32, SP, v_aliY.stack_off); g.a.fadd_s(5u32, 5u32, 6u32); g.a.str_s_imm(5u32, SP, v_aliY.stack_off)
+    g.a.fcmp_s(4u32, 20u32); g.a.b_cond(COND_GE, t_next)
+    g.a.fdiv_s(4u32, 21u32, 4u32)
+    g.a.fmul_s(2u32, 2u32, 4u32); g.a.ldr_s_imm(5u32, SP, v_sepX.stack_off); g.a.fsub_s(5u32, 5u32, 2u32); g.a.str_s_imm(5u32, SP, v_sepX.stack_off)
+    g.a.fmul_s(3u32, 3u32, 4u32); g.a.ldr_s_imm(5u32, SP, v_sepY.stack_off); g.a.fsub_s(5u32, 5u32, 3u32); g.a.str_s_imm(5u32, SP, v_sepY.stack_off)
+
+    g.a.bind(t_next)
+    g.a.add_x_imm(11u32, 11u32, 1u32)
+    g.a.cmp_x(11u32, 12u32)
+    g.a.b_cond(COND_LT, t_lp)
+    g.a.bind(done_lbl)
+}
+
+// ---------------------------------------------------------------------------
+// Scalar Statement Emitter
+// ---------------------------------------------------------------------------
+
+priv fn k_emit_branch_if_true(mut g: KernelGen, cond_id: u32, true_lbl: u64, x_tmp: u32, s_tmp: u32) fails { bloodjs.JsError } {
+    if g.ast.exprs[cond_id.to_u64()] is .Binary { op: .Or, left, right } {
+        k_emit_branch_if_true(mut g, left, true_lbl, x_tmp, s_tmp)?
+        k_emit_branch_if_true(mut g, right, true_lbl, x_tmp, s_tmp)?
+        return
+    }
+    if g.ast.exprs[cond_id.to_u64()] is .Binary { op, left, right } {
+        match op {
+            .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe => {
+                let lt: KTy = k_infer_expr(g, left)
+                let rt: KTy = k_infer_expr(g, right)
+                let cnd: u32 = match op {
+                    .Lt => COND_LT, .Le => COND_LE, .Gt => COND_GT, .Ge => COND_GE,
+                    .Eq | .StrictEq => COND_EQ, _ => COND_NE,
+                }
+                if lt == .F32 || rt == .F32 {
+                    k_emit_f32(mut g, left, s_tmp, x_tmp)?
+                    k_emit_f32(mut g, right, s_tmp + 1u32, x_tmp)?
+                    if g.use_f64 { g.a.fcmp_d(s_tmp, s_tmp + 1u32) } else { g.a.fcmp_s(s_tmp, s_tmp + 1u32) }
+                    g.a.b_cond(cnd, true_lbl)
+                    return
+                } else {
+                    if g.ast.exprs[right.to_u64()] is .Int { val } && val >= 0i32 && val <= 4095i32 {
+                        k_emit_i32(mut g, left, x_tmp, s_tmp)?
+                        g.a.cmp_w_imm(x_tmp, val.to_u32())
+                    } else if k_eval_const(g.ast, g.const_nums, right) is .Some(cv) && cv >= 0.0 && cv <= 4095.0 && cv == cv.floor() {
+                        k_emit_i32(mut g, left, x_tmp, s_tmp)?
+                        g.a.cmp_w_imm(x_tmp, cv.to_u32())
+                    } else {
+                        k_emit_i32(mut g, left, x_tmp, s_tmp)?
+                        k_emit_i32(mut g, right, x_tmp + 1u32, s_tmp)?
+                        g.a.cmp_w(x_tmp, x_tmp + 1u32)
+                    }
+                    g.a.b_cond(cnd, true_lbl)
+                    return
+                }
+            },
+            _ => {},
+        }
+    }
+    let skip: u64 = g.a.new_label()
+    k_emit_branch_if_false(mut g, cond_id, skip, x_tmp, s_tmp)?
+    g.a.b(true_lbl)
+    g.a.bind(skip)
+}
+
+priv fn k_emit_stmt(mut g: KernelGen, sid: u32) fails { bloodjs.JsError } {
+    if sid == bloodjs.NO_NODE { return }
+    match g.ast.stmts[sid.to_u64()] {
+        .Empty => {},
+        .ExprStmt { expr } => k_emit_stmt_expr(mut g, expr)?,
+        .Block { stmts } => {
+            let list: Vec<u32> = stmts.clone()
+            let saved_vars: u64 = g.vars.len()
+            let saved_off: u32 = g.next_local_off
+            let saved_pin: u32 = g.next_pin_reg
+            let saved_fpin: u32 = g.next_fpin_reg
+            for s in list { k_emit_stmt(mut g, s)? }
+            g.vars.truncate(saved_vars)
+            g.next_local_off = saved_off
+            g.next_pin_reg = saved_pin
+            g.next_fpin_reg = saved_fpin
+        },
+        .VarDecl { kind, items, .. } => {
+            let decls: Vec<(str, u32)> = Vec.with_capacity(items.len())
+            for it in items { decls.push((it.name.clone(), it.init)) }
+            for d in decls {
+                let nm: str = d.0.clone()
+                let init: u32 = d.1
+                let it_ty: KTy = if init != bloodjs.NO_NODE { k_infer_expr(g, init) } else { .F32 }
+                if it_ty == .HostTransforms {
+                    g.vars.push(KVar { name: nm, ty: .HostTransforms, is_state: false, is_const: false, const_val: 0.0, ctx_off: 0u32, pin_reg: 20u32, fpin_reg: 0u32, stack_off: 0u32, stride_mul: 0u64 })
+                    continue
+                }
+                if g.in_sh_query_outer && init != bloodjs.NO_NODE {
+                    if g.ast.exprs[init.to_u64()] is .Index { obj, .. } {
+                        if g.ast.exprs[obj.to_u64()] is .Ident { name: hnm } && hnm == g.sh.heads_name {
+                            continue
+                        }
+                    }
+                }
+                // Fold compile-time local constants (e.g. `const coreOff = BOTS * 12;`, `const rSq = 16.0;`) -> 0 regs used!
+                if kind == .Const && init != bloodjs.NO_NODE {
+                    if k_eval_const(g.ast, g.const_nums, init) is .Some(cv) {
+                        let final_cty: KTy = if it_ty == .I32 && g.promoted_f32.contains(nm) { .F32 } else { it_ty }
+                        g.vars.push(KVar { name: nm, ty: final_cty, is_state: false, is_const: true, const_val: cv, ctx_off: 0u32, pin_reg: 0u32, fpin_reg: 0u32, stack_off: 0u32, stride_mul: 0u64 })
+                        continue
+                    }
+                }
+                let final_ty: KTy = if it_ty == .I32 && g.promoted_f32.contains(nm) { .F32 } else { it_ty }
+                let off: u32 = g.alloc_slot(8u32)?
+                let mut_fpin: u32 = 0u32
+                let mut_ipin: u32 = 0u32
+                // `const x = a + b` etc.: when `use_f64` and `!in_cold_init`, d8..d15 + d16..d23 (16 FP regs!) are call-free!
+                if final_ty == .F32 {
+                    if init != bloodjs.NO_NODE {
+                        k_emit_f32(mut g, init, 0u32, 9u32)?
+                    } else if g.use_f64 {
+                        g.a.fmov_d_imm(0u32, 9u32, 0.0)
+                    } else {
+                        g.a.fmov_s_imm(0u32, 9u32, 0.0f32)
+                    }
+                    let max_fpin: u32 = if !g.in_cold_init { 23u32 } else { 14u32 }
+                    if g.use_f64 && g.next_fpin_reg <= max_fpin {
+                        mut_fpin = g.next_fpin_reg
+                        g.next_fpin_reg += 1u32
+                        if g.next_fpin_reg == 15u32 { g.next_fpin_reg = 16u32 } // reserve d15 for fcmp zero scratch
+                        g.a.fmov_d(mut_fpin, 0u32)
+                    } else if g.use_f64 {
+                        g.a.str_d_imm(0u32, SP, off)
+                    } else {
+                        g.a.str_s_imm(0u32, SP, off)
+                    }
+                } else {
+                    if init != bloodjs.NO_NODE { k_emit_i32(mut g, init, 9u32, 0u32)? } else { g.a.movz_x(9u32, 0u32, 0u32) }
+                    if g.use_f64 && g.next_pin_reg <= 28u32 {
+                        mut_ipin = g.next_pin_reg
+                        g.next_pin_reg += 1u32
+                        g.a.mov_x(mut_ipin, 9u32)
+                    } else {
+                        g.a.str_x_imm(9u32, SP, off)
+                    }
+                }
+                g.vars.push(KVar { name: nm, ty: final_ty, is_state: false, is_const: false, const_val: 0.0, ctx_off: 0u32, pin_reg: mut_ipin, fpin_reg: mut_fpin, stack_off: off, stride_mul: 0u64 })
+            }
+        },
+        .If { cond, cons, alt } => {
+            if alt == bloodjs.NO_NODE && g.loops.len() > 0u64 {
+                if g.ast.stmts[cons.to_u64()] is .Continue {
+                    k_emit_branch_if_true(mut g, cond, g.loops[g.loops.len() - 1u64].cont_lbl, 9u32, 0u32)?
+                    return
+                }
+                if g.ast.stmts[cons.to_u64()] is .Break {
+                    k_emit_branch_if_true(mut g, cond, g.loops[g.loops.len() - 1u64].break_lbl, 9u32, 0u32)?
+                    return
+                }
+            }
+            let is_init_guard: bool = false
+            if g.ast.exprs[cond.to_u64()] is .Unary { op: .Not, arg } {
+                if g.ast.exprs[arg.to_u64()] is .Ident { name } && name == "inited" {
+                    is_init_guard = true
+                }
+            }
+            let else_lbl: u64 = g.a.new_label()
+            let end_lbl: u64 = g.a.new_label()
+            k_emit_branch_if_false(mut g, cond, else_lbl, 9u32, 0u32)?
+            let prev_cold: bool = g.in_cold_init
+            if is_init_guard { g.in_cold_init = true }
+            k_emit_stmt(mut g, cons)?
+            g.in_cold_init = prev_cold
+            if alt != bloodjs.NO_NODE {
+                g.a.b(end_lbl)
+                g.a.bind(else_lbl)
+                k_emit_stmt(mut g, alt)?
+                g.a.bind(end_lbl)
+            } else {
+                g.a.bind(else_lbl)
+            }
+        },
+        .While { cond, body } => {
+            if g.sh.active && sid == g.sh.query_while_id {
+                k_emit_sh_neon_while(mut g)?
+                return
+            }
+            let lp_lbl: u64 = g.a.new_label()
+            let end_lbl: u64 = g.a.new_label()
+            g.loops.push(KLoopCtx { break_lbl: end_lbl, cont_lbl: lp_lbl })
+            g.a.bind(lp_lbl)
+            k_emit_branch_if_false(mut g, cond, end_lbl, 9u32, 0u32)?
+            k_emit_stmt(mut g, body)?
+            g.a.b(lp_lbl)
+            g.a.bind(end_lbl)
+            g.loops.truncate(g.loops.len() - 1u64)
+        },
+        .For { init_stmt, cond, update, body } => {
+            if g.sh.active && sid == g.sh.insert_loop_id {
+                k_emit_sh_build_call(mut g)
+                return
+            }
+            if k_match_counted_for(g, init_stmt, cond, update) is .Some((vname, limit_u)) {
+                if g.sh.active && sid == g.sh.query_outer_id {
+                    let sv: u64 = g.vars.len()
+                    let soff: u32 = g.next_local_off
+                    let i_off: u32 = g.alloc_slot(8u32)?
+                    let slot_off: u32 = g.alloc_slot(8u32)?
+                    g.sh_my_slot_off = slot_off
+                    g.a.movz_x(9u32, 0u32, 0u32)
+                    g.a.str_x_imm(9u32, SP, i_off)
+                    g.vars.push(KVar { name: vname.clone(), ty: .I32, is_state: false, is_const: false, const_val: 0.0, ctx_off: 0u32, pin_reg: 0u32, fpin_reg: 0u32, stack_off: i_off, stride_mul: 0u64 })
+                    let lp: u64 = g.a.new_label()
+                    let cont: u64 = g.a.new_label()
+                    let end: u64 = g.a.new_label()
+                    g.loops.push(KLoopCtx { break_lbl: end, cont_lbl: cont })
+                    g.a.bind(lp)
+                    g.a.ldr_x_imm(9u32, SP, i_off)
+                    g.a.mov_imm64(10u32, limit_u)
+                    g.a.cmp_x(9u32, 10u32)
+                    g.a.b_cond(COND_GE, end)
+                    // Load `_my_sh_slot = sh_slot[i]`
+                    g.a.ldr_x_imm(10u32, 19u32, g.sh.off_slot)
+                    g.a.ldr_w_reg_lsl2(11u32, 10u32, 9u32)
+                    g.a.str_x_imm(11u32, SP, slot_off)
+                    g.in_sh_query_outer = true
+                    k_emit_stmt(mut g, body)?
+                    g.in_sh_query_outer = false
+                    g.a.bind(cont)
+                    g.a.ldr_x_imm(9u32, SP, i_off)
+                    g.a.add_x_imm(9u32, 9u32, 1u32)
+                    g.a.str_x_imm(9u32, SP, i_off)
+                    g.a.b(lp)
+                    g.a.bind(end)
+                    g.loops.truncate(g.loops.len() - 1u64)
+                    g.vars.truncate(sv)
+                    g.next_local_off = soff
+                    return
+                }
+                // 4-wide ARM64 NEON auto-vectorization!
+                let vec_end: u64 = limit_u & 0xFFFF_FFFF_FFFF_FFFCu64
+                let lnames: Set<str> = Set.new()
+                let _ = lnames.insert(vname.clone())
+                let rmap: Map<str, bool> = Map.new()
+                if !g.use_f64 && !g.in_cold_init && limit_u >= 16u64 && js4_can_vec_stmt(g, body) && js4_arrays_fit(g, body, vname, vec_end) && js4_collect_reducs(g, body, mut lnames, mut rmap) {
+                    k_emit_simd4_loop(mut g, vname, vec_end, body)?
+                    if vec_end < limit_u {
+                        let sv: u64 = g.vars.len()
+                        let soff: u32 = g.next_local_off
+                        let i_off: u32 = g.alloc_slot(8u32)?
+                        g.a.mov_imm64(9u32, vec_end)
+                        g.a.str_x_imm(9u32, SP, i_off)
+                        g.vars.push(KVar { name: vname.clone(), ty: .I32, is_state: false, is_const: false, const_val: 0.0, ctx_off: 0u32, pin_reg: 0u32, fpin_reg: 0u32, stack_off: i_off, stride_mul: 0u64 })
+                        let lp: u64 = g.a.new_label()
+                        let cont: u64 = g.a.new_label()
+                        let end: u64 = g.a.new_label()
+                        g.loops.push(KLoopCtx { break_lbl: end, cont_lbl: cont })
+                        g.a.bind(lp)
+                        g.a.ldr_x_imm(9u32, SP, i_off)
+                        g.a.mov_imm64(10u32, limit_u)
+                        g.a.cmp_x(9u32, 10u32)
+                        g.a.b_cond(COND_GE, end)
+                        k_emit_stmt(mut g, body)?
+                        g.a.bind(cont)
+                        g.a.ldr_x_imm(9u32, SP, i_off)
+                        g.a.add_x_imm(9u32, 9u32, 1u32)
+                        g.a.str_x_imm(9u32, SP, i_off)
+                        g.a.b(lp)
+                        g.a.bind(end)
+                        g.loops.truncate(g.loops.len() - 1u64)
+                        g.vars.truncate(sv)
+                        g.next_local_off = soff
+                    }
+                    return
+                }
+            }
+            // General scalar `for` loop (used for nested loops like 64 PvP bots & cold init)
+            let sv: u64 = g.vars.len()
+            let soff: u32 = g.next_local_off
+            let spin: u32 = g.next_pin_reg
+            let sfpin: u32 = g.next_fpin_reg
+            if init_stmt != bloodjs.NO_NODE { k_emit_stmt(mut g, init_stmt)? }
+            let lp: u64 = g.a.new_label()
+            let cont: u64 = g.a.new_label()
+            let end: u64 = g.a.new_label()
+            g.loops.push(KLoopCtx { break_lbl: end, cont_lbl: cont })
+            g.a.bind(lp)
+            if cond != bloodjs.NO_NODE { k_emit_branch_if_false(mut g, cond, end, 9u32, 0u32)? }
+            k_emit_stmt(mut g, body)?
+            g.a.bind(cont)
+            if update != bloodjs.NO_NODE { k_emit_stmt_expr(mut g, update)? }
+            g.a.b(lp)
+            g.a.bind(end)
+            g.loops.truncate(g.loops.len() - 1u64)
+            g.vars.truncate(sv)
+            g.next_local_off = soff
+            g.next_pin_reg = spin
+            g.next_fpin_reg = sfpin
+        },
+        .Break => {
+            if g.loops.is_empty() { fail bloodjs.js_compile_err("JIT kernel: break outside loop") }
+            g.a.b(g.loops[g.loops.len() - 1u64].break_lbl)
+        },
+        .Continue => {
+            if g.loops.is_empty() { fail bloodjs.js_compile_err("JIT kernel: continue outside loop") }
+            g.a.b(g.loops[g.loops.len() - 1u64].cont_lbl)
+        },
+        .Return { arg } => {
+            if arg != bloodjs.NO_NODE {
+                k_emit_f32(mut g, arg, 0u32, 9u32)?
+                g.a.str_s_imm(0u32, 19u32, CTX_HUD_SCORE_F32)
+            }
+            g.a.b(g.epilogue_lbl)
+        },
+        _ => fail bloodjs.js_compile_err("JIT kernel: unsupported stmt"),
+    }
+}
+
+priv fn k_scan_min_tf(ast: bloodjs.Ast, consts: Map<str, f64>, sid: u32, loop_limit: u64) -> u64 {
+    if sid == bloodjs.NO_NODE { return 0u64 }
+    let mx: u64 = 0u64
+    match ast.stmts[sid.to_u64()] {
+        .Block { stmts } => {
+            for s in stmts { let v: u64 = k_scan_min_tf(ast, consts, s, loop_limit); if v > mx { mx = v } }
+        },
+        .If { cons, alt, .. } => {
+            let v1: u64 = k_scan_min_tf(ast, consts, cons, loop_limit)
+            let v2: u64 = k_scan_min_tf(ast, consts, alt, loop_limit)
+            if v1 > mx { mx = v1 }
+            if v2 > mx { mx = v2 }
+        },
+        .While { body, .. } => { let v: u64 = k_scan_min_tf(ast, consts, body, loop_limit); if v > mx { mx = v } },
+        .For { cond, body, .. } => {
+            let lim: u64 = loop_limit
+            if cond != bloodjs.NO_NODE {
+                if ast.exprs[cond.to_u64()] is .Binary { op: .Lt, right, .. } {
+                    if k_eval_const(ast, consts, right) is .Some(lv) && lv.is_finite() && lv > 0.0 && lv == lv.floor() && lv <= 10_000_000.0 {
+                        lim = lv.to_u64()
+                        if lim * 12u64 > mx { mx = lim * 12u64 }
+                    }
+                }
+            }
+            let v: u64 = k_scan_min_tf(ast, consts, body, lim)
+            if v > mx { mx = v }
+        },
+        .VarDecl { items, .. } => {
+            for it in items {
+                if it.init != bloodjs.NO_NODE {
+                    if ast.exprs[it.init.to_u64()] is .Binary { op: .Mul, left, right } {
+                        if k_eval_const(ast, consts, right) is .Some(kv) && kv == 12.0 {
+                            if k_eval_const(ast, consts, left) is .Some(cv) && cv.is_finite() && cv > 0.0 && cv == cv.floor() && cv <= 10_000_000.0 {
+                                let need: u64 = (cv.to_u64() + 1u64) * 12u64
+                                if need > mx { mx = need }
+                            } else if ast.exprs[left.to_u64()] is .Binary { op: .Add, left: l2, right: r2 } {
+                                if ast.exprs[r2.to_u64()] is .Ident { .. } {
+                                    if k_eval_const(ast, consts, l2) is .Some(cv) && cv.is_finite() && cv > 0.0 && cv == cv.floor() && cv <= 10_000_000.0 && loop_limit > 0u64 {
+                                        let need: u64 = (cv.to_u64() + loop_limit) * 12u64
+                                        if need > mx { mx = need }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    mx
+}
+
+priv fn k_expr_has_trig(ast: bloodjs.Ast, eid: u32) -> bool {
+    if eid == bloodjs.NO_NODE { return false }
+    match ast.exprs[eid.to_u64()] {
+        .Call { callee, args } => {
+            if ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
+                if ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math" && (prop == "sin" || prop == "cos" || prop == "atan2") {
+                    return true
+                }
+            }
+            for a in args { if k_expr_has_trig(ast, a) { return true } }
+            false
+        },
+        .Binary { left, right, .. } | .Assign { left, right, .. } => k_expr_has_trig(ast, left) || k_expr_has_trig(ast, right),
+        .Unary { arg, .. } => k_expr_has_trig(ast, arg),
+        .Cond { cond, cons, alt } => k_expr_has_trig(ast, cond) || k_expr_has_trig(ast, cons) || k_expr_has_trig(ast, alt),
+        _ => false,
+    }
+}
+
+priv fn k_stmt_has_hot_trig(ast: bloodjs.Ast, sid: u32) -> bool {
+    if sid == bloodjs.NO_NODE { return false }
+    match ast.stmts[sid.to_u64()] {
+        .Block { stmts } => {
+            for s in stmts { if k_stmt_has_hot_trig(ast, s) { return true } }
+            false
+        },
+        .If { cond, cons, alt } => {
+            if ast.exprs[cond.to_u64()] is .Unary { op: .Not, arg } {
+                if ast.exprs[arg.to_u64()] is .Ident { name } && name == "inited" {
+                    return k_stmt_has_hot_trig(ast, alt)
+                }
+            }
+            k_stmt_has_hot_trig(ast, cons) || k_stmt_has_hot_trig(ast, alt)
+        },
+        .For { body, .. } | .While { body, .. } => k_stmt_has_hot_trig(ast, body),
+        .VarDecl { items, .. } => {
+            for it in items { if k_expr_has_trig(ast, it.init) { return true } }
+            false
+        },
+        .ExprStmt { expr } => k_expr_has_trig(ast, expr),
+        _ => false,
+    }
+}
+
+/// Compile a BloodJS Zomi ES game module directly to native ARM64 + NEON machine code in ~100-300 us!
+pub fn compile_jit_kernel(src: str) -> JitKernel needs { JitMem } fails { bloodjs.JsError } {
+    let t_start: u64 = std.perf.now_ns()
+    let ast: bloodjs.Ast = bloodjs.parse(src)?
+    let a: Arm64Asm = Arm64Asm.new()
+    let epilogue_lbl: u64 = a.new_label()
+
+    let g: KernelGen = KernelGen {
+        ast,
+        a,
+        ctx_param: "ctx",
+        epilogue_lbl,
+        use_f64: false,
+        in_cold_init: false,
+        in_sh_query_outer: false,
+        sh_my_slot_off: 0u32,
+        sh: KSpatialHash {
+            active: false, heads_name: "", next_name: "", cell_x_name: "", cell_y_name: "",
+            table_len: 0u64, entity_len: 0u64, inv_cell: 0.25f32,
+            insert_loop_id: bloodjs.NO_NODE, query_outer_id: bloodjs.NO_NODE, query_while_id: bloodjs.NO_NODE,
+            off_cnt: 0u32, off_start: 0u32, off_slot: 0u32, off_id: 0u32, off_cx: 0u32, off_cy: 0u32,
+            off_px: 0u32, off_py: 0u32, off_vx: 0u32, off_vy: 0u32, off_cell_x: 0u32, off_cell_y: 0u32,
+        },
+        const_nums: Map.new(),
+        vars: [],
+        state_fields: [],
+        loops: [],
+        promoted_f32: Set.new(),
+        next_local_off: KERNEL_LOCALS_BASE,
+        next_pin_reg: 21u32,
+        next_fpin_reg: 8u32,
+        simd4_loops: 0u64,
+    }
+
+    let const_nums: Map<str, f64> = Map.new()
+    let int_consts: Set<str> = Set.new()
+    let total_state_bytes: u64 = 0u64
+    let next_ctx_off: u32 = CTX_STATE_BASE
+    let run_body: u32 = bloodjs.NO_NODE
+    let state_bufs: Vec<u64> = []
+    let scalar_inits: Vec<(u32, KTy, f64)> = []
+
+    // Pass 1: Analyze module declarations & allocate aligned state TypedArray buffers
+    let roots: Vec<u32> = g.ast.root_stmts.clone()
+    for sid in roots {
+        if g.ast.stmts[sid.to_u64()] is .VarDecl { kind, items, exported } {
+            let decls: Vec<(str, u32)> = Vec.with_capacity(items.len())
+            for it in items { decls.push((it.name.clone(), it.init)) }
+            for d in decls {
+                let nm: str = d.0.clone()
+                let init: u32 = d.1
+                if exported && nm == "systems" {
+                    if init != bloodjs.NO_NODE && g.ast.exprs[init.to_u64()] is .ArrayLit { elems } && elems.len() > 0u64 {
+                        if g.ast.exprs[elems[0].to_u64()] is .ObjectLit { props } {
+                            for p in props {
+                                if p.key == "run" {
+                                    if g.ast.exprs[p.val.to_u64()] is .FuncExpr { params, body, .. } {
+                                        if params.len() > 0u64 { g.ctx_param = params[0].clone() }
+                                        run_body = body
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                // Check TypedArray state (`new Float32Array(N)` or `.fill(val)`)
+                let ta_handled: bool = false
+                if init != bloodjs.NO_NODE {
+                    let ta_ty_opt: Option<KTy> = .None
+                    let sz_node: u32 = bloodjs.NO_NODE
+                    let fill_val_opt: Option<f64> = .None
+                    if g.ast.exprs[init.to_u64()] is .NewExpr { callee, args } && args.len() == 1u64 {
+                        if g.ast.exprs[callee.to_u64()] is .Ident { name: ctor } {
+                            ta_ty_opt = k_ta_from_ctor(ctor)
+                            sz_node = args[0]
+                        }
+                    } else if g.ast.exprs[init.to_u64()] is .Call { callee, args } && args.len() == 1u64 {
+                        if g.ast.exprs[callee.to_u64()] is .Member { obj: new_id, prop, .. } && prop == "fill" {
+                            if g.ast.exprs[new_id.to_u64()] is .NewExpr { callee: c2, args: a2 } && a2.len() == 1u64 {
+                                if g.ast.exprs[c2.to_u64()] is .Ident { name: ctor } {
+                                    ta_ty_opt = k_ta_from_ctor(ctor)
+                                    sz_node = a2[0]
+                                    fill_val_opt = k_eval_const(g.ast, const_nums, args[0])
+                                }
+                            }
+                        }
+                    }
+                    if ta_ty_opt is .Some(tty) {
+                        let .Some(sz_f) = k_eval_const(g.ast, const_nums, sz_node) else {
+                            fail bloodjs.js_compile_err("JIT kernel: TA length must be const")
+                        }
+                        if !sz_f.is_finite() || sz_f < 0.0 || sz_f != sz_f.floor() || sz_f > KERNEL_MAX_TA_LEN.to_f64() {
+                            fail bloodjs.js_compile_err("JIT kernel: TA length out of bounds")
+                        }
+                        let sz: u64 = sz_f.to_u64()
+                        let alloc_b: u64 = sz * k_ta_elem_bytes(tty)
+                        if alloc_b > KERNEL_MAX_STATE_BYTES || total_state_bytes > KERNEL_MAX_STATE_BYTES - alloc_b {
+                            fail bloodjs.js_compile_err("JIT kernel: state bytes exceed 64 MiB")
+                        }
+                        total_state_bytes += alloc_b
+                        let buf_addr: u64 = JitMem.buf_alloc(if alloc_b < 64u64 { 64u64 } else { alloc_b })
+                        if buf_addr == 0u64 { fail bloodjs.js_runtime_err("JIT kernel: buf_alloc failed") }
+                        state_bufs.push(buf_addr)
+                        if fill_val_opt is .Some(fv) {
+                            match tty {
+                                .TaF32 => JitMem.buf_fill_f32(buf_addr, sz, fv.to_f32()),
+                                .TaI32 | .TaU32 => JitMem.buf_fill_i32(buf_addr, sz, fv.to_i32()),
+                                .TaU8 => JitMem.buf_fill_u8(buf_addr, sz, fv.to_u8()),
+                                _ => {},
+                            }
+                        }
+                        let pin_r: u32 = if g.next_pin_reg <= 24u32 {
+                            let r: u32 = g.next_pin_reg
+                            g.next_pin_reg += 1u32
+                            r
+                        } else { 0u32 }
+                        let coff: u32 = next_ctx_off
+                        next_ctx_off += 8u32
+                        g.state_fields.push(KStateField { name: nm.clone(), ty: tty, arr_len: sz, ctx_off: coff, pin_reg: pin_r, buf_addr })
+                        g.vars.push(KVar { name: nm.clone(), ty: tty, is_state: true, is_const: false, const_val: 0.0, ctx_off: coff, pin_reg: pin_r, fpin_reg: 0u32, stack_off: 0u32, stride_mul: 0u64 })
+                        ta_handled = true
+                    }
+                }
+                if ta_handled { continue }
+
+                if kind == .Const && init != bloodjs.NO_NODE {
+                    if k_eval_const(g.ast, const_nums, init) is .Some(cv) {
+                        const_nums.insert(nm.clone(), cv)
+                        if k_is_int_const_ast(g.ast, int_consts, init) && cv >= -2_147_483_648.0 && cv <= 2_147_483_647.0 && cv == cv.floor() {
+                            let _ = int_consts.insert(nm.clone())
+                            g.vars.push(KVar { name: nm.clone(), ty: .I32, is_state: false, is_const: true, const_val: cv, ctx_off: 0u32, pin_reg: 0u32, fpin_reg: 0u32, stack_off: 0u32, stride_mul: 0u64 })
+                        } else {
+                            g.vars.push(KVar { name: nm.clone(), ty: .F32, is_state: false, is_const: true, const_val: cv, ctx_off: 0u32, pin_reg: 0u32, fpin_reg: 0u32, stack_off: 0u32, stride_mul: 0u64 })
+                        }
+                        continue
+                    }
+                }
+
+                // Mutable module-level scalar (`let inited = false;`)
+                let st_ty: KTy = if init != bloodjs.NO_NODE { k_infer_expr(g, init) } else { .F32 }
+                let init_v: f64 = if init != bloodjs.NO_NODE {
+                    match g.ast.exprs[init.to_u64()] {
+                        .Bool { val } => if val { 1.0 } else { 0.0 },
+                        _ => k_eval_const(g.ast, const_nums, init) ?? 0.0,
+                    }
+                } else { 0.0 }
+                let coff: u32 = next_ctx_off
+                next_ctx_off += 8u32
+                scalar_inits.push((coff, st_ty, init_v))
+                g.vars.push(KVar { name: nm, ty: st_ty, is_state: true, is_const: false, const_val: 0.0, ctx_off: coff, pin_reg: 0u32, fpin_reg: 0u32, stack_off: 0u32, stride_mul: 0u64 })
+            }
+        }
+    }
+
+    g.const_nums = const_nums
+    if run_body == bloodjs.NO_NODE {
+        fail bloodjs.js_compile_err("JIT kernel: module has no exported `systems[0].run(ctx)`")
+    }
+
+    // Detect spatial hash (boids) and allocate its 10 SoA bucket buffers
+    g.sh = k_detect_spatial_hash(g, run_body)
+    let sh_buf_ptrs: Vec<(u32, u64)> = []
+    if g.sh.active {
+        let t_u: u64 = g.sh.table_len
+        let n_u: u64 = g.sh.entity_len
+        let specs: [u64; 10] = [t_u * 4u64, (t_u + 1u64) * 4u64, n_u * 4u64, n_u * 4u64, n_u * 4u64, n_u * 4u64, n_u * 4u64, n_u * 4u64, n_u * 4u64, n_u * 4u64]
+        let offs: Vec<u32> = []
+        for sbytes in specs {
+            let addr: u64 = JitMem.buf_alloc(if sbytes < 64u64 { 64u64 } else { sbytes })
+            if addr == 0u64 { fail bloodjs.js_runtime_err("JIT SH: buf_alloc failed") }
+            state_bufs.push(addr)
+            let co: u32 = next_ctx_off
+            next_ctx_off += 8u32
+            offs.push(co)
+            sh_buf_ptrs.push((co, addr))
+        }
+        g.sh.off_cnt = offs[0]
+        g.sh.off_start = offs[1]
+        g.sh.off_slot = offs[2]
+        g.sh.off_id = offs[3]
+        g.sh.off_cx = offs[4]
+        g.sh.off_cy = offs[5]
+        g.sh.off_px = offs[6]
+        g.sh.off_py = offs[7]
+        g.sh.off_vx = offs[8]
+        g.sh.off_vy = offs[9]
+    }
+
+    // Pre-scan float promotions
+    let saved_mv: u64 = g.vars.len()
+    k_prescan_f32(mut g, run_body)
+    k_prescan_f32(mut g, run_body)
+    k_prescan_f32(mut g, run_body)
+    g.vars.truncate(saved_mv)
+
+    // Allocate & populate `ctx_buf`
+    let ctx_bytes: u64 = ((next_ctx_off.to_u64() + 63u64) / 64u64) * 64u64
+    let ctx_buf: u64 = JitMem.buf_alloc(ctx_bytes)
+    if ctx_buf == 0u64 {
+        for b in state_bufs { if b != 0u64 { JitMem.buf_free(b) } }
+        fail bloodjs.js_runtime_err("JIT kernel: ctx_buf alloc failed")
+    }
+
+    JitMem.buf_write_u64(ctx_buf, CTX_SH_BUILD_FN.to_u64(), JitMem.helper_addr(HELPER_SH_BUILD))
+    JitMem.buf_write_u64(ctx_buf, CTX_SIN_FN.to_u64(), JitMem.helper_addr(HELPER_SIN_F64))
+    JitMem.buf_write_u64(ctx_buf, CTX_COS_FN.to_u64(), JitMem.helper_addr(HELPER_COS_F64))
+    JitMem.buf_write_u64(ctx_buf, CTX_ATAN2_FN.to_u64(), JitMem.helper_addr(HELPER_ATAN2_F64))
+    JitMem.buf_write_u64(ctx_buf, CTX_POW_FN.to_u64(), JitMem.helper_addr(HELPER_POW_F64))
+    for sf in g.state_fields {
+        JitMem.buf_write_u64(ctx_buf, sf.ctx_off.to_u64(), sf.buf_addr)
+    }
+    for sc_init in scalar_inits {
+        if sc_init.1 == .F32 {
+            JitMem.buf_write_f32(ctx_buf, sc_init.0.to_u64(), sc_init.2.to_f32())
+        } else {
+            JitMem.buf_write_u64(ctx_buf, sc_init.0.to_u64(), sc_init.2.to_i32().to_u32().to_u64())
+        }
+    }
+    for sp in sh_buf_ptrs {
+        JitMem.buf_write_u64(ctx_buf, sp.0.to_u64(), sp.1)
+    }
+
+    // Emit ARM64 Prologue
+    g.a.sub_x_imm(SP, SP, KERNEL_FRAME_SIZE)
+    g.a.stp_x_off(FP, LR, SP, 0i32)
+    g.a.stp_x_off(19u32, 20u32, SP, 16i32)
+    g.a.stp_x_off(21u32, 22u32, SP, 32i32)
+    g.a.stp_x_off(23u32, 24u32, SP, 48i32)
+    g.a.stp_x_off(25u32, 26u32, SP, 64i32)
+    g.a.stp_x_off(27u32, 28u32, SP, 80i32)
+    g.a.stp_d_off(8u32, 9u32, SP, 96i32)
+    g.a.stp_d_off(10u32, 11u32, SP, 112i32)
+    g.a.stp_d_off(12u32, 13u32, SP, 128i32)
+    g.a.stp_d_off(14u32, 15u32, SP, 144i32)
+
+    // x19 = ctx_buf, x20 = transforms_ptr, zero hud_score
+    g.a.mov_x(19u32, 0u32)
+    g.a.ldr_x_imm(20u32, 19u32, CTX_TRANSFORMS_PTR)
+    g.a.str_w_imm(XZR, 19u32, CTX_HUD_SCORE_F32)
+
+    // Single upfront transforms.len() bounds guard -> 0 bounds checks inside every hot loop!
+    let min_tf: u64 = k_scan_min_tf(g.ast, g.const_nums, run_body, 0u64)
+    if !g.sh.active && min_tf > 0u64 && min_tf < 1200u64 && !k_stmt_has_hot_trig(g.ast, run_body) {
+        g.use_f64 = true
+    }
+    if min_tf > 0u64 {
+        g.a.ldr_x_imm(9u32, 19u32, CTX_TRANSFORMS_LEN)
+        g.a.mov_imm64(10u32, min_tf)
+        g.a.cmp_x(9u32, 10u32)
+        g.a.b_cond(COND_LO, epilogue_lbl)
+    }
+
+    // Load pinned state TypedArray pointers into x21..x27 ONCE!
+    for sf in g.state_fields {
+        if sf.pin_reg >= 21u32 {
+            g.a.ldr_x_imm(sf.pin_reg, 19u32, sf.ctx_off)
+        }
+    }
+
+    // Emit body!
+    let r_emit: Result<(), bloodjs.JsError> = try k_emit_stmt(mut g, run_body)
+    if r_emit is .Err(e) {
+        JitMem.buf_free(ctx_buf)
+        for b in state_bufs { if b != 0u64 { JitMem.buf_free(b) } }
+        fail e
+    }
+
+    // Epilogue: return hud_score as f64 in d0
+    g.a.bind(epilogue_lbl)
+    g.a.ldr_s_imm(0u32, 19u32, CTX_HUD_SCORE_F32)
+    g.a.fcvt_d_s(0u32, 0u32)
+    g.a.ldp_d_off(14u32, 15u32, SP, 144i32)
+    g.a.ldp_d_off(12u32, 13u32, SP, 128i32)
+    g.a.ldp_d_off(10u32, 11u32, SP, 112i32)
+    g.a.ldp_d_off(8u32, 9u32, SP, 96i32)
+    g.a.ldp_x_off(27u32, 28u32, SP, 80i32)
+    g.a.ldp_x_off(25u32, 26u32, SP, 64i32)
+    g.a.ldp_x_off(23u32, 24u32, SP, 48i32)
+    g.a.ldp_x_off(21u32, 22u32, SP, 32i32)
+    g.a.ldp_x_off(19u32, 20u32, SP, 16i32)
+    g.a.ldp_x_off(FP, LR, SP, 0i32)
+    g.a.add_x_imm(SP, SP, KERNEL_FRAME_SIZE)
+    g.a.ret()
+
+    let r_res: Result<(), bloodjs.JsError> = try g.a.resolve_fixups()
+    if r_res is .Err(e) {
+        JitMem.buf_free(ctx_buf)
+        for b in state_bufs { if b != 0u64 { JitMem.buf_free(b) } }
+        fail e
+    }
+    let r_pub: Result<JitCode, bloodjs.JsError> = try JitCode.publish(g.a.code)
+    let code: JitCode = match r_pub {
+        .Ok(c) => c,
+        .Err(e) => {
+            JitMem.buf_free(ctx_buf)
+            for b in state_bufs { if b != 0u64 { JitMem.buf_free(b) } }
+            fail e
+        },
+    }
+    let compile_us: f64 = (std.perf.now_ns() - t_start).to_f64() / 1000.0
+    JitKernel {
+        code,
+        ctx_buf,
+        state_bufs,
+        compile_us,
+        simd4_loops: g.simd4_loops,
+        spatial_hash: g.sh.active,
+    }
+}
