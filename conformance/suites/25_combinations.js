@@ -64,6 +64,13 @@ export default {
       const own = () => { const f = () => mine; const r = [why(f), why(() => { inner; let inner = 1; return () => inner; })]; let mine = 1; return r; };
       class A {} class B extends A { constructor() { const f = () => this; f(); super(); } }
       const r = [why(up), why(add), why(() => gen().next()), own(), why(() => { later3 = 1; }), why(() => typeof later), why(() => new B())]; let later = 1, later2 = 2, later3 = 3; return r;`),
+    T("errors_name_the_callee", `
+      const why = (f) => { try { return f(); } catch (e) { return e.message; } }; const v599 = 599, o = { a: { n: 1 }, x: 1, list: [1], f: () => ({}) }, k = "q"; let one = 1; const id = () => 1;
+      class A { #p = 1; m() { this.#p(); } n() { this.nope(1); } } class B extends A { x() { super.x(); } }
+      return [why(() => v599()), why(() => one(5)), why(() => { const q = 5; return one(q - 1); }), why(() => { const e = {}; e.foo(); }), why(() => o.a.foo(1, 2)), why(() => o.x()), why(() => o[k]()), why(() => o["x"]()), why(() => o[o.x]()), why(() => o.list[0]()), why(() => o.list[1.5].z),
+        why(() => o[s]()), why(() => id()()), why(() => id(1)(2)), why(() => o.f().g()), why(() => o.f().g.h()), why(() => (() => 1)()()), why(() => "abc"()), why(() => "abc".foo()), why(() => 5..foo()), why(() => null()), why(() => undefined()), why(() => true.x()),
+        why(() => o?.foo()), why(() => o?.a.b()), why(() => o.x?.()), why(() => o.a?.b(1)), why(() => o?.["x"]()), why(() => o?.[1]()), why(() => o.foo(...[1])), why(() => v599(...[1])), why(() => o[k](...[1])), why(() => (o.foo)()),
+        why(() => new B().m()), why(() => new B().n()), why(() => new B().x()), why(function () { this(); }), why(() => { o.foo\`a\`; }), why(() => { v599\`a\`; }), why(() => Math.nope()), why(() => new Map().foo()), why(() => new o.x()), why(() => new o.x(...[1])), why(() => new v599()), why(() => new id()), why(() => new id), why(() => new (() => 1)())];`),
     T("symbols_in_text", `
       const o = { [Symbol.toPrimitive]: (h) => h };
       return [String.raw\`\${o}\`, escape(o), btoa(o), E(() => btoa(s)), E(() => String.raw\`\${s}\`), String.raw\`\${String(s)}\`];`),
