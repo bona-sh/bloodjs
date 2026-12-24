@@ -36,11 +36,11 @@ export interface InitOptions {
 export interface EvalOptions extends InitOptions {
   /** Maximum VM step budget (default: 10,000,000). */
   maxSteps?: number;
-  /** Maximum VM heap limit in bytes (default: 32 MiB). */
+  /** Maximum VM heap limit in bytes (default: 32 MiB). In `execute()` it also limits the text the script logs. */
   maxMemoryBytes?: number;
   /** Deterministic clock (`nowMs`) and PRNG (`seed`). */
   determinism?: DeterminismOptions;
-  /** Wall-clock execution timeout in milliseconds (runs in a Worker thread in Node/Bun). */
+  /** Wall-clock execution timeout in milliseconds, 0 for none (runs in a Worker thread in Node/Bun). */
   timeoutMs?: number;
   /** Optional external cancellation signal (runs in a Worker thread in Node/Bun). */
   signal?: AbortSignal;
@@ -77,6 +77,7 @@ export interface PendingHostCall {
   opId: number;
   fnId: number;
   fnName: string;
+  /** Names this call in `step()`. Never used twice within one sandbox. */
   promiseId: number;
   sync?: boolean;
   args: Array<JsonValue | undefined>;
@@ -123,18 +124,24 @@ export class Sandbox {
   readonly logs: string[];
   readonly logEntries: LogEntry[];
   readonly pendingCalls: PendingHostCall[];
+  /** Calls to `syncFns` made since the last pause of a sandbox that is now done. */
   readonly syncCalls: PendingHostCall[];
 
   static start(code: string, options?: SandboxStartOptions): Promise<Sandbox>;
   static fromBytes(bytes: Uint8Array | ArrayBuffer, options?: InitOptions): Promise<Sandbox>;
 
   toBytes(): Uint8Array;
+  /** Answers to unknown or already answered calls are ignored. Throws if JSON cannot hold a value. */
   step(resolutions?: HostCallResolution[]): Sandbox;
 }
 
 export class Runtime {
   constructor(options?: RuntimeOptions);
   static make(options?: RuntimeOptions): Runtime;
+  /**
+   * Runs `code` and resolves when it returns, without waiting for host calls it did not await.
+   * An override set to `undefined` or `null` keeps the option of the Runtime.
+   */
   execute<T = unknown>(code: string, overrides?: Omit<EvalOptions, "globals">): Promise<EvalResult<T>>;
 }
 

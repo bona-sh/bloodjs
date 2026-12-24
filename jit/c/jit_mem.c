@@ -258,13 +258,13 @@ void bjs_jit_init_math_consts(uint64_t ctx_addr) {
     tbl[19 * 4 + 3] = 3.0f;
     // 20: [4.0f, 4.0f, 4.0f, 4.0f] (off 416)
     for (int k = 0; k < 4; k++) tbl[20 * 4 + k] = 4.0f;
-    // 21: [0, 1, 2, 3] as int32x4 (off 432)
+    // 21: 126 as int32x4 (off 432)
     int32_t *itbl = (int32_t *)((uint8_t *)(uintptr_t)ctx_addr + 432);
-    itbl[0] = 0; itbl[1] = 1; itbl[2] = 2; itbl[3] = 3;
+    for (int k = 0; k < 4; k++) itbl[k] = 126;
     // 22: 0.0001f (off 448)
     for (int k = 0; k < 4; k++) tbl[22 * 4 + k] = 0.0001f;
-    // 23: 1e-12f (off 464)
-    for (int k = 0; k < 4; k++) tbl[23 * 4 + k] = 1e-12f;
+    // 23: smallest positive float (off 464)
+    for (int k = 0; k < 4; k++) tbl[23 * 4 + k] = 0x1p-149f;
     // 24..28: lane masks for rem=0..4 (off 480..544)
     uint32_t *mtbl = (uint32_t *)((uint8_t *)(uintptr_t)ctx_addr + 480);
     for (int r = 0; r <= 4; r++) {
@@ -282,12 +282,12 @@ void bjs_jit_init_math_consts(uint64_t ctx_addr) {
     const float exp_log_vals[13] = {
         1.4426950408889634f,   // 31: inv_ln2      off 592
         0.6931471805599453f,   // 32: ln2          off 608
-        88.3762626647949f,     // 33: exp_hi       off 624
+        89.0f,                 // 33: exp_hi       off 624
         -87.3365447504f,       // 34: exp_lo       off 640
         0.5f,                  // 35: 0.5f         off 656
-        0.16666667f,           // 36: 1/6          off 672
-        0.041666668f,          // 37: 1/24         off 688
-        0.008333334f,          // 38: 1/120        off 704
+        0.33333334f,           // 36: 2/6          off 672
+        0.083333336f,          // 37: 2/24         off 688
+        0.016666668f,          // 38: 2/120        off 704
         1.4142135623730951f,   // 39: sqrt2        off 720
         2.0f,                  // 40: 2.0f         off 736
         0.33333334f,           // 41: 1/3          off 752
@@ -307,7 +307,7 @@ void bjs_jit_init_math_consts(uint64_t ctx_addr) {
 static double bjs_jit_sin_f64(double x) { return sin(x); }
 static double bjs_jit_cos_f64(double x) { return cos(x); }
 static double bjs_jit_atan2_f64(double y, double x) { return atan2(y, x); }
-static double bjs_jit_pow_f64(double a, double b) { return pow(a, b); }
+static double bjs_jit_hypot_f64(double a, double b) { return hypot(a, b); }
 static double bjs_jit_fmod_f64(double a, double b) { return fmod(a, b); }
 static double bjs_jit_exp_f64(double x) { return exp(x); }
 static double bjs_jit_log_f64(double x) { return log(x); }
@@ -317,7 +317,7 @@ uint64_t bjs_jit_helper_addr(uint32_t id) {
         case 0: return (uint64_t)(uintptr_t)&bjs_jit_sin_f64;
         case 1: return (uint64_t)(uintptr_t)&bjs_jit_cos_f64;
         case 2: return (uint64_t)(uintptr_t)&bjs_jit_atan2_f64;
-        case 3: return (uint64_t)(uintptr_t)&bjs_jit_pow_f64;
+        case 3: return (uint64_t)(uintptr_t)&bjs_jit_hypot_f64;
         case 4: return (uint64_t)(uintptr_t)&bjs_jit_fmod_f64;
         case 5: return (uint64_t)(uintptr_t)&bjs_jit_exp_f64;
         case 6: return (uint64_t)(uintptr_t)&bjs_jit_log_f64;
@@ -458,6 +458,8 @@ typedef struct {
     uint64_t fn_get_prop_len;  // +520
     uint64_t helper_ok;        // +528
     uint64_t jit_frames_cap;   // +536
+    uint64_t fn_hypot;         // +544
+    double (*math_fn)(uint32_t nid, double a, double b);  // the interpreter's functions, by NAT_MATH_* id
     // Internal C capacities (never accessed by JIT code)
     uint64_t f32_cap, f64_cap, i32_cap, u32_cap, i16_cap, u16_cap, u8_cap, arr_cap;
     uint64_t closure_cap, proto_cap, obj_cap;
@@ -539,47 +541,81 @@ static inline int32_t bjs_tier_to_i32(uint64_t v) {
     return (int32_t)(uint32_t)bjs_tier_to_u32(v);
 }
 
-// Bit-exact match with bloodjs vm_fast_sin / vm_fast_cos / vm_fast_atan2
-static double bjs_tier_sin(double x) {
-    double k = round(x * 0.15915494309189535);
-    double r = x - k * 6.28318530717958647692;
-    double s = r > 1.5707963267948966 ? (3.14159265358979323846 - r)
-             : (r < -1.5707963267948966 ? (-3.14159265358979323846 - r) : r);
-    double s2 = s * s;
-    return s * (1.0 + s2 * (-0.16666666666666666 + s2 * (0.008333333333333333 + s2 * (-0.0001984126984126984 + s2 * (2.7557319223985893e-6 + s2 * (-2.505210838544172e-8))))));
+static double bjs_hypot_sorted(double x, double y) {
+    return x > y ? sqrt(fma(y, y, x * x)) : sqrt(fma(x, x, y * y));
 }
 
-static double bjs_tier_cos(double x) {
-    double k = round(x * 0.15915494309189535);
-    double r = fabs(x - k * 6.28318530717958647692);
-    int flip = r > 1.5707963267948966;
-    double s = flip ? (3.14159265358979323846 - r) : r;
-    double s2 = s * s;
-    double c = 1.0 + s2 * (-0.5 + s2 * (0.041666666666666664 + s2 * (-0.001388888888888889 + s2 * (2.48015873015873e-5 + s2 * (-2.755731922398589e-7)))));
-    return flip ? -c : c;
+// The same steps as js_math_hypot in builtins.blood
+static double bjs_hypot_scaled(const double *vals, uint64_t n) {
+    double top = 0.0;
+    int nan = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        if (isinf(vals[i])) return INFINITY;
+        if (isnan(vals[i])) nan = 1;
+        else if (fabs(vals[i]) > top) top = fabs(vals[i]);
+    }
+    if (nan) return NAN;
+    if (top == 0.0) return 0.0;
+    if (n == 1) return top;
+    if (n > 3) {
+        double scale = 0.0;
+        double sum = 1.0;
+        for (uint64_t i = 0; i < n; i++) {
+            double x = fabs(vals[i]);
+            if (x > scale) {
+                double q = scale / x;
+                double q2 = q * q;
+                sum = fma(sum, q2, 1.0);
+                scale = x;
+            } else if (x > 0.0) {
+                double q = x / scale;
+                sum = fma(q, q, sum);
+            }
+        }
+        return scale * sqrt(sum);
+    }
+    double up = top > 1e150 ? 2.5764595078388533e-231 : (top < 1e-140 ? 3.8812952307517723e+230 : 1.0);
+    double x = fabs(vals[0]) * up;
+    double y = fabs(vals[1]) * up;
+    if (n == 2) return bjs_hypot_sorted(x, y) / up;
+    double z = fabs(vals[2]) * up;
+    return sqrt(fma(z, z, fma(x, x, y * y))) / up;
 }
 
-static double bjs_tier_tan(double x) {
-    return tan(x);
+// The same steps as js_hypot2 in builtins.blood
+static double bjs_tier_hypot(double a, double b) {
+    double v[2] = { fabs(a), fabs(b) };
+    double sum = v[0] + v[1];
+    if (sum < 1e150 && sum > 1e-140) return bjs_hypot_sorted(v[0], v[1]);
+    return bjs_hypot_scaled(v, 2);
 }
 
-static double bjs_tier_atan2(double y, double x) {
-    double ax = fabs(x);
-    double ay = fabs(y);
-    int swap = ay > ax;
-    double mx = swap ? ay : ax;
-    double mn = swap ? ax : ay;
-    double denom = mx == 0.0 ? 1.0 : mx;
-    double t = mn / denom;
-    double t2 = t * t;
-    double a0 = t * (0.9999993329 + t2 * (-0.3332985605 + t2 * (0.1994653599 + t2 * (-0.1390853351 + t2 * (0.0964200441 + t2 * (-0.0559098861 + t2 * (0.0218612288 - t2 * 0.0040540580)))))));
-    double a1 = swap ? (1.5707963267948966 - a0) : a0;
-    double a2 = x < 0.0 ? (3.14159265358979323846 - a1) : a1;
-    double a3 = y < 0.0 ? -a2 : a2;
-    return mx == 0.0 ? 0.0 : a3;
+// Math.min and Math.max of two numbers: NaN wins, and -0 is below 0
+static double bjs_tier_min(double a, double b) {
+    if (a < b) return a;
+    if (b < a) return b;
+    return a == b ? bjs_bits_to_f64(bjs_f64_to_bits(a) | bjs_f64_to_bits(b)) : NAN;
 }
 
-static double bjs_tier_pow(double a, double b) { return pow(a, b); }
+static double bjs_tier_max(double a, double b) {
+    if (a > b) return a;
+    if (b > a) return b;
+    return a == b ? bjs_bits_to_f64(bjs_f64_to_bits(a) & bjs_f64_to_bits(b)) : NAN;
+}
+
+static double bjs_tier_round(double x) {
+    if (!isfinite(x) || x == 0.0) return x;
+    double f = floor(x);
+    double r = x - f < 0.5 ? f : f + 1.0;
+    return copysign(r, x);
+}
+
+// A whole double as an int value when it fits; -0 stays a double
+static uint64_t bjs_val_whole(double f) {
+    int fits = f >= -2147483648.0 && f <= 2147483647.0 && (f != 0.0 || !signbit(f));
+    return fits ? bjs_val_int((int32_t)f) : bjs_val_f64(f);
+}
+
 static double bjs_tier_fmod(double a, double b) { return fmod(a, b); }
 
 static inline int bjs_val_to_index(uint64_t idx_v, uint32_t off, uint64_t *out_idx) {
@@ -807,74 +843,46 @@ static uint64_t bjs_tier_get_prop_len(BjsTierCtx *ctx, uint64_t v) {
 }
 
 static uint64_t bjs_tier_native_math(BjsTierCtx *ctx, uint32_t nid, const uint64_t *args, uint64_t argc) {
+    // Text, objects and BigInt take a conversion that only the interpreter does
+    for (uint64_t i = 0; i < argc; i++) if (args[i] >= BJS_TAG_STR) { ctx->helper_ok = 0; return 0; }
     ctx->helper_ok = 1;
     double a0 = argc > 0 ? bjs_val_to_f64(args[0]) : NAN;
     double a1 = argc > 1 ? bjs_val_to_f64(args[1]) : NAN;
     switch (nid) {
-        case 10: return bjs_val_f64(bjs_tier_sin(a0));
-        case 11: return bjs_val_f64(bjs_tier_cos(a0));
-        case 12: return bjs_val_f64(tan(a0));
+        // sin, cos, tan, atan2, pow, exp, log, cbrt, log2, log10, asin, acos, atan
+        case 10: case 11: case 12: case 20: case 23: case 24: case 25:
+        case 224: case 225: case 226: case 235: case 236: case 237: return bjs_val_f64(ctx->math_fn(nid, a0, a1));
         case 13: return bjs_val_f64(sqrt(a0));
         case 14: return bjs_val_f64(fabs(a0));
-        case 15: {
-            double f = floor(a0);
-            return (f >= -2147483648.0 && f <= 2147483647.0) ? bjs_val_int((int32_t)f) : bjs_val_f64(f);
-        }
-        case 16: {
-            double f = ceil(a0);
-            return (f >= -2147483648.0 && f <= 2147483647.0) ? bjs_val_int((int32_t)f) : bjs_val_f64(f);
-        }
-        case 17: return bjs_val_f64(a0 - floor(a0) >= 0.5 ? floor(a0) + 1.0 : floor(a0));
+        case 15: return bjs_val_whole(floor(a0));
+        case 16: return bjs_val_whole(ceil(a0));
+        case 17: return bjs_val_f64(bjs_tier_round(a0));
         case 18: return bjs_val_f64(a0 > 0.0 ? 1.0 : (a0 < 0.0 ? -1.0 : a0));
         case 19: {
-            double sum = 0.0;
-            for (uint64_t i = 0; i < argc; i++) {
-                double v = bjs_val_to_f64(args[i]);
-                sum += v * v;
-            }
-            return bjs_val_f64(sqrt(sum));
+            if (argc == 2) return bjs_val_f64(bjs_tier_hypot(a0, a1));
+            double vals[16];
+            if (argc > 16) { ctx->helper_ok = 0; return 0; }
+            for (uint64_t i = 0; i < argc; i++) vals[i] = bjs_val_to_f64(args[i]);
+            return bjs_val_f64(bjs_hypot_scaled(vals, argc));
         }
-        case 20: return bjs_val_f64(bjs_tier_atan2(a0, a1));
         case 21: {
-            if (argc == 0) return bjs_val_f64(INFINITY);
-            double r = a0;
-            for (uint64_t i = 1; i < argc; i++) {
-                double v = bjs_val_to_f64(args[i]);
-                if (isnan(v) || isnan(r)) return BJS_CANON_NAN;
-                if (v < r) r = v;
-            }
+            double r = INFINITY;
+            for (uint64_t i = 0; i < argc; i++) r = bjs_tier_min(r, bjs_val_to_f64(args[i]));
             return bjs_val_f64(r);
         }
         case 22: {
-            if (argc == 0) return bjs_val_f64(-INFINITY);
-            double r = a0;
-            for (uint64_t i = 1; i < argc; i++) {
-                double v = bjs_val_to_f64(args[i]);
-                if (isnan(v) || isnan(r)) return BJS_CANON_NAN;
-                if (v > r) r = v;
-            }
+            double r = -INFINITY;
+            for (uint64_t i = 0; i < argc; i++) r = bjs_tier_max(r, bjs_val_to_f64(args[i]));
             return bjs_val_f64(r);
         }
-        case 23: return bjs_val_f64(pow(a0, a1));
-        case 24: return bjs_val_f64(exp(a0));
-        case 25: return bjs_val_f64(log(a0));
-        case 74: return bjs_val_f64(asin(a0));
-        case 75: return bjs_val_f64(acos(a0));
-        case 76: return bjs_val_f64(atan(a0));
-        case 77: {
+        case 220: {
             uint32_t x = argc > 0 ? bjs_tier_to_u32(args[0]) : 0U;
             uint32_t y = argc > 1 ? bjs_tier_to_u32(args[1]) : 0U;
             return bjs_val_int((int32_t)(x * y));
         }
-        case 78: return bjs_val_f64((double)(float)a0);
-        case 79: return bjs_val_f64(trunc(a0));
-        case 80: {
-            double r = (a0 == 0.0 || !isfinite(a0)) ? a0 : (a0 < 0.0 ? -pow(-a0, 1.0 / 3.0) : pow(a0, 1.0 / 3.0));
-            return bjs_val_f64(r);
-        }
-        case 81: return bjs_val_f64(log2(a0));
-        case 82: return bjs_val_f64(log10(a0));
-        case 83: {
+        case 222: return bjs_val_f64((double)(float)a0);
+        case 223: return bjs_val_f64(trunc(a0));
+        case 221: {
             uint32_t u = argc > 0 ? bjs_tier_to_u32(args[0]) : 0U;
             int32_t cnt = u == 0U ? 32 : __builtin_clz(u);
             return bjs_val_int(cnt);
@@ -889,12 +897,8 @@ uint64_t bjs_jit_tier_ctx_new(void) {
     BjsTierCtx *ctx = NULL;
     if (posix_memalign((void **)&ctx, 64, sizeof(BjsTierCtx)) != 0 || !ctx) return 0;
     memset(ctx, 0, sizeof(BjsTierCtx));
-    ctx->fn_sin = (uint64_t)(uintptr_t)&bjs_tier_sin;
-    ctx->fn_cos = (uint64_t)(uintptr_t)&bjs_tier_cos;
-    ctx->fn_tan = (uint64_t)(uintptr_t)&bjs_tier_tan;
-    ctx->fn_atan2 = (uint64_t)(uintptr_t)&bjs_tier_atan2;
-    ctx->fn_pow = (uint64_t)(uintptr_t)&bjs_tier_pow;
     ctx->fn_fmod = (uint64_t)(uintptr_t)&bjs_tier_fmod;
+    ctx->fn_hypot = (uint64_t)(uintptr_t)&bjs_tier_hypot;
     ctx->fn_get_elem = (uint64_t)(uintptr_t)&bjs_tier_get_elem;
     ctx->fn_set_elem = (uint64_t)(uintptr_t)&bjs_tier_set_elem;
     ctx->fn_add_elem_off = (uint64_t)(uintptr_t)&bjs_tier_add_elem_off;
@@ -905,6 +909,23 @@ uint64_t bjs_jit_tier_ctx_new(void) {
     ctx->jit_frames_cap = 256ULL;
     ctx->jit_frames = (uint64_t)(uintptr_t)calloc(256, sizeof(BjsJitFrameRec));
     return (uint64_t)(uintptr_t)ctx;
+}
+
+// The interpreter's own functions, so that compiled code gives the same bits
+void bjs_jit_tier_set_math(
+    uint64_t ctx_addr,
+    double (*sin_fn)(double), double (*cos_fn)(double), double (*tan_fn)(double),
+    double (*atan2_fn)(double, double), double (*pow_fn)(double, double),
+    double (*math_fn)(uint32_t, double, double)
+) {
+    BjsTierCtx *ctx = (BjsTierCtx *)(uintptr_t)ctx_addr;
+    if (!ctx) return;
+    ctx->fn_sin = (uint64_t)(uintptr_t)sin_fn;
+    ctx->fn_cos = (uint64_t)(uintptr_t)cos_fn;
+    ctx->fn_tan = (uint64_t)(uintptr_t)tan_fn;
+    ctx->fn_atan2 = (uint64_t)(uintptr_t)atan2_fn;
+    ctx->fn_pow = (uint64_t)(uintptr_t)pow_fn;
+    ctx->math_fn = math_fn;
 }
 
 void bjs_jit_tier_ctx_free(uint64_t ctx_addr) {

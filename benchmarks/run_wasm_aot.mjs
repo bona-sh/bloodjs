@@ -10,7 +10,6 @@ import { WORKLOADS } from "../cf-worker/src/zomi_workloads.ts";
 const ROUNDS = 7;
 const TARGET_MS = 25;
 const CHECK_FRAMES = 5;
-const SCORE_TOLERANCE = 0.05; // AOT computes in f32
 
 const wasm = readFileSync(new URL("../packages/bloodjs/dist/bloodjs.wasm", import.meta.url));
 const { exports: exp } = (await WebAssembly.instantiate(wasm, {})).instance;
@@ -39,7 +38,7 @@ for (const spec of WORKLOADS) {
 
   const v8Score = spec.createRunner()(CHECK_FRAMES);
   const aotScore = aotRun(CHECK_FRAMES);
-  const agrees = Math.abs(v8Score - aotScore) < SCORE_TOLERANCE;
+  const agrees = v8Score === aotScore;
   if (!agrees) failed = true;
 
   const aotFrames = calibrate(aotRun);

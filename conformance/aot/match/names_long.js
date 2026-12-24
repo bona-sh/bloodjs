@@ -1,0 +1,5 @@
+// long names that only differ past the point where they are cut
+let abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz1=1;let abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz2=2;let abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz3=3;
+export const systems=[{name:"x",run(ctx){const t=ctx.transforms;let k=0;
+abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz1+=1;abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz2+=abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz1;abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz3+=abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz2;t[0]=abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz3;t[1]=abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz1;
+}}];

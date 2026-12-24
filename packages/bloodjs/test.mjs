@@ -677,7 +677,7 @@ await test("host functions receive arguments as they were at the time of the cal
 await test("a result that cannot be turned into JSON is an error, not null", async () => {
   for (const [setup, value, want] of [
     [`const a = {}; a.a = a;`, `a`, /circular/],
-    [`let a = []; for (let i = 0; i < 200; i++) a = [a];`, `a`, /depth/],
+    [`let a = []; for (let i = 0; i < 600; i++) a = [a];`, `a`, /depth/],
     [``, `({ toJSON() { throw new Error("boom"); } })`, /boom/],
     [``, `({ get a() { while (1); } })`, /StepBudgetExceeded/],
   ]) {

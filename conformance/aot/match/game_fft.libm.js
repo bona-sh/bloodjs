@@ -1,0 +1,5 @@
+// radix-2 FFT with sin/cos twiddles
+const N = 32, re = new Float64Array(N), im = new Float64Array(N); function fft() { for (let i = 1, j = 0; i < N; i++) { let bit = N >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) { let q = re[i]; re[i] = re[j]; re[j] = q; q = im[i]; im[i] = im[j]; im[j] = q; } } for (let len = 2; len <= N; len <<= 1) { const ang = -2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang); for (let i = 0; i < N; i += len) { let cr = 1, ci = 0; for (let k = 0; k < len / 2; k++) { const a = i + k, b = a + len / 2, ur = re[a], ui = im[a], vr = re[b] * cr - im[b] * ci, vi = re[b] * ci + im[b] * cr; re[a] = ur + vr; im[a] = ui + vi; re[b] = ur - vr; im[b] = ui - vi; const nr = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = nr; } } } }
+export const systems = [{ name: "x", run(ctx) { const t = ctx.transforms;
+for (let i = 0; i < N; i++) { re[i] = Math.sin(i * ctx.tick * 0.7) + (i % 3); im[i] = 0; } fft(); let s = 0; for (let i = 0; i < N; i++) { const mag = Math.log10(1 + re[i] * re[i] + im[i] * im[i]); t[i] = mag; s += mag * i; } ctx.hud.score = s;
+} }];

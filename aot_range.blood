@@ -1,0 +1,1212 @@
+namespace bloodjs
+
+// Value analysis for the AOT compiler.
+//
+// For every IR node this finds a superset of the values it can have: a numeric range, whether all of
+// them are integers, and whether NaN, -0, undefined, true or false are among them. Code generation
+// relies on it to keep integers in integer registers and to index arrays without checks, so every
+// function here must over-approximate; losing precision only costs speed or a refusal.
+//
+// Each variable has one value for the whole program (`sum`, the join of everything assigned to it) and
+// one for the current point (`cur`), which follows assignments and conditions through straight-line
+// code and falls back to `sum` for anything a loop assigns. Rounds repeat until no `sum` grows, so the
+// last round is itself the proof that the result covers every step.
+
+/// A set of JS values. The numbers in it lie in [lo, hi], which is empty when lo > hi.
+@derive(Copy)
+pub struct AV {
+    lo: f64
+    hi: f64
+    int: bool  // every finite number is an integer
+    nan: bool
+    nz: bool   // may contain -0
+    und: bool
+    t: bool
+    f: bool
+}
+
+const AV_2_31: f64 = 2147483648.0
+const AV_2_32: f64 = 4294967296.0
+/// The largest integer whose neighbours f64 also represents: past it, f64 arithmetic rounds and i64 does not.
+const AV_SAFE: f64 = 9007199254740991.0
+const AV_MAX_LEN: f64 = 281474976710656.0
+const AV_MAX_ROUNDS: u64 = 2000u64
+/// Transform indices beyond this are never assumed to exist.
+const AOT_MAX_HOST_NEED: f64 = 12_000_000.0
+
+priv fn av_bottom() -> AV {
+    AV { lo: std.f64.INFINITY, hi: std.f64.NEG_INFINITY, int: true, nan: false, nz: false, und: false, t: false, f: false }
+}
+
+priv fn av_any_num() -> AV {
+    AV { lo: std.f64.NEG_INFINITY, hi: std.f64.INFINITY, int: false, nan: true, nz: true, und: false, t: false, f: false }
+}
+
+priv fn av_int(lo: f64, hi: f64) -> AV {
+    AV { lo, hi, int: true, nan: false, nz: false, und: false, t: false, f: false }
+}
+
+priv fn av_range(lo: f64, hi: f64) -> AV {
+    AV { lo, hi, int: false, nan: false, nz: false, und: false, t: false, f: false }
+}
+
+priv fn av_bool(t: bool, f: bool) -> AV {
+    let r: AV = av_bottom()
+    r.t = t
+    r.f = f
+    r
+}
+
+priv fn av_undef() -> AV {
+    let r: AV = av_bottom()
+    r.und = true
+    r
+}
+
+priv fn av_num(x: f64) -> AV {
+    if x.is_nan() {
+        let r: AV = av_bottom()
+        r.nan = true
+        return r
+    }
+    let r: AV = av_range(x, x)
+    r.int = x.trunc() == x
+    r.nz = x == 0.0 && std.f64.to_bits(x) != 0u64
+    if r.nz {
+        r.lo = 0.0
+        r.hi = 0.0
+    }
+    r
+}
+
+/// Whether there is a number other than NaN.
+pub fn AV.has(a: AV) -> bool { a.lo <= a.hi }
+
+pub fn AV.is_bottom(a: AV) -> bool { !a.has() && !a.nan && !a.und && !a.t && !a.f }
+
+pub fn AV.has_zero(a: AV) -> bool { a.lo <= 0.0 && a.hi >= 0.0 }
+
+pub fn AV.is_boolish(a: AV) -> bool { a.t || a.f }
+
+pub fn AV.is_num(a: AV) -> bool { a.has() || a.nan }
+
+priv fn av_same(a: AV, b: AV) -> bool {
+    a.lo == b.lo && a.hi == b.hi && a.int == b.int && a.nan == b.nan && a.nz == b.nz && a.und == b.und && a.t == b.t && a.f == b.f
+}
+
+priv fn av_join(a: AV, b: AV) -> AV {
+    AV {
+        lo: if a.lo < b.lo { a.lo } else { b.lo },
+        hi: if a.hi > b.hi { a.hi } else { b.hi },
+        int: a.int && b.int,
+        nan: a.nan || b.nan,
+        nz: a.nz || b.nz,
+        und: a.und || b.und,
+        t: a.t || b.t,
+        f: a.f || b.f,
+    }
+}
+
+/// Restore the invariants after narrowing a range.
+priv fn av_norm(a: AV) -> AV {
+    let r: AV = a
+    if !r.has() {
+        r.lo = std.f64.INFINITY
+        r.hi = std.f64.NEG_INFINITY
+        r.int = true
+        r.nz = false
+    } else if !r.has_zero() {
+        r.nz = false
+    }
+    // Rounding a bound can make it -0, which would read as a member
+    if r.lo == 0.0 { r.lo = 0.0 }
+    if r.hi == 0.0 { r.hi = 0.0 }
+    r
+}
+
+/// Integers that an i64 holds exactly and that f64 arithmetic does not round. May include -0.
+pub fn AV.fits_int(a: AV) -> bool {
+    a.has() && a.int && !a.nan && !a.und && !a.t && !a.f && a.lo >= -AV_SAFE && a.hi <= AV_SAFE
+}
+
+pub fn AV.in_range(a: AV, lo: f64, hi: f64) -> bool { a.has() && a.lo >= lo && a.hi <= hi }
+
+/// The only value of the set, when it is one ordinary number.
+pub fn AV.single(a: AV) -> Option<f64> {
+    if a.has() && a.lo == a.hi && !a.nan && !a.nz && !a.und && !a.t && !a.f && a.lo.is_finite() { .Some(if a.lo == 0.0 { 0.0 } else { a.lo }) } else { .None }
+}
+
+/// Whether the set is one value that can be written as a literal.
+pub fn AV.is_const(a: AV) -> bool {
+    if a.single().is_some() { return true }
+    if a.has() || a.nan { return false }
+    (a.und && !a.t && !a.f) || (!a.und && a.t != a.f)
+}
+
+priv fn av_tonum(a: AV) -> AV {
+    let r: AV = a
+    r.und = false
+    r.t = false
+    r.f = false
+    if a.und { r.nan = true }
+    if a.t { r = av_join(r, av_int(1.0, 1.0)) }
+    if a.f { r = av_join(r, av_int(0.0, 0.0)) }
+    r
+}
+
+/// (can be truthy, can be falsy)
+priv fn av_truth(a: AV) -> (bool, bool) {
+    (a.t || (a.has() && (a.lo < 0.0 || a.hi > 0.0)), a.f || a.und || a.nan || a.has_zero())
+}
+
+/// The members that are truthy.
+priv fn av_truthy(a: AV) -> AV {
+    let r: AV = a
+    r.und = false
+    r.nan = false
+    r.f = false
+    r.nz = false
+    if r.int && r.lo == 0.0 { r.lo = 1.0 }
+    if r.int && r.hi == 0.0 { r.hi = -1.0 }
+    if r.lo == 0.0 && r.hi == 0.0 { r.hi = -1.0 }
+    av_norm(r)
+}
+
+priv fn av_falsy(a: AV) -> AV {
+    let r: AV = a
+    r.t = false
+    if a.has_zero() {
+        r.lo = 0.0
+        r.hi = 0.0
+        r.int = true
+    } else {
+        r.lo = std.f64.INFINITY
+        r.hi = std.f64.NEG_INFINITY
+    }
+    av_norm(r)
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic on numeric sets (arguments already went through av_tonum)
+// ---------------------------------------------------------------------------
+
+priv fn av_nan_only(nan: bool) -> AV {
+    let r: AV = av_bottom()
+    r.nan = nan
+    r
+}
+
+priv fn av_add(a: AV, b: AV) -> AV {
+    if a.is_bottom() || b.is_bottom() { return av_bottom() }
+    let r: AV = av_nan_only(a.nan || b.nan)
+    if !a.has() || !b.has() { return r }
+    if (a.hi == std.f64.INFINITY && b.lo == std.f64.NEG_INFINITY) || (a.lo == std.f64.NEG_INFINITY && b.hi == std.f64.INFINITY) { r.nan = true }
+    r.lo = a.lo + b.lo
+    if r.lo.is_nan() { r.lo = std.f64.NEG_INFINITY }
+    r.hi = a.hi + b.hi
+    if r.hi.is_nan() { r.hi = std.f64.INFINITY }
+    r.int = a.int && b.int
+    r.nz = a.nz && b.nz
+    r
+}
+
+priv fn av_neg(a: AV) -> AV {
+    if !a.has() { return a }
+    let r: AV = a
+    r.lo = -a.hi
+    r.hi = -a.lo
+    if r.lo == 0.0 { r.lo = 0.0 }
+    if r.hi == 0.0 { r.hi = 0.0 }
+    r.nz = a.has_zero()
+    r
+}
+
+priv fn av_sub(a: AV, b: AV) -> AV {
+    // -0 - 0 is the only difference that gives -0
+    let r: AV = av_add(a, av_neg(b))
+    r.nz = r.has() && a.nz && b.has_zero()
+    r
+}
+
+/// Smallest range over the products or quotients of the corners. `0 * inf` counts as 0: the NaN it makes is tracked apart.
+priv fn av_corners(c0: f64, c1: f64, c2: f64, c3: f64) -> AV {
+    let r: AV = av_bottom()
+    for c in [c0, c1, c2, c3] {
+        let x: f64 = if c.is_nan() || c == 0.0 { 0.0 } else { c }
+        r.lo = if x < r.lo { x } else { r.lo }
+        r.hi = if x > r.hi { x } else { r.hi }
+    }
+    r
+}
+
+pub fn AV.has_inf(a: AV) -> bool { a.has() && (a.lo == std.f64.NEG_INFINITY || a.hi == std.f64.INFINITY) }
+
+pub fn AV.neg(a: AV) -> bool { a.has() && (a.lo < 0.0 || a.nz) }
+
+priv fn av_mul(a: AV, b: AV) -> AV {
+    if a.is_bottom() || b.is_bottom() { return av_bottom() }
+    let r: AV = av_nan_only(a.nan || b.nan)
+    if !a.has() || !b.has() { return r }
+    let c: AV = av_corners(a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi)
+    r.lo = c.lo
+    r.hi = c.hi
+    r.int = a.int && b.int
+    if (a.has_zero() && b.has_inf()) || (b.has_zero() && a.has_inf()) { r.nan = true }
+    // A zero of either sign times something negative, or a negative product too small to represent
+    r.nz = a.nz || b.nz || (a.has_zero() && b.neg()) || (b.has_zero() && a.neg()) || (!r.int && (a.neg() || b.neg()))
+    r
+}
+
+priv fn av_div(a: AV, b: AV) -> AV {
+    if a.is_bottom() || b.is_bottom() { return av_bottom() }
+    let r: AV = av_nan_only(a.nan || b.nan)
+    if !a.has() || !b.has() { return r }
+    r.int = false
+    r.nz = a.neg() || b.neg()
+    if (a.has_zero() && b.has_zero()) || (a.has_inf() && b.has_inf()) { r.nan = true }
+    if b.has_zero() || (a.has_inf() && b.has_inf()) {
+        r.lo = std.f64.NEG_INFINITY
+        r.hi = std.f64.INFINITY
+        return r
+    }
+    let c: AV = av_corners(a.lo / b.lo, a.lo / b.hi, a.hi / b.lo, a.hi / b.hi)
+    r.lo = c.lo
+    r.hi = c.hi
+    r
+}
+
+priv fn av_absmax(a: AV) -> f64 { js_math_max(a.lo.abs(), a.hi.abs()) }
+
+priv fn av_mod(a: AV, b: AV) -> AV {
+    if a.is_bottom() || b.is_bottom() { return av_bottom() }
+    let r: AV = av_nan_only(a.nan || b.nan)
+    if !a.has() || !b.has() { return r }
+    if b.has_zero() || a.has_inf() { r.nan = true }
+    r.int = a.int && b.int
+    r.nz = a.neg()
+    let ma: f64 = av_absmax(a)
+    let mb: f64 = av_absmax(b)
+    if r.int && mb.is_finite() && mb >= 1.0 { mb -= 1.0 }
+    let m: f64 = if ma < mb { ma } else { mb }
+    r.lo = if a.lo < 0.0 { -m } else { 0.0 }
+    r.hi = if a.hi > 0.0 { m } else { 0.0 }
+    if r.lo == 0.0 { r.lo = 0.0 }
+    if a.lo == a.hi && b.lo == b.hi && a.lo.is_finite() && b.lo.is_finite() && b.lo != 0.0 {
+        let x: f64 = a.lo % b.lo
+        r.lo = if x == 0.0 { 0.0 } else { x }
+        r.hi = r.lo
+    }
+    r
+}
+
+/// ToInt32
+priv fn av_i32(a: AV) -> AV {
+    if a.is_bottom() { return a }
+    let r: AV = av_bottom()
+    if a.has() {
+        // Values just outside, like -2147483648.5, truncate into range
+        if a.lo > -AV_2_31 - 1.0 && a.hi < AV_2_31 {
+            r = av_int(a.lo.trunc(), a.hi.trunc())
+            if r.lo == 0.0 { r.lo = 0.0 }
+            if r.hi == 0.0 { r.hi = 0.0 }
+        } else {
+            r = av_int(-AV_2_31, AV_2_31 - 1.0)
+        }
+    }
+    if a.nan { r = av_join(r, av_int(0.0, 0.0)) }
+    r
+}
+
+/// ToUint32
+priv fn av_u32(a: AV) -> AV {
+    if a.is_bottom() { return a }
+    let r: AV = av_bottom()
+    if a.has() {
+        if a.lo > -1.0 && a.hi < AV_2_32 {
+            r = av_int(a.lo.trunc(), a.hi.trunc())
+            if r.lo == 0.0 { r.lo = 0.0 }
+            if r.hi == 0.0 { r.hi = 0.0 }
+        } else {
+            r = av_int(0.0, AV_2_32 - 1.0)
+        }
+    }
+    if a.nan { r = av_join(r, av_int(0.0, 0.0)) }
+    r
+}
+
+/// ToUint16 and ToUint8
+priv fn av_low_bits(a: AV, max: f64) -> AV {
+    let r: AV = av_i32(a)
+    if r.has() && (r.lo < 0.0 || r.hi > max) { return av_int(0.0, max) }
+    r
+}
+
+priv fn av_shift(b: AV) -> Option<f64> {
+    if b.has() && b.lo == b.hi { .Some((b.lo.to_i32() & 31i32).to_f64()) } else { .None }
+}
+
+/// Smallest 2^k - 1 that is at least x, for 0 <= x < 2^31.
+priv fn av_ones(x: f64) -> f64 {
+    let m: f64 = 1.0
+    while m <= x { m *= 2.0 }
+    m - 1.0
+}
+
+priv fn av_bits(op: BinOp, x: AV, y: AV) -> AV {
+    if x.is_bottom() || y.is_bottom() { return av_bottom() }
+    let full: AV = av_int(-AV_2_31, AV_2_31 - 1.0)
+    let b: AV = av_i32(y)
+    if op == .UShr {
+        let u: AV = av_u32(x)
+        if av_shift(b) is .Some(k) {
+            let p: f64 = 2.0f64.pow(k)
+            return av_int((u.lo / p).floor(), (u.hi / p).floor())
+        }
+        return av_int(0.0, u.hi)
+    }
+    let a: AV = av_i32(x)
+    if a.lo == a.hi && b.lo == b.hi && aot_fold_bin(op, a.lo, b.lo) is .Some(r) { return av_int(r, r) }
+    match op {
+        .BitAnd => {
+            if a.lo >= 0.0 && b.lo >= 0.0 { return av_int(0.0, if a.hi < b.hi { a.hi } else { b.hi }) }
+            if a.lo >= 0.0 { return av_int(0.0, a.hi) }
+            if b.lo >= 0.0 { return av_int(0.0, b.hi) }
+            full
+        },
+        .BitOr | .BitXor => {
+            if a.lo >= 0.0 && b.lo >= 0.0 { return av_int(0.0, av_ones(js_math_max(a.hi, b.hi))) }
+            // x | 0 and x ^ 0 only convert
+            if b.lo == 0.0 && b.hi == 0.0 { return a }
+            if a.lo == 0.0 && a.hi == 0.0 { return b }
+            full
+        },
+        .Shl => {
+            if av_shift(b) is .Some(k) {
+                let p: f64 = 2.0f64.pow(k)
+                if a.lo * p >= -AV_2_31 && a.hi * p <= AV_2_31 - 1.0 { return av_int(a.lo * p, a.hi * p) }
+            }
+            full
+        },
+        .Shr => {
+            if av_shift(b) is .Some(k) {
+                let p: f64 = 2.0f64.pow(k)
+                return av_int((a.lo / p).floor(), (a.hi / p).floor())
+            }
+            av_int(if a.lo < 0.0 { a.lo } else { 0.0 }, if a.hi > 0.0 { a.hi } else { 0.0 })
+        },
+        _ => full,
+    }
+}
+
+priv fn av_bin(op: BinOp, a: AV, b: AV) -> AV {
+    match op {
+        .Add => av_add(a, b),
+        .Sub => av_sub(a, b),
+        .Mul => av_mul(a, b),
+        .Div => av_div(a, b),
+        .Mod => av_mod(a, b),
+        .Pow => if a.is_bottom() || b.is_bottom() { av_bottom() } else { av_any_num() },
+        _ => av_bits(op, a, b),
+    }
+}
+
+priv fn av_clean(a: AV) -> AV {
+    let r: AV = a
+    if r.lo == 0.0 { r.lo = 0.0 }
+    if r.hi == 0.0 { r.hi = 0.0 }
+    r
+}
+
+priv fn av_min(a: AV, b: AV) -> AV {
+    if a.is_bottom() || b.is_bottom() { return av_bottom() }
+    let r: AV = av_nan_only(a.nan || b.nan)
+    if !a.has() || !b.has() { return r }
+    r.lo = if a.lo < b.lo { a.lo } else { b.lo }
+    r.hi = if a.hi < b.hi { a.hi } else { b.hi }
+    r.int = a.int && b.int
+    r.nz = a.nz || b.nz
+    av_norm(r)
+}
+
+priv fn av_max(a: AV, b: AV) -> AV {
+    let r: AV = av_min(av_neg(a), av_neg(b))
+    let nz: bool = a.nz || b.nz
+    r = av_neg(r)
+    r.nz = nz
+    av_norm(r)
+}
+
+priv fn av_math1(f: MathFn, x: AV) -> AV {
+    if x.is_bottom() { return x }
+    if !x.has() && f != .Clz32 && f != .IsNan && f != .IsFinite { return x }
+    match f {
+        .ToNum => x,
+        .Sqrt => {
+            let r: AV = x
+            r.int = false
+            if x.lo < 0.0 {
+                r.nan = true
+                r.lo = 0.0
+            }
+            if x.hi < 0.0 { return av_nan_only(true) }
+            r.lo = r.lo.sqrt()
+            r.hi = r.hi.sqrt()
+            r
+        },
+        .Abs => {
+            let r: AV = x
+            let m: f64 = av_absmax(x)
+            r.lo = if x.has_zero() { 0.0 } else if x.lo > 0.0 { x.lo } else { -x.hi }
+            r.hi = m
+            r.nz = false
+            r
+        },
+        .Floor => {
+            let r: AV = x
+            r.lo = x.lo.floor()
+            r.hi = x.hi.floor()
+            r.int = true
+            av_clean(r)
+        },
+        .Ceil => {
+            let r: AV = x
+            r.lo = x.lo.ceil()
+            r.hi = x.hi.ceil()
+            r.int = true
+            r.nz = x.nz || (x.lo < 0.0 && !x.int)
+            av_clean(r)
+        },
+        .Trunc => {
+            let r: AV = x
+            r.lo = x.lo.trunc()
+            r.hi = x.hi.trunc()
+            r.int = true
+            r.nz = x.nz || (x.lo < 0.0 && !x.int)
+            av_clean(r)
+        },
+        .Round => {
+            let r: AV = x
+            r.lo = x.lo.floor()
+            r.hi = x.hi.ceil()
+            r.int = true
+            r.nz = x.nz || (x.lo < 0.0 && !x.int)
+            av_clean(r)
+        },
+        .Sign => {
+            let r: AV = x
+            r.lo = if x.lo < 0.0 { -1.0 } else if x.lo > 0.0 { 1.0 } else { 0.0 }
+            r.hi = if x.hi > 0.0 { 1.0 } else if x.hi < 0.0 { -1.0 } else { 0.0 }
+            r.int = true
+            r
+        },
+        .Fround => {
+            let r: AV = x
+            r.lo = x.lo.to_f32().to_f64()
+            r.hi = x.hi.to_f32().to_f64()
+            r.nz = x.nz || (!x.int && x.lo < 0.0)
+            av_clean(r)
+        },
+        .Clz32 => av_int(0.0, 32.0),
+        .Sin | .Cos => {
+            let r: AV = av_range(-1.0, 1.0)
+            r.nan = x.nan || x.has_inf()
+            r.nz = f == .Sin && x.neg()
+            r
+        },
+        .Exp | .Cosh => {
+            let r: AV = av_range(0.0, std.f64.INFINITY)
+            r.nan = x.nan
+            r
+        },
+        .IsNan => {
+            let r: AV = av_bool(x.nan, x.has())
+            r
+        },
+        .IsFinite => av_bool(x.has(), x.nan || x.has_inf()),
+        _ => av_any_num(),
+    }
+}
+
+priv fn av_convert(ty: TaKind, x: AV) -> AV {
+    if ty == .Js { return x }
+    let n: AV = av_tonum(x)
+    match ty {
+        .F32 => if n.has() { av_math1(.Fround, n) } else { n },
+        .F64 | .Js => n,
+        .I32 => av_i32(n),
+        .U32 => av_u32(n),
+        .U16 => av_low_bits(n, 65535.0),
+        .U8 => av_low_bits(n, 255.0),
+    }
+}
+
+/// (can be true, can be false) for `a < b` on numeric sets.
+priv fn av_lt(a: AV, b: AV) -> (bool, bool) {
+    if a.is_bottom() || b.is_bottom() { return (false, false) }
+    let both: bool = a.has() && b.has()
+    (both && a.lo < b.hi, a.nan || b.nan || (both && a.hi >= b.lo))
+}
+
+priv fn av_le(a: AV, b: AV) -> (bool, bool) {
+    if a.is_bottom() || b.is_bottom() { return (false, false) }
+    let both: bool = a.has() && b.has()
+    (both && a.lo <= b.hi, a.nan || b.nan || (both && a.hi > b.lo))
+}
+
+priv fn av_strict_eq(a: AV, b: AV) -> (bool, bool) {
+    if a.is_bottom() || b.is_bottom() { return (false, false) }
+    let num: bool = a.has() && b.has() && js_math_max(a.lo, b.lo) <= js_math_min(a.hi, b.hi)
+    let can: bool = num || (a.und && b.und) || (a.t && b.t) || (a.f && b.f)
+    let a1: bool = !a.nan && !a.is_boolish() && !a.und && a.lo == a.hi
+    let same_num: bool = a1 && !b.nan && !b.is_boolish() && !b.und && b.lo == b.hi && a.lo == b.lo
+    let au: bool = a.und && !a.is_num() && !a.is_boolish()
+    let same_und: bool = au && b.und && !b.is_num() && !b.is_boolish()
+    let same_bool: bool = !a.is_num() && !a.und && !b.is_num() && !b.und && a.t != a.f && a.t == b.t && a.f == b.f
+    (can, !(same_num || same_und || same_bool))
+}
+
+priv fn av_eq_op(op: BinOp, a: AV, b: AV) -> (bool, bool) {
+    if a.is_bottom() || b.is_bottom() { return (false, false) }
+    let mixed: bool = (a.is_boolish() && b.is_num()) || (b.is_boolish() && a.is_num())
+    let (t, f) = if (op == .Eq || op == .Ne) && mixed { (true, true) } else { av_strict_eq(a, b) }
+    if op == .Eq || op == .StrictEq { (t, f) } else { (f, t) }
+}
+
+// ---------------------------------------------------------------------------
+// Refinement by conditions
+// ---------------------------------------------------------------------------
+
+/// Keep only the numbers <= x (or < x). With `keep` the rest of the set stays, else NaN and undefined go.
+priv fn av_below(c: AV, x: f64, open: bool, keep: bool) -> AV {
+    let r: AV = c
+    if !keep {
+        r.nan = false
+        r.und = false
+    }
+    let h: f64 = if !c.int { x } else if open { x.ceil() - 1.0 } else { x.floor() }
+    if h < r.hi { r.hi = h }
+    av_norm(r)
+}
+
+priv fn av_above(c: AV, x: f64, open: bool, keep: bool) -> AV {
+    let r: AV = c
+    if !keep {
+        r.nan = false
+        r.und = false
+    }
+    let l: f64 = if !c.int { x } else if open { x.floor() + 1.0 } else { x.ceil() }
+    if l > r.lo { r.lo = l }
+    av_norm(r)
+}
+
+priv fn av_refine(c: AV, op: BinOp, other: AV, truth: bool) -> AV {
+    if c.is_boolish() { return c }
+    match op {
+        .Lt | .Le | .Gt | .Ge => {
+            let o: AV = av_tonum(other)
+            if o.is_bottom() { return c }
+            if truth {
+                if !o.has() { return c }
+                return match op {
+                    .Lt => av_below(c, o.hi, true, false),
+                    .Le => av_below(c, o.hi, false, false),
+                    .Gt => av_above(c, o.lo, true, false),
+                    _ => av_above(c, o.lo, false, false),
+                }
+            }
+            // `!(c < o)` also holds when either is NaN
+            if o.nan || !o.has() { return c }
+            match op {
+                .Lt => av_above(c, o.lo, false, true),
+                .Le => av_above(c, o.lo, true, true),
+                .Gt => av_below(c, o.hi, false, true),
+                _ => av_below(c, o.hi, true, true),
+            }
+        },
+        .Eq | .StrictEq | .Ne | .StrictNe => {
+            if other.is_boolish() || other.is_bottom() { return c }
+            let same: bool = (op == .Eq || op == .StrictEq) == truth
+            let r: AV = c
+            if same {
+                r.nan = false
+                r.und = c.und && other.und
+                if other.lo > r.lo { r.lo = other.lo }
+                if other.hi < r.hi { r.hi = other.hi }
+                if r.has() && other.int { r.int = true }
+                return av_norm(r)
+            }
+            if other.und && !other.is_num() { r.und = false }
+            if !other.und && !other.nan && other.lo == other.hi && c.int {
+                if r.lo == other.lo { r.lo += 1.0 }
+                if r.hi == other.lo { r.hi -= 1.0 }
+            }
+            av_norm(r)
+        },
+        _ => c,
+    }
+}
+
+priv fn aot_flip(op: BinOp) -> BinOp {
+    match op {
+        .Lt => .Gt,
+        .Le => .Ge,
+        .Gt => .Lt,
+        .Ge => .Le,
+        _ => op,
+    }
+}
+
+pub fn Aot.set_cur(mut g: Aot, v: u32, x: AV) {
+    g.trail.push((v, g.vars[v.to_u64()].cur))
+    g.vars[v.to_u64()].cur = x
+}
+
+/// Narrow the variables a condition talks about, knowing how it came out.
+priv fn aot_refine(mut g: Aot, e: u32, truth: bool) {
+    let n: INode = g.node(e)
+    if n.eff { return }
+    match n.op {
+        .Not => aot_refine(mut g, n.a, !truth),
+        .And => if truth {
+            aot_refine(mut g, n.a, true)
+            aot_refine(mut g, n.b, true)
+        },
+        .Or => if !truth {
+            aot_refine(mut g, n.a, false)
+            aot_refine(mut g, n.b, false)
+        },
+        .Var => {
+            let c: AV = g.vars[n.v.to_u64()].cur
+            g.set_cur(n.v, if truth { av_truthy(c) } else { av_falsy(c) })
+        },
+        .Cmp => {
+            let l: INode = g.node(n.a)
+            let r: INode = g.node(n.b)
+            if l.op == .Var {
+                let c: AV = av_refine(g.vars[l.v.to_u64()].cur, n.bop, g.nval[n.b.to_u64()], truth)
+                g.set_cur(l.v, c)
+            }
+            if r.op == .Var {
+                let c: AV = av_refine(g.vars[r.v.to_u64()].cur, aot_flip(n.bop), g.nval[n.a.to_u64()], truth)
+                g.set_cur(r.v, c)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Undo everything since `mark` and return what each changed variable was.
+pub fn Aot.take_changes(mut g: Aot, mark: u64) -> Vec<(u32, AV)> {
+    let out: Vec<(u32, AV)> = []
+    while g.trail.len() > mark {
+        let (v, old) = g.trail.pop() catch { std.NotFound { .. } => return out }
+        let i: u64 = v.to_u64()
+        if g.stamp[i] == NO_NODE {
+            g.stamp[i] = 0u32
+            out.push((v, g.vars[i].cur))
+        }
+        g.vars[i].cur = old
+    }
+    for x in out { g.stamp[x.0.to_u64()] = NO_NODE }
+    out
+}
+
+/// What one branch changed, and whether its end cannot be reached.
+pub struct Branch {
+    pub changes: Vec<(u32, AV)>
+    pub dead: bool
+}
+
+/// State after two branches that both started from the current one.
+pub fn Aot.merge(mut g: Aot, left: Branch, right: Branch) {
+    g.dead = left.dead && right.dead
+    if g.dead { return }
+    if left.dead || right.dead {
+        for c in (if left.dead { right.changes.clone() } else { left.changes.clone() }) { g.set_cur(c.0, c.1) }
+        return
+    }
+    let a: Vec<(u32, AV)> = left.changes.clone()
+    let b: Vec<(u32, AV)> = right.changes.clone()
+    for i in 0u64..a.len() { g.stamp[a[i].0.to_u64()] = i.to_u32() }
+    for y in b {
+        let vi: u64 = y.0.to_u64()
+        let k: u32 = g.stamp[vi]
+        let other: AV = if k == NO_NODE { g.vars[vi].cur } else { a[k.to_u64()].1 }
+        g.stamp[vi] = NO_NODE
+        g.set_cur(y.0, av_join(other, y.1))
+    }
+    for x in a {
+        let vi: u64 = x.0.to_u64()
+        if g.stamp[vi] == NO_NODE { continue }
+        g.stamp[vi] = NO_NODE
+        g.set_cur(x.0, av_join(g.vars[vi].cur, x.1))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Growing the whole-program values
+// ---------------------------------------------------------------------------
+
+priv fn av_widen_hi(x: f64) -> f64 {
+    for t in [0.0f64, 1.0, 255.0, 65535.0, 2147483647.0, 4294967295.0, 9007199254740991.0] { if x <= t { return t } }
+    std.f64.INFINITY
+}
+
+priv fn av_widen_lo(x: f64) -> f64 {
+    for t in [0.0f64, -1.0, -2147483648.0, -9007199254740991.0] { if x >= t { return t } }
+    std.f64.NEG_INFINITY
+}
+
+/// Join `x` into `old`; after a few rounds, jump to round limits so that the analysis ends.
+pub fn Aot.grown(mut g: Aot, old: AV, x: AV, count: u32) -> Option<AV> {
+    let j: AV = av_join(old, x)
+    if av_same(j, old) { return .None }
+    if count >= 3u32 {
+        if j.lo < old.lo && old.has() { j.lo = av_widen_lo(j.lo) }
+        if j.hi > old.hi && old.has() { j.hi = av_widen_hi(j.hi) }
+    }
+    g.changed = true
+    .Some(j)
+}
+
+pub fn Aot.grow_var(mut g: Aot, v: u32, x: AV) {
+    let i: u64 = v.to_u64()
+    if g.narrow {
+        g.vars[i].next = av_join(g.vars[i].next, x)
+        return
+    }
+    if g.grown(g.vars[i].sum, x, g.vars[i].grow) is .Some(j) {
+        g.vars[i].sum = j
+        g.vars[i].grow += 1u32
+    }
+}
+
+pub fn Aot.grow_arr(mut g: Aot, a: u32, x: AV) {
+    let i: u64 = a.to_u64()
+    if g.arrs[i].host { return }
+    if g.narrow {
+        g.arrs[i].next = av_join(g.arrs[i].next, x)
+        return
+    }
+    if g.grown(g.arrs[i].sum, x, g.arrs[i].grow) is .Some(j) {
+        g.arrs[i].sum = j
+        g.arrs[i].grow += 1u32
+    }
+}
+
+pub fn Aot.grow_ret(mut g: Aot, x: AV) {
+    let i: u64 = g.cur_fn.to_u64()
+    if g.narrow {
+        g.fns[i].next = av_join(g.fns[i].next, x)
+        return
+    }
+    if g.grown(g.fns[i].ret, x, g.fns[i].grow) is .Some(j) {
+        g.fns[i].ret = j
+        g.fns[i].grow += 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation
+// ---------------------------------------------------------------------------
+
+/// Whether every index in the set names an element of an array of length `len`.
+priv fn av_index_ok(i: AV, len: f64) -> bool {
+    i.fits_int() && i.lo >= 0.0 && i.hi <= len - 1.0
+}
+
+/// Indices into `transforms` are only assumed valid after a length check at the start of the frame.
+priv fn av_host_index_ok(i: AV) -> bool { av_index_ok(i, AOT_MAX_HOST_NEED) }
+
+priv fn aot_eval(mut g: Aot, id: u32) -> AV {
+    let r: AV = aot_eval_inner(mut g, id)
+    g.nval[id.to_u64()] = r
+    r
+}
+
+priv fn aot_eval_index(mut g: Aot, a: u32, idx: u32) -> AV {
+    let i: AV = aot_eval(mut g, idx)
+    if g.arrs[a.to_u64()].host && av_host_index_ok(i) {
+        g.fns[g.cur_fn.to_u64()].dual = true
+        let need: u64 = i.hi.to_u64() + 1u64
+        if need > g.host_need { g.host_need = need }
+    }
+    i
+}
+
+priv fn aot_eval_inner(mut g: Aot, id: u32) -> AV {
+    let n: INode = g.node(id)
+    match n.op {
+        .Num => av_num(n.num),
+        .Bool => av_bool(n.num != 0.0, n.num == 0.0),
+        .Undef => av_undef(),
+        .Var => {
+            let i: u64 = n.v.to_u64()
+            let c: AV = g.vars[i].cur
+            if !c.is_const() && !c.is_bottom() {
+                g.vars[i].needed = true
+                if c.und { g.vars[i].seen_und = true }
+            }
+            c
+        },
+        .Len => av_int(0.0, AV_MAX_LEN),
+        .Load => {
+            let i: AV = aot_eval_index(mut g, n.v, n.a)
+            if i.is_bottom() { return i }
+            let r: AV = g.arrs[n.v.to_u64()].sum
+            if g.arrs[n.v.to_u64()].host || !av_index_ok(i, g.arrs[n.v.to_u64()].len.to_f64()) { r.und = true }
+            r
+        },
+        .Store => {
+            let _ = aot_eval_index(mut g, n.v, n.a)
+            let x: AV = aot_eval(mut g, n.b)
+            g.grow_arr(n.v, av_convert(g.arrs[n.v.to_u64()].ty, x))
+            x
+        },
+        .Fill => {
+            let x: AV = aot_eval(mut g, n.a)
+            if n.b != NO_NODE { let _ = aot_eval(mut g, n.b) }
+            if n.c != NO_NODE { let _ = aot_eval(mut g, n.c) }
+            g.grow_arr(n.v, av_convert(g.arrs[n.v.to_u64()].ty, x))
+            av_undef()
+        },
+        .Bin => {
+            let a: AV = av_tonum(aot_eval(mut g, n.a))
+            let b: AV = av_tonum(aot_eval(mut g, n.b))
+            av_bin(n.bop, a, b)
+        },
+        .Neg => av_neg(av_tonum(aot_eval(mut g, n.a))),
+        .Pos => av_tonum(aot_eval(mut g, n.a)),
+        .Not => {
+            let (t, f) = av_truth(aot_eval(mut g, n.a))
+            av_bool(f, t)
+        },
+        .BitNot => {
+            let a: AV = av_i32(av_tonum(aot_eval(mut g, n.a)))
+            if a.has() { av_int(-1.0 - a.hi, -1.0 - a.lo) } else { a }
+        },
+        .Cmp => {
+            let a: AV = aot_eval(mut g, n.a)
+            let b: AV = aot_eval(mut g, n.b)
+            let (t, f) = match n.bop {
+                .Lt => av_lt(av_tonum(a), av_tonum(b)),
+                .Gt => av_lt(av_tonum(b), av_tonum(a)),
+                .Le => av_le(av_tonum(a), av_tonum(b)),
+                .Ge => av_le(av_tonum(b), av_tonum(a)),
+                _ => av_eq_op(n.bop, a, b),
+            }
+            av_bool(t, f)
+        },
+        .And | .Or | .Nullish => {
+            let a: AV = aot_eval(mut g, n.a)
+            let (t, f) = av_truth(a)
+            let skip: bool = if n.op == .And { f } else if n.op == .Or { t } else { a.is_num() || a.is_boolish() }
+            let run: bool = if n.op == .And { t } else if n.op == .Or { f } else { a.und }
+            let r: AV = av_bottom()
+            if skip {
+                r = if n.op == .And { av_falsy(a) } else if n.op == .Or { av_truthy(a) } else { a }
+                r.und = r.und && n.op == .And
+            }
+            if run {
+                let mark: u64 = g.trail.len()
+                if n.op != .Nullish { aot_refine(mut g, n.a, n.op == .And) }
+                r = av_join(r, aot_eval(mut g, n.b))
+                let d: Vec<(u32, AV)> = g.take_changes(mark)
+                g.merge(Branch { changes: move d, dead: false }, Branch { changes: [], dead: !skip })
+            }
+            r
+        },
+        .Cond => {
+            let (t, f) = av_truth(aot_eval(mut g, n.a))
+            let r: AV = av_bottom()
+            let mark: u64 = g.trail.len()
+            let d1: Vec<(u32, AV)> = []
+            if t {
+                aot_refine(mut g, n.a, true)
+                r = aot_eval(mut g, n.b)
+                d1 = g.take_changes(mark)
+            }
+            let d2: Vec<(u32, AV)> = []
+            if f {
+                aot_refine(mut g, n.a, false)
+                r = av_join(r, aot_eval(mut g, n.c))
+                d2 = g.take_changes(mark)
+            }
+            if t || f { g.merge(Branch { changes: move d1, dead: !t }, Branch { changes: move d2, dead: !f }) }
+            r
+        },
+        .Assign => {
+            let x: AV = aot_eval(mut g, n.a)
+            g.grow_var(n.v, x)
+            g.set_cur(n.v, x)
+            x
+        },
+        .Math => {
+            let xs: Vec<AV> = []
+            for k in 0u32..n.b { xs.push(aot_eval(mut g, g.kids[(n.a + k).to_u64()])) }
+            aot_eval_math(n.mf, xs)
+        },
+        .Seq => {
+            let _ = aot_eval(mut g, n.a)
+            aot_eval(mut g, n.b)
+        },
+        .Call => {
+            let f: u64 = n.v.to_u64()
+            for k in 0u32..n.b {
+                let x: AV = aot_eval(mut g, g.kids[(n.a + k).to_u64()])
+                g.grow_var(g.fns[f].params[k.to_u64()], x)
+            }
+            if !g.fns[f].reached {
+                g.fns[f].reached = true
+                g.changed = true
+            }
+            for i in 0u64..g.fns[f].mods.len() {
+                let v: u32 = g.fns[f].mods[i]
+                g.set_cur(v, g.vars[v.to_u64()].sum)
+            }
+            g.fns[f].ret
+        },
+    }
+}
+
+priv fn aot_eval_math(f: MathFn, xs: Vec<AV>) -> AV {
+    for x in xs { if x.is_bottom() { return x } }
+    let x: AV = xs[0]
+    match f {
+        // These look at the type before the value
+        .NumIsNan => av_bool(x.nan, x.has() || x.und || x.is_boolish()),
+        .NumIsFinite => av_bool(x.has(), x.nan || x.und || x.is_boolish() || x.has_inf()),
+        .NumIsInteger | .NumIsSafeInteger => {
+            if x.fits_int() && x.in_range(-AV_SAFE, AV_SAFE) { return av_bool(true, false) }
+            av_bool(x.has(), true)
+        },
+        .Min | .Max => {
+            let r: AV = av_tonum(x)
+            for i in 1u64..xs.len() {
+                let y: AV = av_tonum(xs[i])
+                r = if f == .Min { av_min(r, y) } else { av_max(r, y) }
+            }
+            r
+        },
+        .Hypot => {
+            let r: AV = av_range(0.0, std.f64.INFINITY)
+            for y in xs { if av_tonum(y).nan { r.nan = true } }
+            r
+        },
+        .Imul => av_int(-AV_2_31, AV_2_31 - 1.0),
+        .Atan2 | .Pow => av_any_num(),
+        _ => av_math1(f, av_tonum(x)),
+    }
+}
+
+priv fn aot_eval_list(mut g: Aot, l: u32) {
+    let n: u64 = g.lists[l.to_u64()].len()
+    for i in 0u64..n {
+        if g.dead { return }
+        aot_eval_stmt(mut g, g.lists[l.to_u64()][i])
+    }
+}
+
+/// Forget what is known here about everything in a set of assigned variables.
+pub fn Aot.havoc(mut g: Aot, set: u32) {
+    let n: u64 = g.sets[set.to_u64()].len()
+    for i in 0u64..n {
+        let v: u32 = g.sets[set.to_u64()][i]
+        g.set_cur(v, g.vars[v.to_u64()].sum)
+    }
+}
+
+priv fn aot_eval_stmt(mut g: Aot, sid: u32) {
+    let s: IStmt = g.stmts[sid.to_u64()]
+    g.seen[sid.to_u64()] = true
+    match s.k {
+        .Expr => {
+            let _ = aot_eval(mut g, s.a)
+        },
+        .Decl => {
+            let x: AV = aot_eval(mut g, s.a)
+            g.grow_var(s.v, x)
+            g.set_cur(s.v, x)
+        },
+        .If => {
+            let (t, f) = av_truth(aot_eval(mut g, s.a))
+            let mark: u64 = g.trail.len()
+            let d1: Vec<(u32, AV)> = []
+            let dead1: bool = true
+            if t {
+                aot_refine(mut g, s.a, true)
+                aot_eval_list(mut g, s.b)
+                d1 = g.take_changes(mark)
+                dead1 = g.dead
+                g.dead = false
+            }
+            let d2: Vec<(u32, AV)> = []
+            let dead2: bool = true
+            if f {
+                aot_refine(mut g, s.a, false)
+                if s.c != NO_NODE { aot_eval_list(mut g, s.c) }
+                d2 = g.take_changes(mark)
+                dead2 = g.dead
+                g.dead = false
+            }
+            g.merge(Branch { changes: move d1, dead: dead1 }, Branch { changes: move d2, dead: dead2 })
+        },
+        .Loop => aot_eval_loop(mut g, s),
+        .Scope => aot_eval_list(mut g, s.b),
+        .Switch => {
+            let _ = aot_eval(mut g, s.a)
+            g.havoc(s.v)
+            let mark: u64 = g.trail.len()
+            let open: bool = true
+            for i in 0u64..g.cases[s.b.to_u64()].len() {
+                aot_eval_list(mut g, g.cases[s.b.to_u64()][i])
+                open = !g.dead
+                g.dead = false
+                let _ = g.take_changes(mark)
+            }
+            // Nothing follows when some case always runs and the last one does not reach its end
+            g.dead = s.flag && !open && !g.breaks[s.v.to_u64()]
+        },
+        .Break | .Continue => g.dead = true,
+        .Return => {
+            if s.a != NO_NODE {
+                let x: AV = aot_eval(mut g, s.a)
+                g.grow_ret(x)
+            }
+            g.dead = true
+        },
+    }
+}
+
+priv fn aot_eval_loop(mut g: Aot, s: IStmt) {
+    g.havoc(s.v)
+    let mark: u64 = g.trail.len()
+    let left: bool = g.breaks[s.v.to_u64()]
+    if s.flag {
+        aot_eval_list(mut g, s.b)
+        // Without a `continue`, the condition is reached only from the end of the body
+        let ends: bool = !g.dead || g.conts[s.v.to_u64()]
+        if g.conts[s.v.to_u64()] { let _ = g.take_changes(mark) }
+        g.dead = false
+        if !ends || s.a == NO_NODE {
+            let _ = g.take_changes(mark)
+            g.dead = !left
+            return
+        }
+        let (_, f) = av_truth(aot_eval(mut g, s.a))
+        if left {
+            let _ = g.take_changes(mark)
+        } else {
+            aot_refine(mut g, s.a, false)
+            g.dead = !f
+        }
+        return
+    }
+    let t: bool = true
+    let f: bool = false
+    if s.a != NO_NODE {
+        let (ct, cf) = av_truth(aot_eval(mut g, s.a))
+        t = ct
+        f = cf
+    }
+    if t {
+        if s.a != NO_NODE { aot_refine(mut g, s.a, true) }
+        // The update runs after the body or a `continue`: it only knows what the body cannot change
+        let inner: u64 = g.trail.len()
+        aot_eval_list(mut g, s.b)
+        g.dead = false
+        let _ = g.take_changes(inner)
+        g.havoc(s.w)
+        if s.c != NO_NODE { aot_eval_list(mut g, s.c) }
+        g.dead = false
+    }
+    let _ = g.take_changes(mark)
+    if s.a == NO_NODE || !f {
+        g.dead = !left
+        return
+    }
+    if !left { aot_refine(mut g, s.a, false) }
+}
+
+priv fn aot_eval_fn(mut g: Aot, fi: u32) {
+    g.cur_fn = fi
+    g.dead = false
+    g.trail.clear()
+    let init: bool = g.fns[fi.to_u64()].kind == .Init
+    for v in mut g.vars {
+        let known: bool = v.kind == .Param || v.kind == .Host || (v.kind == .Module && !init)
+        v.cur = if known { v.sum } else { av_bottom() }
+    }
+    for i in 0u64..g.fns[fi.to_u64()].vars.len() {
+        let v: u32 = g.fns[fi.to_u64()].vars[i]
+        g.grow_var(v, av_undef())
+        g.set_cur(v, av_undef())
+    }
+    aot_eval_list(mut g, g.fns[fi.to_u64()].body)
+    if !g.dead && g.fns[fi.to_u64()].kind == .User { g.grow_ret(av_undef()) }
+}
+
+priv fn aot_pass(mut g: Aot) {
+    g.changed = false
+    g.host_need = 0u64
+    for x in mut g.nval { x = av_bottom() }
+    for x in mut g.seen { x = false }
+    for v in mut g.vars {
+        v.needed = false
+        v.seen_und = false
+    }
+    for f in mut g.fns { f.dual = false }
+    for i in 0u32..g.fns.len().to_u32() {
+        if g.fns[i.to_u64()].reached { aot_eval_fn(mut g, i) }
+    }
+}
+
+priv fn aot_stable(mut g: Aot, mut rounds: u64) fails { JsError } {
+    loop {
+        aot_pass(mut g)
+        if !g.changed { return }
+        rounds += 1u64
+        if rounds > AV_MAX_ROUNDS { fail aot_err("the module is too complex to analyse") }
+    }
+}
+
+priv fn aot_analyze(mut g: Aot) fails { JsError } {
+    for _ in 0u64..g.nodes.len() { g.nval.push(av_bottom()) }
+    for _ in 0u64..g.stmts.len() { g.seen.push(false) }
+    let rounds: u64 = 0u64
+    aot_stable(mut g, mut rounds)?
+    // Limits reached by widening are often far too loose. Recompute every sum from the stable state,
+    // then check the result with ordinary rounds, which grow it again if it does not hold.
+    for _ in 0u64..2u64 {
+        for v in mut g.vars { v.next = av_bottom() }
+        g.vars[HV_SCORE.to_u64()].next = av_int(0.0, 0.0)
+        for a in mut g.arrs { a.next = if a.ty == .Js { av_bottom() } else { av_int(0.0, 0.0) } }
+        for f in mut g.fns {
+            f.next = av_bottom()
+            // Calls that only the loose ranges allowed must not keep a function alive
+            f.reached = f.kind != .User
+        }
+        g.narrow = true
+        aot_pass(mut g)
+        g.narrow = false
+        for v in mut g.vars { if v.kind != .Host { v.sum = v.next } }
+        for a in mut g.arrs { if !a.host { a.sum = a.next } }
+        for f in mut g.fns { f.ret = f.next }
+        aot_stable(mut g, mut rounds)?
+    }
+    // A function that calls one with two versions needs two versions itself
+    let again: bool = true
+    while again {
+        again = false
+        for i in 0u64..g.fns.len() {
+            if g.fns[i].dual { continue }
+            for k in 0u64..g.fns[i].calls.len() {
+                if g.fns[g.fns[i].calls[k].to_u64()].dual {
+                    g.fns[i].dual = true
+                    again = true
+                    break
+                }
+            }
+        }
+    }
+}

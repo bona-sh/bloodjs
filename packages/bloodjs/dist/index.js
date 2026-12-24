@@ -61,17 +61,14 @@ class Engine {
     return this.exports;
   }
 
-  /** Run `fn(exports)`. If the code traps, replace the instance and return a failed packet. */
+  /** Run `fn(exports)`. If it fails, replace the instance and return a failed packet. */
   run(fn) {
     const exports = this.live();
     try {
       return fn(exports);
     } catch (err) {
       this.exports = null; // its memory may be half-updated
-      const overflow = err instanceof RangeError || (typeof InternalError === "function" && err instanceof InternalError);
-      if (!overflow && !(err instanceof WebAssembly.RuntimeError)) throw err;
-      const message = `the program crashed the engine and was stopped (${err.message})`;
-      return failedPacket("runtime", "InternalError", message, `InternalError: ${message}`);
+      return crashPacket(err.message);
     }
   }
 }
@@ -109,8 +106,51 @@ async function loadEngine(wasmSource) {
 // Limits cross into Wasm as u32, where 0 means "use the default". Clamp instead of wrapping around.
 function toU32Limit(n) {
   n = Number(n);
-  if (n < 1) return 1;
+  if (!(n >= 1)) return 1; // also NaN
   return n >= 0xffffffff ? 0xffffffff : n >>> 0;
+}
+
+function limitsOf(options) {
+  const maxMemoryBytes = Number(options.maxMemoryBytes ?? 32 * 1024 * 1024);
+  return {
+    maxSteps: toU32Limit(options.maxSteps ?? 10_000_000),
+    maxMemKb: toU32Limit(Math.ceil(maxMemoryBytes / 1024)),
+  };
+}
+
+/** `overrides` on top of `base`. An override without a value keeps the one in `base`. */
+function mergeOptions(base, overrides) {
+  const merged = { ...base };
+  for (const [k, v] of Object.entries(overrides ?? {})) {
+    if (v !== undefined && v !== null) merged[k] = v;
+  }
+  return merged;
+}
+
+/** Name and message of anything a host function can throw, as strings. Never throws itself. */
+function describeError(err) {
+  try {
+    if (!(err instanceof Error)) return { errorName: "Error", error: String(err) };
+    return { errorName: err.name ? String(err.name) : "Error", error: String(err.message) };
+  } catch {
+    return { errorName: "Error", error: "a value that has no text form was thrown" };
+  }
+}
+
+function runtimeError({ errorName, error: errorMessage }) {
+  return { errorKind: "runtime", errorName, errorMessage, error: `${errorName}: ${errorMessage}` };
+}
+
+/** Call `fn` after `ms`, which may be longer than setTimeout allows. Returns a function that cancels it. */
+function startTimer(ms, fn, unref = false) {
+  const longest = 0x7fffffff;
+  let timer;
+  const arm = (left) => {
+    timer = setTimeout(() => (left > longest ? arm(left - longest) : fn()), Math.min(left, longest));
+    if (unref && typeof timer.unref === "function") timer.unref();
+  };
+  arm(ms);
+  return () => clearTimeout(timer);
 }
 
 function allocBytes(exp, bytes) {
@@ -165,40 +205,46 @@ function decodePendingCallsList(rawList) {
   });
 }
 
+// The calls a script made and did not wait for before it finished. `handled` says that it does something
+// with the outcome of the call, such as `.catch()`.
+function decodeLastCalls(rawList) {
+  return decodePendingCallsList(rawList).map((call, i) => ({ call, handled: rawList[i].handled === true }));
+}
+
 function decodeOkPayload(raw) {
   if (raw === "" || raw === "undefined") {
-    return { value: undefined, exited: false, syncCalls: [] };
+    return { value: undefined, exited: false, lastCalls: [] };
   }
   const parsed = JSON.parse(raw);
   if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.valueType === "string") {
-    const syncCalls = decodePendingCallsList(parsed.syncCalls);
+    const lastCalls = decodeLastCalls(parsed.calls);
     const exited = Boolean(parsed.exited);
     if (parsed.valueType === "undefined" || parsed.hasValue === false) {
-      return { value: undefined, exited, syncCalls };
+      return { value: undefined, exited, lastCalls };
     }
-    return { value: parsed.value, exited, syncCalls };
+    return { value: parsed.value, exited, lastCalls };
   }
-  return { value: parsed, exited: false, syncCalls: [] };
+  return { value: parsed, exited: false, lastCalls: [] };
 }
 
 function classifyPlainError(raw) {
   const msg = String(raw ?? "sandbox error");
   if (msg.startsWith("SyntaxError") || msg.startsWith("CompileError")) {
-    return { errorKind: "syntax", errorName: "SyntaxError", errorMessage: msg, error: msg, syncCalls: [] };
+    return { errorKind: "syntax", errorName: "SyntaxError", errorMessage: msg, error: msg, lastCalls: [] };
   }
   if (msg.startsWith("MemoryLimitExceeded")) {
-    return { errorKind: "memory", errorName: "MemoryLimitError", errorMessage: msg, error: msg, syncCalls: [] };
+    return { errorKind: "memory", errorName: "MemoryLimitError", errorMessage: msg, error: msg, lastCalls: [] };
   }
   if (msg.startsWith("TimeoutExceeded")) {
-    return { errorKind: "timeout", errorName: "TimeoutError", errorMessage: msg, error: msg, syncCalls: [] };
+    return { errorKind: "timeout", errorName: "TimeoutError", errorMessage: msg, error: msg, lastCalls: [] };
   }
   if (msg.startsWith("StepBudgetExceeded")) {
-    return { errorKind: "step_limit", errorName: "StepLimitError", errorMessage: msg, error: msg, syncCalls: [] };
+    return { errorKind: "step_limit", errorName: "StepLimitError", errorMessage: msg, error: msg, lastCalls: [] };
   }
   if (msg.startsWith("StalledError")) {
-    return { errorKind: "stalled", errorName: "StalledError", errorMessage: msg, error: msg, syncCalls: [] };
+    return { errorKind: "stalled", errorName: "StalledError", errorMessage: msg, error: msg, lastCalls: [] };
   }
-  return { errorKind: "runtime", errorName: "Error", errorMessage: msg, error: msg, syncCalls: [] };
+  return { errorKind: "runtime", errorName: "Error", errorMessage: msg, error: msg, lastCalls: [] };
 }
 
 function decodeErrorPayload(raw) {
@@ -211,7 +257,7 @@ function decodeErrorPayload(raw) {
           errorName: parsed.errorName ?? "Error",
           errorMessage: parsed.errorMessage ?? parsed.error,
           error: parsed.error,
-          syncCalls: decodePendingCallsList(parsed.syncCalls),
+          lastCalls: decodeLastCalls(parsed.calls),
         };
       }
     } catch {}
@@ -227,6 +273,11 @@ function failedPacket(errorKind, errorName, errorMessage, error = errorMessage) 
     logEntries: [],
     snapshot: new Uint8Array(0),
   };
+}
+
+function crashPacket(why) {
+  const message = `the program crashed the engine and was stopped (${why})`;
+  return failedPacket("runtime", "InternalError", message, `InternalError: ${message}`);
 }
 
 function decodePacket(bytes) {
@@ -292,27 +343,43 @@ function callWasm(engine, inputs, invoke) {
   });
 }
 
-function encodeResolutions(resolutions) {
-  const wire = (Array.isArray(resolutions) ? resolutions : []).map((r) => {
-    if (r.ok) {
-      if (r.value === undefined || !Object.prototype.hasOwnProperty.call(r, "value")) {
-        return { promiseId: r.promiseId, ok: true, valueType: "undefined", hasValue: false };
-      }
-      return { promiseId: r.promiseId, ok: true, valueType: "json", hasValue: true, value: r.value };
-    }
-    const errObj = {
-      promiseId: r.promiseId,
-      ok: false,
-      error: r.error ?? "host call rejected",
-    };
-    if (typeof r.errorName === "string" && r.errorName.length > 0) {
-      errObj.errorName = r.errorName;
-    }
-    return errObj;
-  });
-  // Bring the sandbox clock up to date for this step
-  wire.push({ wallMs: Date.now() });
-  return JSON.stringify(wire);
+// The deepest array or object the engine reads as the value of a host call.
+const MAX_VALUE_DEPTH = 126;
+
+function checkDepth(json) {
+  if (json.length <= 2 * MAX_VALUE_DEPTH) return;
+  let depth = 0;
+  let inString = false;
+  for (let i = 0; i < json.length; i++) {
+    const c = json.charCodeAt(i);
+    if (c === 0x22) inString = !inString;
+    else if (inString) {
+      if (c === 0x5c) i++; // skip the escaped character
+    } else if (c === 0x5b || c === 0x7b) {
+      if (++depth > MAX_VALUE_DEPTH) throw new RangeError(`host value is nested more than ${MAX_VALUE_DEPTH} levels deep`);
+    } else if (c === 0x5d || c === 0x7d) depth--;
+  }
+}
+
+/** One host-call answer as JSON. Throws if JSON cannot hold the value. */
+function encodeResolution(r) {
+  if (!r.ok) {
+    const answer = { promiseId: r.promiseId, ok: false, error: String(r.error ?? "host call rejected") };
+    if (typeof r.errorName === "string" && r.errorName.length > 0) answer.errorName = r.errorName;
+    return JSON.stringify(answer);
+  }
+  const value = JSON.stringify(r.value);
+  if (value === undefined) {
+    return JSON.stringify({ promiseId: r.promiseId, ok: true, valueType: "undefined", hasValue: false });
+  }
+  checkDepth(value);
+  const head = JSON.stringify({ promiseId: r.promiseId, ok: true, valueType: "json", hasValue: true });
+  return `${head.slice(0, -1)},"value":${value}}`;
+}
+
+/** JSON list of the encoded answers, which also brings the sandbox clock up to date for this step. */
+function joinResolutions(answers) {
+  return `[${[...answers, `{"wallMs":${Date.now()}}`].join(",")}]`;
 }
 
 function buildSpecPayload(options = {}) {
@@ -363,13 +430,9 @@ function randomSeed() {
 
 function makeAbortResult(signal, logs = [], logEntries = []) {
   const reason = signal?.reason;
-  const errorName = reason instanceof Error && reason.name ? reason.name : "AbortError";
-  const errorMessage =
-    reason instanceof Error
-      ? reason.message || "Execution aborted"
-      : reason !== undefined
-      ? String(reason)
-      : "Execution aborted";
+  const described = describeError(reason);
+  const errorName = reason instanceof Error && reason.name ? described.errorName : "AbortError";
+  const errorMessage = (reason !== undefined && described.error) || "Execution aborted";
   return {
     ok: false,
     errorKind: "timeout",
@@ -389,6 +452,22 @@ function makeTimeoutResult(timeoutMs, logs = [], logEntries = []) {
     errorName: "TimeoutError",
     errorMessage,
     error: `TimeoutError: ${errorMessage}`,
+    logs,
+    logEntries,
+  };
+}
+
+// What the engine charges the script for a log line, besides its text.
+const LOG_LINE_BYTES = 64;
+
+function makeLogLimitResult(limit, logs, logEntries) {
+  const errorMessage = `MemoryLimitExceeded: the script logged more than ${limit} bytes`;
+  return {
+    ok: false,
+    errorKind: "memory",
+    errorName: "MemoryLimitError",
+    errorMessage,
+    error: errorMessage,
     logs,
     logEntries,
   };
@@ -431,7 +510,7 @@ class WorkerSession {
     this._pending = new Map();
     this._terminated = false;
     this._abortError = null;
-    this._timer = null;
+    this._stopTimer = null;
     this._signal = signal ?? null;
     this._onAbort = null;
     this._firstSent = false;
@@ -443,7 +522,7 @@ class WorkerSession {
       if (msg.ok) {
         entry.resolve(decodePacket(new Uint8Array(msg.packetBytes)));
       } else {
-        entry.reject(new Error(msg.error ?? "bloodjs worker error"));
+        entry.resolve(crashPacket(msg.error));
       }
     });
 
@@ -458,10 +537,7 @@ class WorkerSession {
     });
 
     if (typeof timeoutMs === "number" && timeoutMs > 0) {
-      this._timer = setTimeout(() => {
-        this._abortWith(makeTimeoutResult(timeoutMs));
-      }, timeoutMs);
-      if (typeof this._timer.unref === "function") this._timer.unref();
+      this._stopTimer = startTimer(timeoutMs, () => this._abortWith(makeTimeoutResult(timeoutMs)), true);
     }
 
     if (this._signal) {
@@ -519,10 +595,7 @@ class WorkerSession {
   close() {
     if (this._terminated) return;
     this._terminated = true;
-    if (this._timer !== null) {
-      clearTimeout(this._timer);
-      this._timer = null;
-    }
+    this._stopTimer?.();
     if (this._signal && this._onAbort) {
       this._signal.removeEventListener("abort", this._onAbort);
       this._onAbort = null;
@@ -535,54 +608,25 @@ class WorkerSession {
   }
 }
 
-function raceWithDeadline(promise, { deadlineAt, timeoutMs, signal }) {
-  if (signal?.aborted) {
-    return Promise.resolve({ __aborted: makeAbortResult(signal) });
-  }
-  const remaining = deadlineAt != null ? Math.max(0, deadlineAt - Date.now()) : null;
-  if (remaining === 0 && timeoutMs != null && timeoutMs > 0) {
-    return Promise.resolve({ __aborted: makeTimeoutResult(timeoutMs) });
-  }
-  if (remaining == null && !signal) {
-    return promise.then((value) => ({ __value: value }));
-  }
+/** Wait for `promise`, which never rejects. Resolves to a failed result if the time runs out first, else to null. */
+function waitUntil(promise, { deadlineAt, timeoutMs, signal }) {
+  if (signal?.aborted) return Promise.resolve(makeAbortResult(signal));
+  const remaining = deadlineAt != null ? deadlineAt - Date.now() : null;
+  if (remaining !== null && remaining <= 0) return Promise.resolve(makeTimeoutResult(timeoutMs));
+  if (remaining === null && !signal) return promise.then(() => null);
 
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let timer = null;
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      if (timer !== null) clearTimeout(timer);
-      resolve({ __aborted: makeAbortResult(signal) });
+  return new Promise((resolve) => {
+    let stopTimer = null;
+    // Only the first of the outcomes below counts: a promise ignores the later ones
+    const finish = (result) => {
+      stopTimer?.();
+      signal?.removeEventListener("abort", onAbort);
+      resolve(result);
     };
-    if (signal) {
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-    if (remaining != null) {
-      timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        if (signal) signal.removeEventListener("abort", onAbort);
-        resolve({ __aborted: makeTimeoutResult(timeoutMs) });
-      }, remaining);
-    }
-    promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        if (timer !== null) clearTimeout(timer);
-        if (signal) signal.removeEventListener("abort", onAbort);
-        resolve({ __value: value });
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        if (timer !== null) clearTimeout(timer);
-        if (signal) signal.removeEventListener("abort", onAbort);
-        reject(err);
-      }
-    );
+    const onAbort = () => finish(makeAbortResult(signal));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (remaining !== null) stopTimer = startTimer(remaining, () => finish(makeTimeoutResult(timeoutMs)));
+    promise.then(() => finish(null));
   });
 }
 
@@ -618,8 +662,7 @@ export async function evalSync(code, options = {}) {
   if (options.signal?.aborted) {
     return makeAbortResult(options.signal);
   }
-  const maxSteps = options.maxSteps ?? 10_000_000;
-  const maxMemKb = options.maxMemoryBytes ? Math.ceil(options.maxMemoryBytes / 1024) : 32768;
+  const { maxSteps, maxMemKb } = limitsOf(options);
   const specJson = JSON.stringify(buildSpecPayload(options));
 
   if (shouldUseWorker(options)) {
@@ -635,8 +678,8 @@ export async function evalSync(code, options = {}) {
           op: "eval",
           specJson,
           code,
-          maxSteps: toU32Limit(maxSteps),
-          maxMemKb: toU32Limit(maxMemKb),
+          maxSteps,
+          maxMemKb,
         });
         if (res && res.__aborted) return res.__aborted;
         return packetToEvalResult(res);
@@ -652,10 +695,22 @@ export async function evalSync(code, options = {}) {
   }
   const pkt = callWasm(engine, specJson.length > 0 ? [specJson, code] : [code], (exp, args, outPtr, outCap) =>
     specJson.length > 0
-      ? exp.bjs_eval_json_with_spec(...args, toU32Limit(maxSteps), toU32Limit(maxMemKb), outPtr, outCap)
-      : exp.bjs_eval_json(...args, toU32Limit(maxSteps), toU32Limit(maxMemKb), outPtr, outCap)
+      ? exp.bjs_eval_json_with_spec(...args, maxSteps, maxMemKb, outPtr, outCap)
+      : exp.bjs_eval_json(...args, maxSteps, maxMemKb, outPtr, outCap)
   );
   return packetToEvalResult(pkt);
+}
+
+function startPacket(engine, spec, code, { maxSteps, maxMemKb }) {
+  return callWasm(engine, [JSON.stringify(spec), code], (exp, args, outPtr, outCap) =>
+    exp.bjs_sandbox_start(...args, maxSteps, maxMemKb, outPtr, outCap)
+  );
+}
+
+function stepPacket(engine, snapshot, resolutionsJson) {
+  return callWasm(engine, [snapshot, resolutionsJson], (exp, args, outPtr, outCap) =>
+    exp.bjs_sandbox_step(...args, outPtr, outCap)
+  );
 }
 
 /**
@@ -666,7 +721,8 @@ export class Sandbox {
     this._engine = engine;
     this._status = state.status;
     this._pendingCalls = state.pendingCalls;
-    this._syncCalls = state.syncCalls ?? [];
+    this._lastCalls = state.lastCalls ?? [];
+    this._syncCalls = this._lastCalls.map((c) => c.call).filter((call) => call.sync);
     this._value = state.value;
     this._exited = Boolean(state.exited);
     this._error = state.error;
@@ -690,7 +746,6 @@ export class Sandbox {
       return new Sandbox(engine, {
         status: "pending",
         pendingCalls,
-        syncCalls: [],
         value: undefined,
         exited: false,
         error: undefined,
@@ -707,7 +762,7 @@ export class Sandbox {
       return new Sandbox(engine, {
         status: "ok",
         pendingCalls: [],
-        syncCalls: decoded.syncCalls,
+        lastCalls: decoded.lastCalls,
         value: decoded.value,
         exited: decoded.exited,
         error: undefined,
@@ -723,7 +778,7 @@ export class Sandbox {
     return new Sandbox(engine, {
       status: pkt.status === 2 ? "rejected" : "error",
       pendingCalls: [],
-      syncCalls: err.syncCalls,
+      lastCalls: err.lastCalls,
       value: undefined,
       exited: false,
       error: err.error,
@@ -742,13 +797,7 @@ export class Sandbox {
    */
   static async start(code, options = {}) {
     const engine = await loadEngine(options.wasm);
-    const spec = buildSpecPayload(options);
-    const maxSteps = options.maxSteps ?? 10_000_000;
-    const maxMemKb = options.maxMemoryBytes ? Math.ceil(options.maxMemoryBytes / 1024) : 32768;
-    const pkt = callWasm(engine, [JSON.stringify(spec), code], (exp, args, outPtr, outCap) =>
-      exp.bjs_sandbox_start(...args, toU32Limit(maxSteps), toU32Limit(maxMemKb), outPtr, outCap)
-    );
-    return Sandbox._fromPacket(engine, pkt);
+    return Sandbox._fromPacket(engine, startPacket(engine, buildSpecPayload(options), code, limitsOf(options)));
   }
 
   /**
@@ -760,7 +809,6 @@ export class Sandbox {
     return new Sandbox(engine, {
       status: "pending",
       pendingCalls: [],
-      syncCalls: [],
       value: undefined,
       exited: false,
       error: undefined,
@@ -802,11 +850,33 @@ export class Sandbox {
     if (this._snapshot.length === 0) {
       throw new Error("bloodjs: cannot step a sandbox without a suspended snapshot");
     }
-    const pkt = callWasm(this._engine, [this._snapshot, encodeResolutions(resolutions)], (exp, args, outPtr, outCap) =>
-      exp.bjs_sandbox_step(...args, outPtr, outCap)
-    );
+    const answers = (Array.isArray(resolutions) ? resolutions : []).map(encodeResolution);
+    const pkt = stepPacket(this._engine, this._snapshot, joinResolutions(answers));
     return Sandbox._fromPacket(this._engine, pkt, this._logs, this._logEntries);
   }
+}
+
+function callHost(call, fns) {
+  const fn = fns.get(call.fnId);
+  if (!fn) throw new ReferenceError(`unknown host function '${call.fnName}'`);
+  return fn(...call.args);
+}
+
+/** Make a host call right away and return its encoded answer once it finishes. Never rejects. */
+async function answerCall(call, fns) {
+  const { promiseId } = call;
+  try {
+    return encodeResolution({ promiseId, ok: true, value: await callHost(call, fns) });
+  } catch (err) {
+    return encodeResolution({ promiseId, ok: false, ...describeError(err) });
+  }
+}
+
+/** Keep the failure of a host call nobody waits for from becoming an unhandled rejection. */
+async function ignoreRejection(result) {
+  try {
+    await result;
+  } catch {}
 }
 
 /**
@@ -824,7 +894,7 @@ export class Runtime {
     return new Runtime(options);
   }
 
-  _buildSpec(overrides = {}) {
+  _buildSpec(options) {
     const rawGlobals = typeof this._options.globals === "function"
       ? this._options.globals()
       : (this._options.globals ?? {});
@@ -838,9 +908,8 @@ export class Runtime {
     const syncNamespaces = {};
     const asyncFns = [];
     const syncFns = [];
-    const dispatch = new Map();
-    const syncDispatch = new Map();
-    let exitOption = overrides.exit !== undefined ? overrides.exit : this._options.exit;
+    const fns = new Map();
+    let exitOption = options.exit;
     let exitHook = null;
     let nextId = 1;
 
@@ -850,7 +919,7 @@ export class Runtime {
       } else if (typeof v === "function") {
         const id = nextId++;
         asyncFns.push([k, id]);
-        dispatch.set(id, v);
+        fns.set(id, v);
       } else if (v && typeof v === "object" && !Array.isArray(v)) {
         const fnEntries = Object.entries(v).filter(([, fv]) => typeof fv === "function");
         if (fnEntries.length > 0 && fnEntries.length === Object.keys(v).length) {
@@ -858,7 +927,7 @@ export class Runtime {
           for (const [prop, fn] of fnEntries) {
             const id = nextId++;
             pairs.push([prop, id]);
-            dispatch.set(id, fn);
+            fns.set(id, fn);
           }
           namespaces[k] = pairs;
         } else {
@@ -878,14 +947,14 @@ export class Runtime {
         }
         const id = nextId++;
         syncFns.push([k, id]);
-        syncDispatch.set(id, v);
+        fns.set(id, v);
       } else if (v && typeof v === "object" && !Array.isArray(v)) {
         const pairs = [];
         for (const [prop, fn] of Object.entries(v)) {
           if (typeof fn !== "function") continue;
           const id = nextId++;
           pairs.push([prop, id]);
-          syncDispatch.set(id, fn);
+          fns.set(id, fn);
         }
         if (pairs.length > 0) {
           syncNamespaces[k] = pairs;
@@ -893,144 +962,40 @@ export class Runtime {
       }
     }
 
-    const determinism = {
-      ...(this._options.determinism ?? {}),
-      ...(overrides.determinism ?? {}),
-    };
-
     return {
-      spec: {
+      spec: buildSpecPayload({
         globals: dataGlobals,
         undefinedGlobals,
         namespaces,
         syncNamespaces,
         asyncFns,
         syncFns,
-        determinism: Object.keys(determinism).length > 0 ? determinism : undefined,
+        determinism: options.determinism,
         exit: exitOption,
-      },
-      dispatch,
-      syncDispatch,
+      }),
+      fns,
       exitHook,
     };
   }
 
-  _flushSyncCalls(syncCalls, syncDispatch) {
-    if (!syncCalls || syncCalls.length === 0) return null;
-    for (const call of syncCalls) {
-      const fn = syncDispatch.get(call.fnId);
-      if (!fn) {
-        return {
-          errorKind: "runtime",
-          errorName: "ReferenceError",
-          errorMessage: `unknown sync host function '${call.fnName}'`,
-          error: `ReferenceError: unknown sync host function '${call.fnName}'`,
-        };
-      }
+  /** Make the last calls of a finished script and turn its outcome into the result of `execute`. */
+  _finish(sb, { fns, exitHook }) {
+    let failure = null;
+    for (const { call, handled } of sb._lastCalls) {
       try {
-        fn(...call.args);
+        ignoreRejection(callHost(call, fns));
       } catch (err) {
-        const errorName = err instanceof Error && err.name ? err.name : "Error";
-        const errorMessage = err instanceof Error ? err.message : String(err);
-        return {
-          errorKind: "runtime",
-          errorName,
-          errorMessage,
-          error: `${errorName}: ${errorMessage}`,
-        };
+        if (call.sync && !handled) failure ??= runtimeError(describeError(err));
       }
     }
-    return null;
-  }
-
-  _resolveTurnCalls(calls, dispatch, syncDispatch) {
-    const promises = calls.map((call) => {
-      if (call.sync || syncDispatch.has(call.fnId)) {
-        const fn = syncDispatch.get(call.fnId);
-        if (!fn) {
-          return Promise.resolve({
-            promiseId: call.promiseId,
-            ok: false,
-            errorName: "ReferenceError",
-            error: `unknown sync host function '${call.fnName}'`,
-          });
-        }
-        try {
-          const val = fn(...call.args);
-          if (val && typeof val.then === "function") {
-            return Promise.resolve(val).then(
-              (resolved) => ({ promiseId: call.promiseId, ok: true, value: resolved }),
-              (err) => ({
-                promiseId: call.promiseId,
-                ok: false,
-                errorName: err instanceof Error && err.name ? err.name : "Error",
-                error: err instanceof Error ? err.message : String(err),
-              })
-            );
-          }
-          return Promise.resolve({ promiseId: call.promiseId, ok: true, value: val });
-        } catch (err) {
-          return Promise.resolve({
-            promiseId: call.promiseId,
-            ok: false,
-            errorName: err instanceof Error && err.name ? err.name : "Error",
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
+    if (!failure && sb.ok && sb.exited && exitHook) {
+      try {
+        ignoreRejection(exitHook(sb.value));
+      } catch (err) {
+        failure = runtimeError(describeError(err));
       }
-
-      const fn = dispatch.get(call.fnId);
-      if (!fn) {
-        return Promise.resolve({
-          promiseId: call.promiseId,
-          ok: false,
-          errorName: "ReferenceError",
-          error: `unknown host function '${call.fnName}'`,
-        });
-      }
-      return Promise.resolve()
-        .then(() => fn(...call.args))
-        .then(
-          (val) => ({ promiseId: call.promiseId, ok: true, value: val }),
-          (err) => ({
-            promiseId: call.promiseId,
-            ok: false,
-            errorName: err instanceof Error && err.name ? err.name : "Error",
-            error: err instanceof Error ? err.message : String(err),
-          })
-        );
-    });
-    return Promise.all(promises);
-  }
-
-  _finalizeSandboxResult(sb, syncDispatch, exitHook) {
-    const syncErr = this._flushSyncCalls(sb.syncCalls, syncDispatch);
-    if (syncErr) {
-      return {
-        ok: false,
-        ...syncErr,
-        logs: sb.logs,
-        logEntries: sb.logEntries,
-      };
     }
-    if (sb.ok) {
-      if (sb.exited && exitHook) {
-        try {
-          exitHook(sb.value);
-        } catch (err) {
-          const errorName = err instanceof Error && err.name ? err.name : "Error";
-          const errorMessage = err instanceof Error ? err.message : String(err);
-          return {
-            ok: false,
-            errorKind: "runtime",
-            errorName,
-            errorMessage,
-            error: `${errorName}: ${errorMessage}`,
-            logs: sb.logs,
-            logEntries: sb.logEntries,
-          };
-        }
-      }
+    if (sb.ok && !failure) {
       const out = {
         ok: true,
         value: sb.value,
@@ -1040,15 +1005,13 @@ export class Runtime {
       if (sb.exited) out.exited = true;
       return out;
     }
-    if (!sb.done && sb.pendingCalls.length === 0) {
-      return makeStalledResult(sb.logs, sb.logEntries);
-    }
     return {
       ok: false,
-      error: sb.error ?? "sandbox did not settle",
-      errorKind: sb.errorKind ?? "runtime",
-      errorName: sb.errorName ?? "Error",
-      errorMessage: sb.errorMessage ?? sb.error ?? "sandbox did not settle",
+      error: sb.error,
+      errorKind: sb.errorKind,
+      errorName: sb.errorName,
+      errorMessage: sb.errorMessage,
+      ...failure,
       logs: sb.logs,
       logEntries: sb.logEntries,
     };
@@ -1056,107 +1019,88 @@ export class Runtime {
 
   /**
    * Execute an async JS script against the configured host functions.
-   * Concurrent calls inside `Promise.all(...)` are dispatched in parallel automatically.
+   * Host calls run concurrently, and the script goes on as soon as one of them finishes. The result does not
+   * wait for calls the script itself does not wait for.
    */
   async execute(code, overrides = {}) {
-    const merged = { ...this._options, ...overrides };
-    const timeoutMs = merged.timeoutMs;
-    const signal = merged.signal;
+    const options = mergeOptions(this._options, overrides);
+    options.determinism = mergeOptions(this._options.determinism, overrides?.determinism);
+    const { timeoutMs, signal } = options;
 
     if (signal?.aborted) {
       return makeAbortResult(signal);
     }
 
-    const { spec, dispatch, syncDispatch, exitHook } = this._buildSpec(overrides);
-    const maxSteps = merged.maxSteps ?? 10_000_000;
-    const maxMemKb = merged.maxMemoryBytes ? Math.ceil(merged.maxMemoryBytes / 1024) : 32768;
     const deadlineAt = typeof timeoutMs === "number" && timeoutMs > 0 ? Date.now() + timeoutMs : null;
+    const wt = shouldUseWorker(options) ? await loadWorkerThreads() : null;
+    const limits = limitsOf(options);
 
-    if (shouldUseWorker(merged)) {
-      const wt = await loadWorkerThreads();
-      if (wt && wt.Worker) {
-        const mod = await resolveWasmModule(merged.wasm);
-        const session = new WorkerSession(wt.Worker, mod, { timeoutMs, signal });
-        let allLogs = [];
-        let allLogEntries = [];
-        try {
-          const specJson = JSON.stringify(buildSpecPayload(spec));
-          const startRes = await session.call({
-            op: "start",
-            specJson,
-            code,
-            maxSteps: toU32Limit(maxSteps),
-            maxMemKb: toU32Limit(maxMemKb),
-          });
-          if (startRes && startRes.__aborted) {
-            return { ...startRes.__aborted, logs: allLogs, logEntries: allLogEntries };
-          }
-          let sb = Sandbox._fromPacket(null, startRes);
-          allLogs = sb.logs;
-          allLogEntries = sb.logEntries;
-
-          while (!sb.done) {
-            const calls = sb.pendingCalls;
-            if (calls.length === 0) break;
-            const hostRace = await raceWithDeadline(
-              this._resolveTurnCalls(calls, dispatch, syncDispatch),
-              { deadlineAt, timeoutMs, signal }
-            );
-            if (hostRace.__aborted) {
-              return { ...hostRace.__aborted, logs: allLogs, logEntries: allLogEntries };
-            }
-            const stepRes = await session.call({
-              op: "step",
-              snapshot: sb.toBytes(),
-              resolutionsJson: encodeResolutions(hostRace.__value),
-            });
-            if (stepRes && stepRes.__aborted) {
-              return { ...stepRes.__aborted, logs: allLogs, logEntries: allLogEntries };
-            }
-            sb = Sandbox._fromPacket(null, stepRes, sb.logs, sb.logEntries);
-            allLogs = sb.logs;
-            allLogEntries = sb.logEntries;
-          }
-
-          return this._finalizeSandboxResult(sb, syncDispatch, exitHook);
-        } finally {
-          session.close();
-        }
+    if (wt && wt.Worker) {
+      const mod = await resolveWasmModule(options.wasm);
+      const session = new WorkerSession(wt.Worker, mod, { timeoutMs, signal });
+      try {
+        const host = this._buildSpec(options);
+        return await this._drive(
+          host,
+          { deadlineAt, timeoutMs, signal, maxLogBytes: limits.maxMemKb * 1024 },
+          session.call({ op: "start", specJson: JSON.stringify(host.spec), code, ...limits }),
+          (snapshot, resolutionsJson) => session.call({ op: "step", snapshot, resolutionsJson })
+        );
+      } finally {
+        session.close();
       }
     }
 
-    let sb = await Sandbox.start(code, {
-      ...merged,
-      globals: spec.globals,
-      undefinedGlobals: spec.undefinedGlobals,
-      namespaces: spec.namespaces,
-      syncNamespaces: spec.syncNamespaces,
-      asyncFns: spec.asyncFns,
-      syncFns: spec.syncFns,
-      determinism: spec.determinism,
-      exit: spec.exit,
-    });
+    const engine = await loadEngine(options.wasm);
+    const host = this._buildSpec(options);
+    return await this._drive(
+      host,
+      { deadlineAt, timeoutMs, signal, maxLogBytes: limits.maxMemKb * 1024 },
+      startPacket(engine, host.spec, code, limits),
+      (snapshot, resolutionsJson) => stepPacket(engine, snapshot, resolutionsJson)
+    );
+  }
 
-    while (!sb.done) {
-      if (signal?.aborted) {
-        return makeAbortResult(signal, sb.logs, sb.logEntries);
+  /**
+   * Answer the host calls of a started script until it finishes. `packet` and the packets `step` returns may
+   * be promises.
+   */
+  async _drive(host, { deadlineAt, timeoutMs, signal, maxLogBytes }, packet, step) {
+    let logs = [];
+    let logEntries = [];
+    let logBytes = 0;
+    let running = 0;
+    let answers = []; // of the calls that finished since the last step, first to finish first
+    let wake = null;
+    const onAnswer = (answer) => {
+      running--;
+      answers.push(answer);
+      wake?.();
+    };
+
+    for (;;) {
+      const pkt = await packet;
+      if (pkt.__aborted) return { ...pkt.__aborted, logs, logEntries };
+      const sb = Sandbox._fromPacket(null, pkt, logs, logEntries);
+      ({ logs, logEntries } = sb);
+      if (sb.done) return this._finish(sb, host);
+      // Logs stay with the host, where the memory limit of the script does not see them
+      for (const line of pkt.logs) logBytes += line.length + LOG_LINE_BYTES;
+      if (logBytes > maxLogBytes) return makeLogLimitResult(maxLogBytes, logs, logEntries);
+
+      for (const call of sb.pendingCalls) {
+        running++;
+        answerCall(call, host.fns).then(onAnswer);
       }
-      if (deadlineAt != null && Date.now() >= deadlineAt) {
-        return makeTimeoutResult(timeoutMs, sb.logs, sb.logEntries);
-      }
-      const calls = sb.pendingCalls;
-      if (calls.length === 0) break;
-      const hostRace = await raceWithDeadline(
-        this._resolveTurnCalls(calls, dispatch, syncDispatch),
-        { deadlineAt, timeoutMs, signal }
-      );
-      if (hostRace.__aborted) {
-        return { ...hostRace.__aborted, logs: sb.logs, logEntries: sb.logEntries };
-      }
-      sb = sb.step(hostRace.__value);
+      if (running === 0 && answers.length === 0) return makeStalledResult(logs, logEntries);
+
+      const answered = answers.length > 0 ? Promise.resolve() : new Promise((resolve) => { wake = resolve; });
+      const stopped = await waitUntil(answered, { deadlineAt, timeoutMs, signal });
+      if (stopped) return { ...stopped, logs, logEntries };
+      const ready = answers;
+      answers = [];
+      packet = step(sb._snapshot, joinResolutions(ready));
     }
-
-    return this._finalizeSandboxResult(sb, syncDispatch, exitHook);
   }
 }
 

@@ -1,0 +1,5 @@
+// snapshot quantisation & bit writer/reader round trip
+const buf = new Uint8Array(64); let bitPos = 0; function write(v, n) { for (let i = 0; i < n; i++) { const by = bitPos >> 3; if (v & (1 << i)) buf[by] |= 1 << (bitPos & 7); else buf[by] &= ~(1 << (bitPos & 7)); bitPos++; } } function read(n) { let v = 0; for (let i = 0; i < n; i++) { if (buf[bitPos >> 3] & (1 << (bitPos & 7))) v |= 1 << i; bitPos++; } return v >>> 0; } const q = (x, lo, hi, n) => Math.round((Math.min(hi, Math.max(lo, x)) - lo) / (hi - lo) * ((1 << n) - 1)), dq = (v, lo, hi, n) => v / ((1 << n) - 1) * (hi - lo) + lo;
+export const systems = [{ name: "x", run(ctx) { const t = ctx.transforms;
+bitPos = 0; for (let i = 0; i < 6; i++) { write(q(t[i * 12], -5, 5, 13), 13); write(q(t[i * 12 + 1], -5, 5, 11), 11); write(i, 3); write(ctx.tick & 1, 1); write(0x9ABCDEF0 + i | 0, 32); } const end = bitPos; bitPos = 0; let s = 0; for (let i = 0; i < 6; i++) { t[i * 12] = dq(read(13), -5, 5, 13); t[i * 12 + 1] = dq(read(11), -5, 5, 11) * 0.99; s = s * 2 + read(3) + read(1); s += read(32) % 1001; } ctx.hud.score = s + end * 1e5;
+} }];

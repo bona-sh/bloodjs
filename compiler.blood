@@ -17,12 +17,17 @@ priv struct LocalVar {
     // `reg` then holds the scope array, and `is_cell` is true.
     scope: u32
     slot: u8
+    tdz: u8   // whether a closure can run before the declaration does: TDZ_SAFE, TDZ_UNTIL_DECLARED or TDZ_ALWAYS
 }
 
 priv const NO_SCOPE: u32 = 0xFFFF_FFFFu32
 /// A scope that declares more names than this keeps them in scope arrays: registers are a byte, and so are
 /// the captured variables of a closure.
 priv const MAX_REG_NAMES: u64 = 100u64
+
+priv const TDZ_SAFE: u8 = 0u8
+priv const TDZ_UNTIL_DECLARED: u8 = 1u8
+priv const TDZ_ALWAYS: u8 = 2u8   // `switch` can skip the declaration, so it is never certain
 
 priv const NO_REG: u8 = 255u8
 /// A literal whose values would need registers beyond this is built one element at a time.
@@ -71,9 +76,33 @@ priv struct FuncComp {
     loops: Vec<LoopCtx>
     finally_stack: Vec<FinallyCtx>
     pending_labels: Vec<str>   // labels in front of the statement about to be compiled
+    nullish_calls: Vec<(u64, u8, u32)> // jumps taken when a receiver is nullish: jump, receiver register, method name
     is_arrow: bool
     is_async: bool
+    this_guarded: bool   // a derived constructor whose `this` counts as uninitialised until super() returns
 }
+
+/// What `super` means in the code being compiled.
+@derive(Copy, Eq)
+priv struct SuperCtx {
+    home: u8        // SUPER_NONE, SUPER_PROTO or SUPER_PARENT
+    ctor: bool      // a constructor of a derived class, where `super(...)` is allowed
+    fields: bool    // `super(...)` has to initialise instance fields
+    guarded: bool   // `this_guarded` of that constructor
+    derived: bool
+}
+
+priv const SUPER_NONE: u8 = 0u8
+priv const SUPER_PROTO: u8 = 1u8    // `super.x` starts at the prototype of the object holding the method
+priv const SUPER_PARENT: u8 = 2u8   // static member: it starts at the parent class
+priv const NO_SUPER: SuperCtx = SuperCtx { home: 0u8, ctor: false, fields: false, guarded: false, derived: false }
+priv const METHOD_SUPER: SuperCtx = SuperCtx { home: 1u8, ctor: false, fields: false, guarded: false, derived: false }
+
+// Hidden bindings of a class body or object literal, captured by the functions inside
+priv const VAR_HOME: str = "\x01home"         // the object that holds the methods
+priv const VAR_PARENT: str = "\x01parent"     // the parent class
+priv const VAR_FIELDS: str = "\x01init"       // function that initialises the instance fields
+priv const VAR_SELF: str = "\x01self"         // the object a guarded constructor builds
 
 priv struct Compiler {
     ast: Ast
@@ -85,14 +114,17 @@ priv struct Compiler {
     funcs: Vec<FuncComp>
     is_top_level: bool
     rec_depth: u32
-    cur_super: str          // superclass name while compiling the members of a derived class
-    cur_super_static: bool  // compiling a static member: `super.x` means the parent class itself
-    cur_fields: str         // class whose instance fields `super(...)` must initialise ("" if none)
-    class_ctor: bool             // the next function compiled is a class constructor
-    ctor_fields: str        // same, for the constructor about to be compiled
-    name_hint: str          // name for an anonymous function being assigned to a binding or property
-    next_scope: u32
+    sup: SuperCtx
+    fn_sup: SuperCtx        // `sup` of the next non-arrow function compiled
+    class_ctor: bool        // the next function compiled is a class constructor
+    ctor_fields: bool       // ... and starts by initialising the instance fields
+    guard_this: bool        // ... and must check `this` before using it
+    unused_expr: u32        // expression whose value nothing reads (a statement, a loop update)
+    next_scope: u32         // id of the next scope array
     fold_pending: bool      // let constant folding see same-scope consts that precede the one being folded
+    accessor_names: std.SecureMap<str, bool> // properties with an accessor anywhere in the source; true: with a getter
+    computed_accessors: bool // some accessor has a computed name
+    uses_super: bool        // `super` occurs somewhere in the source
 }
 
 priv fn Compiler.enter_depth(mut c: Compiler) fails { JsError } {
@@ -128,8 +160,10 @@ priv fn FuncComp.new(name: str, param_count: u8, sip_key: std.crypto.SipKey) -> 
         loops: [],
         finally_stack: [],
         pending_labels: [],
+        nullish_calls: [],
         is_arrow: false,
         is_async: false,
+        this_guarded: false,
     }
 }
 
@@ -236,6 +270,7 @@ priv fn Compiler.add_local(mut c: Compiler, name: str, reg: u8, is_const: bool, 
         pending: false,
         scope: NO_SCOPE,
         slot: 0u8,
+        tdz: TDZ_SAFE,
     })
     is_cell
 }
@@ -250,7 +285,10 @@ priv fn find_const_val(c: Compiler, name: str) -> Option<u64> {
         while i > 0 {
             i -= 1
             if c.funcs[fi].locals[i].name == name {
-                if c.funcs[fi].locals[i].pending && fi + 1u64 == c.funcs.len() && !c.fold_pending { return .None }
+                let same_fn: bool = fi + 1u64 == c.funcs.len()
+                if c.funcs[fi].locals[i].pending && same_fn && !c.fold_pending { return .None }
+                // The value must not be visible to code that can run before the declaration
+                if c.funcs[fi].locals[i].tdz == TDZ_ALWAYS || (c.funcs[fi].locals[i].tdz != TDZ_SAFE && !same_fn) { return .None }
                 return c.funcs[fi].locals[i].const_val
             }
         }
@@ -293,6 +331,31 @@ priv fn is_const_upval(c: Compiler, name: str) -> bool {
     false
 }
 
+/// True when `name` belongs to an enclosing function whose declaration of it may not have run yet.
+priv fn upval_may_be_uninit(c: Compiler, name: str) -> bool {
+    let fi: u64 = c.cur_idx()
+    while fi > 0u64 {
+        fi -= 1u64
+        let i: u64 = c.funcs[fi].locals.len()
+        while i > 0u64 {
+            i -= 1u64
+            if c.funcs[fi].locals[i].name == name { return c.funcs[fi].locals[i].tdz != TDZ_SAFE }
+        }
+    }
+    false
+}
+
+/// True when `name` is a binding of the current function that a `switch` may have skipped.
+priv fn local_may_be_uninit(c: Compiler, name: str) -> bool {
+    let fi: u64 = c.cur_idx()
+    let i: u64 = c.funcs[fi].locals.len()
+    while i > 0u64 {
+        i -= 1u64
+        if c.funcs[fi].locals[i].name == name { return c.funcs[fi].locals[i].tdz == TDZ_ALWAYS }
+    }
+    false
+}
+
 priv fn add_upval_to(mut c: Compiler, func_idx: u64, is_local: bool, idx: u8) -> u8 fails { JsError } {
     for i in 0u64..c.funcs[func_idx].upvals.len() {
         let uv: UpvalDesc = c.funcs[func_idx].upvals[i]
@@ -315,6 +378,7 @@ priv struct SlotRef {
     scope: u32
     slot: u8
     reg: u8
+    tdz: u8
 }
 
 /// The scope-array slot of the innermost binding of `name`, if that is where it is kept.
@@ -329,7 +393,7 @@ priv fn find_slot(c: Compiler, name: str) -> Option<SlotRef> {
             if c.funcs[fi].locals[i].name == name {
                 let lv: view LocalVar = c.funcs[fi].locals[i]
                 if lv.scope == NO_SCOPE { return .None }
-                return .Some(SlotRef { func_idx: fi, scope: lv.scope, slot: lv.slot, reg: lv.reg })
+                return .Some(SlotRef { func_idx: fi, scope: lv.scope, slot: lv.slot, reg: lv.reg, tdz: lv.tdz })
             }
         }
     }
@@ -360,7 +424,7 @@ priv fn open_scope_arrays(mut c: Compiler, count: u64) -> (u32, u8) fails { JsEr
         let _ = c.emit(enc_op(OP_NEW_SCOPE, reg, 0u8, 0u8, n.to_u32()))
         let _ = c.emit(enc_op(OP_NEW_CELL, reg + 1u8, reg, 0u8, 0u32))
         let depth: u32 = c.funcs[fi].depth
-        c.funcs[fi].locals.push(LocalVar { name: scope_name(c.next_scope), reg: reg + 1u8, depth, is_cell: true, is_const: true, const_val: .None, pending: false, scope: NO_SCOPE, slot: 0u8 })
+        c.funcs[fi].locals.push(LocalVar { name: scope_name(c.next_scope), reg: reg + 1u8, depth, is_cell: true, is_const: true, const_val: .None, pending: false, scope: NO_SCOPE, slot: 0u8, tdz: TDZ_SAFE })
         c.next_scope += 1u32
         left -= n
     }
@@ -368,7 +432,7 @@ priv fn open_scope_arrays(mut c: Compiler, count: u64) -> (u32, u8) fails { JsEr
 }
 
 /// Bind `name` to slot number `n` of the arrays that `open_scope_arrays` returned.
-priv fn add_slot_local(mut c: Compiler, name: str, arrays: (u32, u8), n: u64, is_const: bool, const_val: Option<u64>, pending: bool) {
+priv fn add_slot_local(mut c: Compiler, name: str, arrays: (u32, u8), n: u64, is_const: bool, const_val: Option<u64>, pending: bool, tdz: u8) {
     let fi: u64 = c.cur_idx()
     let k: u64 = n / SCOPE_SLOTS
     let depth: u32 = c.funcs[fi].depth
@@ -382,6 +446,7 @@ priv fn add_slot_local(mut c: Compiler, name: str, arrays: (u32, u8), n: u64, is
         pending,
         scope: arrays.0 + k.to_u32(),
         slot: (n % SCOPE_SLOTS).to_u8(),
+        tdz,
     })
 }
 
@@ -644,14 +709,17 @@ priv fn scan_all_idents_expr(ast: Ast, id: u32, mut out: std.SecureMap<str, bool
             scan_all_idents_expr(ast, left, mut out, nd)?
             scan_all_idents_expr(ast, right, mut out, nd)?
         },
+        .StmtExpr { body, result } => {
+            scan_all_idents_stmt(ast, body, mut out, nd)?
+            scan_all_idents_expr(ast, result, mut out, nd)?
+        },
         _ => {},
     }
 }
 
 /// Members of a class are functions of their own, so everything they mention counts as captured.
 priv fn scan_class_members(ast: Ast, cls: Stmt, mut out: std.SecureMap<str, bool>, nd: u32) fails { JsError } {
-    let .ClassDecl { name, ctor, methods, statics, fields, static_init, .. } = cls else { return }
-    if !fields.is_empty() { out.insert(name.clone(), true) }
+    let .ClassDecl { ctor, methods, statics, fields, static_init, .. } = cls else { return }
     scan_own_this_expr(ast, ctor, mut out, nd)?
     for m in methods { scan_all_idents_expr(ast, m.val, mut out, nd)? }
     for st in statics { scan_all_idents_expr(ast, st.val, mut out, nd)? }
@@ -778,6 +846,7 @@ priv fn scan_nested_captures_expr(ast: Ast, id: u32, mut out: std.SecureMap<str,
             scan_nested_captures_expr(ast, left, mut out, nd)?
             scan_nested_captures_expr(ast, right, mut out, nd)?
         },
+        .StmtExpr { body, .. } => scan_nested_captures_stmt(ast, body, mut out, nd)?,
         _ => {},
     }
 }
@@ -913,14 +982,15 @@ priv fn try_const_num_depth(c: Compiler, id: u32, depth: u32) -> Option<u64> {
     }
 }
 
-/// Decompose `idx_expr` into `(base_expr, constant_nonneg_offset)` for fused `arr[idx + K]`.
-priv fn split_index_offset(ast: Ast, idx_expr: u32) -> (u32, u32) {
-    match ast.exprs[idx_expr.to_u64()] {
+/// Decompose `idx_expr` into `(base_expr, constant_positive_offset)` for fused `arr[idx + K]`.
+/// The base may be a string, so `K + idx` only commutes for a number, and `idx + 0` is still an addition.
+priv fn split_index_offset(c: Compiler, idx_expr: u32) -> (u32, u32) {
+    match c.ast.exprs[idx_expr.to_u64()] {
         .Binary { op: .Add, left, right } => {
-            if ast.exprs[right.to_u64()] is .Int { val } && val >= 0i32 {
+            if c.ast.exprs[right.to_u64()] is .Int { val } && val > 0i32 {
                 return (left, val.to_u32())
             }
-            if ast.exprs[left.to_u64()] is .Int { val } && val >= 0i32 {
+            if c.ast.exprs[left.to_u64()] is .Int { val } && val > 0i32 && is_definitely_num_expr(c, right) {
                 return (right, val.to_u32())
             }
             (idx_expr, 0u32)
@@ -1063,6 +1133,7 @@ priv fn expr_assigns(ast: Ast, id: u32, name: str, depth: u32) -> bool {
             for e in exprs { if expr_assigns(ast, e, name, nd) { return true } }
             false
         },
+        .StmtExpr { .. } => true,
         _ => false,
     }
 }
@@ -1104,7 +1175,7 @@ priv fn writes_dst_early(ast: Ast, id: u32, depth: u32) -> bool {
     match ast.exprs[id.to_u64()] {
         .Binary { op, .. } => op == .And || op == .Or || op == .Nullish,
         .Cond { cons, alt, .. } => writes_dst_early(ast, cons, depth + 1u32) || writes_dst_early(ast, alt, depth + 1u32),
-        .Comma { .. } | .Assign { .. } | .Update { .. } | .Spread { .. } | .ComputedProp { .. } => true,
+        .Comma { .. } | .Assign { .. } | .Update { .. } | .Spread { .. } | .ComputedProp { .. } | .StmtExpr { .. } => true,
         .Unary { op, .. } => op == .Void || op == .Delete,
         .ArrayLit { elems } => {
             if elems.len() >= MAX_LIT_ELEMS { return true }
@@ -1155,6 +1226,10 @@ priv fn emit_tdz_err(mut c: Compiler, name: str) {
 /// Arrow functions see the `this` of the nearest enclosing ordinary function.
 priv fn emit_load_this(mut c: Compiler, dst: u8) fails { JsError } {
     let fi: u64 = c.cur_idx()
+    if c.funcs[fi].this_guarded {
+        emit_load_ident(mut c, "this", dst)?
+        return
+    }
     if c.funcs[fi].is_arrow {
         if resolve_upval(mut c, fi, "this")? is .Some(uv_idx) {
             let sid: u32 = c.intern_str("this")
@@ -1168,6 +1243,17 @@ priv fn emit_load_this(mut c: Compiler, dst: u8) fails { JsError } {
 /// Give `this` a cell when an arrow function inside the current function uses it.
 priv fn bind_captured_this(mut c: Compiler) fails { JsError } {
     let fi: u64 = c.cur_idx()
+    if c.funcs[fi].this_guarded {
+        let _ = add_hidden_cell(mut c, "this", 4u8)?
+        if c.funcs[fi].captured_names.contains("super") {
+            let r: u8 = add_hidden_cell(mut c, VAR_SELF, 0u8)?
+            let t: u8 = c.alloc_reg()?
+            let _ = c.emit(enc_op(OP_LOAD_THIS, t, 0u8, 0u8, 0u32))
+            let _ = c.emit(enc_op(OP_SET_CELL, r, t, 0u8, 0u32))
+            c.set_top(t)
+        }
+        return
+    }
     if c.funcs[fi].is_arrow || !c.funcs[fi].captured_names.contains("this") { return }
     let r: u8 = c.alloc_reg()?
     let _ = c.emit(enc_op(OP_LOAD_THIS, r, 0u8, 0u8, 0u32))
@@ -1208,6 +1294,17 @@ priv fn collect_var_names(ast: Ast, id: u32, mut out: Vec<str>, depth: u32) fail
     }
 }
 
+/// A `var` inside `stmts` is hoisted past the bindings `lexical` of the same block, which is a SyntaxError.
+priv fn refuse_var_clash(c: Compiler, lexical: Vec<str>, stmts: [u32]) fails { JsError } {
+    if lexical.is_empty() { return }
+    let vars: Vec<str> = []
+    for sid in stmts { collect_var_names(c.ast, sid, mut vars, 0u32)? }
+    if vars.is_empty() { return }
+    let names: std.SecureMap<str, bool> = std.SecureMap.with_key(c.sip_key)
+    for n in vars { names.insert(n.clone(), true) }
+    for n in lexical { if names.contains(n) { fail js_compile_err("Identifier '$n' has already been declared") } }
+}
+
 /// Create the function-scoped `var` bindings, initialised to undefined.
 priv fn declare_vars(mut c: Compiler, names: Vec<str>) fails { JsError } {
     let fi: u64 = c.cur_idx()
@@ -1224,7 +1321,7 @@ priv fn declare_vars(mut c: Compiler, names: Vec<str>) fails { JsError } {
             let undef: u8 = c.alloc_reg()?
             let _ = c.emit(enc_op(OP_LOAD_PRIM, undef, 0u8, 0u8, 0u32))
             for i in 0u64..fresh.len() {
-                add_slot_local(mut c, fresh[i], arrays, i, false, .None, false)
+                add_slot_local(mut c, fresh[i], arrays, i, false, .None, false, TDZ_SAFE)
                 emit_init_cell(mut c, c.funcs[fi].locals.len() - 1u64, undef)
             }
             c.set_top(undef)
@@ -1239,6 +1336,114 @@ priv fn declare_vars(mut c: Compiler, names: Vec<str>) fails { JsError } {
     }
 }
 
+/// `function f(a, g = () => a) { var a }`: the closure keeps the parameter while the body gets a variable of
+/// its own that starts with the same value.
+priv fn separate_vars(mut c: Compiler, preamble: Vec<u32>, names: Vec<str>) fails { JsError } {
+    let fi: u64 = c.cur_idx()
+    let captured: std.SecureMap<str, bool> = std.SecureMap.with_key(c.sip_key)
+    for s in preamble { scan_nested_captures_stmt(c.ast, s, mut captured, 0u32)? }
+    for n in names {
+        if !captured.contains(n) || find_local_in(c, fi, n).is_none() { continue }
+        let _ = captured.remove(n)
+        let r: u8 = c.alloc_reg()?
+        emit_load_ident(mut c, n, r)?
+        if c.add_local(n, r, false, .None) { let _ = c.emit(enc_op(OP_NEW_CELL, r, r, 0u8, 0u32)) }
+    }
+}
+
+/// Collect the captured `let`/`const`/`class` names of a statement list that a closure might reach before
+/// the declaration has run: those mentioned further up, directly or in a function named further up.
+/// All other bindings are certain to be initialised when a closure uses them.
+priv fn find_tdz_risks(c: Compiler, stmts: [u32], mut risks: std.SecureMap<str, bool>) fails { JsError } {
+    let fi: u64 = c.cur_idx()
+    let decls: Vec<Vec<str>> = Vec.with_capacity(stmts.len())
+    let end: u64 = 0u64
+    for i in 0u64..stmts.len() {
+        let names: Vec<str> = lexical_names(c.ast, stmts[i])
+        for n in names { if c.funcs[fi].captured_names.contains(n) { end = i + 1u64 } }
+        decls.push(names)
+    }
+    if end == 0u64 { return }
+    // Functions and plain classes only count once something names them
+    let lazy: std.SecureMap<str, (bool, u32)> = std.SecureMap.with_key(c.sip_key)
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(c.sip_key)
+    seen.insert("this", true) // the scans below may drop `this` again, which would reorder the keys
+    for sid in stmts {
+        match c.ast.stmts[sid.to_u64()] {
+            .FuncDecl { name, .. } => {
+                if lazy.contains(name) { scan_all_idents_stmt(c.ast, sid, mut seen, 0u32)? } else { lazy.insert(name.clone(), (false, sid)) }
+            },
+            .ClassDecl { name, .. } if class_is_lazy(c.ast, sid) => lazy.insert(name.clone(), (false, sid)),
+            .VarDecl { items, .. } => {
+                for it in items {
+                    if it.init != NO_NODE && c.ast.exprs[it.init.to_u64()] is .FuncExpr { .. } && !lazy.contains(it.name) { lazy.insert(it.name.clone(), (true, it.init)) }
+                }
+            },
+            _ => {},
+        }
+    }
+    let done: u64 = 0u64
+    for i in 0u64..end {
+        let sid: u32 = stmts[i]
+        match c.ast.stmts[sid.to_u64()] {
+            .FuncDecl { .. } => {},
+            .ClassDecl { super_name, .. } if class_is_lazy(c.ast, sid) => { if !super_name.is_empty() { seen.insert(super_name.clone(), true) } },
+            .VarDecl { items, .. } => {
+                for it in items {
+                    if it.init != NO_NODE && lazy.get_cloned(it.name) is .Some((true, e)) && e == it.init { continue }
+                    scan_all_idents_expr(c.ast, it.init, mut seen, 0u32)?
+                }
+            },
+            _ => scan_all_idents_stmt(c.ast, sid, mut seen, 0u32)?,
+        }
+        while done < seen.len() {
+            let name: str = seen.keys_view()[done].clone()
+            done += 1u64
+            if lazy.get_cloned(name) is .Some((is_expr, id)) {
+                if is_expr { scan_all_idents_expr(c.ast, id, mut seen, 0u32)? } else { scan_all_idents_stmt(c.ast, id, mut seen, 0u32)? }
+            }
+        }
+        for n in decls[i] { if seen.contains(n) { risks.insert(n.clone(), true) } }
+    }
+}
+
+/// Names a statement binds with `let`, `const` or `class` in its own scope.
+priv fn lexical_names(ast: Ast, sid: u32) -> Vec<str> {
+    match ast.stmts[sid.to_u64()] {
+        .VarDecl { kind, items, .. } if kind != .Var => items.map { it => it.name.clone() },
+        .ClassDecl { name, .. } => [name.clone()],
+        _ => [],
+    }
+}
+
+/// True when evaluating the class runs none of its own code.
+priv fn class_is_lazy(ast: Ast, sid: u32) -> bool {
+    let .ClassDecl { methods, statics, static_init, .. } = ast.stmts[sid.to_u64()] else { return false }
+    if !static_init.is_empty() { return false }
+    for m in methods { if ast.exprs[m.val.to_u64()] is .ComputedProp { .. } { return false } }
+    for m in statics { if ast.exprs[m.val.to_u64()] is .ComputedProp { .. } { return false } }
+    true
+}
+
+/// Bindings of a `switch` body that a case other than the declaring one mentions. Jumping to that case
+/// skips the declaration.
+priv fn cross_case_names(c: Compiler, bodies: Vec<Vec<u32>>) -> Vec<str> fails { JsError } {
+    let owner: std.SecureMap<str, u64> = std.SecureMap.with_key(c.sip_key)
+    for i in 0u64..bodies.len() {
+        for sid in bodies[i] { for n in lexical_names(c.ast, sid) { owner.insert(n.clone(), i) } }
+    }
+    let out: Vec<str> = []
+    if owner.is_empty() { return out }
+    for i in 0u64..bodies.len() {
+        let used: std.SecureMap<str, bool> = std.SecureMap.with_key(c.sip_key)
+        for sid in bodies[i] { scan_all_idents_stmt(c.ast, sid, mut used, 0u32)? }
+        for n in used.keys_view() {
+            if owner.get_cloned(n) is .Some(decl) && decl != i { out.push(n.clone()) }
+        }
+    }
+    out
+}
+
 /// Enter a statement list: bind its `let`/`const`/`class` names (uninitialised) so closures created
 /// early capture them, then create its functions so they can be called before their declaration.
 /// `eager` gives every binding a register up front, for `switch`, where a case can be skipped.
@@ -1246,6 +1451,11 @@ priv fn predeclare(mut c: Compiler, stmts: [u32], eager: bool) fails { JsError }
     let fi: u64 = c.cur_idx()
     let depth: u32 = c.funcs[fi].depth
     let fns: Vec<(str, u32)> = []
+    let risks: std.SecureMap<str, bool> = std.SecureMap.with_key(c.sip_key)
+    if !eager { find_tdz_risks(c, stmts, mut risks)? }
+    let lex_names: Vec<str> = []
+    for sid in stmts { for n in lexical_names(c.ast, sid) { lex_names.push(n.clone()) } }
+    refuse_var_clash(c, lex_names, stmts)?
     let total: u64 = 0u64
     for sid in stmts {
         match c.ast.stmts[sid.to_u64()] {
@@ -1277,12 +1487,13 @@ priv fn predeclare(mut c: Compiler, stmts: [u32], eager: bool) fails { JsError }
             c.fold_pending = true
             let const_val: Option<u64> = if is_const && init != NO_NODE { try_const_num(c, init) } else { .None }
             c.fold_pending = false
+            let is_cell: bool = c.funcs[fi].captured_names.contains(name)
+            let tdz: u8 = if !is_cell { TDZ_SAFE } else if eager { TDZ_ALWAYS } else if risks.contains(name) { TDZ_UNTIL_DECLARED } else { TDZ_SAFE }
             if spill {
-                add_slot_local(mut c, name, arrays, used, is_const, const_val, true)
+                add_slot_local(mut c, name, arrays, used, is_const, const_val, true, tdz)
                 used += 1u64
                 continue
             }
-            let is_cell: bool = c.funcs[fi].captured_names.contains(name)
             let reg: u8 = if is_cell || eager { c.alloc_reg()? } else { NO_REG }
             if is_cell {
                 let _ = c.emit(enc_op(OP_LOAD_PRIM, reg, 4u8, 0u8, 0u32))
@@ -1290,7 +1501,7 @@ priv fn predeclare(mut c: Compiler, stmts: [u32], eager: bool) fails { JsError }
             } else if eager {
                 let _ = c.emit(enc_op(OP_LOAD_PRIM, reg, 0u8, 0u8, 0u32))
             }
-            c.funcs[fi].locals.push(LocalVar { name, reg, depth, is_cell, is_const, const_val, pending: true, scope: NO_SCOPE, slot: 0u8 })
+            c.funcs[fi].locals.push(LocalVar { name, reg, depth, is_cell, is_const, const_val, pending: true, scope: NO_SCOPE, slot: 0u8, tdz })
         }
     }
     for f in fns {
@@ -1303,7 +1514,7 @@ priv fn predeclare(mut c: Compiler, stmts: [u32], eager: bool) fails { JsError }
         }
         if known { continue }
         if spill {
-            add_slot_local(mut c, f.0, arrays, used, false, .None, false)
+            add_slot_local(mut c, f.0, arrays, used, false, .None, false, TDZ_SAFE)
             used += 1u64
             continue
         }
@@ -1347,29 +1558,28 @@ priv fn take_pending(mut c: Compiler, name: str, is_const: bool) -> u64 fails { 
         let _ = c.emit(enc_op(OP_LOAD_PRIM, reg, 4u8, 0u8, 0u32))
         let _ = c.emit(enc_op(OP_NEW_CELL, reg, reg, 0u8, 0u32))
     }
-    c.funcs[fi].locals.push(LocalVar { name: name.clone(), reg, depth: c.funcs[fi].depth, is_cell, is_const, const_val: .None, pending: true, scope: NO_SCOPE, slot: 0u8 })
+    c.funcs[fi].locals.push(LocalVar { name: name.clone(), reg, depth: c.funcs[fi].depth, is_cell, is_const, const_val: .None, pending: true, scope: NO_SCOPE, slot: 0u8, tdz: TDZ_SAFE })
     c.funcs[fi].locals.len() - 1u64
+}
+
+/// From here on, local `li` of the current function is initialised.
+priv fn set_declared(mut c: Compiler, li: u64) {
+    let fi: u64 = c.cur_idx()
+    c.funcs[fi].locals[li].pending = false
+    if c.funcs[fi].locals[li].tdz == TDZ_UNTIL_DECLARED { c.funcs[fi].locals[li].tdz = TDZ_SAFE }
 }
 
 /// Compile `name = rhs` and return the register that holds the assigned value.
 priv fn compile_assign_ident(mut c: Compiler, name: str, rhs: u32) -> u8 fails { JsError } {
     let fi: u64 = c.cur_idx()
     if find_local_in(c, fi, name) is .Some((reg, false, false)) && !is_pending_local(c, name) && !writes_dst_early(c.ast, rhs, 0u32) {
-        compile_named(mut c, rhs, reg, name)?
+        compile_expr_into(mut c, rhs, reg)?
         return reg
     }
     let tmp: u8 = c.alloc_reg()?
-    compile_named(mut c, rhs, tmp, name)?
+    compile_expr_into(mut c, rhs, tmp)?
     emit_store_ident(mut c, name, tmp)?
     tmp
-}
-
-/// Compile `id` into `dst`; an anonymous function takes `name` as its `.name`.
-priv fn compile_named(mut c: Compiler, id: u32, dst: u8, name: str) fails { JsError } {
-    if c.ast.exprs[id.to_u64()] is .FuncExpr { name: fnm, .. } && fnm.is_empty() && !name.starts_with("__d") {
-        c.name_hint = name.clone()
-    }
-    compile_expr_into(mut c, id, dst)?
 }
 
 /// Leave try statements on the way out of a loop or function: drop handlers and run every `finally`
@@ -1456,14 +1666,26 @@ priv fn compile_append(mut c: Compiler, arr_r: u8, ids: Vec<u32>) fails { JsErro
     }
 }
 
-/// Load the object that `super.x` reads from: the parent's prototype, or the parent itself in a static member.
+/// Bind `name` to a new cell holding primitive `prim` (an OP_LOAD_PRIM code) and return the cell's register.
+priv fn add_hidden_cell(mut c: Compiler, name: str, prim: u8) -> u8 fails { JsError } {
+    let fi: u64 = c.cur_idx()
+    let reg: u8 = c.alloc_reg()?
+    let _ = c.emit(enc_op(OP_LOAD_PRIM, reg, prim, 0u8, 0u32))
+    let _ = c.emit(enc_op(OP_NEW_CELL, reg, reg, 0u8, 0u32))
+    c.funcs[fi].locals.push(LocalVar { name: name.clone(), reg, depth: c.funcs[fi].depth, is_cell: true, is_const: true, const_val: .None, pending: false, scope: NO_SCOPE, slot: 0u8, tdz: TDZ_SAFE })
+    reg
+}
+
+/// Load the object whose properties `super.x` reads.
 priv fn emit_super_base(mut c: Compiler) -> u8 fails { JsError } {
-    if c.cur_super.is_empty() { fail js_compile_err("'super' is only valid inside a class that extends another") }
     let r: u8 = c.alloc_reg()?
-    emit_load_ident(mut c, c.cur_super.clone(), r)?
-    if !c.cur_super_static {
-        let sid: u32 = c.intern_str("prototype")
-        let _ = c.emit(enc_op(OP_GET_PROP, r, r, c.alloc_ic(), sid))
+    match c.sup.home {
+        SUPER_PROTO => {
+            emit_load_ident(mut c, VAR_HOME, r)?
+            let _ = c.emit(enc_op(OP_ITER_LIST, r, r, ITER_PROTO.to_u8(), 0u32))
+        },
+        SUPER_PARENT => emit_load_ident(mut c, VAR_PARENT, r)?,
+        _ => fail js_compile_err("'super' keyword unexpected here"),
     }
     r
 }
@@ -1472,30 +1694,216 @@ priv fn is_super_ref(c: Compiler, id: u32) -> bool {
     if c.ast.exprs[id.to_u64()] is .Ident { name } { name == "super" } else { false }
 }
 
-/// `dst = super.prop`
-priv fn emit_get_super(mut c: Compiler, dst: u8, prop: str) fails { JsError } {
-    let top: u8 = c.top()
-    let base_r: u8 = emit_super_base(mut c)?
-    let this_r: u8 = c.alloc_reg()?
-    emit_load_this(mut c, this_r)?
-    let sid: u32 = c.intern_str(prop)
-    let _ = c.emit(enc_op(OP_GET_SUPER, dst, base_r, this_r, sid))
-    c.set_top(top)
+/// Is `id` `super.x` or `super[x]`?
+priv fn is_super_member(c: Compiler, id: u32) -> bool {
+    match c.ast.exprs[id.to_u64()] {
+        .Member { obj, .. } | .Index { obj, .. } => is_super_ref(c, obj),
+        _ => false,
+    }
 }
 
-/// Run the instance-field initialisers of class `cname` on `this`.
-priv fn emit_field_init(mut c: Compiler, cname: str) fails { JsError } {
+/// A `super.x` or `super[x]` whose parts are in registers, for OP_GET_SUPER and OP_SET_SUPER.
+@derive(Copy, Eq)
+priv struct SuperRef {
+    base_r: u8
+    this_r: u8
+    key: u32
+}
+
+/// Evaluate the parts of the super member `id`, in fresh registers.
+priv fn compile_super_ref(mut c: Compiler, id: u32) -> SuperRef fails { JsError } {
+    let this_r: u8 = c.alloc_reg()?
+    emit_load_this(mut c, this_r)?
+    let key: u32 = 0u32
+    match c.ast.exprs[id.to_u64()] {
+        .Member { prop, .. } => { key = c.intern_str(prop.clone()) },
+        .Index { idx, .. } => {
+            let kr: u8 = c.alloc_reg()?
+            compile_expr_into(mut c, idx, kr)?
+            key = SUPER_KEY_REG | kr.to_u32()
+        },
+        _ => {},
+    }
+    SuperRef { base_r: emit_super_base(mut c)?, this_r, key }
+}
+
+priv fn emit_get_super(mut c: Compiler, dst: u8, r: SuperRef) { let _ = c.emit(enc_op(OP_GET_SUPER, dst, r.base_r, r.this_r, r.key)) }
+
+priv fn emit_set_super(mut c: Compiler, r: SuperRef, val: u8) { let _ = c.emit(enc_op(OP_SET_SUPER, r.base_r, val, r.this_r, r.key)) }
+
+/// `super.x op= right`
+priv fn compile_super_assign(mut c: Compiler, op: AssignOp, left: u32, right: u32, dst: u8) fails { JsError } {
+    let r: SuperRef = compile_super_ref(mut c, left)?
+    let vr: u8 = c.alloc_reg()?
+    if op == .Assign {
+        compile_expr_into(mut c, right, vr)?
+        emit_set_super(mut c, r, vr)
+    } else if op == .AndAssign || op == .OrAssign || op == .NullishAssign {
+        emit_get_super(mut c, vr, r)
+        let skip: u64 = if op == .NullishAssign {
+            let j_do: u64 = c.emit(enc_op(OP_JMP_NULLISH, vr, 0u8, 0u8, 0u32))
+            let j_skip: u64 = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, 0u32))
+            c.patch_imm(j_do, c.cur_pc())
+            j_skip
+        } else {
+            c.emit(enc_op(if op == .AndAssign { OP_JMP_FALSE } else { OP_JMP_TRUE }, vr, 0u8, 0u8, 0u32))
+        }
+        compile_expr_into(mut c, right, vr)?
+        emit_set_super(mut c, r, vr)
+        c.patch_imm(skip, c.cur_pc())
+    } else {
+        emit_get_super(mut c, vr, r)
+        let rr: u8 = compile_expr_any(mut c, right)?
+        emit_binop(mut c, assign_op_to_bin(op), vr, vr, rr)
+        emit_set_super(mut c, r, vr)
+    }
+    if dst != vr { let _ = c.emit(enc_op(OP_MOVE, dst, vr, 0u8, 0u32)) }
+}
+
+/// `super(...args)`
+priv fn compile_super_call(mut c: Compiler, args: Vec<u32>, dst: u8) fails { JsError } {
+    if !c.sup.ctor { fail js_compile_err("'super' keyword unexpected here") }
+    let fi: u64 = c.cur_idx()
+    let sup_r: u8 = c.alloc_reg()?
+    emit_load_ident(mut c, VAR_PARENT, sup_r)?
+    let this_r: u8 = c.alloc_reg()?
+    if !c.sup.guarded {
+        emit_load_this(mut c, this_r)?
+    } else if c.funcs[fi].this_guarded {
+        let _ = c.emit(enc_op(OP_LOAD_THIS, this_r, 0u8, 0u8, 0u32))
+    } else {
+        emit_load_ident(mut c, VAR_SELF, this_r)?
+    }
+    let arr_r: u8 = compile_args_array(mut c, args)?
+    let _ = c.emit(enc_op(OP_SUPER_CALL, sup_r, sup_r, arr_r, this_r.to_u32()))
+    if c.sup.guarded {
+        // c = 1 reads undefined instead of throwing while `this` is uninitialised
+        let own: Option<(u8, bool, bool)> = find_local_in(c, fi, "this")
+        let uv: u8 = if own.is_some() { 0u8 } else { resolve_upval(mut c, fi, "this")? ?? 0u8 }
+        if own is .Some((cell, _, _)) {
+            let _ = c.emit(enc_op(OP_GET_CELL, sup_r, cell, 1u8, 0u32))
+        } else {
+            let _ = c.emit(enc_op(OP_GET_UPVAL, sup_r, uv, 1u8, 0u32))
+        }
+        let ok: u64 = c.emit(enc_op(OP_JMP_NULLISH, sup_r, 0u8, 0u8, 0u32))
+        emit_throw_err(mut c, 0u8, "Super constructor may only be called once")
+        c.patch_imm(ok, c.cur_pc())
+        if own is .Some((cell, _, _)) {
+            let _ = c.emit(enc_op(OP_SET_CELL, cell, this_r, 0u8, 0u32))
+        } else {
+            let _ = c.emit(enc_op(OP_SET_UPVAL, uv, this_r, 0u8, 0u32))
+        }
+    }
+    if c.sup.fields { emit_field_init(mut c)? }
+    let _ = c.emit(enc_op(OP_MOVE, dst, this_r, 0u8, 0u32))
+}
+
+/// Run the instance-field initialisers of the class on `this`.
+priv fn emit_field_init(mut c: Compiler) fails { JsError } {
     let top: u8 = c.top()
     let f: u8 = c.alloc_reg()?
-    emit_load_ident(mut c, cname, f)?
-    let sid: u32 = c.intern_str(KEY_FIELDS)
-    let _ = c.emit(enc_op(OP_GET_PROP, f, f, c.alloc_ic(), sid))
+    emit_load_ident(mut c, VAR_FIELDS, f)?
     let args: u8 = c.alloc_reg()?
     let _ = c.emit(enc_op(OP_NEW_ARR, args, 0u8, 0u8, 0u32))
     let this_r: u8 = c.alloc_reg()?
     emit_load_this(mut c, this_r)?
     let _ = c.emit(enc_op(OP_CALL_SPREAD, f, f, args, this_r.to_u32()))
     c.set_top(top)
+}
+
+/// True when nothing in derived constructor `ctor_e` can use `this` before its only `super(...)` call
+/// has run, so `this` needs no check.
+priv fn super_comes_first(c: Compiler, ctor_e: u32) -> bool fails { JsError } {
+    let first: u32 = c.ast.ctor_first_expr.lookup(ctor_e) ?? 0u32
+    let calls: u64 = 0u64
+    for i in first..ctor_e {
+        if c.ast.exprs[i.to_u64()] is .Call { callee, .. } && is_super_ref(c, callee) { calls += 1u64 }
+    }
+    let .FuncExpr { body, .. } = c.ast.exprs[ctor_e.to_u64()] else { return false }
+    if calls != 1u64 { return false }
+    let .Block { stmts } = c.ast.stmts[body.to_u64()] else { return false }
+    let list: Vec<u32> = stmts.clone()
+    if c.ast.param_stmts.contains(body) && c.ast.stmts[list[list.len() - 1u64].to_u64()] is .Block { stmts: own } {
+        list.truncate(list.len() - 1u64)
+        for s in own { list.push(s) }
+    }
+    for s in list {
+        let used: std.SecureMap<str, bool> = std.SecureMap.with_key(c.sip_key)
+        if c.ast.stmts[s.to_u64()] is .ExprStmt { expr } && c.ast.exprs[expr.to_u64()] is .Call { callee, args } && is_super_ref(c, callee) {
+            for a in args { scan_all_idents_expr(c.ast, a, mut used, 0u32)? }
+            return !used.contains("this")
+        }
+        match c.ast.stmts[s.to_u64()] {
+            .ExprStmt { .. } | .VarDecl { .. } | .FuncDecl { .. } | .Empty => scan_all_idents_stmt(c.ast, s, mut used, 0u32)?,
+            _ => return false,
+        }
+        if used.contains("this") { return false }
+    }
+    false
+}
+
+/// Class field `this.prop = val`. The property is created without looking at accessors, unless none can
+/// be in the way: then a plain write does the same and is faster. Nothing can be in the way of a `#name`.
+priv fn compile_field(mut c: Compiler, prop: str, val: u32) fails { JsError } {
+    let this_r: u8 = c.alloc_reg()?
+    emit_load_this(mut c, this_r)?
+    let sid: u32 = c.intern_str(prop)
+    if !prop.starts_with(KEY_PRIVATE) && (c.sup.derived || c.computed_accessors || c.accessor_names.contains(prop)) {
+        let kr: u8 = c.alloc_reg()?
+        let _ = c.emit(enc_op(OP_LOAD_STR, kr, 0u8, 0u8, sid))
+        let vr: u8 = compile_expr_any(mut c, val)?
+        let _ = c.emit(enc_op(OP_DEF_ELEM, this_r, kr, vr, 0u32))
+    } else {
+        let vr: u8 = compile_expr_any(mut c, val)?
+        let _ = c.emit(enc_op(OP_SET_PROP, this_r, vr, c.alloc_ic(), sid))
+    }
+}
+
+/// A method or accessor of an object literal or class, as opposed to a `function` expression or an arrow.
+priv fn is_method_fn(ast: Ast, id: u32) -> bool {
+    match ast.exprs[id.to_u64()] {
+        .FuncExpr { is_arrow_expr, binds_name, .. } => !is_arrow_expr && !binds_name,
+        .ComputedProp { val, .. } => is_method_fn(ast, val),
+        _ => false,
+    }
+}
+
+/// Does a method of this object literal use `super`?
+priv fn literal_needs_home(c: Compiler, props: Vec<ObjProp>) -> bool fails { JsError } {
+    if !c.uses_super { return false }
+    let used: std.SecureMap<str, bool> = std.SecureMap.with_key(c.sip_key)
+    for p in props { if is_method_fn(c.ast, p.val) { scan_all_idents_expr(c.ast, p.val, mut used, 0u32)? } }
+    used.contains("super")
+}
+
+/// Compile `[key]: val` of a literal or class body into two registers. An anonymous function or class is
+/// named after the key.
+priv fn compile_computed_prop(mut c: Compiler, key: u32, val: u32, sup: SuperCtx) -> (u8, u8) fails { JsError } {
+    let kr: u8 = c.alloc_reg()?
+    let vr: u8 = c.alloc_reg()?
+    let named: bool = !is_accessor_key(c.ast, key) && match c.ast.exprs[val.to_u64()] {
+        .FuncExpr { name, .. } => name.is_empty(),
+        .StmtExpr { body, .. } => c.ast.stmts[body.to_u64()] is .Block { stmts } && c.ast.class_names.contains(stmts[stmts.len() - 1u64]),
+        _ => false,
+    }
+    if named {
+        // The key converts to a string once, for both uses
+        let _ = c.emit(enc_op(OP_LOAD_STR, kr, 0u8, 0u8, c.intern_str("")))
+        let k: u8 = compile_expr_any(mut c, key)?
+        let _ = c.emit(enc_op(OP_STR_CONCAT, kr, kr, k, 0u32))
+    } else {
+        compile_expr_into(mut c, key, kr)?
+    }
+    if is_method_fn(c.ast, val) { c.fn_sup = sup }
+    compile_expr_into(mut c, val, vr)?
+    if named { let _ = c.emit(enc_op(OP_SET_PROP, vr, kr, 255u8, c.intern_str(KEY_NAME))) }
+    (kr, vr)
+}
+
+/// Do property names `a` and `b` of a literal stand for a value and an accessor of the same name?
+priv fn data_and_accessor(a: str, b: str) -> bool {
+    let (x, y) = (a.starts_with("\x01"), b.starts_with("\x01"))
+    x != y && (if x { a[ACC_LEN..a.len()] == b } else { b[ACC_LEN..b.len()] == a })
 }
 
 /// Compile `expr_id` and return the register holding its value.
@@ -1546,6 +1954,11 @@ priv fn emit_store_ident(mut c: Compiler, name: str, val_reg: u8) fails { JsErro
         return
     }
     if find_slot(c, name) is .Some(s) {
+        if s.tdz == TDZ_ALWAYS || (s.tdz != TDZ_SAFE && s.func_idx != fi) {
+            let t: u8 = c.alloc_reg()?
+            emit_load_ident(mut c, name, t)? // throws before the declaration has run
+            c.set_top(t)
+        }
         let is_const: bool = if find_local_in(c, s.func_idx, name) is .Some((_, _, k)) { k } else { false }
         if is_const {
             emit_throw_err(mut c, 1u8, "Assignment to constant variable.")
@@ -1559,6 +1972,11 @@ priv fn emit_store_ident(mut c: Compiler, name: str, val_reg: u8) fails { JsErro
         return
     }
     if find_local_in(c, fi, name) is .Some((reg, is_cell, is_const)) {
+        if is_cell && local_may_be_uninit(c, name) {
+            let t: u8 = c.alloc_reg()?
+            emit_load_ident(mut c, name, t)? // throws before the declaration has run
+            c.set_top(t)
+        }
         if is_const {
             emit_throw_err(mut c, 1u8, "Assignment to constant variable.")
             return
@@ -1569,6 +1987,11 @@ priv fn emit_store_ident(mut c: Compiler, name: str, val_reg: u8) fails { JsErro
             let _ = c.emit(enc_op(OP_MOVE, reg, val_reg, 0u8, 0u32))
         }
         return
+    }
+    if upval_may_be_uninit(c, name) {
+        let t: u8 = c.alloc_reg()?
+        emit_load_ident(mut c, name, t)? // throws before the declaration has run
+        c.set_top(t)
     }
     if is_const_upval(c, name) {
         emit_throw_err(mut c, 1u8, "Assignment to constant variable.")
@@ -1665,6 +2088,7 @@ priv fn expr_uses_arguments(ast: Ast, id: u32, depth: u32) -> bool {
             // Arrow functions lexically inherit enclosing `arguments`; regular functions define their own.
             if is_arrow_expr { stmt_uses_arguments(ast, body, nd) } else { false }
         },
+        .StmtExpr { body, .. } => stmt_uses_arguments(ast, body, nd),
         _ => false,
     }
 }
@@ -1709,6 +2133,18 @@ priv fn stmt_uses_arguments(ast: Ast, id: u32, depth: u32) -> bool {
     }
 }
 
+/// `function f(a) { let a }` is a SyntaxError. `preamble` declares the parameters that come from patterns.
+priv fn refuse_param_redeclaration(c: Compiler, params: Vec<str>, preamble: Vec<u32>, body: u32) fails { JsError } {
+    let .Block { stmts } = c.ast.stmts[body.to_u64()] else { return }
+    let bound: Vec<str> = []
+    for s in preamble { for n in lexical_names(c.ast, s) { bound.push(n.clone()) } }
+    for sid in stmts {
+        for n in lexical_names(c.ast, sid) {
+            if params.contains(n) || bound.contains(n) { fail js_compile_err("Identifier '$n' has already been declared") }
+        }
+    }
+}
+
 priv fn compile_func_proto(mut c: Compiler, name: str, params: Vec<str>, body: u32, is_async: bool, has_rest: bool, is_arrow: bool) -> u32 fails { JsError } {
     if c.funcs.len() >= MAX_FN_NEST_DEPTH {
         fail js_compile_err("maximum function nesting depth exceeded")
@@ -1749,8 +2185,14 @@ priv fn compile_func_proto(mut c: Compiler, name: str, params: Vec<str>, body: u
     }
     let is_class_ctor: bool = c.class_ctor
     c.class_ctor = false
-    let ctor_fields: str = std.mem.take(mut c.ctor_fields)
-    c.name_hint = ""
+    let ctor_fields: bool = c.ctor_fields
+    c.ctor_fields = false
+    fc.this_guarded = c.guard_this
+    c.guard_this = false
+    let outer_sup: SuperCtx = c.sup
+    if !is_arrow { c.sup = c.fn_sup }
+    c.fn_sup = NO_SUPER
+    let is_method: bool = !is_arrow && c.sup.home != SUPER_NONE && !is_class_ctor
     c.funcs.push(move fc)
 
     if needs_arguments {
@@ -1822,8 +2264,21 @@ priv fn compile_func_proto(mut c: Compiler, name: str, params: Vec<str>, body: u
         c.set_top(t)
     }
     bind_captured_this(mut c)?
+    if ctor_fields { emit_field_init(mut c)? }
     let var_names: Vec<str> = []
     collect_var_names(c.ast, body, mut var_names, 0u32)?
+    let own_body: u32 = body
+    let preamble: Vec<u32> = []
+    if c.ast.param_stmts.lookup(body) is .Some(n) && c.ast.stmts[body.to_u64()] is .Block { stmts } {
+        for i in 0u64..n.to_u64() { preamble.push(stmts[i]) }
+        own_body = stmts[n.to_u64()]
+    }
+    if !preamble.is_empty() {
+        // Defaults and patterns run before the body's variables exist
+        predeclare(mut c, preamble.view_of(), false)?
+        for s in preamble { compile_stmt(mut c, s)? }
+        separate_vars(mut c, preamble, var_names)?
+    }
     declare_vars(mut c, var_names)?
 
     // Cache read-only `const` upvalues indexed in this function into local registers at entry
@@ -1840,7 +2295,7 @@ priv fn compile_func_proto(mut c: Compiler, name: str, params: Vec<str>, body: u
             if decls.contains(cname) || c.funcs[cur_fi].captured_names.contains(cname) { continue }
             if find_local_in(c, cur_fi, cname).is_some() { continue }
             if find_const_val(c, cname).is_some() { continue }
-            if !is_const_upval_in_enclosing(c, cur_fi, cname) { continue }
+            if !is_const_upval_in_enclosing(c, cur_fi, cname) || upval_may_be_uninit(c, cname) { continue }
             if find_slot(c, cname) is .Some(s) {
                 let r: u8 = c.alloc_reg()?
                 let arr: u8 = emit_scope_ref(mut c, s, r)?
@@ -1859,9 +2314,11 @@ priv fn compile_func_proto(mut c: Compiler, name: str, params: Vec<str>, body: u
         }
     }
 
-    if !ctor_fields.is_empty() { emit_field_init(mut c, ctor_fields)? }
-    compile_stmt(mut c, body)?
-    let _ = c.emit(enc_op(OP_RET_UNDEF, 0u8, 0u8, 0u8, 0u32))
+    refuse_param_redeclaration(c, params, preamble, own_body)?
+    compile_stmt(mut c, own_body)?
+    if c.funcs[c.cur_idx()].this_guarded { emit_check_this(mut c)? }
+    emit_function_end(mut c, is_arrow || is_method)
+    c.sup = outer_sup
 
     let finished: FuncComp = c.funcs.pop() catch {
         std.NotFound { .. } => fail js_compile_err("compiler function stack underflow")
@@ -1955,9 +2412,10 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
                         },
                     }
                 },
-                .Iter | .EnumKeys => {
+                .Iter | .EnumKeys | .NonNull => {
                     let ar: u8 = compile_expr_any(mut c, arg)?
-                    let _ = c.emit(enc_op(OP_ITER_LIST, dst, ar, if op == .EnumKeys { 1u8 } else { 0u8 }, 0u32))
+                    let mode: u64 = if op == .Iter { ITER_ALL } else if op == .EnumKeys { ITER_KEYS } else { ITER_NONNULL }
+                    let _ = c.emit(enc_op(OP_ITER_LIST, dst, ar, mode.to_u8(), 0u32))
                 },
                 _ => {
                     // `typeof undeclared` is "undefined", not a ReferenceError
@@ -1979,7 +2437,7 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
                         .BitNot => OP_BIT_NOT,
                         .Typeof => OP_TYPEOF,
                         .Await => OP_AWAIT,
-                        .Void | .Delete | .Iter | .EnumKeys => OP_NOP,
+                        .Void | .Delete | .Iter | .EnumKeys | .NonNull => OP_NOP,
                     }
                     let _ = c.emit(enc_op(opc, dst, ar, 0u8, 0u32))
                 },
@@ -2016,6 +2474,18 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
                             let _ = c.emit(enc_op(OP_MOVE, dst, tmp, 0u8, 0u32))
                         }
                     }
+                },
+                .Member { .. } | .Index { .. } if is_super_member(c, arg) => {
+                    let r: SuperRef = compile_super_ref(mut c, arg)?
+                    let tmp: u8 = c.alloc_reg()?
+                    emit_get_super(mut c, tmp, r)
+                    if !is_prefix {
+                        let _ = c.emit(enc_op(OP_POS, tmp, tmp, 1u8, 0u32))
+                        let _ = c.emit(enc_op(OP_MOVE, dst, tmp, 0u8, 0u32))
+                    }
+                    let _ = c.emit(enc_op(inc_op, tmp, 0u8, 0u8, 0u32))
+                    emit_set_super(mut c, r, tmp)
+                    if is_prefix { let _ = c.emit(enc_op(OP_MOVE, dst, tmp, 0u8, 0u32)) }
                 },
                 .Member { obj, prop, .. } => {
                     let pname: str = prop.clone()
@@ -2232,6 +2702,8 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
         },
         .Assign { op, left, right } => {
             match c.ast.exprs[left.to_u64()] {
+                .Member { prop, .. } if op == .Define => compile_field(mut c, prop.clone(), right)?,
+                .Member { .. } | .Index { .. } if is_super_member(c, left) => compile_super_assign(mut c, op, left, right, dst)?,
                 .Ident { name } => {
                     let nm: str = name.clone()
                     if op == .AndAssign || op == .OrAssign || op == .NullishAssign {
@@ -2258,7 +2730,7 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
                         let fi: u64 = c.cur_idx()
                         if find_local_in(c, fi, nm) is .Some((reg, false, false)) && !is_pending_local(c, nm) && !expr_assigns(c.ast, right, nm, 0u32) {
                             if op == .AddAssign && c.ast.exprs[right.to_u64()] is .Index { obj: aobj, idx: aidx, .. } {
-                                let (base_idx, off) = split_index_offset(c.ast, aidx)
+                                let (base_idx, off) = split_index_offset(c, aidx)
                                 let (obj_r, idx_r) = compile_operands(mut c, aobj, base_idx)?
                                 let _ = c.emit(enc_op(OP_GET_ELEM_ADD_TO, reg, obj_r, idx_r, off))
                             } else if op == .AddAssign && c.ast.exprs[right.to_u64()] is .Binary { op: .Mul, left: ml, right: mr } {
@@ -2290,26 +2762,6 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
                 },
                 .Member { obj, prop, .. } => {
                     let pname: str = prop.clone()
-                    if is_super_ref(c, obj) {
-                        if op == .AndAssign || op == .OrAssign || op == .NullishAssign { fail js_compile_err("logical assignment to 'super' properties is not supported") }
-                        let vr: u8 = c.alloc_reg()?
-                        if op == .Assign {
-                            compile_expr_into(mut c, right, vr)?
-                        } else {
-                            let cur: u8 = c.alloc_reg()?
-                            emit_get_super(mut c, cur, pname)?
-                            let rr: u8 = compile_expr_any(mut c, right)?
-                            emit_binop(mut c, assign_op_to_bin(op), vr, cur, rr)
-                        }
-                        let base_r: u8 = emit_super_base(mut c)?
-                        let this_r: u8 = c.alloc_reg()?
-                        emit_load_this(mut c, this_r)?
-                        let sid: u32 = c.intern_str(pname)
-                        let _ = c.emit(enc_op(OP_SET_SUPER, base_r, vr, this_r, sid))
-                        if dst != vr { let _ = c.emit(enc_op(OP_MOVE, dst, vr, 0u8, 0u32)) }
-                        c.set_top(saved_top)
-                        return
-                    }
                     let obj_r: u8 = compile_operand(mut c, obj, [right])?
                     let sid: u32 = c.intern_str(pname)
                     let ic: u8 = c.alloc_ic()
@@ -2331,7 +2783,6 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
                             c.patch_imm(j_skip, c.cur_pc())
                         }
                     } else if op == .Assign {
-                        c.name_hint = if c.ast.exprs[right.to_u64()] is .FuncExpr { name: fnm, .. } && fnm.is_empty() { pname.clone() } else { "" }
                         let vr: u8 = compile_expr_any(mut c, right)?
                         let _ = c.emit(enc_op(OP_SET_PROP, obj_r, vr, ic, sid))
                         if dst != vr { let _ = c.emit(enc_op(OP_MOVE, dst, vr, 0u8, 0u32)) }
@@ -2345,13 +2796,13 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
                     }
                 },
                 .Index { obj, idx, .. } => {
-                    let (base_idx, off) = split_index_offset(c.ast, idx)
+                    let (base_idx, off) = split_index_offset(c, idx)
                     if op == .Assign && c.ast.exprs[obj.to_u64()] is .Ident { name: oname } {
                         let nm: str = oname.clone()
                         let fi: u64 = c.cur_idx()
                         if find_local_in(c, fi, nm) is .None {
                             // The array is read last, so this is only valid if nothing can rebind it first
-                            let stable: bool = is_const_upval(c, nm) || !(expr_has_effects(c.ast, base_idx, 0u32) || expr_has_effects(c.ast, right, 0u32))
+                            let stable: bool = (is_const_upval(c, nm) && !upval_may_be_uninit(c, nm)) || !(expr_has_effects(c.ast, base_idx, 0u32) || expr_has_effects(c.ast, right, 0u32))
                             if stable && resolve_upval(mut c, fi, nm)? is .Some(uv_idx) {
                                 let (idx_r, vr) = compile_operands(mut c, base_idx, right)?
                                 let _ = c.emit(enc_op(OP_SET_UPVAL_ELEM, uv_idx, idx_r, vr, off))
@@ -2399,15 +2850,11 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
                             let _ = c.emit(enc_op(OP_SET_ELEM_OFF, obj_r, idx_r, vr, off))
                         }
                         if dst != vr { let _ = c.emit(enc_op(OP_MOVE, dst, vr, 0u8, 0u32)) }
-                    } else if op == .AddAssign && !expr_has_effects(c.ast, right, 0u32) {
-                        // The element is read after `right`, which is only right if `right` cannot change it
+                    } else if op == .AddAssign && c.unused_expr == expr_id && !expr_has_effects(c.ast, right, 0u32) {
+                        // The element is read after `right`, which is only right if `right` cannot change
+                        // it. The sum itself is lost: a typed array stores it rounded or wrapped.
                         let vr: u8 = compile_expr_any(mut c, right)?
                         let _ = c.emit(enc_op(OP_ADD_ELEM_OFF, obj_r, idx_r, vr, off))
-                        if off == 0u32 {
-                            let _ = c.emit(enc_op(OP_GET_ELEM, dst, obj_r, idx_r, 0u32))
-                        } else {
-                            let _ = c.emit(enc_op(OP_GET_ELEM_OFF, dst, obj_r, idx_r, off))
-                        }
                     } else {
                         let cur: u8 = c.alloc_reg()?
                         if off == 0u32 {
@@ -2443,12 +2890,12 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
                 c.set_top(saved_top)
                 return
             }
-            let pname: str = prop.clone()
             if is_super_ref(c, obj) {
-                emit_get_super(mut c, dst, pname)?
+                emit_get_super(mut c, dst, compile_super_ref(mut c, expr_id)?)
                 c.set_top(saved_top)
                 return
             }
+            let pname: str = prop.clone()
             let obj_r: u8 = compile_expr_any(mut c, obj)?
             let sid: u32 = c.intern_str(pname)
             let ic: u8 = c.alloc_ic()
@@ -2460,12 +2907,17 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
                 c.set_top(saved_top)
                 return
             }
-            let (base_idx, off) = split_index_offset(c.ast, idx)
+            if is_super_ref(c, obj) {
+                emit_get_super(mut c, dst, compile_super_ref(mut c, expr_id)?)
+                c.set_top(saved_top)
+                return
+            }
+            let (base_idx, off) = split_index_offset(c, idx)
             if c.ast.exprs[obj.to_u64()] is .Ident { name: oname } {
                 let nm: str = oname.clone()
                 let fi: u64 = c.cur_idx()
                 if find_local_in(c, fi, nm) is .None {
-                    let stable: bool = is_const_upval(c, nm) || !expr_has_effects(c.ast, base_idx, 0u32)
+                    let stable: bool = (is_const_upval(c, nm) && !upval_may_be_uninit(c, nm)) || !expr_has_effects(c.ast, base_idx, 0u32)
                     if stable && resolve_upval(mut c, fi, nm)? is .Some(uv_idx) {
                         let idx_r: u8 = compile_expr_any(mut c, base_idx)?
                         let _ = c.emit(enc_op(OP_GET_UPVAL_ELEM, dst, uv_idx, idx_r, off))
@@ -2489,37 +2941,40 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
                 c.set_top(saved_top)
                 return
             }
-            if c.ast.exprs[callee.to_u64()] is .Ident { name: sup_nm } && sup_nm == "super" {
-                if c.cur_super.is_empty() { fail js_compile_err("'super' is only valid inside a class that extends another") }
-                let sup_r: u8 = c.alloc_reg()?
-                emit_load_ident(mut c, c.cur_super.clone(), sup_r)?
-                let this_r: u8 = c.alloc_reg()?
-                emit_load_this(mut c, this_r)?
-                let arr_r: u8 = compile_args_array(mut c, arg_ids)?
-                let _ = c.emit(enc_op(OP_SUPER_CALL, sup_r, sup_r, arr_r, this_r.to_u32()))
-                if !c.cur_fields.is_empty() { emit_field_init(mut c, c.cur_fields.clone())? }
-                let _ = c.emit(enc_op(OP_LOAD_PRIM, dst, 0u8, 0u8, 0u32))
+            if is_super_ref(c, callee) {
+                compile_super_call(mut c, arg_ids, dst)?
                 c.set_top(saved_top)
                 return
             }
-            if c.ast.exprs[callee.to_u64()] is .Member { obj: sobj, prop: sprop, .. } && c.ast.exprs[sobj.to_u64()] is .Ident { name: sup_nm } && sup_nm == "super" {
-                let sid: u32 = c.intern_str(sprop.clone())
-                let fn_r: u8 = emit_super_base(mut c)?
-                let _ = c.emit(enc_op(OP_GET_PROP, fn_r, fn_r, c.alloc_ic(), sid))
-                let this_r: u8 = c.alloc_reg()?
-                emit_load_this(mut c, this_r)?
+            if is_super_member(c, callee) {
+                let r: SuperRef = compile_super_ref(mut c, callee)?
+                let fn_r: u8 = c.alloc_reg()?
+                emit_get_super(mut c, fn_r, r)
                 let arr_r: u8 = compile_args_array(mut c, arg_ids)?
-                let _ = c.emit(enc_op(OP_CALL_SPREAD, dst, fn_r, arr_r, this_r.to_u32()))
+                let _ = c.emit(enc_op(OP_CALL_SPREAD, dst, fn_r, arr_r, r.this_r.to_u32()))
                 c.set_top(saved_top)
                 return
             }
             let has_spread: bool = for aid in arg_ids {
                 if c.ast.exprs[aid.to_u64()] is .Spread { .. } { break true }
             } else { false }
+            if args_affect_lookup(c, expr_id, callee, arg_ids.view_of()) {
+                let .Member { obj, prop, .. } = c.ast.exprs[callee.to_u64()] else { return }
+                let sid: u32 = c.intern_str(prop.clone())
+                let this_r: u8 = compile_operand(mut c, obj, arg_ids.view_of())?
+                let fn_r: u8 = c.alloc_reg()?
+                let _ = c.emit(enc_op(OP_GET_PROP, fn_r, this_r, c.alloc_ic(), sid))
+                let arr_r: u8 = compile_args_array(mut c, arg_ids)?
+                let _ = c.emit(enc_op(OP_CALL_SPREAD, dst, fn_r, arr_r, this_r.to_u32()))
+                c.set_top(saved_top)
+                return
+            }
             if has_spread {
                 if c.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
                     let sid: u32 = c.intern_str(prop.clone())
-                    let obj_r: u8 = compile_operand(mut c, obj, arg_ids.view_of())?
+                    let obj_id: u32 = obj
+                    let obj_r: u8 = compile_operand(mut c, obj_id, arg_ids.view_of())?
+                    guard_receiver(mut c, obj_id, obj_r, sid, arg_ids.view_of())
                     let arr_r: u8 = compile_args_array(mut c, arg_ids)?
                     let _ = c.emit(enc_op(OP_CALL_METHOD_SPREAD, dst, obj_r, arr_r, sid))
                 } else {
@@ -2603,7 +3058,9 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
             if c.ast.exprs[callee.to_u64()] is .Member { obj, prop, .. } {
                 let base: u8 = c.alloc_regs(argc + 1u64)?
                 let sid: u32 = c.intern_str(prop.clone())
-                compile_expr_into(mut c, obj, base)?
+                let obj_id: u32 = obj
+                compile_expr_into(mut c, obj_id, base)?
+                guard_receiver(mut c, obj_id, base, sid, arg_ids.view_of())
                 for i in 0u64..argc {
                     compile_expr_into(mut c, arg_ids[i], (base.to_u64() + 1 + i).to_u8())?
                 }
@@ -2673,6 +3130,9 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
         },
         .ObjectLit { props } => {
             let cnt: u64 = props.len()
+            let has_home: bool = literal_needs_home(c, props)?
+            begin_scope(mut c)
+            let home_r: u8 = if has_home { add_hidden_cell(mut c, VAR_HOME, 0u8)? } else { NO_REG }
             let has_dynamic: bool = for p in props {
                 if p.key == "..." || p.key == "__proto__" || c.ast.exprs[p.val.to_u64()] is .Spread { .. } || c.ast.exprs[p.val.to_u64()] is .ComputedProp { .. } {
                     break true
@@ -2682,7 +3142,7 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
             if !has_dynamic && cnt > 1 && cnt <= 32 {
                 for i in 0u64..cnt {
                     for j in (i + 1u64)..cnt {
-                        if props[i].key == props[j].key {
+                        if props[i].key == props[j].key || data_and_accessor(props[i].key, props[j].key) {
                             has_dup_key = true
                             break
                         }
@@ -2700,13 +3160,12 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
                     keys.push(sid)
                     val_ids.push(p.val)
                 }
-                let names: Vec<str> = Vec.with_capacity(cnt)
-                for k in keys { names.push(c.strings[k.to_u64()].clone()) }
                 let tpl_id: u32 = c.obj_templates.len().to_u32()
                 c.obj_templates.push(ObjTemplate { key_str_indices: keys })
                 let base: u8 = c.alloc_regs(cnt)?
                 for i in 0u64..cnt {
-                    compile_named(mut c, val_ids[i], (base.to_u64() + i).to_u8(), names[i])?
+                    if is_method_fn(c.ast, val_ids[i]) { c.fn_sup = METHOD_SUPER }
+                    compile_expr_into(mut c, val_ids[i], (base.to_u64() + i).to_u8())?
                 }
                 let _ = c.emit(enc_op(OP_NEW_OBJ_LIT, dst, base, cnt.to_u8(), tpl_id))
             } else {
@@ -2714,6 +3173,10 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
                 for p in props {
                     pairs.push((p.key.clone(), p.val))
                 }
+                // Plain writes are enough unless an accessor of this literal or its prototype could get in the way
+                let define: bool = for pair in pairs {
+                    if pair.0 == "__proto__" || pair.0.starts_with("\x01") || c.ast.exprs[pair.1.to_u64()] is .ComputedProp { .. } { break true }
+                } else { false }
                 let _ = c.emit(enc_op(OP_NEW_OBJ, dst, 0u8, 0u8, 0u32))
                 for pair in pairs {
                     let ttop: u8 = c.top()
@@ -2721,9 +3184,17 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
                         let spr: u8 = compile_expr_any(mut c, sp_e)?
                         let _ = c.emit(enc_op(OP_OBJ_SPREAD, dst, spr, 0u8, 0u32))
                     } else if c.ast.exprs[pair.1.to_u64()] is .ComputedProp { key: ke, val: ve } {
-                        let (kr, vr) = compile_operands(mut c, ke, ve)?
-                        let _ = c.emit(enc_op(OP_SET_ELEM, dst, kr, vr, 0u32))
+                        let (kr, vr) = compile_computed_prop(mut c, ke, ve, METHOD_SUPER)?
+                        let _ = c.emit(enc_op(OP_DEF_ELEM, dst, kr, vr, 0u32))
+                    } else if define && pair.0 != "__proto__" {
+                        let kr: u8 = c.alloc_reg()?
+                        let sid: u32 = c.intern_str(pair.0)
+                        let _ = c.emit(enc_op(OP_LOAD_STR, kr, 0u8, 0u8, sid))
+                        if is_method_fn(c.ast, pair.1) { c.fn_sup = METHOD_SUPER }
+                        let vr: u8 = compile_expr_any(mut c, pair.1)?
+                        let _ = c.emit(enc_op(OP_DEF_ELEM, dst, kr, vr, 0u32))
                     } else {
+                        if is_method_fn(c.ast, pair.1) { c.fn_sup = METHOD_SUPER }
                         let vr: u8 = compile_expr_any(mut c, pair.1)?
                         let sid: u32 = c.intern_str(pair.0)
                         let ic: u8 = c.alloc_ic()
@@ -2732,14 +3203,16 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
                     c.set_top(ttop)
                 }
             }
+            if has_home { let _ = c.emit(enc_op(OP_SET_CELL, home_r, dst, 0u8, 0u32)) }
+            end_scope(mut c)
         },
         .FuncExpr { name, params, body, is_arrow_expr, is_async, has_rest, binds_name } => {
-            let hint: str = std.mem.take(mut c.name_hint)
-            let fname: str = if name.is_empty() { hint } else { name.clone() }
+            let anonymous: bool = name.is_empty()
+            let fname: str = if anonymous { c.ast.fn_names.lookup(expr_id) ?? "" } else { name.clone() }
             let fparams: Vec<str> = params.clone()
             let fi: u64 = c.cur_idx()
             // `const f = function g() { g(); }`: `g` is visible only inside the function itself
-            if binds_name && !fname.is_empty() && c.funcs[fi].captured_names.contains(fname) {
+            if binds_name && !anonymous && c.funcs[fi].captured_names.contains(fname) {
                 begin_scope(mut c)
                 let cell_r: u8 = c.alloc_reg()?
                 let _ = c.emit(enc_op(OP_LOAD_PRIM, cell_r, 0u8, 0u8, 0u32))
@@ -2763,6 +3236,15 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
         .Comma { left, right } => {
             compile_expr_into(mut c, left, dst)?
             compile_expr_into(mut c, right, dst)?
+        },
+        .StmtExpr { body, result } => {
+            let .Block { stmts } = c.ast.stmts[body.to_u64()] else { return }
+            let list: Vec<u32> = stmts.clone()
+            begin_scope(mut c)
+            predeclare(mut c, list.view_of(), false)?
+            for s in list { compile_stmt(mut c, s)? }
+            compile_expr_into(mut c, result, dst)?
+            end_scope(mut c)
         },
         .Spread { arg } => {
             compile_expr_into(mut c, arg, dst)?
@@ -2840,6 +3322,7 @@ priv fn compile_effect(mut c: Compiler, expr_id: u32) fails { JsError } {
     let saved_top: u8 = c.top()
     let start: u64 = c.cur_pc().to_u64()
     let tmp: u8 = c.alloc_reg()?
+    c.unused_expr = expr_id
     compile_expr_into(mut c, expr_id, tmp)?
     c.set_top(saved_top)
     // The last instruction may only put the value in `tmp`. It has to stay if a jump goes to what follows it.
@@ -2847,11 +3330,94 @@ priv fn compile_effect(mut c: Compiler, expr_id: u32) fails { JsError } {
     let n: u64 = c.funcs[fi].code.len()
     if n <= start { return }
     let last: u64 = c.funcs[fi].code[n - 1u64]
-    let op: u8 = dec_op(last)
-    let reads_back: bool = (op == OP_GET_ELEM || op == OP_GET_ELEM_OFF) && n - 1u64 > start && dec_op(c.funcs[fi].code[n - 2u64]) == OP_ADD_ELEM_OFF
-    if dec_a(last) != tmp.to_u64() || (op != OP_MOVE && !reads_back) { return }
+    if dec_a(last) != tmp.to_u64() || dec_op(last) != OP_MOVE { return }
     for i in start..n { if dec_imm(c.funcs[fi].code[i]).to_u64() == n { return } }
     let _ = c.funcs[fi].code.pop() catch { std.NotFound { .. } => 0u64 }
+}
+
+/// Record the accessors among `props`. Returns whether one has a computed name.
+priv fn note_accessors(ast: Ast, props: Vec<ObjProp>, mut out: std.SecureMap<str, bool>) -> bool {
+    let computed: bool = false
+    for p in props {
+        if p.key.starts_with(ACC_GET) {
+            out.insert(p.key[ACC_LEN..].clone(), true)
+        } else if p.key.starts_with(ACC_SET) {
+            if !out.contains(p.key[ACC_LEN..]) { out.insert(p.key[ACC_LEN..].clone(), false) }
+        } else if ast.exprs[p.val.to_u64()] is .ComputedProp { key, .. } && is_accessor_key(ast, key) {
+            computed = true
+        }
+    }
+    computed
+}
+
+/// `[k]` of a computed accessor, as lowered by the parser.
+priv fn is_accessor_key(ast: Ast, key: u32) -> bool {
+    ast.exprs[key.to_u64()] is .Template { parts, .. } && parts[0].starts_with("\x01")
+}
+
+/// True when evaluating the arguments of call `call_id` may show that the method was looked up too late:
+/// they assign a property of that name, or the property is a getter and they run code.
+priv fn args_affect_lookup(c: Compiler, call_id: u32, callee: u32, args: [u32]) -> bool {
+    let .Member { obj, prop, .. } = c.ast.exprs[callee.to_u64()] else { return false }
+    if c.accessor_names.get_cloned(prop) == .Some(true) { return args_have_effects(c.ast, args) }
+    // Nodes are numbered in source order, so the ones between the callee and the call are the arguments
+    for i in (callee + 1u32)..call_id {
+        let target: u32 = match c.ast.exprs[i.to_u64()] {
+            .Assign { left, .. } => left,
+            .Update { arg, .. } | .Unary { op: .Delete, arg } => arg,
+            _ => continue,
+        }
+        match c.ast.exprs[target.to_u64()] {
+            .Member { prop: p2, .. } if p2 == prop => return true,
+            .Index { obj: o2, .. } => {
+                if c.ast.exprs[o2.to_u64()] is .Ident { name: n2 } && c.ast.exprs[obj.to_u64()] is .Ident { name } && n2 == name { return true }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn args_have_effects(ast: Ast, args: [u32]) -> bool {
+    for a in args { if expr_has_effects(ast, a, 0u32) { return true } }
+    false
+}
+
+/// `obj.name(args)` with a nullish `obj` throws before the arguments run. The check is only emitted when
+/// they do something visible, and the throwing code sits behind the function.
+priv fn guard_receiver(mut c: Compiler, obj: u32, recv: u8, name_sid: u32, args: [u32]) {
+    let never_nullish: bool = match c.ast.exprs[obj.to_u64()] {
+        .Str { .. } | .Template { .. } | .Num { .. } | .Int { .. } | .BigInt { .. } | .ArrayLit { .. } | .ObjectLit { .. } | .NewExpr { .. } | .FuncExpr { .. } | .Regex { .. } => true,
+        .Ident { name } => !is_name_bound_locally(c, name) && (name == "console" || (name.byte(0) >= 'A' && name.byte(0) <= 'Z')),
+        _ => false,
+    }
+    if never_nullish || !args_have_effects(c.ast, args) { return }
+    let j: u64 = c.emit(enc_op(OP_JMP_NULLISH, recv, 0u8, 0u8, 0u32))
+    let fi: u64 = c.cur_idx()
+    c.funcs[fi].nullish_calls.push((j, recv, name_sid))
+}
+
+/// A constructor that returns without having called super() throws.
+priv fn emit_check_this(mut c: Compiler) fails { JsError } {
+    let t: u8 = c.alloc_reg()?
+    emit_load_this(mut c, t)?
+    c.set_top(t)
+}
+
+/// End the function: the implicit return, then the code for calls on a nullish receiver. The last
+/// instruction tells the VM whether `new` refuses the function.
+priv fn emit_function_end(mut c: Compiler, no_new: bool) {
+    let flag: u8 = if no_new { 1u8 } else { 0u8 }
+    let _ = c.emit(enc_op(OP_RET_UNDEF, flag, 0u8, 0u8, 0u32))
+    let fi: u64 = c.cur_idx()
+    let calls: Vec<(u64, u8, u32)> = std.mem.take(mut c.funcs[fi].nullish_calls)
+    if calls.is_empty() { return }
+    for call in calls {
+        let (j, recv, sid) = call
+        c.patch_imm(j, c.cur_pc())
+        let _ = c.emit(enc_op(OP_GET_PROP, recv, recv, 255u8, sid)) // always throws
+    }
+    let _ = c.emit(enc_op(OP_RET_UNDEF, flag, 0u8, 0u8, 0u32))
 }
 
 /// Compile the function part of a call. The second result is the register holding the receiver of an
@@ -2889,6 +3455,13 @@ priv fn compile_opt_link(mut c: Compiler, id: u32, this_r: u8, mut nullish: Vec<
         compile_expr_into(mut c, id, r)?
         return r
     }
+    if is_super_member(c, id) {
+        let r: SuperRef = compile_super_ref(mut c, id)?
+        if this_r != NO_REG { let _ = c.emit(enc_op(OP_MOVE, this_r, r.this_r, 0u8, 0u32)) }
+        emit_get_super(mut c, r.this_r, r)
+        c.set_top(r.this_r + 1u8)
+        return r.this_r
+    }
     match c.ast.exprs[id.to_u64()] {
         .Member { obj, prop, optional } => {
             let sid: u32 = c.intern_str(prop.clone())
@@ -2918,11 +3491,13 @@ priv fn compile_opt_link(mut c: Compiler, id: u32, this_r: u8, mut nullish: Vec<
             // Built-in methods exist only as method calls, not as property values
             if !is_opt && !has_spread && c.ast.exprs[callee.to_u64()] is .Member { obj, prop, optional } {
                 let sid: u32 = c.intern_str(prop.clone())
+                let recv_id: u32 = obj
                 let r: u8 = compile_opt_link(mut c, obj, NO_REG, mut nullish)?
                 if optional { nullish.push(c.emit(enc_op(OP_JMP_NULLISH, r, 0u8, 0u8, 0u32))) }
                 let top: u8 = c.top()
                 let base: u8 = c.alloc_regs(arg_ids.len() + 1u64)?
                 let _ = c.emit(enc_op(OP_MOVE, base, r, 0u8, 0u32))
+                if !optional { guard_receiver(mut c, recv_id, base, sid, arg_ids.view_of()) }
                 for i in 0u64..arg_ids.len() { compile_expr_into(mut c, arg_ids[i], (base.to_u64() + 1u64 + i).to_u8())? }
                 let _ = c.emit(enc_op(OP_CALL_METHOD, r, base, arg_ids.len().to_u8(), sid))
                 c.set_top(top)
@@ -3108,10 +3683,33 @@ priv fn check_fast_for(c: Compiler, cond: u32, update: u32) -> Option<(u8, u32, 
         false
     }
     if !lim_invariant { return .None }
-    if find_local_in(c, fi, cname) is .Some((reg, is_cell, _)) && !is_cell {
+    if find_local_in(c, fi, cname) is .Some((reg, false, false)) {
         return .Some((reg, c_right, is_le))
     }
     .None
+}
+
+/// Compile the source of a `for-of` / `for-in` loop, which sees the loop's own variables uninitialised.
+priv fn compile_loop_source(mut c: Compiler, name: str, body: u32, iter: u32, dst: u8) fails { JsError } {
+    let names: Vec<str> = [name.clone()]
+    // A pattern in the loop head is lowered to a declaration at the start of the body
+    if name.starts_with(TMP_PREFIX) && c.ast.stmts[body.to_u64()] is .Block { stmts } { names = lexical_names(c.ast, stmts[0]) }
+    let used: std.SecureMap<str, bool> = std.SecureMap.with_key(c.sip_key)
+    scan_all_idents_expr(c.ast, iter, mut used, 0u32)?
+    let fi: u64 = c.cur_idx()
+    begin_scope(mut c)
+    for n in names {
+        if !used.contains(n) { continue }
+        let is_cell: bool = c.funcs[fi].captured_names.contains(n)
+        let reg: u8 = if is_cell { c.alloc_reg()? } else { NO_REG }
+        if is_cell {
+            let _ = c.emit(enc_op(OP_LOAD_PRIM, reg, 4u8, 0u8, 0u32))
+            let _ = c.emit(enc_op(OP_NEW_CELL, reg, reg, 0u8, 0u32))
+        }
+        c.funcs[fi].locals.push(LocalVar { name: n.clone(), reg, depth: c.funcs[fi].depth, is_cell, is_const: true, const_val: .None, pending: true, scope: NO_SCOPE, slot: 0u8, tdz: TDZ_ALWAYS })
+    }
+    compile_expr_into(mut c, iter, dst)?
+    end_scope(mut c)
 }
 
 priv fn compile_stmt(mut c: Compiler, stmt_id: u32) fails { JsError } {
@@ -3156,17 +3754,17 @@ priv fn compile_stmt(mut c: Compiler, stmt_id: u32) fails { JsError } {
                     if c.funcs[fi].locals[li].reg == NO_REG { top = c.top() }
                     let vr: u8 = if is_cell { c.alloc_reg()? } else { reg }
                     if init != NO_NODE {
-                        compile_named(mut c, init, vr, name)?
+                        compile_expr_into(mut c, init, vr)?
                     } else {
                         let _ = c.emit(enc_op(OP_LOAD_PRIM, vr, 0u8, 0u8, 0u32))
                     }
                     if is_cell { emit_init_cell(mut c, li, vr) }
                     if is_const && init != NO_NODE { c.funcs[fi].locals[li].const_val = try_const_num(c, init) }
                     c.funcs[fi].locals[li].reg = reg
-                    c.funcs[fi].locals[li].pending = false
+                    set_declared(mut c, li)
                     vr
                 }
-                if exported && !name.starts_with("__d") {
+                if exported && !name.starts_with(TMP_PREFIX) {
                     let sid: u32 = c.intern_str(name)
                     let _ = c.emit(enc_op(OP_EXPORT, val_r, 0u8, 0u8, sid))
                 }
@@ -3196,6 +3794,7 @@ priv fn compile_stmt(mut c: Compiler, stmt_id: u32) fails { JsError } {
         },
         .Return { arg } => {
             let fi: u64 = c.cur_idx()
+            if arg == NO_NODE && c.funcs[fi].this_guarded { emit_check_this(mut c)? }
             if !c.funcs[fi].finally_stack.is_empty() {
                 // Evaluate into a fresh register: the finally blocks may reassign a returned variable
                 let rv: u8 = c.alloc_reg()?
@@ -3264,6 +3863,7 @@ priv fn compile_stmt(mut c: Compiler, stmt_id: u32) fails { JsError } {
         .For { init_stmt, cond, update, body } => {
             begin_scope(mut c)
             if init_stmt != NO_NODE {
+                refuse_var_clash(c, lexical_names(c.ast, init_stmt), [body])?
                 predeclare(mut c, [init_stmt], false)?
                 compile_stmt(mut c, init_stmt)?
             }
@@ -3322,7 +3922,7 @@ priv fn compile_stmt(mut c: Compiler, stmt_id: u32) fails { JsError } {
                     let init_names: Vec<str> = Vec.with_capacity(items.len())
                     for it in items { init_names.push(it.name.clone()) }
                     for iname in init_names {
-                        if find_local_in(c, fi, iname) is .Some((reg, true, _)) {
+                        if find_local_in(c, fi, iname) is .Some((reg, true, _)) && find_slot(c, iname).is_none() {
                             loop_let_cells.push(reg)
                         }
                     }
@@ -3371,9 +3971,14 @@ priv fn compile_stmt(mut c: Compiler, stmt_id: u32) fails { JsError } {
             begin_scope(mut c)
             // OP_FOR_OF_STEP expects source, list and index in consecutive registers
             let src_reg: u8 = c.alloc_reg()?
-            compile_expr_into(mut c, iter, src_reg)?
+            if kind == .Var {
+                compile_expr_into(mut c, iter, src_reg)?
+            } else {
+                refuse_var_clash(c, [vname.clone()], [body])?
+                compile_loop_source(mut c, vname, body, iter, src_reg)?
+            }
             let list_reg: u8 = c.alloc_reg()?
-            let _ = c.emit(enc_op(OP_ITER_LIST, list_reg, src_reg, 0u8, 0u32))
+            let _ = c.emit(enc_op(OP_ITER_LIST, list_reg, src_reg, ITER_LOOP.to_u8(), 0u32))
             let idx_reg: u8 = c.alloc_reg()?
             let _ = c.emit(enc_op(OP_LOAD_INT, idx_reg, 0u8, 0u8, 0xFFFF_FFFFu32))
             let elem_reg: u8 = c.alloc_reg()?
@@ -3445,8 +4050,17 @@ priv fn compile_stmt(mut c: Compiler, stmt_id: u32) fails { JsError } {
             let all_stmts: Vec<u32> = []
             for b in case_bodies { for st in b { all_stmts.push(st) } }
             begin_scope(mut c)
-            predeclare(mut c, all_stmts.view_of(), true)?
             let fi: u64 = c.cur_idx()
+            // These need a cell that starts out uninitialised, as if a closure captured them
+            let boxed: Vec<str> = []
+            for n in cross_case_names(c, case_bodies)? {
+                if !c.funcs[fi].captured_names.contains(n) {
+                    c.funcs[fi].captured_names.insert(n.clone(), true)
+                    boxed.push(n.clone())
+                }
+            }
+            predeclare(mut c, all_stmts.view_of(), true)?
+            for n in boxed { let _ = c.funcs[fi].captured_names.remove(n) }
             c.push_loop(.None, true)
             let case_jumps: Vec<u64> = Vec.with_capacity(case_conds.len())
             let default_idx: Option<u64> = .None
@@ -3457,6 +4071,7 @@ priv fn compile_stmt(mut c: Compiler, stmt_id: u32) fails { JsError } {
                     case_jumps.push(0u64)
                 } else {
                     let vr: u8 = compile_expr_any(mut c, case_conds[i])?
+                    c.set_top(cmp_r + 1u8)
                     let _ = c.emit(enc_op(OP_SEQ, cmp_r, disc_r, vr, 0u32))
                     let j: u64 = c.emit(enc_op(OP_JMP_TRUE, cmp_r, 0u8, 0u8, 0u32))
                     case_jumps.push(j)
@@ -3639,6 +4254,7 @@ priv fn compile_export_lists(mut c: Compiler, root_stmts: Vec<u32>) fails { JsEr
 priv fn compile_class(mut c: Compiler, stmt_id: u32) fails { JsError } {
     let .ClassDecl { name, super_name, ctor, methods, statics, fields, static_init, exported } = c.ast.stmts[stmt_id.to_u64()] else { return }
     let cname: str = name.clone()
+    let shown_name: str = c.ast.class_names.lookup(stmt_id) ?? cname
     let sname: str = super_name.clone()
     let ctor_e: u32 = ctor
     let is_exported: bool = exported
@@ -3648,6 +4264,14 @@ priv fn compile_class(mut c: Compiler, stmt_id: u32) fails { JsError } {
     for st in statics { slist.push((st.key.clone(), st.val)) }
     let field_ids: Vec<u32> = fields.clone()
     let static_ids: Vec<u32> = static_init.clone()
+    for f in field_ids { refuse_arguments(c, f)? }
+    for f in static_ids { refuse_arguments(c, f)? }
+
+    let used: std.SecureMap<str, bool> = std.SecureMap.with_key(c.sip_key)
+    scan_class_members(c.ast, c.ast.stmts[stmt_id.to_u64()], mut used, 0u32)?
+    let derived: bool = !sname.is_empty()
+    let has_fields: bool = !field_ids.is_empty()
+    let uses_super: bool = used.contains("super")
 
     let fi: u64 = c.cur_idx()
     let li: u64 = take_pending(mut c, cname, false)?
@@ -3656,71 +4280,80 @@ priv fn compile_class(mut c: Compiler, stmt_id: u32) fails { JsError } {
     let reg: u8 = c.funcs[fi].locals[li].reg
     let top: u8 = c.top()
     let cls_r: u8 = if is_cell { c.alloc_reg()? } else { reg }
+    let sup_r: u8 = c.alloc_reg()?
+    if derived { emit_load_ident(mut c, sname, sup_r)? } else { let _ = c.emit(enc_op(OP_LOAD_PRIM, sup_r, 0u8, 0u8, 0u32)) }
 
-    let prev_super: str = std.mem.replace(mut c.cur_super, sname.clone())
-    let prev_fields: str = std.mem.replace(mut c.cur_fields, if field_ids.is_empty() { "" } else { cname.clone() })
-    let prev_static: bool = c.cur_super_static
-    c.cur_super_static = false
-    // A derived class initialises its fields when super() returns, any other class before its body runs
-    c.ctor_fields = if sname.is_empty() { c.cur_fields.clone() } else { "" }
+    begin_scope(mut c)
+    // The parent class and the prototype are fixed here, whatever happens to the variables later
+    let parent_r: u8 = if uses_super || (derived && ctor_e == NO_NODE) { add_hidden_cell(mut c, VAR_PARENT, 0u8)? } else { NO_REG }
+    let home_r: u8 = if uses_super { add_hidden_cell(mut c, VAR_HOME, 0u8)? } else { NO_REG }
+    let fields_r: u8 = if has_fields { add_hidden_cell(mut c, VAR_FIELDS, 0u8)? } else { NO_REG }
+    // Inside its body the class name is a constant
+    let inner: u64 = c.funcs[fi].locals.len()
+    let inner_r: u8 = if !cname.starts_with(TMP_PREFIX) && used.contains(cname) { add_hidden_cell(mut c, cname, 4u8)? } else { NO_REG }
+    if inner_r != NO_REG {
+        c.funcs[fi].locals[inner].pending = true
+        c.funcs[fi].locals[inner].tdz = if class_is_lazy(c.ast, stmt_id) { TDZ_SAFE } else { TDZ_UNTIL_DECLARED }
+    }
 
+    c.fn_sup = SuperCtx { home: SUPER_PROTO, ctor: derived, fields: derived && has_fields, guarded: false, derived }
     c.class_ctor = true
+    // A derived class initialises its fields when super() returns, any other class before its body runs
+    c.ctor_fields = !derived && has_fields
     if ctor_e != NO_NODE {
         let .FuncExpr { params, body, has_rest, .. } = c.ast.exprs[ctor_e.to_u64()] else { return }
         let cparams: Vec<str> = params.clone()
         let (cbody, crest) = (body, has_rest)
-        let pid: u32 = compile_func_proto(mut c, cname, cparams, cbody, false, crest, false)?
+        c.guard_this = derived && !super_comes_first(c, ctor_e)?
+        c.fn_sup.guarded = c.guard_this
+        let pid: u32 = compile_func_proto(mut c, shown_name, cparams, cbody, false, crest, false)?
         let _ = c.emit(enc_op(OP_CLOSURE, cls_r, 0u8, 0u8, pid))
-    } else if !sname.is_empty() {
+    } else if derived {
         let sup_id: u32 = c.ast.add_expr(.Ident { name: "super" })
         let args_id: u32 = c.ast.add_expr(.Ident { name: "__sargs" })
         let sp_e: u32 = c.ast.add_expr(.Spread { arg: args_id })
         let call_e: u32 = c.ast.add_expr(.Call { callee: sup_id, args: [sp_e] })
         let call_s: u32 = c.ast.add_stmt(.ExprStmt { expr: call_e })
-        let pid: u32 = compile_func_proto(mut c, cname, ["__sargs"], call_s, false, true, false)?
+        let pid: u32 = compile_func_proto(mut c, shown_name, ["__sargs"], call_s, false, true, false)?
         let _ = c.emit(enc_op(OP_CLOSURE, cls_r, 0u8, 0u8, pid))
     } else {
         let empty_b: u32 = c.ast.add_stmt(.Empty)
-        let pid: u32 = compile_func_proto(mut c, cname, [], empty_b, false, false, false)?
+        let pid: u32 = compile_func_proto(mut c, shown_name, [], empty_b, false, false, false)?
         let _ = c.emit(enc_op(OP_CLOSURE, cls_r, 0u8, 0u8, pid))
     }
 
     let proto_r: u8 = c.alloc_reg()?
     let _ = c.emit(enc_op(OP_NEW_OBJ, proto_r, 0u8, 0u8, 0u32))
-    let sup_r: u8 = c.alloc_reg()?
-    if sname.is_empty() {
-        let _ = c.emit(enc_op(OP_LOAD_PRIM, sup_r, 0u8, 0u8, 0u32))
-    } else {
-        emit_load_ident(mut c, sname, sup_r)?
+    let _ = c.emit(enc_op(OP_CLASS_INIT, cls_r, proto_r, sup_r, if derived { 1u32 } else { 0u32 }))
+    if home_r != NO_REG { let _ = c.emit(enc_op(OP_SET_CELL, home_r, proto_r, 0u8, 0u32)) }
+    if parent_r != NO_REG {
+        if !derived { let _ = c.emit(enc_op(OP_ITER_LIST, sup_r, cls_r, ITER_PROTO.to_u8(), 0u32)) }
+        let _ = c.emit(enc_op(OP_SET_CELL, parent_r, sup_r, 0u8, 0u32))
     }
-    let _ = c.emit(enc_op(OP_CLASS_INIT, cls_r, proto_r, sup_r, if sname.is_empty() { 0u32 } else { 1u32 }))
-    for mp in mlist { compile_class_member(mut c, proto_r, mp.0, mp.1)? }
-    c.cur_super_static = true
-    for sp in slist { compile_class_member(mut c, cls_r, sp.0, sp.1)? }
-    c.cur_super_static = false
-    if !field_ids.is_empty() {
-        let body: u32 = c.ast.add_stmt(.Block { stmts: field_ids })
-        let pid: u32 = compile_func_proto(mut c, "", [], body, false, false, false)?
-        let f: u8 = c.alloc_reg()?
-        let _ = c.emit(enc_op(OP_CLOSURE, f, 0u8, 0u8, pid))
-        let sid: u32 = c.intern_str(KEY_FIELDS)
-        let _ = c.emit(enc_op(OP_SET_PROP, cls_r, f, c.alloc_ic(), sid))
+    let in_proto: SuperCtx = SuperCtx { home: SUPER_PROTO, ctor: false, fields: false, guarded: false, derived }
+    let in_class: SuperCtx = SuperCtx { home: SUPER_PARENT, ctor: false, fields: false, guarded: false, derived }
+    for mp in mlist { compile_class_member(mut c, proto_r, mp.0, mp.1, in_proto)? }
+    // The members of the class body are non-enumerable; properties added later are not
+    if mlist.len() > 0u64 { emit_define(mut c, proto_r, KEY_HIDDEN_END, proto_r)? }
+    for sp in slist { compile_class_member(mut c, cls_r, sp.0, sp.1, in_class)? }
+    if slist.len() > 0u64 { emit_define(mut c, cls_r, KEY_HIDDEN_END, cls_r)? }
+    if has_fields {
+        let f: u8 = compile_initialiser(mut c, field_ids, in_proto)?
+        let _ = c.emit(enc_op(OP_SET_CELL, fields_r, f, 0u8, 0u32))
     }
-    if is_cell { emit_init_cell(mut c, li, cls_r) }
-    c.funcs[fi].locals[li].pending = false
+    if inner_r != NO_REG {
+        let _ = c.emit(enc_op(OP_SET_CELL, inner_r, cls_r, 0u8, 0u32))
+        set_declared(mut c, inner)
+    }
     if !static_ids.is_empty() {
-        c.cur_super_static = true
-        let body: u32 = c.ast.add_stmt(.Block { stmts: static_ids })
-        let pid: u32 = compile_func_proto(mut c, "", [], body, false, false, false)?
-        let f: u8 = c.alloc_reg()?
-        let _ = c.emit(enc_op(OP_CLOSURE, f, 0u8, 0u8, pid))
+        let f: u8 = compile_initialiser(mut c, static_ids, in_class)?
         let args: u8 = c.alloc_reg()?
         let _ = c.emit(enc_op(OP_NEW_ARR, args, 0u8, 0u8, 0u32))
         let _ = c.emit(enc_op(OP_CALL_SPREAD, f, f, args, cls_r.to_u32()))
     }
-    c.cur_super = prev_super
-    c.cur_fields = prev_fields
-    c.cur_super_static = prev_static
+    end_scope(mut c)
+    if is_cell { emit_init_cell(mut c, li, cls_r) }
+    set_declared(mut c, li)
     if is_exported {
         let sid: u32 = c.intern_str(cname)
         let _ = c.emit(enc_op(OP_EXPORT, cls_r, 0u8, 0u8, sid))
@@ -3728,15 +4361,40 @@ priv fn compile_class(mut c: Compiler, stmt_id: u32) fails { JsError } {
     c.set_top(top)
 }
 
-priv fn compile_class_member(mut c: Compiler, target_r: u8, key: str, val: u32) fails { JsError } {
+/// Define own property `key` of the object in `obj_r`, whatever its prototype has.
+priv fn emit_define(mut c: Compiler, obj_r: u8, key: str, val_r: u8) fails { JsError } {
+    let top: u8 = c.top()
+    let kr: u8 = c.alloc_reg()?
+    let _ = c.emit(enc_op(OP_LOAD_STR, kr, 0u8, 0u8, c.intern_str(key)))
+    let _ = c.emit(enc_op(OP_DEF_ELEM, obj_r, kr, val_r, 0u32))
+    c.set_top(top)
+}
+
+priv fn refuse_arguments(c: Compiler, field: u32) fails { JsError } {
+    if stmt_uses_arguments(c.ast, field, 0u32) { fail js_compile_err("'arguments' is not allowed in class field initializer or static initialization block") }
+}
+
+/// Closure that runs field initialisers and static blocks on its `this`.
+priv fn compile_initialiser(mut c: Compiler, move stmts: Vec<u32>, sup: SuperCtx) -> u8 fails { JsError } {
+    let body: u32 = c.ast.add_stmt(.Block { stmts })
+    c.fn_sup = sup
+    let pid: u32 = compile_func_proto(mut c, "", [], body, false, false, false)?
+    let f: u8 = c.alloc_reg()?
+    let _ = c.emit(enc_op(OP_CLOSURE, f, 0u8, 0u8, pid))
+    f
+}
+
+priv fn compile_class_member(mut c: Compiler, target_r: u8, key: str, val: u32, sup: SuperCtx) fails { JsError } {
     let top: u8 = c.top()
     if c.ast.exprs[val.to_u64()] is .ComputedProp { key: ke, val: ve } {
-        let (kr, vr) = compile_operands(mut c, ke, ve)?
-        let _ = c.emit(enc_op(OP_SET_ELEM, target_r, kr, vr, 0u32))
+        let (kr, vr) = compile_computed_prop(mut c, ke, ve, sup)?
+        let _ = c.emit(enc_op(OP_DEF_ELEM, target_r, kr, vr, 0u32))
     } else {
+        let kr: u8 = c.alloc_reg()?
+        let _ = c.emit(enc_op(OP_LOAD_STR, kr, 0u8, 0u8, c.intern_str(key)))
+        c.fn_sup = sup
         let vr: u8 = compile_expr_any(mut c, val)?
-        let sid: u32 = c.intern_str(key)
-        let _ = c.emit(enc_op(OP_SET_PROP, target_r, vr, c.alloc_ic(), sid))
+        let _ = c.emit(enc_op(OP_DEF_ELEM, target_r, kr, vr, 0u32))
     }
     c.set_top(top)
 }
@@ -3766,6 +4424,23 @@ priv fn compile_module_opts(name: str, src: str, sip_key: std.crypto.SipKey, top
         scan_nested_captures_stmt(ast, sid, mut main_fc.captured_names, 0u32)?
     }
 
+    let accessor_names: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key)
+    let computed_accessors: bool = false
+    let uses_super: bool = false
+    for e in ast.exprs {
+        match e {
+            .ObjectLit { props } => { if note_accessors(ast, props, mut accessor_names) { computed_accessors = true } },
+            .Ident { name: id } => { if id == "super" { uses_super = true } },
+            _ => {},
+        }
+    }
+    for s in ast.stmts {
+        if s is .ClassDecl { methods, statics, .. } {
+            if note_accessors(ast, methods, mut accessor_names) { computed_accessors = true }
+            if note_accessors(ast, statics, mut accessor_names) { computed_accessors = true }
+        }
+    }
+
     let c: Compiler = Compiler {
         ast,
         sip_key,
@@ -3788,14 +4463,17 @@ priv fn compile_module_opts(name: str, src: str, sip_key: std.crypto.SipKey, top
         funcs: [main_fc],
         is_top_level: true,
         rec_depth: 0u32,
-        cur_super: "",
-        cur_super_static: false,
-        cur_fields: "",
-        ctor_fields: "",
+        sup: NO_SUPER,
+        fn_sup: NO_SUPER,
         class_ctor: false,
-        name_hint: "",
+        ctor_fields: false,
+        guard_this: false,
+        unused_expr: NO_NODE,
         next_scope: 0u32,
         fold_pending: false,
+        accessor_names,
+        computed_accessors,
+        uses_super,
     }
 
     bind_captured_this(mut c)?
@@ -3821,7 +4499,7 @@ priv fn compile_module_opts(name: str, src: str, sip_key: std.crypto.SipKey, top
         compile_stmt(mut c, sid)?
     }
     compile_export_lists(mut c, root_stmts)?
-    let _ = c.emit(enc_op(OP_RET_UNDEF, 0u8, 0u8, 0u8, 0u32))
+    emit_function_end(mut c, false)
 
     let main_done: FuncComp = c.funcs.pop() catch {
         std.NotFound { .. } => fail js_compile_err("compiler stack error")

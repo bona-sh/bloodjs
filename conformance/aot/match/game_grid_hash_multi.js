@@ -1,0 +1,6 @@
+// open addressing hash map with tombstones, load factor and rehash-in-place
+const CAP = 64, EMPTY = -1, TOMB = -2, keys = new Int32Array(CAP).fill(EMPTY), vals = new Float64Array(CAP); let count = 0, probes = 0; const hsh = (k) => Math.imul(k, 0x9E3779B1) >>> 26; const key = (x, y) => (x + 512) * 1024 + (y + 512);
+function put(k, v) { let i = hsh(k), first = -1; for (let n = 0; n < CAP; n++, i = (i + 1) & (CAP - 1)) { probes++; const c = keys[i]; if (c === k) { vals[i] += v; return false; } if (c === TOMB && first < 0) first = i; if (c === EMPTY) { if (first < 0) first = i; break; } } if (first < 0) return false; keys[first] = k; vals[first] = v; count++; return true; } function get(k) { let i = hsh(k); while (keys[i] !== EMPTY) { if (keys[i] === k) return vals[i]; i = (i + 1) & (CAP - 1); } return undefined; } function del(k) { for (let i = hsh(k); keys[i] !== EMPTY; i = i + 1 & CAP - 1) if (keys[i] === k) { keys[i] = TOMB; count--; return true; } return false; }
+export const systems = [{ name: "x", run(ctx) { const t = ctx.transforms;
+for (let i = 0; i < 12; i++) put(key(i * ctx.tick % 9 - 4, i % 5 - 2), i + 0.5); let gone = 0; for (let i = -4; i < 0; i++) gone += del(key(i, -1)); const v = get(key(0, 0)), w = get(key(400, 3)); ctx.hud.score = count * 1e6 + probes * 10 + (v === undefined ? 0 : v) + (w === undefined ? 0.25 : 0) + gone * 1e4;
+} }];

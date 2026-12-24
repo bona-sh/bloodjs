@@ -6,8 +6,11 @@ export interface NativePaths {
 }
 
 export interface KernelOptions {
+  /** Integer from 0 to 4294967295; 0 means 1. Default 1. */
   entities?: number;
+  /** Integer from 0 to 4294967295; 0 means 1. Default 1. */
   frames?: number;
+  /** Seconds per frame. Default 1/60, also used for `NaN` and `Infinity`. */
   dt?: number;
 }
 
@@ -49,6 +52,7 @@ export function resolveNativePaths(): Promise<NativePaths | null>;
 export function isJitAvailable(): Promise<boolean>;
 export function compileAndRunFn(code: string, fnName: string, arg0: number): Promise<JitFnResult>;
 export function runKernel(code: string, options?: KernelOptions): Promise<JitKernelResult>;
+/** The value arrives as JSON: `NaN` and `Infinity` become `null`. */
 export function evalNative<T = unknown>(code: string, options?: NativeEvalOptions): Promise<NativeEvalResult<T>>;
 export function runBenchmarks(): Promise<JitBenchmarkRow[]>;
 

@@ -1,0 +1,7 @@
+// behaviour tree with an explicit stack
+const SUCCESS = 1, FAIL = 2, RUNNING = 3; const TYPE = [1, 2, 9, 3, 2, 9, 9, 9], KIDS = [1, 4, 0, 0, 5, 0, 0, 0], NEXT = [-1, 3, -1, 4, -1, 6, 7, -1]; const bb = { energy: 5, dist: 10, shots: 0 }; const leafs = new Uint8Array(8), stackN = new Int32Array(16), stackS = new Uint8Array(16);
+function leaf(n) { leafs[n]++; switch (n) { case 2: return bb.energy < 3 ? SUCCESS : FAIL; case 5: if (bb.dist > 3) { bb.dist -= 1.5; bb.energy--; return RUNNING; } return SUCCESS; case 6: return bb.energy > 0 ? SUCCESS : FAIL; case 7: bb.shots++; bb.energy -= 2; return SUCCESS; } return FAIL; }
+function tickTree() { let n = 0, sp = 0, r = 0; for (let guard = 0; guard < 100; guard++) { const ty = TYPE[n]; if (ty === 1 || ty === 2) { stackN[sp++] = n; n = KIDS[n] === 1 ? 2 : KIDS[n] | 0; if (ty === 1 && n === 4) n = 1; continue; } r = ty === 3 ? (bb.energy += 4, SUCCESS) : leaf(n); while (sp > 0) { const p = stackN[sp - 1] | 0, sel = TYPE[p] === 1; if (r === RUNNING || (sel ? r === SUCCESS : r === FAIL) || NEXT[n] < 0) { n = p; sp--; } else { n = NEXT[n] | 0; break; } } if (sp === 0) return r; } return r; }
+export const systems = [{ name: "x", run(ctx) { const t = ctx.transforms;
+let h = 0; for (let i = 0; i < 9; i++) h = h * 4 + tickTree() | 0; ctx.hud.score = h; t[0] = bb.energy; t[1] = bb.dist; t[2] = bb.shots; for (let i = 0; i < 8; i++) t[12 + i] = leafs[i];
+} }];
