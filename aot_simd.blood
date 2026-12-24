@@ -1,0 +1,631 @@
+namespace bloodjs
+
+// Which code may run without its branches, and which loops may run several iterations at once.
+//
+// Works on the analysed IR only and prints nothing: `aot_emit_simd.blood` turns the answers into
+// Blood source, and any other back end can ask the same questions.
+//
+// A loop runs in chunks of SIMD_LANES iterations. Inside a chunk every statement runs for all lanes
+// before the next statement starts, in the order of the source; what is left over at the end runs in the
+// ordinary loop. So of two operations A and B, A first in the source, the only pairs whose order
+// changes are "B in an earlier iteration, A in a later one" within one chunk. The chunk gives the loop's
+// results exactly when no such pair touches the same memory or variable with a write:
+//
+//   variables   declared in the body (or compiler temporaries): each iteration has its own.
+//               Any other variable that the body assigns is *carried* from one iteration to the next. All
+//               its uses must lie in one statement, and that statement is *serial*: it runs lane by
+//               lane, in order. Sums are therefore added one by one, exactly as written.
+//   arrays      two arrays never overlap. Two accesses to one array are compared by index, which has to be
+//               linear in the loop variable (`Lin`), or else lie in disjoint ranges.
+//   effects     there are none besides assignments and stores.
+//
+// Lanes whose condition is false do not store and do not index: a load runs for them only when its index
+// is valid for every iteration of the loop. Arithmetic is done on f64 lanes with the operations that
+// JavaScript asks for, one for one, so a lane computes what the scalar code computes.
+
+pub const SIMD_LANES: i64 = 4i64
+
+const VEC_MASK_COST: u32 = 4u32
+const SIMD_MAX_ACCESSES: u64 = 400u64
+/// Loop variables, strides and offsets stay far below 2^53, so that lanes past the end cannot round.
+const SIMD_MAX_INT: f64 = 1125899906842624.0
+const SIMD_MAX_STEP: f64 = 1048576.0
+
+/// An integer that is `k * (loop variable) + c + the sum of coef * (variable the loop does not assign)`.
+pub struct Lin {
+    k: i64
+    c: i64
+    syms: Vec<(u32, i64)> // by variable, coefficients not zero
+}
+
+/// One access to an array, in the order of evaluation.
+pub struct VecAccess {
+    arr: u32
+    lin: Option<Lin>
+    at: AV         // the index, where the access runs
+    write: bool
+    group: u32     // the serial statement it belongs to, or NO_NODE
+}
+
+/// How to run a loop in chunks.
+pub struct VecPlan {
+    iv: u32                   // the loop variable
+    step: i64
+    range: AV                 // what `iv` can be inside the body
+    assigned: Vec<u32>        // by the condition or the body
+    locals: Vec<u32>          // those of them that each iteration has for itself
+    lins: Vec<(u32, Lin)>     // the locals that are linear in `iv`: only the first lane is needed
+    ints: Vec<u32>            // locals better kept as an i64 for each lane: indices read from an array
+    carried: Vec<u32>         // the other variables, if anything reads them
+    serial: Vec<u32>          // statements that run lane by lane
+    accesses: Vec<VecAccess>
+    group: u32
+    own: Vec<u32>             // locals declared in the current serial statement
+    masked: bool              // only some lanes may be running here
+    gain: u32                 // a rough count of what vectors save and of what they cost on top
+    cost: u32
+}
+
+// ---------------------------------------------------------------------------
+// Questions about nodes
+// ---------------------------------------------------------------------------
+
+/// Visit the operands of a node.
+priv fn aot_operands(g: Aot, id: u32) -> Vec<u32> {
+    let n: INode = g.node(id)
+    let out: Vec<u32> = []
+    if n.op == .Math || n.op == .Call {
+        for i in 0u32..n.b { out.push(g.kids[(n.a + i).to_u64()]) }
+        return out
+    }
+    for k in [n.a, n.b, n.c] { if k != NO_NODE { out.push(k) } }
+    out
+}
+
+/// Whether a node reads or assigns one of these variables.
+priv fn aot_mentions(g: Aot, id: u32, vs: Vec<u32>) -> bool {
+    if id == NO_NODE { return false }
+    let n: INode = g.node(id)
+    if (n.op == .Var || n.op == .Assign) && vs.contains(n.v) { return true }
+    if n.op == .Call && g.fns[n.v.to_u64()].uses_scalars { for v in vs { if g.vars[v.to_u64()].kind == .Module { return true } } }
+    for k in aot_operands(g, id) { if aot_mentions(g, k, vs) { return true } }
+    false
+}
+
+/// Whether some node of the tree is one of these operations.
+priv fn aot_has_op(g: Aot, id: u32, ops: Vec<IOp>) -> bool {
+    if id == NO_NODE { return false }
+    if ops.contains(g.node(id).op) { return true }
+    for k in aot_operands(g, id) { if aot_has_op(g, k, ops) { return true } }
+    false
+}
+
+priv fn aot_stmt_mentions(g: Aot, sid: u32, vs: Vec<u32>) -> bool {
+    let s: IStmt = g.stmts[sid.to_u64()]
+    match s.k {
+        .Expr => aot_mentions(g, s.a, vs),
+        .Decl => vs.contains(s.v) || aot_mentions(g, s.a, vs),
+        .Return => aot_mentions(g, s.a, vs),
+        .Break | .Continue => false,
+        .Scope => aot_list_mentions(g, s.b, vs),
+        .Switch => {
+            if aot_mentions(g, s.a, vs) { return true }
+            for l in g.cases[s.b.to_u64()] { if aot_list_mentions(g, l, vs) { return true } }
+            false
+        },
+        .If | .Loop => aot_mentions(g, s.a, vs) || aot_list_mentions(g, s.b, vs) || aot_list_mentions(g, s.c, vs),
+    }
+}
+
+priv fn aot_list_mentions(g: Aot, l: u32, vs: Vec<u32>) -> bool {
+    if l == NO_NODE { return false }
+    for s in g.lists[l.to_u64()] { if aot_stmt_mentions(g, s, vs) { return true } }
+    false
+}
+
+/// The same value in every iteration, computed without reading an array.
+pub fn VecPlan.uniform(p: VecPlan, g: Aot, id: u32) -> bool {
+    !g.eff(id) && !aot_has_op(g, id, [.Load, .Call]) && !aot_mentions(g, id, [p.iv]) && !aot_mentions(g, id, p.assigned)
+}
+
+// ---------------------------------------------------------------------------
+// Linear integers
+// ---------------------------------------------------------------------------
+
+priv fn lin_const(c: i64) -> Lin { Lin { k: 0i64, c, syms: [] } }
+
+/// `a + m * b`, or nothing when a coefficient gets out of hand.
+priv fn lin_add(a: Lin, b: Lin, m: i64) -> Option<Lin> {
+    let syms: Vec<(u32, i64)> = a.syms.clone()
+    for y in b.syms {
+        let at: Option<u64> = .None
+        for i in 0u64..syms.len() { if syms[i].0 == y.0 { at = .Some(i) } }
+        if at is .Some(i) { syms[i] = (y.0, syms[i].1 + m * y.1) } else { syms.push((y.0, m * y.1)) }
+    }
+    let kept: Vec<(u32, i64)> = []
+    for s in syms { if s.1 != 0i64 { kept.push(s) } }
+    kept.sort_by { (x: (u32, i64), y: (u32, i64)) -> std.Ordering => x.0.cmp(y.0) }
+    let r: Lin = Lin { k: a.k + m * b.k, c: a.c + m * b.c, syms: move kept }
+    if r.small() { .Some(move r) } else { .None }
+}
+
+pub fn Lin.small(l: Lin) -> bool {
+    if l.k.to_f64().abs() > SIMD_MAX_STEP || l.c.to_f64().abs() > SIMD_MAX_INT { return false }
+    for s in l.syms { if s.1.to_f64().abs() > SIMD_MAX_STEP { return false } }
+    true
+}
+
+priv fn lin_same_base(a: Lin, b: Lin) -> bool {
+    if a.syms.len() != b.syms.len() { return false }
+    for i in 0u64..a.syms.len() { if a.syms[i].0 != b.syms[i].0 || a.syms[i].1 != b.syms[i].1 { return false } }
+    true
+}
+
+/// Whether the variable is an i64 in the generated code that is never undefined.
+priv fn aot_int_var(g: Aot, v: u32) -> bool {
+    match (try em_var_rp(g, v)) {
+        .Ok(r) => r == .Int,
+        .Err(_) => false,
+    }
+}
+
+/// The node as a linear integer, if it is one that both i64 and f64 hold exactly in every iteration.
+pub fn VecPlan.linear(p: VecPlan, g: Aot, id: u32) -> Option<Lin> {
+    let .Some(l) = p.lin_node(g, id) else { return .None }
+    if p.reach(g, l).in_range(-AV_SAFE, AV_SAFE) { .Some(move l) } else { .None }
+}
+
+priv fn VecPlan.lin_node(p: VecPlan, g: Aot, id: u32) -> Option<Lin> {
+    let n: INode = g.node(id)
+    let av: AV = g.nval[id.to_u64()]
+    if n.eff || !av.fits_int() || av.nz { return .None }
+    if av.single() is .Some(x) { return if x.abs() <= SIMD_MAX_INT { .Some(lin_const(x.to_i64())) } else { .None } }
+    match n.op {
+        .Var => {
+            if n.v == p.iv { return .Some(Lin { k: 1i64, c: 0i64, syms: [] }) }
+            for l in p.lins { if l.0 == n.v { return .Some(l.1.clone()) } }
+            if p.assigned.contains(n.v) || !aot_int_var(g, n.v) { return .None }
+            .Some(Lin { k: 0i64, c: 0i64, syms: [(n.v, 1i64)] })
+        },
+        .Bin => {
+            let .Some(a) = p.linear(g, n.a) else { return .None }
+            let .Some(b) = p.linear(g, n.b) else { return .None }
+            match n.bop {
+                .Add => lin_add(a, b, 1i64),
+                .Sub => lin_add(a, b, -1i64),
+                .Mul => {
+                    if a.k == 0i64 && a.syms.is_empty() { return if a.small() && a.c.to_f64().abs() <= SIMD_MAX_STEP { lin_add(lin_const(0i64), b, a.c) } else { .None } }
+                    if b.k == 0i64 && b.syms.is_empty() && b.c.to_f64().abs() <= SIMD_MAX_STEP { lin_add(lin_const(0i64), a, b.c) } else { .None }
+                },
+                // `x | 0` where it changes nothing
+                .BitOr => if b.k == 0i64 && b.c == 0i64 && b.syms.is_empty() && g.nval[n.a.to_u64()].in_range(-AV_2_31, AV_2_31 - 1.0) { .Some(move a) } else { .None },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Every value a linear integer takes in the loop, whatever conditions guard its use.
+pub fn VecPlan.reach(p: VecPlan, g: Aot, l: Lin) -> AV {
+    let r: AV = av_add(av_mul(p.range, av_int(l.k.to_f64(), l.k.to_f64())), av_int(l.c.to_f64(), l.c.to_f64()))
+    for s in l.syms {
+        let x: AV = g.vars[s.0.to_u64()].sum
+        x.und = false
+        r = av_add(r, av_mul(x, av_int(s.1.to_f64(), s.1.to_f64())))
+    }
+    r
+}
+
+/// Whether an index is linear and names an element in every iteration, also where the loop skips it.
+pub fn VecPlan.free_index(p: VecPlan, g: Aot, arr: u32, idx: u32) -> bool {
+    let .Some(l) = p.linear(g, idx) else { return false }
+    aot_index_ok(g, true, arr, p.reach(g, l))
+}
+
+/// Whether two accesses to one array, `a` first in the source, may swap: `b` in some iteration and
+/// `a` in a later one of the same chunk meet at one element.
+priv fn vec_conflict(p: VecPlan, a: VecAccess, b: VecAccess) -> bool {
+    // Each names the numbers where it runs; without a number it touches nothing
+    if !a.at.has() || !b.at.has() || a.at.hi < b.at.lo || b.at.hi < a.at.lo { return false }
+    let .Some(x) = a.lin else { return true }
+    let .Some(y) = b.lin else { return true }
+    if !lin_same_base(x, y) || x.k != y.k { return true }
+    // x at iteration i + d is y at iteration i: k * step * d == y.c - x.c
+    for d in 1i64..SIMD_LANES { if x.k * p.step * d == y.c - x.c { return true } }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// The plan of a loop
+// ---------------------------------------------------------------------------
+
+/// The loop variable, its step, and the condition as `variable OP bound`.
+priv fn vec_header(g: Aot, s: IStmt) -> Option<(u32, i64, BinOp, u32)> {
+    if s.k != .Loop || s.flag || s.a == NO_NODE || s.c == NO_NODE || g.breaks[s.v.to_u64()] || g.eff(s.a) { return .None }
+    if g.lists[s.c.to_u64()].len() != 1u64 { return .None }
+    let u: IStmt = g.stmts[g.lists[s.c.to_u64()][0].to_u64()]
+    if u.k != .Expr || u.a == NO_NODE { return .None }
+    let set: INode = g.node(u.a)
+    if set.op != .Assign { return .None }
+    let sum: INode = g.node(set.a)
+    if sum.op != .Bin || !(sum.bop is .Add | .Sub) { return .None }
+    let l: INode = g.node(sum.a)
+    let r: INode = g.node(sum.b)
+    if l.op != .Var || l.v != set.v || r.op != .Num || r.num.trunc() != r.num || r.num == 0.0 || r.num.abs() > SIMD_MAX_STEP { return .None }
+    let step: i64 = if sum.bop == .Add { r.num.to_i64() } else { -r.num.to_i64() }
+    let c: INode = g.node(s.a)
+    if c.op != .Cmp { return .None }
+    let left: INode = g.node(c.a)
+    let right: INode = g.node(c.b)
+    let (op, bound) = if left.op == .Var && left.v == set.v { (c.bop, c.b) } else if right.op == .Var && right.v == set.v { (aot_flip(c.bop), c.a) } else { return .None }
+    // Once the last lane passes the condition, the lanes before it have passed too
+    let ok: bool = if step > 0i64 { op is .Lt | .Le } else { op is .Gt | .Ge }
+    if ok { .Some((set.v, step, op, bound)) } else { .None }
+}
+
+/// Whether and how a loop can run in chunks. The caller may still give up: this says what is exact, not
+/// what it knows how to write. `transforms` has to be known to be long enough (`aot_index_ok`).
+pub fn aot_vec_plan(g: Aot, sid: u32) -> Option<VecPlan> {
+    let s: IStmt = g.stmts[sid.to_u64()]
+    let .Some((iv, step, op, bound)) = vec_header(g, s) else { return .None }
+    if g.sets[s.w.to_u64()].contains(iv) || !aot_int_var(g, iv) { return .None }
+    let all: AV = g.vars[iv.to_u64()].sum
+    all.und = false
+    let range: AV = av_refine(all, op, g.nval[bound.to_u64()], true)
+    if !range.fits_int() || !range.in_range(-SIMD_MAX_INT, SIMD_MAX_INT) { return .None }
+    if (range.hi - range.lo) / step.to_f64().abs() + 1.0 < SIMD_LANES.to_f64() { return .None }
+    let p: VecPlan = VecPlan {
+        iv,
+        step,
+        range,
+        assigned: g.sets[s.w.to_u64()].clone(),
+        locals: [],
+        lins: [],
+        ints: [],
+        carried: [],
+        serial: [],
+        accesses: [],
+        group: NO_NODE,
+        own: [],
+        masked: false,
+        gain: 0u32,
+        cost: 0u32,
+    }
+    if !p.uniform(g, bound) { return .None }
+    let defs: Map<u32, u32> = Map.new()
+    if !vec_shape(g, mut p, mut defs, s.b, true) { return .None }
+    for v in p.assigned { if !p.locals.contains(v) && em_live(g, v) { p.carried.push(v) } }
+    for v in p.carried {
+        let .Some(at) = vec_only_user(g, s.b, v) else { return .None }
+        if !p.serial.contains(at) { p.serial.push(at) }
+    }
+    if !vec_list(g, mut p, defs, s.b) { return .None }
+    for i in 0u64..p.accesses.len() {
+        let a: VecAccess = p.accesses[i]
+        for j in i + 1u64..p.accesses.len() {
+            let b: VecAccess = p.accesses[j]
+            if a.arr != b.arr || (!a.write && !b.write) || (a.group != NO_NODE && a.group == b.group) { continue }
+            if vec_conflict(p, a, b) { return .None }
+        }
+    }
+    if p.gain < 4u32 || p.gain < p.cost { return .None }
+    .Some(move p)
+}
+
+/// Collect the variables that belong to one iteration, counting assignments, and refuse statements that
+/// leave an iteration other than by a `continue` at the end of an `if` of the body itself.
+priv fn vec_shape(g: Aot, mut p: VecPlan, mut defs: Map<u32, u32>, l: u32, tail: bool) -> bool {
+    let list: Vec<u32> = g.lists[l.to_u64()].clone()
+    for i in 0u64..list.len() {
+        let s: IStmt = g.stmts[list[i].to_u64()]
+        if !g.seen[list[i].to_u64()] { return true }
+        match s.k {
+            .Expr => vec_defs(g, mut p, mut defs, s.a),
+            .Decl => {
+                p.locals.push(s.v)
+                vec_def(mut defs, s.v)
+                vec_defs(g, mut p, mut defs, s.a)
+            },
+            .If => {
+                vec_defs(g, mut p, mut defs, s.a)
+                for k in [s.b, s.c] {
+                    if k == NO_NODE { continue }
+                    let n: u64 = g.lists[k.to_u64()].len()
+                    let skips: bool = k == s.b && tail && vec_skips(g, k)
+                    if !skips {
+                        if !vec_shape(g, mut p, mut defs, k, false) { return false }
+                        continue
+                    }
+                    for x in g.lists[k.to_u64()][0u64..n - 1u64] { if !vec_plain(g, x) { return false } }
+                    if !vec_shape(g, mut p, mut defs, k, true) { return false }
+                }
+            },
+            .Scope => if !vec_shape(g, mut p, mut defs, s.b, tail && i + 1u64 == list.len()) { return false },
+            .Continue => return tail,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether a list ends by skipping the rest of the iteration.
+priv fn vec_skips(g: Aot, l: u32) -> bool {
+    let n: u64 = g.lists[l.to_u64()].len()
+    n > 0u64 && g.stmts[g.lists[l.to_u64()][n - 1].to_u64()].k == .Continue
+}
+
+/// Whether a statement always reaches its end.
+priv fn vec_plain(g: Aot, sid: u32) -> bool {
+    let s: IStmt = g.stmts[sid.to_u64()]
+    match s.k {
+        .Expr | .Decl => true,
+        .If | .Scope => {
+            for k in [s.b, s.c] { if k != NO_NODE { for x in g.lists[k.to_u64()] { if !vec_plain(g, x) { return false } } } }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn vec_def(mut defs: Map<u32, u32>, v: u32) { defs.insert(v, (defs.get(v) ?? 0u32) + 1u32) }
+
+priv fn vec_defs(g: Aot, mut p: VecPlan, mut defs: Map<u32, u32>, id: u32) {
+    if id == NO_NODE || !g.eff(id) { return }
+    let n: INode = g.node(id)
+    if n.op == .Assign {
+        vec_def(mut defs, n.v)
+        if g.vars[n.v.to_u64()].kind == .Temp && !p.locals.contains(n.v) { p.locals.push(n.v) }
+    }
+    for k in aot_operands(g, id) { vec_defs(g, mut p, mut defs, k) }
+}
+
+/// The innermost statement that contains every use of a variable, unless that is the whole body.
+priv fn vec_only_user(g: Aot, l: u32, v: u32) -> Option<u32> {
+    let at: u32 = NO_NODE
+    for sid in g.lists[l.to_u64()] {
+        if !aot_stmt_mentions(g, sid, [v]) { continue }
+        if at != NO_NODE { return .None }
+        at = sid
+    }
+    if at == NO_NODE { return .None }
+    let s: IStmt = g.stmts[at.to_u64()]
+    if s.k == .Scope { return vec_only_user(g, s.b, v) }
+    if s.k != .If || aot_mentions(g, s.a, [v]) { return .Some(at) }
+    let then_uses: bool = aot_list_mentions(g, s.b, [v])
+    if then_uses && aot_list_mentions(g, s.c, [v]) { return .Some(at) }
+    vec_only_user(g, if then_uses { s.b } else { s.c }, v)
+}
+
+/// Record every access of a list in the order of evaluation, and the linear locals.
+priv fn vec_list(g: Aot, mut p: VecPlan, defs: Map<u32, u32>, l: u32) -> bool {
+    if l == NO_NODE { return true }
+    for sid in g.lists[l.to_u64()] {
+        if !g.seen[sid.to_u64()] { return true }
+        let s: IStmt = g.stmts[sid.to_u64()]
+        let outer: u32 = p.group
+        if p.group == NO_NODE && p.serial.contains(sid) {
+            // A `continue` belongs to the lanes, not to one of them; a declared variable to what follows
+            if !vec_plain(g, sid) || s.k == .Decl { return false }
+            p.group = sid
+            p.own = []
+            if s.k == .If { p.cost += VEC_MASK_COST }
+        }
+        let masked: bool = p.masked
+        let ok: bool = match s.k {
+            .Expr => vec_node(g, mut p, defs, s.a),
+            .Decl => {
+                p.own.push(s.v)
+                let done: bool = vec_node(g, mut p, defs, s.a)
+                vec_linear_local(g, mut p, defs, s.v, s.a)
+                done
+            },
+            .If => {
+                let ok: bool = vec_node(g, mut p, defs, s.a)
+                if p.group == NO_NODE && !p.uniform(g, s.a) {
+                    p.masked = true
+                    p.cost += VEC_MASK_COST
+                    // The lanes that did not `continue` run the rest of the list
+                    if vec_skips(g, s.b) { masked = true }
+                }
+                ok && vec_list(g, mut p, defs, s.b) && vec_list(g, mut p, defs, s.c)
+            },
+            .Scope => vec_list(g, mut p, defs, s.b),
+            _ => true,
+        }
+        p.group = outer
+        p.masked = masked
+        if !ok { return false }
+    }
+    true
+}
+
+/// A local that is set once, to a linear integer, is that integer wherever it is read.
+priv fn vec_linear_local(g: Aot, mut p: VecPlan, defs: Map<u32, u32>, v: u32, value: u32) {
+    if p.group != NO_NODE || (defs.get(v) ?? 0u32) != 1u32 || !em_live(g, v) || !aot_int_var(g, v) { return }
+    if p.linear(g, value) is .Some(l) { p.lins.push((v, l)) } else if g.vars[v.to_u64()].kind != .Temp && aot_int_tree(g, value) { p.ints.push(v) }
+}
+
+/// Whether a value comes from integers by integer operations alone.
+priv fn aot_int_tree(g: Aot, id: u32) -> bool {
+    let n: INode = g.node(id)
+    if n.eff || !g.nval[id.to_u64()].fits_int() { return false }
+    match n.op {
+        .Num | .Load => true,
+        .Var => aot_int_var(g, n.v),
+        .Bin => n.bop != .Div && aot_int_tree(g, n.a) && aot_int_tree(g, n.b),
+        _ => false,
+    }
+}
+
+priv fn vec_node(g: Aot, mut p: VecPlan, defs: Map<u32, u32>, id: u32) -> bool {
+    if id == NO_NODE { return true }
+    let n: INode = g.node(id)
+    if n.op == .Fill { return false }
+    for k in aot_operands(g, id) { if !vec_node(g, mut p, defs, k) { return false } }
+    if n.op == .Assign && p.locals.contains(n.v) {
+        // A local that outlives the serial statement would need its lanes put back together
+        if p.group != NO_NODE && !p.own.contains(n.v) && g.vars[n.v.to_u64()].kind != .Temp { return false }
+        vec_linear_local(g, mut p, defs, n.v, n.a)
+    }
+    if n.op == .Load || n.op == .Store { vec_access(g, mut p, n.v, n.a, n.op == .Store) }
+    if n.op == .Call {
+        let f: IFn = g.fns[n.v.to_u64()]
+        if f.eff { return false }
+        for v in p.assigned { if f.uses_scalars && g.vars[v.to_u64()].kind == .Module { return false } }
+        for a in f.arrs { p.accesses.push(VecAccess { arr: a, lin: .None, at: av_int(0.0, AV_MAX_LEN), write: false, group: p.group }) }
+    }
+    if p.group == NO_NODE && !p.uniform(g, id) && p.linear(g, id).is_none() {
+        // Where scalar code skips an operation, vectors often do it anyway for some other lane
+        let part: u32 = if p.masked { 1u32 } else { 2u32 }
+        let w: u32 = vec_weight(g, n)
+        p.gain += w * part
+        if w == 0u32 && !(n.op is .Var | .Assign | .Seq | .Load | .Cmp | .Not | .And | .Or | .Store) { p.cost += 6u32 / part }
+        if n.op == .Store && p.masked { p.cost += 2u32 }
+    }
+    p.accesses.len() <= SIMD_MAX_ACCESSES
+}
+
+priv fn vec_access(g: Aot, mut p: VecPlan, arr: u32, idx: u32, write: bool) {
+    // `a[t = i * 3]`
+    let at: u32 = if g.node(idx).op == .Assign { g.node(idx).a } else { idx }
+    p.accesses.push(VecAccess { arr, lin: p.linear(g, at), at: g.nval[idx.to_u64()], write, group: p.group })
+}
+
+/// How much a vector saves on an operation; 0 when it runs lane by lane, or is as cheap without.
+priv fn vec_weight(g: Aot, n: INode) -> u32 {
+    match n.op {
+        .Bin => match n.bop {
+            .Add | .Sub | .Mul => 1u32,
+            .Div => 2u32,
+            _ => 0u32,
+        },
+        .Cmp => if g.nval[n.a.to_u64()].fits_int() && g.nval[n.b.to_u64()].fits_int() { 0u32 } else { 1u32 },
+        .Neg | .Pos | .Cond => 1u32,
+        .Math => if vec_math(n) { if n.mf is .Sin | .Cos | .Atan2 | .Hypot { 8u32 } else { 2u32 } } else { 0u32 },
+        _ => 0u32,
+    }
+}
+
+/// The functions with a vector form that gives the scalar one's bits.
+pub fn vec_math(n: INode) -> bool {
+    match n.mf {
+        .Sqrt | .Abs | .Floor | .Ceil | .Trunc | .Round | .Sign | .Fround | .Sin | .Cos | .Atan2 | .Min | .Max | .ToNum => true,
+        .Hypot => n.b == 2u32,
+        _ => false,
+    }
+}
+
+/// `if (!ready) { ... ready = true }`: what runs once is not worth more code.
+pub fn aot_runs_once(g: Aot, s: IStmt) -> bool {
+    let c: INode = g.node(s.a)
+    if c.op != .Not || g.node(c.a).op != .Var { return false }
+    let v: u32 = g.node(c.a).v
+    if g.vars[v.to_u64()].kind != .Module { return false }
+    for sid in g.lists[s.b.to_u64()] {
+        let x: IStmt = g.stmts[sid.to_u64()]
+        if x.k == .Expr && x.a != NO_NODE && g.node(x.a).op == .Assign && g.node(x.a).v == v && av_truth(g.nval[x.a.to_u64()]) == (true, false) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Branches that cost more than what they skip
+// ---------------------------------------------------------------------------
+
+const SELECT_MAX_COST: u32 = 40u32
+
+/// Whether an `if` in a loop can compute its assignments always and then keep or drop them. That is exact
+/// when nothing in it can be noticed: no store, and no index or integer operation that relies on the
+/// condition. It is faster when the processor cannot guess the condition, which is likely for sums over the
+/// elements that pass a test in an innermost loop, and not for limits like `if (x > max) x = max`.
+pub fn aot_can_select(g: Aot, loop_sid: u32, sid: u32) -> bool {
+    if aot_has_loop(g, g.stmts[loop_sid.to_u64()].b) { return false }
+    let x: Sel = Sel { tested: [], risky: [], cost: 0u32 }
+    sel_stmt(g, sid, mut x) && x.cost <= SELECT_MAX_COST
+}
+
+priv struct Sel {
+    tested: Vec<u32> // variables in the conditions
+    risky: Vec<u32>  // variables whose range may be known better inside than outside
+    cost: u32
+}
+
+priv fn aot_has_loop(g: Aot, l: u32) -> bool {
+    if l == NO_NODE { return false }
+    for sid in g.lists[l.to_u64()] {
+        let s: IStmt = g.stmts[sid.to_u64()]
+        match s.k {
+            .Loop => return true,
+            .If | .Scope => if aot_has_loop(g, s.b) || aot_has_loop(g, s.c) { return true },
+            .Switch => for c in g.cases[s.b.to_u64()] { if aot_has_loop(g, c) { return true } },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn sel_stmt(g: Aot, sid: u32, mut x: Sel) -> bool {
+    if !g.seen[sid.to_u64()] { return false }
+    let s: IStmt = g.stmts[sid.to_u64()]
+    match s.k {
+        .If => {
+            let (t, f) = av_truth(g.nval[s.a.to_u64()])
+            if !t || !f || g.eff(s.a) || !sel_node(g, s.a, mut x) { return false }
+            sel_vars(g, s.a, mut x.tested)
+            sel_vars(g, s.a, mut x.risky)
+            for l in [s.b, s.c] { if l != NO_NODE && !sel_list(g, l, mut x) { return false } }
+            true
+        },
+        .Scope => sel_list(g, s.b, mut x),
+        .Decl => {
+            if aot_mentions(g, s.a, x.risky) { x.risky.push(s.v) }
+            !g.eff(s.a) && sel_node(g, s.a, mut x)
+        },
+        .Expr => {
+            let n: INode = g.node(s.a)
+            if n.op != .Assign || g.eff(n.a) || !em_live(g, n.v) || g.vars[n.v.to_u64()].kind == .Temp { return false }
+            // `if (d < best) best = d` mostly skips: a guess is better than waiting for `best`
+            if x.tested.contains(n.v) || !aot_mentions(g, n.a, [n.v]) { return false }
+            let ok: bool = sel_node(g, n.a, mut x)
+            x.risky.push(n.v)
+            x.cost += 1u32
+            ok
+        },
+        _ => false,
+    }
+}
+
+priv fn sel_list(g: Aot, l: u32, mut x: Sel) -> bool {
+    for s in g.lists[l.to_u64()] { if !sel_stmt(g, s, mut x) { return false } }
+    true
+}
+
+priv fn sel_vars(g: Aot, id: u32, mut out: Vec<u32>) {
+    let n: INode = g.node(id)
+    if n.op == .Var { out.push(n.v) }
+    for k in aot_operands(g, id) { sel_vars(g, k, mut out) }
+}
+
+priv fn sel_node(g: Aot, id: u32, mut x: Sel) -> bool {
+    let n: INode = g.node(id)
+    let av: AV = g.nval[id.to_u64()]
+    if av.is_bottom() { return false }
+    let free: bool = n.op is .Num | .Bool | .Undef | .Var
+    let int: bool = av.fits_int()
+    if !free && (n.op == .Load || int) && aot_mentions(g, id, x.risky) { return false }
+    let w: u32 = match n.op {
+        .Num | .Bool | .Undef | .Var => 0u32,
+        .Load | .Neg | .Cmp | .Not | .And | .Or | .Pos => 1u32,
+        .Bin => match n.bop {
+            .Add | .Sub | .Mul => 1u32,
+            .Div => if int { return false } else { 4u32 },
+            _ => return false,
+        },
+        .Math => if n.mf is .Abs | .Floor | .Ceil | .Trunc | .Fround { 1u32 } else if n.mf == .Sqrt { 4u32 } else { return false },
+        _ => return false,
+    }
+    x.cost += w
+    for k in aot_operands(g, id) { if !sel_node(g, k, mut x) { return false } }
+    true
+}
