@@ -1,18 +1,21 @@
 // BloodJS — Zero-JIT, confined, resumable JavaScript sandbox compiled from Blood to WebAssembly.
-// Works across Node 18+, Bun, Deno, Cloudflare Workers, and browsers with zero dependencies.
+// Works across Node 20+, Bun, Deno, Cloudflare Workers, and browsers with zero dependencies.
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-let cachedExports = null;
+let cachedEngine = null;
 let cachedModule = null;
 let initPromise = null;
+const enginesByModule = new WeakMap(); // for callers that pass their own WebAssembly.Module
 let workerThreadsPromise = null;
 
 async function defaultLoadWasmBytes() {
   const wasmUrl = new URL("./bloodjs.wasm", import.meta.url);
   if (typeof process !== "undefined" && process.versions && (process.versions.node || process.versions.bun)) {
-    const { readFile } = await import("node:fs/promises");
+    // Not a literal, so that browser bundlers leave it alone.
+    const fsModule = "node:fs/promises";
+    const { readFile } = await import(/* @vite-ignore */ /* webpackIgnore: true */ fsModule);
     return await readFile(wasmUrl);
   }
   const resp = await fetch(wasmUrl);
@@ -36,37 +39,78 @@ async function resolveWasmModule(wasmSource) {
 }
 
 /**
+ * A Wasm instance that can be replaced. Programs keep no state in it between calls, so after a trap
+ * (stack exhaustion, for example) a fresh instance serves the next caller.
+ */
+class Engine {
+  constructor(module, instance) {
+    this.module = module;
+    this._attach(instance);
+  }
+
+  _attach(instance) {
+    this.exports = instance.exports;
+    if (typeof this.exports.__wasm_call_ctors === "function") {
+      this.exports.__wasm_call_ctors();
+    }
+  }
+
+  /** The exports of a working instance. */
+  live() {
+    if (!this.exports) this._attach(new WebAssembly.Instance(this.module, {}));
+    return this.exports;
+  }
+
+  /** Run `fn(exports)`. If the code traps, replace the instance and return a failed packet. */
+  run(fn) {
+    const exports = this.live();
+    try {
+      return fn(exports);
+    } catch (err) {
+      this.exports = null; // its memory may be half-updated
+      const overflow = err instanceof RangeError || (typeof InternalError === "function" && err instanceof InternalError);
+      if (!overflow && !(err instanceof WebAssembly.RuntimeError)) throw err;
+      const message = `the program crashed the engine and was stopped (${err.message})`;
+      return failedPacket("runtime", "InternalError", message, `InternalError: ${message}`);
+    }
+  }
+}
+
+/**
  * Initialize (or return the cached) BloodJS WebAssembly instance.
  * Pass a `WebAssembly.Module` or `BufferSource` in environments without filesystem/relative fetch
  * (e.g. Cloudflare Workers `import wasm from "bloodjs/bloodjs.wasm"`).
  */
 export async function init(wasmSource) {
-  if (cachedExports && !wasmSource) return cachedExports;
-  if (initPromise && !wasmSource) return initPromise;
+  return (await loadEngine(wasmSource)).live();
+}
 
+async function loadEngine(wasmSource) {
+  if (!wasmSource) {
+    if (cachedEngine) return cachedEngine;
+    if (initPromise) return initPromise;
+  }
   const load = async () => {
-    let inst;
-    if (wasmSource instanceof WebAssembly.Module) {
-      inst = await WebAssembly.instantiate(wasmSource, {});
-    } else if (wasmSource) {
-      inst = (await WebAssembly.instantiate(wasmSource, {})).instance;
-    } else {
-      const mod = await resolveWasmModule(undefined);
-      inst = await WebAssembly.instantiate(mod, {});
-    }
-    const exp = inst.exports;
-    if (typeof exp.__wasm_call_ctors === "function") {
-      exp.__wasm_call_ctors();
-    }
-    if (!wasmSource) {
-      cachedExports = exp;
-    }
-    return exp;
+    const mod = await resolveWasmModule(wasmSource);
+    if (wasmSource && enginesByModule.has(mod)) return enginesByModule.get(mod);
+    const engine = new Engine(mod, await WebAssembly.instantiate(mod, {}));
+    if (wasmSource) enginesByModule.set(mod, engine);
+    if (!wasmSource) cachedEngine = engine;
+    return engine;
   };
-
   if (wasmSource) return load();
-  initPromise = load();
+  initPromise = load().catch((err) => {
+    initPromise = null; // let the next call try again
+    throw err;
+  });
   return initPromise;
+}
+
+// Limits cross into Wasm as u32, where 0 means "use the default". Clamp instead of wrapping around.
+function toU32Limit(n) {
+  n = Number(n);
+  if (n < 1) return 1;
+  return n >= 0xffffffff ? 0xffffffff : n >>> 0;
 }
 
 function allocBytes(exp, bytes) {
@@ -175,20 +219,19 @@ function decodeErrorPayload(raw) {
   return classifyPlainError(raw);
 }
 
+function failedPacket(errorKind, errorName, errorMessage, error = errorMessage) {
+  return {
+    status: 3,
+    payload: JSON.stringify({ errorKind, errorName, errorMessage, error }),
+    logs: [],
+    logEntries: [],
+    snapshot: new Uint8Array(0),
+  };
+}
+
 function decodePacket(bytes) {
   if (bytes.length < 13) {
-    return {
-      status: 3,
-      payload: JSON.stringify({
-        errorKind: "runtime",
-        errorName: "RuntimeError",
-        errorMessage: "bloodjs: malformed response packet",
-        error: "bloodjs: malformed response packet",
-      }),
-      logs: [],
-      logEntries: [],
-      snapshot: new Uint8Array(0),
-    };
+    return failedPacket("runtime", "RuntimeError", "bloodjs: malformed response packet");
   }
   let pos = 0;
   const status = bytes[pos++];
@@ -217,29 +260,40 @@ function callWithGrowingOutBuf(exp, invoke, initialCap = 131072) {
   for (let attempt = 0; attempt < 5; attempt++) {
     const outPtr = exp.blood_alloc(cap, 16) >>> 0;
     if (outPtr === 0) throw new Error("bloodjs: Wasm output buffer allocation failed");
-    try {
-      const n = invoke(outPtr, cap);
-      if (n === -100) {
-        const view = new Uint8Array(exp.memory.buffer, outPtr, 4);
-        const needed = readU32LE(view, 0);
-        cap = Math.max(cap * 2, needed + 64);
-        continue;
-      }
-      if (n < 0) {
-        throw new Error(`bloodjs: Wasm export returned error code ${n}`);
-      }
-      const copy = new Uint8Array(exp.memory.buffer, outPtr, n).slice();
-      return decodePacket(copy);
-    } finally {
+    // Nothing is freed when this throws: `Engine.run` then drops the whole instance.
+    const n = invoke(outPtr, cap);
+    if (n === -100) {
+      const needed = readU32LE(new Uint8Array(exp.memory.buffer, outPtr, 4), 0);
       exp.blood_free(outPtr, cap);
+      cap = Math.max(cap * 2, needed + 64);
+      continue;
     }
+    if (n < 0) {
+      throw new Error(`bloodjs: Wasm export returned error code ${n}`);
+    }
+    const copy = new Uint8Array(exp.memory.buffer, outPtr, n).slice();
+    exp.blood_free(outPtr, cap);
+    return decodePacket(copy);
   }
   throw new Error("bloodjs: response exceeded maximum output buffer growth");
 }
 
+/**
+ * Copy `inputs` (strings or bytes) into Wasm memory and call `invoke(exports, [ptr, len, ...], outPtr, outCap)`.
+ */
+function callWasm(engine, inputs, invoke) {
+  const data = inputs.map((x) => (typeof x === "string" ? encoder.encode(x) : x));
+  return engine.run((exp) => {
+    const allocs = data.map((bytes) => allocBytes(exp, bytes));
+    const args = allocs.flatMap((a) => [a.ptr, a.len]);
+    const pkt = callWithGrowingOutBuf(exp, (outPtr, outCap) => invoke(exp, args, outPtr, outCap));
+    for (const a of allocs) exp.blood_free(a.ptr, a.allocLen);
+    return pkt;
+  });
+}
+
 function encodeResolutions(resolutions) {
-  if (!Array.isArray(resolutions) || resolutions.length === 0) return "[]";
-  const wire = resolutions.map((r) => {
+  const wire = (Array.isArray(resolutions) ? resolutions : []).map((r) => {
     if (r.ok) {
       if (r.value === undefined || !Object.prototype.hasOwnProperty.call(r, "value")) {
         return { promiseId: r.promiseId, ok: true, valueType: "undefined", hasValue: false };
@@ -256,6 +310,8 @@ function encodeResolutions(resolutions) {
     }
     return errObj;
   });
+  // Bring the sandbox clock up to date for this step
+  wire.push({ wallMs: Date.now() });
   return JSON.stringify(wire);
 }
 
@@ -290,21 +346,19 @@ function buildSpecPayload(options = {}) {
     }
     if (Object.keys(det).length > 0) spec.determinism = det;
   }
+  // The Wasm module has no clock or entropy of its own. Date stays put while a call runs.
+  spec.wallMs = Date.now();
+  if (spec.determinism?.seed === undefined) spec.entropy = randomSeed();
   if (options.exit === true || (typeof options.exit === "string" && options.exit.length > 0)) {
     spec.exit = options.exit;
   }
   return spec;
 }
 
-function hasNonEmptySpec(options = {}) {
-  if (!options) return false;
-  if (options.globals && Object.keys(options.globals).length > 0) return true;
-  if (options.undefinedGlobals && options.undefinedGlobals.length > 0) return true;
-  if (options.determinism && (options.determinism.nowMs != null || options.determinism.seed != null)) return true;
-  if (options.exit === true || (typeof options.exit === "string" && options.exit.length > 0)) return true;
-  if (options.syncFns && options.syncFns.length > 0) return true;
-  if (options.syncNamespaces && Object.keys(options.syncNamespaces).length > 0) return true;
-  return false;
+// Seeds the script's Math.random().
+function randomSeed() {
+  const words = globalThis.crypto.getRandomValues(new Uint32Array(2));
+  return (words[0] & 0x1fffff) * 0x100000000 + words[1];
 }
 
 function makeAbortResult(signal, logs = [], logEntries = []) {
@@ -512,7 +566,6 @@ function raceWithDeadline(promise, { deadlineAt, timeoutMs, signal }) {
         if (signal) signal.removeEventListener("abort", onAbort);
         resolve({ __aborted: makeTimeoutResult(timeoutMs) });
       }, remaining);
-      if (typeof timer.unref === "function") timer.unref();
     }
     promise.then(
       (value) => {
@@ -567,7 +620,7 @@ export async function evalSync(code, options = {}) {
   }
   const maxSteps = options.maxSteps ?? 10_000_000;
   const maxMemKb = options.maxMemoryBytes ? Math.ceil(options.maxMemoryBytes / 1024) : 32768;
-  const specJson = hasNonEmptySpec(options) ? JSON.stringify(buildSpecPayload(options)) : "";
+  const specJson = JSON.stringify(buildSpecPayload(options));
 
   if (shouldUseWorker(options)) {
     const wt = await loadWorkerThreads();
@@ -582,8 +635,8 @@ export async function evalSync(code, options = {}) {
           op: "eval",
           specJson,
           code,
-          maxSteps: maxSteps >>> 0,
-          maxMemKb: maxMemKb >>> 0,
+          maxSteps: toU32Limit(maxSteps),
+          maxMemKb: toU32Limit(maxMemKb),
         });
         if (res && res.__aborted) return res.__aborted;
         return packetToEvalResult(res);
@@ -593,42 +646,24 @@ export async function evalSync(code, options = {}) {
     }
   }
 
-  const exp = await init(options.wasm);
+  const engine = await loadEngine(options.wasm);
   if (options.signal?.aborted) {
     return makeAbortResult(options.signal);
   }
-  const srcBytes = encoder.encode(code);
-  const src = allocBytes(exp, srcBytes);
-  const useSpec = specJson.length > 0 && typeof exp.bjs_eval_json_with_spec === "function";
-  const specAlloc = useSpec ? allocBytes(exp, encoder.encode(specJson)) : null;
-  try {
-    const pkt = callWithGrowingOutBuf(exp, (outPtr, outCap) =>
-      useSpec
-        ? exp.bjs_eval_json_with_spec(
-            specAlloc.ptr,
-            specAlloc.len,
-            src.ptr,
-            src.len,
-            maxSteps >>> 0,
-            maxMemKb >>> 0,
-            outPtr,
-            outCap
-          )
-        : exp.bjs_eval_json(src.ptr, src.len, maxSteps >>> 0, maxMemKb >>> 0, outPtr, outCap)
-    );
-    return packetToEvalResult(pkt);
-  } finally {
-    if (specAlloc) exp.blood_free(specAlloc.ptr, specAlloc.allocLen);
-    exp.blood_free(src.ptr, src.allocLen);
-  }
+  const pkt = callWasm(engine, specJson.length > 0 ? [specJson, code] : [code], (exp, args, outPtr, outCap) =>
+    specJson.length > 0
+      ? exp.bjs_eval_json_with_spec(...args, toU32Limit(maxSteps), toU32Limit(maxMemKb), outPtr, outCap)
+      : exp.bjs_eval_json(...args, toU32Limit(maxSteps), toU32Limit(maxMemKb), outPtr, outCap)
+  );
+  return packetToEvalResult(pkt);
 }
 
 /**
- * Low-level resumable BloodJS sandbox with verified `BJSS` v1 binary snapshots (`toBytes` / `fromBytes`).
+ * Low-level resumable BloodJS sandbox with verified `BJSS` binary snapshots (`toBytes` / `fromBytes`).
  */
 export class Sandbox {
-  constructor(exp, state) {
-    this._exp = exp;
+  constructor(engine, state) {
+    this._engine = engine;
     this._status = state.status;
     this._pendingCalls = state.pendingCalls;
     this._syncCalls = state.syncCalls ?? [];
@@ -643,7 +678,7 @@ export class Sandbox {
     this._snapshot = state.snapshot;
   }
 
-  static _fromPacket(exp, pkt, prevLogs = [], prevLogEntries = []) {
+  static _fromPacket(engine, pkt, prevLogs = [], prevLogEntries = []) {
     const logs = prevLogs.length > 0 ? prevLogs.concat(pkt.logs) : pkt.logs;
     const logEntries = prevLogEntries.length > 0 ? prevLogEntries.concat(pkt.logEntries) : pkt.logEntries;
     if (pkt.status === 0) {
@@ -652,7 +687,7 @@ export class Sandbox {
         rawCalls = JSON.parse(pkt.payload);
       } catch {}
       const pendingCalls = decodePendingCallsList(rawCalls);
-      return new Sandbox(exp, {
+      return new Sandbox(engine, {
         status: "pending",
         pendingCalls,
         syncCalls: [],
@@ -669,7 +704,7 @@ export class Sandbox {
     }
     if (pkt.status === 1) {
       const decoded = decodeOkPayload(pkt.payload);
-      return new Sandbox(exp, {
+      return new Sandbox(engine, {
         status: "ok",
         pendingCalls: [],
         syncCalls: decoded.syncCalls,
@@ -685,7 +720,7 @@ export class Sandbox {
       });
     }
     const err = decodeErrorPayload(pkt.payload);
-    return new Sandbox(exp, {
+    return new Sandbox(engine, {
       status: pkt.status === 2 ? "rejected" : "error",
       pendingCalls: [],
       syncCalls: err.syncCalls,
@@ -706,32 +741,23 @@ export class Sandbox {
    * global async/sync functions, determinism, and uncatchable `exit(val)`.
    */
   static async start(code, options = {}) {
-    const exp = await init(options.wasm);
+    const engine = await loadEngine(options.wasm);
     const spec = buildSpecPayload(options);
-    const specBytes = encoder.encode(JSON.stringify(spec));
-    const srcBytes = encoder.encode(code);
-    const sAlloc = allocBytes(exp, specBytes);
-    const cAlloc = allocBytes(exp, srcBytes);
     const maxSteps = options.maxSteps ?? 10_000_000;
     const maxMemKb = options.maxMemoryBytes ? Math.ceil(options.maxMemoryBytes / 1024) : 32768;
-    try {
-      const pkt = callWithGrowingOutBuf(exp, (outPtr, outCap) =>
-        exp.bjs_sandbox_start(sAlloc.ptr, sAlloc.len, cAlloc.ptr, cAlloc.len, maxSteps >>> 0, maxMemKb >>> 0, outPtr, outCap)
-      );
-      return Sandbox._fromPacket(exp, pkt);
-    } finally {
-      exp.blood_free(sAlloc.ptr, sAlloc.allocLen);
-      exp.blood_free(cAlloc.ptr, cAlloc.allocLen);
-    }
+    const pkt = callWasm(engine, [JSON.stringify(spec), code], (exp, args, outPtr, outCap) =>
+      exp.bjs_sandbox_start(...args, toU32Limit(maxSteps), toU32Limit(maxMemKb), outPtr, outCap)
+    );
+    return Sandbox._fromPacket(engine, pkt);
   }
 
   /**
-   * Restore a suspended sandbox from verified `BJSS` v1 bytes (e.g. loaded from disk, KV, or another process).
+   * Restore a suspended sandbox from verified `BJSS` bytes (e.g. loaded from disk, KV, or another process).
    */
   static async fromBytes(bytes, options = {}) {
-    const exp = await init(options.wasm);
+    const engine = await loadEngine(options.wasm);
     const snap = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
-    return new Sandbox(exp, {
+    return new Sandbox(engine, {
       status: "pending",
       pendingCalls: [],
       syncCalls: [],
@@ -762,7 +788,7 @@ export class Sandbox {
   get syncCalls() { return this._syncCalls; }
 
   /**
-   * Return the verified `BJSS` v1 binary snapshot of this suspended sandbox.
+   * Return the verified `BJSS` binary snapshot of this suspended sandbox.
    */
   toBytes() {
     return this._snapshot.slice();
@@ -776,19 +802,10 @@ export class Sandbox {
     if (this._snapshot.length === 0) {
       throw new Error("bloodjs: cannot step a sandbox without a suspended snapshot");
     }
-    const exp = this._exp;
-    const resBytes = encoder.encode(encodeResolutions(resolutions));
-    const snapAlloc = allocBytes(exp, this._snapshot);
-    const resAlloc = allocBytes(exp, resBytes);
-    try {
-      const pkt = callWithGrowingOutBuf(exp, (outPtr, outCap) =>
-        exp.bjs_sandbox_step(snapAlloc.ptr, snapAlloc.len, resAlloc.ptr, resAlloc.len, outPtr, outCap)
-      );
-      return Sandbox._fromPacket(exp, pkt, this._logs, this._logEntries);
-    } finally {
-      exp.blood_free(snapAlloc.ptr, snapAlloc.allocLen);
-      exp.blood_free(resAlloc.ptr, resAlloc.allocLen);
-    }
+    const pkt = callWasm(this._engine, [this._snapshot, encodeResolutions(resolutions)], (exp, args, outPtr, outCap) =>
+      exp.bjs_sandbox_step(...args, outPtr, outCap)
+    );
+    return Sandbox._fromPacket(this._engine, pkt, this._logs, this._logEntries);
   }
 }
 
@@ -1068,8 +1085,8 @@ export class Runtime {
             op: "start",
             specJson,
             code,
-            maxSteps: maxSteps >>> 0,
-            maxMemKb: maxMemKb >>> 0,
+            maxSteps: toU32Limit(maxSteps),
+            maxMemKb: toU32Limit(maxMemKb),
           });
           if (startRes && startRes.__aborted) {
             return { ...startRes.__aborted, logs: allLogs, logEntries: allLogEntries };

@@ -17,7 +17,16 @@ export interface NativeEvalOptions {
 }
 
 export type JitFnResult =
-  | { ok: true; value: number; compileUs?: number; runUs?: number; totalUs?: number; backend: "bun:ffi" | "native-cli" }
+  | {
+      ok: true;
+      value: unknown;
+      /** False when the VM ran the function because machine code could not give the exact JS result. */
+      usedJit: boolean;
+      fallbackReason?: string;
+      compileUs: number;
+      runUs: number;
+      backend: "bun:ffi" | "native-cli";
+    }
   | { ok: false; error: string };
 
 export type JitKernelResult =

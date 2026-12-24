@@ -8,6 +8,11 @@
 #include <stdlib.h>
 #include <math.h>
 #include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/random.h>
+#endif
 
 #if defined(__APPLE__)
 #include <pthread.h>
@@ -303,81 +308,9 @@ static double bjs_jit_sin_f64(double x) { return sin(x); }
 static double bjs_jit_cos_f64(double x) { return cos(x); }
 static double bjs_jit_atan2_f64(double y, double x) { return atan2(y, x); }
 static double bjs_jit_pow_f64(double a, double b) { return pow(a, b); }
+static double bjs_jit_fmod_f64(double a, double b) { return fmod(a, b); }
 static double bjs_jit_exp_f64(double x) { return exp(x); }
 static double bjs_jit_log_f64(double x) { return log(x); }
-
-// Fast AoSoA-4 96-byte contiguous bucket spatial-hash builder callable from JIT code.
-// `sh_id` points to the contiguous AoSoA-4 block arena:
-//   Each 96-byte block holds: [id[4] (+0), cxy[4] (+16), px[4] (+32), py[4] (+48), vx[4] (+64), vy[4] (+80)].
-// `sh_start[t]` stores the starting BYTE offset (`blk_idx * 96`) for bucket `t`.
-// `sh_slot[i]` stores the BYTE offset `blk_idx * 96 + lane * 4` for O(1) in-place write mirroring!
-void bjs_jit_sh_build(
-    const float *transforms,
-    int32_t *cellX,
-    int32_t *cellY,
-    int32_t *sh_cnt,
-    int32_t *sh_start,
-    int32_t *sh_slot,
-    int32_t *sh_blocks,
-    int32_t *sh_cx_unused,
-    int32_t *sh_cy_unused,
-    float *sh_px_unused,
-    float *sh_py_unused,
-    float *sh_vx_unused,
-    float *sh_vy_unused,
-    uint64_t n,
-    uint64_t table_len,
-    float inv_cell
-) {
-    (void)sh_cx_unused; (void)sh_cy_unused;
-    (void)sh_px_unused; (void)sh_py_unused; (void)sh_vx_unused; (void)sh_vy_unused;
-    uint32_t mask = (uint32_t)(table_len - 1ULL);
-    memset(sh_cnt, 0, (size_t)table_len * sizeof(int32_t));
-    for (uint64_t i = 0; i < n; i++) {
-        uint64_t b = i * 12ULL;
-        int32_t cx = (int32_t)floorf(transforms[b] * inv_cell);
-        int32_t cy = (int32_t)floorf(transforms[b + 1ULL] * inv_cell);
-        cellX[i] = cx;
-        cellY[i] = cy;
-        uint32_t h = (((uint32_t)(cx * 73856093)) ^ ((uint32_t)(cy * 19349663))) & mask;
-        sh_slot[i] = (int32_t)h;
-        sh_cnt[h]++;
-    }
-    int32_t blk_acc = 0;
-    for (uint64_t t = 0; t < table_len; t++) {
-        int32_t c = sh_cnt[t];
-        sh_start[t] = blk_acc * 96;
-        int32_t nblks = (c + 3) >> 2;
-        if (nblks > 0) {
-            // Initialize tail block's unused lanes to sentinel -1 (only last block needs padding!)
-            int32_t tail_blk = blk_acc + nblks - 1;
-            int32_t *bp = (int32_t *)((uint8_t *)sh_blocks + (size_t)tail_blk * 96ULL);
-            bp[0] = -1; bp[1] = -1; bp[2] = -1; bp[3] = -1;
-            bp[4] = -1; bp[5] = -1; bp[6] = -1; bp[7] = -1;
-        }
-        blk_acc += nblks;
-        sh_cnt[t] = 0; // local fill cursor within bucket `t`
-    }
-    sh_start[table_len] = blk_acc * 96;
-    uint8_t *arena = (uint8_t *)sh_blocks;
-    for (uint64_t i = 0; i < n; i++) {
-        uint32_t h = (uint32_t)sh_slot[i] & mask;
-        int32_t pos = sh_cnt[h]++;
-        int32_t blk_byte = sh_start[h] + (pos >> 2) * 96;
-        int32_t lane = pos & 3;
-        uint8_t *bp = arena + (size_t)blk_byte;
-        uint64_t b = i * 12ULL;
-        uint32_t bx = (uint32_t)(cellX[i] + 32768);
-        uint32_t by = (uint32_t)(cellY[i] + 32768);
-        ((int32_t *)(bp + 0))[lane] = (int32_t)i;
-        ((int32_t *)(bp + 16))[lane] = (int32_t)((bx & 0xFFFFU) | (by << 16));
-        ((float *)(bp + 32))[lane] = transforms[b];
-        ((float *)(bp + 48))[lane] = transforms[b + 1ULL];
-        ((float *)(bp + 64))[lane] = transforms[b + 9ULL];
-        ((float *)(bp + 80))[lane] = transforms[b + 10ULL];
-        sh_slot[i] = blk_byte + lane * 4;
-    }
-}
 
 uint64_t bjs_jit_helper_addr(uint32_t id) {
     switch (id) {
@@ -385,9 +318,25 @@ uint64_t bjs_jit_helper_addr(uint32_t id) {
         case 1: return (uint64_t)(uintptr_t)&bjs_jit_cos_f64;
         case 2: return (uint64_t)(uintptr_t)&bjs_jit_atan2_f64;
         case 3: return (uint64_t)(uintptr_t)&bjs_jit_pow_f64;
-        case 4: return (uint64_t)(uintptr_t)&bjs_jit_sh_build;
+        case 4: return (uint64_t)(uintptr_t)&bjs_jit_fmod_f64;
         case 5: return (uint64_t)(uintptr_t)&bjs_jit_exp_f64;
         case 6: return (uint64_t)(uintptr_t)&bjs_jit_log_f64;
         default: return 0;
     }
+}
+
+double bjs_jit_wall_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return NAN;
+    return (double)ts.tv_sec * 1000.0 + (double)(ts.tv_nsec / 1000000);
+}
+
+uint64_t bjs_jit_entropy(void) {
+    uint64_t v = 0;
+    if (getentropy(&v, sizeof v) != 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        v = (uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 20);
+    }
+    return v;
 }

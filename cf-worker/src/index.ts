@@ -1,4 +1,4 @@
-import bloodjsWasm from "./bloodjs.wasm";
+import bloodjsWasm from "../../packages/bloodjs/dist/bloodjs.wasm";
 import { WORKLOADS, type WorkloadSpec } from "./zomi_workloads";
 
 interface BloodJsExports {

@@ -110,6 +110,7 @@ export function init(wasmSource?: WebAssembly.Module | BufferSource): Promise<We
 export function evalSync<T = unknown>(code: string, options?: EvalOptions): Promise<EvalResult<T>>;
 
 export class Sandbox {
+  private constructor();
   readonly status: "pending" | "ok" | "rejected" | "error";
   readonly done: boolean;
   readonly ok: boolean;
@@ -132,6 +133,7 @@ export class Sandbox {
 }
 
 export class Runtime {
+  constructor(options?: RuntimeOptions);
   static make(options?: RuntimeOptions): Runtime;
   execute<T = unknown>(code: string, overrides?: Omit<EvalOptions, "globals">): Promise<EvalResult<T>>;
 }

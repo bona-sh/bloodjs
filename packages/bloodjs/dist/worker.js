@@ -1,4 +1,4 @@
-// BloodJS Worker runner (Node 18+ / Bun `node:worker_threads`).
+// BloodJS Worker runner (Node 20+ / Bun `node:worker_threads`).
 // Runs Wasm execution off the main event loop so wall-clock `timeoutMs` and `AbortSignal`
 // can terminate infinite loops (`while (true) {}`) within milliseconds.
 

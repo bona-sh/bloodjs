@@ -10,8 +10,8 @@
 
 - **Confined:** hard step and memory limits on every run
 - **Async:** `Promise`, `async`/`await`, and concurrent host calls
-- **Resumable:** save a waiting script to bytes and continue it in another process
-- **Portable:** Node 18+, Bun, Deno, Cloudflare Workers, and browsers, with zero dependencies
+- **Resumable:** save a waiting script to bytes (about 5 KB for a small one) and continue it in another process
+- **Portable:** Node 20+, Bun, Deno, Cloudflare Workers, and browsers, with zero dependencies
 
 ```sh
 npm install bloodjs
@@ -43,7 +43,13 @@ const result = await runtime.execute(`
 // { ok: true, value: { name: "Ada", total: 42 }, logs: [] }
 ```
 
-Script errors and exceeded limits return `{ ok: false, error, logs }`. Arguments and results cross the boundary as JSON.
+Script errors and exceeded limits return `{ ok: false, error, logs }`. Arguments and results cross the boundary as JSON, so a `Date` arrives as an ISO string and a `Map` or `Set` as `{}`. A result that can't be turned into JSON, such as a circular object, is an error.
+
+## Limits
+
+- **`maxSteps`** counts VM instructions, plus built-in work (string, array, JSON, and RegExp operations) roughly by how much data it touches. It bounds the work, not the time.
+- **`timeoutMs`** sets a time limit by running the script in a Worker. A script written to be slow can run for several seconds within the default 10 million steps, so set this when time matters. On Bun, your call returns on time, but the Worker keeps running until it reaches `maxSteps`, so keep `maxSteps` finite.
+- **`maxMemoryBytes`** limits the script's own data. The Wasm memory behind it can grow to 3–4 times that. One object with more than about 4,000 different keys uses up the default 32 MB, so use a `Map` for large dictionaries.
 
 ## Pause and resume
 
@@ -66,7 +72,7 @@ const done = restored.step([{ promiseId: call.promiseId, ok: true, value: true }
 done.value; // "shipped"
 ```
 
-`pendingCalls` is empty after `fromBytes`, so save the call details with the snapshot. Snapshots are checksummed against corruption, not signed. Authenticate any that cross a trust boundary.
+`pendingCalls` is empty after `fromBytes`, so save the call details with the snapshot. Snapshots are checksummed against corruption, not signed. Authenticate any that cross a trust boundary. A snapshot may not load in a different version of `bloodjs`, so finish or discard paused scripts before you upgrade.
 
 ## Cloudflare Workers
 
@@ -97,20 +103,21 @@ await evalSync("[1, 2, 3].map((n) => n * 2)");
 
 The script runs synchronously, but `evalSync` returns a promise because the Wasm module loads on first use.
 
-## Why bloodjs?
+## Clock and randomness
 
-| | **BloodJS** | QuickJS | Psychoscript 0.20 | Hermes 0.13 |
-|---|---:|---:|---:|---:|
-| Built-in resumable snapshots | **yes** | no | yes | no |
-| Snapshot round trip* | **21.7 µs / 2.7 KB** | – | 663 µs / 6.3 KB | – |
-| 19 workloads, no JIT* | **1×** | 1.78× slower | 11.07× slower | 1.29× slower |
-| Cold start* | **2.4 ms** | 4.1 ms | 37.7 ms | not measured |
+`Date.now()` and `Math.random()` work in scripts. The clock is set each time the script starts or resumes, so it stands still while the script runs. To make runs repeatable, pass `determinism: { nowMs, seed }`.
 
-<sub>*Native BloodJS build on macOS arm64, with Psychoscript on Bun. This package runs the same VM in WebAssembly, which is slower. [Full results](https://github.com/julionav/bloodjs/tree/main/benchmarks).</sub>
+## Performance
+
+A fresh sandbox that makes one async host call takes about **0.11 ms on Node** and 0.08 ms on Bun, on an Apple Silicon Mac. The same test with QuickJS-WASI takes about 0.42 ms on both.
+
+This is an interpreter, so long-running computation is much slower than in V8. [Full results and scripts](https://github.com/julionav/bloodjs/tree/main/benchmarks).
 
 ## Language support
 
-Not supported yet: generators, `for await`, class getters/setters, private class fields, labels, `BigInt`, `Symbol`, `Proxy`, `WeakMap`, `Promise.any`, and RegExp lookaround and named groups. `eval`, `Function`, and `import()` are not available.
+The commonly used parts of strict-mode ES5.1 and ES2015–ES2020, including classes, `async`/`await`, destructuring, `Map`, `Set`, and RegExp lookaround and named groups.
+
+The main things not supported are generators, `for await`, labels, tagged templates, private class fields, `BigInt`, `Symbol`, `Proxy`, `Reflect`, `Intl`, `WeakMap`, `ArrayBuffer`, `Promise.any`, `localeCompare`, and `Object.defineProperty`. `eval`, `Function`, and `import()` are left out for safety. Using any of these gives an error. Calls can nest up to 128 deep. The [main README](https://github.com/julionav/bloodjs#language-support) has a longer list and the differences from Node.
 
 ## Need native speed?
 

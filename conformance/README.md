@@ -1,6 +1,10 @@
-# BloodJS ECMA-262 Differential Conformance Suite
+# BloodJS conformance suite
 
-A fast, zero-dependency ECMAScript conformance test suite that differentially verifies BloodJS against **Node.js / V8** as the ground-truth oracle.
+Runs JavaScript snippets in BloodJS and in **Node.js**, and compares the results. Node is the reference.
+
+**Current result: 1,066 of 1,123 pass (94.9%).** The 57 known failures are recorded in [`baseline.json`](baseline.json), and CI fails if a new one appears. Most are features BloodJS doesn't have: labels, generators, `Symbol`, `BigInt`, private fields, `Object.defineProperty`, `ArrayBuffer`, and some typed arrays.
+
+This suite was written for BloodJS. It isn't the official [test262](https://github.com/tc39/test262), and passing it doesn't make an engine ECMA-262 compliant.
 
 ## ECMAScript Target
 
@@ -11,9 +15,9 @@ BloodJS targets:
 - **ES2017–ES2020** — `async`/`await`, `Object.values`/`Object.entries`/`Object.fromEntries`/`Object.hasOwn`, `String.prototype.padStart`/`padEnd`/`trimStart`/`trimEnd`/`replaceAll`, `Array.prototype.includes`/`flat`/`flatMap`/`at` + stable `sort`, optional catch binding, `Promise.prototype.finally`, `Promise.allSettled`, `RegExp` `s` (dotAll), lookbehind (`(?<=...)`/`(?<!...)`), named capture groups (`(?<name>...)`), optional chaining (`?.`), nullish coalescing (`??`), logical assignment (`&&=`/`||=`/`??=`), numeric separators (`1_000`).
 - **BloodJS Sandbox Contract** — deterministic step budget (`--max-steps`), memory limit (`--max-mem`), call-depth/stack-overflow bounds, and bounded ReDoS execution.
 
-Intentionally out of scope for the confined sandbox: `eval`, `new Function`, dynamic `import()`, `Proxy`, `WeakMap`/`WeakRef`, `BigInt`, `Symbol`, and host I/O APIs.
+Intentionally out of scope for the confined sandbox: `eval`, `new Function`, dynamic `import()`, `Proxy`, `WeakMap`/`WeakRef`, `BigInt`, `Symbol`, and host I/O APIs. The suite still tests a few of these, so they show up as failures.
 
-## Suite Layout (10 Chapters, 373 Tests)
+## Suite layout (11 files, 1,123 tests)
 
 | Suite | Spec Coverage | Tests |
 |---|---|---:|
@@ -27,6 +31,7 @@ Intentionally out of scope for the confined sandbox: `eval`, `new Function`, dyn
 | `08_collections_json_math.js` | `Map`, `Set`, `JSON.parse`/`JSON.stringify` (cycles, escapes, trailing garbage, `toJSON`), `Number.*`, `Math.*`, `parseInt`/`parseFloat`, `encodeURIComponent`/`decodeURIComponent` | 37 |
 | `09_promises_async.js` | `Promise.resolve`/`reject`/`all`/`race`/`allSettled`, `.then`/`.catch`/`.finally`, `async`/`await`, microtask ordering | 28 |
 | `10_sandbox_errors.js` | Runtime `TypeError`/`ReferenceError`/`RangeError`, `Error` hierarchy, isolated `SyntaxError` checks, step budget, memory limit, stack overflow, ReDoS bounds | 30 |
+| `11_regressions.js` | Short snippets from an audit that compared BloodJS with Node: number formatting, collections, closures, `finally`, classes, dates, unsupported features, and invalid programs that must be refused | 750 |
 
 ## How Differential Verification Works
 
@@ -34,14 +39,15 @@ Intentionally out of scope for the confined sandbox: `eval`, `new Function`, dyn
 2. **V8 Oracle Ground Truth**: Every test runs on **Node.js (V8)** first. Any unexpected throw or failure on Node is treated as a fatal **oracle error** (exit code `2`), ensuring the test suite itself is always spec-valid.
 3. **Automatic Binary-Split Isolation**: If BloodJS fails to parse, compile, or execute a batched suite (e.g., due to unsupported syntax or an uncaught fatal VM error), the runner automatically binary-splits the batch (`O(k log N)`) to isolate the exact failing test(s) without losing coverage on the remaining tests in the suite.
 4. **Process-Isolated Tests**: Syntax-error tests (`mode: "syntax_error"`) verify that both `node --check` (ESM mode) and BloodJS reject invalid syntax. Sandbox confinement tests (`mode: "bloodjs_limit"`) verify that BloodJS enforces `--max-steps`, `--max-mem`, stack-depth, and ReDoS bounds cleanly without hanging or crashing.
-5. **Concurrent Execution**: Suites execute in parallel across CPU cores, completing all 373 tests in **< 2 seconds**.
+5. **Concurrent Execution**: Suites execute in parallel across CPU cores, completing all 1,123 tests in a few seconds.
 
 ## Running Locally
 
-Requires **Node.js 18+** and a compiled `bloodjs` binary:
+Requires **Node.js 20+** and a compiled `bloodjs` binary:
 
 ```sh
 # 1. Build BloodJS
+blood pkg fetch   # once, in a fresh clone
 blood build bloodjs.main --opt 3 --lto thin -o ./bloodjs
 
 # 2. Run the full differential conformance suite

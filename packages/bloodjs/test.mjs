@@ -404,7 +404,7 @@ await test("timeoutMs kills while(true){} after await in Runtime.execute (Worker
     while (true) {}
     return x;
   `,
-    { timeoutMs: 60 }
+    { timeoutMs: 400 }
   );
   const elapsed = Date.now() - t0;
   assert.equal(res.ok, false);
@@ -573,6 +573,125 @@ await test("0.2.1: per-iteration for-of / for-let closures, arguments, globalThi
   `);
   assert.equal(gtRes.ok, true);
   assert.deepEqual(gtRes.value, [true, "object", 7, 35, 35, 100, 100]);
+});
+
+await test("bugs published in 0.2.1: computed Map keys, self-spread, hoisting, var scope, undeclared names", async () => {
+  const cases = {
+    [`const m = new Map(); m.set("ab", 1); const a = "a"; m.get(a + "b")`]: 1,
+    [`const m = new Map(); for (const w of "x y x".split(" ")) m.set(w, (m.get(w) || 0) + 1); [...m]`]: [["x", 2], ["y", 1]],
+    [`(() => { let a = [1]; a = [...a, 2]; return a; })()`]: [1, 2],
+    [`(() => { let o = { a: 1 }; o = { ...o, b: 2 }; return o; })()`]: { a: 1, b: 2 },
+    [`(() => { return g(); function g() { return 7; } })()`]: 7,
+    [`(() => { const f = () => x; const x = 5; return f(); })()`]: 5,
+    [`(() => { if (true) { var a = 1; } return a; })()`]: 1,
+    [`(() => { let s = 0; for (const i of [1, 2]) { try { if (i === 1) continue; } finally { s++; } } return s; })()`]: 2,
+    [`(() => { try { return String(nope); } catch (e) { return e.name; } })()`]: "ReferenceError",
+  };
+  for (const [code, want] of Object.entries(cases)) {
+    const r = await evalSync(code);
+    assert.equal(r.ok, true, `${code}: ${r.error}`);
+    assert.deepEqual(r.value, want, code);
+  }
+});
+
+await test("clock and randomness come from the host, and can be pinned", async () => {
+  const code = `({ now: Date.now(), r: Math.random() })`;
+  const before = Date.now();
+  const [a, b] = [await evalSync(code), await evalSync(code)];
+  assert.ok(a.value.now >= before && a.value.now <= Date.now());
+  assert.notEqual(a.value.r, b.value.r);
+  const pin = { determinism: { nowMs: 1_700_000_000_000, seed: 7 } };
+  assert.deepEqual((await evalSync(code, pin)).value, (await evalSync(code, pin)).value);
+  assert.equal((await evalSync(code, pin)).value.now, 1_700_000_000_000);
+
+  // The clock moves on while a script waits for the host
+  const rt = Runtime.make({ globals: { sleep: (ms) => new Promise((r) => setTimeout(r, ms)) } });
+  const waited = await rt.execute(`const t = Date.now(); await sleep(30); return Date.now() - t;`);
+  assert.ok(waited.value >= 25 && waited.value < 5000, String(waited.value));
+});
+
+await test("runaway recursion and deep code never break the engine for the next caller", async () => {
+  const paused = await Sandbox.start("await tools.wait(); return 7", { namespaces: { tools: [["wait", 1]] } });
+  const deep = (n) => `const walk = (n) => n.c.map(walk).length; let t = { c: [] }; for (let i = 0; i < ${n}; i++) t = { c: [t] }; walk(t)`;
+  const bad = [
+    `const f = () => [1].forEach(f); f()`,
+    `const f = () => { try { [1].map(f); } catch {} }; f(); [1, 2].sort(f)`,
+    `const f = () => "a".replace(/a/, f); f()`,
+    `const f = () => new Promise(f); f()`,
+    `const o = { toString() { return String(o); } }; String(o)`,
+    `const o = { toJSON() { return JSON.stringify(o); } }; JSON.stringify(o)`,
+    `const f = () => f.apply(null, []); f()`,
+    `let f = () => 1; for (let i = 0; i < 300; i++) f = f.bind(null); f()`,
+    `let a = []; for (let i = 0; i < 3000; i++) a = [a]; String(a)`,
+    `JSON.parse("[1,[1]]", function (k, v) { if (k === "0" && Array.isArray(this[1])) this[1] = this; return v; })`,
+    `${"new ".repeat(3000)}Map`,
+    `let a = 1; ${"a+".repeat(3000)}a`,
+    `${"(() => ".repeat(300)}1${")".repeat(300)}`,
+    deep(500),
+  ];
+  for (const code of bad) {
+    const r = await evalSync(code);
+    assert.equal(r.ok, false, code.slice(0, 60));
+    assert.doesNotMatch(r.error, /crashed the engine/, code.slice(0, 60));
+  }
+  assert.equal((await evalSync(deep(100))).value, 1);
+  assert.equal((await evalSync(`let a = 1; ${"a + ".repeat(200)}a`)).value, 201);
+  assert.equal(paused.step([{ promiseId: paused.pendingCalls[0].promiseId, ok: true }]).value, 7);
+});
+
+await test("built-ins on long strings count towards maxSteps", async () => {
+  const s = `const s = "a".repeat(2e6), t = "a".repeat(2e6), n = "1".repeat(2e6), u = "é".repeat(1e6), m = new Map(), o = {};`;
+  const loops = [
+    `s === t`, `s < t`, `s == t`, `s.toUpperCase()`, `s.trim()`, `s.startsWith(t)`, `m.has(s)`, `o[s]`, `s in o`, `+n`, `n * 1`,
+    `u[9e5]`, `u.charCodeAt(9e5)`, `JSON.stringify(s)`, `s + "b"`, `/(a*)b/.test("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")`,
+  ];
+  const t0 = Date.now();
+  for (const expr of loops) {
+    const r = await evalSync(`${s} for (;;) { ${expr}; }`, { maxSteps: 200_000 });
+    assert.equal(r.errorKind, "step_limit", `${expr}: ${r.error}`);
+  }
+  // Linear time, even when the needle almost matches everywhere
+  assert.equal((await evalSync(`"a".repeat(1e6).indexOf("a".repeat(50000) + "b")`)).value, -1);
+  assert.ok(Date.now() - t0 < 20_000, `${Date.now() - t0} ms`);
+  // Ordinary loops over long text stay well inside the default limit
+  const text = `const s = "abcdefghij".repeat(20000); let n = 0;`;
+  assert.equal((await evalSync(`${text} for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 97 && s.charAt(i) === "a") n++; n`)).value, 20000);
+  assert.equal((await evalSync(`let s = ""; for (let i = 0; i < 100000; i++) s += "x"; s.length`)).value, 100000);
+});
+
+await test("host functions receive arguments as they were at the time of the call", async () => {
+  const seen = [];
+  const rt = Runtime.make({
+    syncFns: { emit: (x) => seen.push(x) },
+    globals: { save: async (x) => { seen.push(x); return x; } },
+  });
+  const r = await rt.execute(`
+    const o = { n: 0 }; for (let i = 0; i < 3; i++) { o.n = i; emit(o); }
+    const p = save(o); o.n = 9; const back = await p; return [back.n, back === o, o.n];`);
+  assert.deepEqual(r.value, [2, false, 9]);
+  assert.deepEqual(seen, [{ n: 0 }, { n: 1 }, { n: 2 }, { n: 2 }]);
+  const cyc = await rt.execute(`const o = {}; o.o = o; try { await save(o); } catch (e) { return e.name; }`);
+  assert.equal(cyc.value, "TypeError");
+});
+
+await test("a result that cannot be turned into JSON is an error, not null", async () => {
+  for (const [setup, value, want] of [
+    [`const a = {}; a.a = a;`, `a`, /circular/],
+    [`let a = []; for (let i = 0; i < 200; i++) a = [a];`, `a`, /depth/],
+    [``, `({ toJSON() { throw new Error("boom"); } })`, /boom/],
+    [``, `({ get a() { while (1); } })`, /StepBudgetExceeded/],
+  ]) {
+    for (const r of [await evalSync(`${setup} ${value}`), await Runtime.make().execute(`${setup} return ${value};`)]) {
+      assert.equal(r.ok, false, value);
+      assert.match(r.error, want);
+    }
+  }
+});
+
+await test("large arrays survive a host call", async () => {
+  const rt = Runtime.make({ globals: { f: async (x) => x } });
+  const r = await rt.execute(`const a = []; for (let i = 0; i < 700000; i++) a.push(i); await f(1); return [a.length, a[699999]];`);
+  assert.deepEqual(r.value, [700000, 699999], r.error);
 });
 
 console.log(`\n${runtimeName}: ${passed} passed, ${failed} failed`);

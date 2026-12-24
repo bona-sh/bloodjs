@@ -11,7 +11,7 @@
  * error on one or more tests in a batch. Executes suites concurrently for fast
  * CI feedback (< 2 seconds total).
  *
- * Zero external dependencies. Requires Node 18+.
+ * Zero external dependencies. Requires Node 20+.
  */
 
 import { spawn } from "node:child_process";

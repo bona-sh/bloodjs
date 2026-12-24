@@ -28,22 +28,8 @@ export async function resolveNativePaths() {
     return null;
   }
 
-  // 1. Standard npm optionalDependency resolution
-  try {
-    const mod = await import(pkgName);
-    const info = mod.default ?? mod;
-    if (info && info.binPath && existsSync(info.binPath)) {
-      cachedPaths = {
-        platform: key,
-        binPath: info.binPath,
-        dylibPath: info.dylibPath,
-        headerPath: info.headerPath,
-      };
-      return cachedPaths;
-    }
-  } catch {}
-
-  // 2. Monorepo sibling fallback (for local development / testing before npm install)
+  // 1. The package next to this one: node_modules or this repository. Checked first because Bun would
+  //    otherwise auto-install the published version when run from a checkout.
   try {
     const siblingUrl = new URL(`../../${pkgName}/index.js`, import.meta.url);
     if (existsSync(fileURLToPath(siblingUrl))) {
@@ -58,6 +44,21 @@ export async function resolveNativePaths() {
         };
         return cachedPaths;
       }
+    }
+  } catch {}
+
+  // 2. Anywhere else the platform package resolves from
+  try {
+    const mod = await import(pkgName);
+    const info = mod.default ?? mod;
+    if (info && info.binPath && existsSync(info.binPath)) {
+      cachedPaths = {
+        platform: key,
+        binPath: info.binPath,
+        dylibPath: info.dylibPath,
+        headerPath: info.headerPath,
+      };
+      return cachedPaths;
     }
   } catch {}
 
@@ -87,9 +88,9 @@ async function getBunFfi() {
     const { dlopen, FFIType } = await import("bun:ffi");
     const lib = dlopen(native.dylibPath, {
       blood_thread_enter: { args: [], returns: FFIType.i32 },
-      bjs_jit_eval_i64_fn: {
-        args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.i64, FFIType.ptr, FFIType.u64],
-        returns: FFIType.i64,
+      bjs_jit_eval_fn_json: {
+        args: [FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.f64, FFIType.ptr, FFIType.u64],
+        returns: FFIType.i32,
       },
       bjs_jit_run_kernel: {
         args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.u32, FFIType.f64, FFIType.ptr, FFIType.u64],
@@ -109,23 +110,42 @@ async function getBunFfi() {
   }
 }
 
+// Limits are passed as u32, where 0 means "use the default". Clamp instead of wrapping around.
+function toU32Limit(n) {
+  n = Number(n);
+  if (n < 1) return 1;
+  return n >= 0xffffffff ? 0xffffffff : n >>> 0;
+}
+
+const SPECIAL_VALUES = { undefined, NaN: NaN, "-0": -0, Infinity: Infinity, "-Infinity": -Infinity };
+
+// `special` carries the results JSON cannot.
+function decodeResult(text, backend, key = "value") {
+  const { special, ...parsed } = JSON.parse(text);
+  if (special) parsed[key] = SPECIAL_VALUES[special];
+  return { ...parsed, backend };
+}
+
 /**
- * JIT-compile a numeric JS function (`function <fnName>(n) { ... }`) to ARM64 machine code
- * and execute it with `arg0`. Runs in-process via `bun:ffi` on Bun, or via native CLI on Node.
+ * Call the JS function `fnName(arg0)` from `code`. It runs as ARM64 machine code when that gives the exact
+ * JS result (integer arithmetic within 2^53), and in the BloodJS VM otherwise; `usedJit` says which.
+ * Runs in-process via `bun:ffi` on Bun, or via the native CLI on Node.
  */
 export async function compileAndRunFn(code, fnName, arg0) {
   const ffi = await getBunFfi();
   if (ffi) {
     const src = encoder.encode(code);
     const name = encoder.encode(fnName);
-    const okBuf = new Uint8Array(1);
-    const t0 = performance.now();
-    const raw = ffi.bjs_jit_eval_i64_fn(src, BigInt(src.length), name, BigInt(name.length), BigInt(Math.trunc(arg0)), okBuf, 1n);
-    const totalUs = Number(((performance.now() - t0) * 1000).toFixed(2));
-    if (okBuf[0] !== 1) {
-      return { ok: false, error: `JIT compilation failed for function '${fnName}'` };
+    let out = new Uint8Array(65536);
+    let n = ffi.bjs_jit_eval_fn_json(src, BigInt(src.length), name, BigInt(name.length), Number(arg0), out, BigInt(out.length));
+    if (n === -3) {
+      out = new Uint8Array(16 * 1024 * 1024);
+      n = ffi.bjs_jit_eval_fn_json(src, BigInt(src.length), name, BigInt(name.length), Number(arg0), out, BigInt(out.length));
     }
-    return { ok: true, value: Number(raw), totalUs, backend: "bun:ffi" };
+    if (n < 0) {
+      return { ok: false, error: n === -2 ? `'${fnName}' threw or failed to compile` : `native call failed (code ${n})` };
+    }
+    return decodeResult(decoder.decode(out.subarray(0, n)), "bun:ffi");
   }
 
   const native = await resolveNativePaths();
@@ -133,12 +153,12 @@ export async function compileAndRunFn(code, fnName, arg0) {
     return { ok: false, error: `bloodjs-jit is not available on ${process.platform}-${process.arch}` };
   }
   try {
-    const out = execFileSync(native.binPath, ["--eval-fn", fnName, String(Math.trunc(arg0)), "-e", code], {
+    const arg = Object.is(arg0, -0) ? "-0" : String(Number(arg0));
+    const out = execFileSync(native.binPath, ["--eval-fn", fnName, arg, "-e", code], {
       encoding: "utf8",
       stdio: ["pipe", "pipe", "pipe"],
-    }).trim();
-    const parsed = JSON.parse(out);
-    return { ...parsed, backend: "native-cli" };
+    });
+    return decodeResult(out.trim(), "native-cli");
   } catch (err) {
     return { ok: false, error: String(err.stderr || err.message || err).trim() };
   }
@@ -146,7 +166,8 @@ export async function compileAndRunFn(code, fnName, arg0) {
 
 /**
  * JIT-compile a numeric/ECS JS kernel module (`export const systems = [{ run(ctx) { ... } }]`)
- * to ARM64 + 4-wide NEON (with transparent VM fallback) and step it for `frames` frames.
+ * to ARM64 + 4-wide NEON and step it for `frames` frames. Runs in the
+ * BloodJS VM instead when it does not compile or meets a value the compiled code cannot represent.
  */
 export async function runKernel(code, options = {}) {
   const entities = options.entities ?? 1;
@@ -159,7 +180,7 @@ export async function runKernel(code, options = {}) {
     const outInfo = new Float64Array(4);
     const rc = ffi.bjs_jit_run_kernel(src, BigInt(src.length), entities >>> 0, frames >>> 0, dt, outInfo, 4n);
     if (rc !== 0) {
-      return { ok: false, error: `kernel execution failed (code ${rc})` };
+      return { ok: false, error: rc === -2 ? "kernel threw or failed to load" : `kernel execution failed (code ${rc})` };
     }
     const totalUs = Number(outInfo[3].toFixed(2));
     return {
@@ -178,12 +199,11 @@ export async function runKernel(code, options = {}) {
     return { ok: false, error: `bloodjs-jit is not available on ${process.platform}-${process.arch}` };
   }
   try {
-    const out = execFileSync(native.binPath, ["--kernel", String(entities), String(frames), "-e", code], {
+    const out = execFileSync(native.binPath, ["--kernel", String(entities), String(frames), "-e", code, "--dt", String(dt)], {
       encoding: "utf8",
       stdio: ["pipe", "pipe", "pipe"],
     }).trim();
-    const parsed = JSON.parse(out);
-    return { ...parsed, backend: "native-cli" };
+    return decodeResult(out, "native-cli", "score");
   } catch (err) {
     return { ok: false, error: String(err.stderr || err.message || err).trim() };
   }
@@ -193,16 +213,21 @@ export async function runKernel(code, options = {}) {
  * Evaluate general confined JS natively on the BloodJS pure-Blood VM (no Wasm overhead).
  */
 export async function evalNative(code, options = {}) {
-  const maxSteps = options.maxSteps ?? 10_000_000;
-  const maxMemKb = options.maxMemoryBytes ? Math.ceil(options.maxMemoryBytes / 1024) : 65536;
+  const maxSteps = toU32Limit(options.maxSteps ?? 10_000_000);
+  const maxMemKb = toU32Limit(Math.ceil((options.maxMemoryBytes ?? 67_108_864) / 1024));
 
   const ffi = await getBunFfi();
   if (ffi) {
     const src = encoder.encode(code);
-    const outBuf = new Uint8Array(65536);
-    const n = ffi.bjs_jit_eval_json(src, BigInt(src.length), maxSteps >>> 0, maxMemKb >>> 0, outBuf, BigInt(outBuf.length));
+    let outBuf = new Uint8Array(65536);
+    let n = ffi.bjs_jit_eval_json(src, BigInt(src.length), maxSteps, maxMemKb, outBuf, BigInt(outBuf.length));
+    if (n === -3) {
+      outBuf = new Uint8Array(16 * 1024 * 1024);
+      n = ffi.bjs_jit_eval_json(src, BigInt(src.length), maxSteps, maxMemKb, outBuf, BigInt(outBuf.length));
+    }
     if (n < 0) {
-      return { ok: false, error: `native eval failed (code ${n})` };
+      const message = n === -2 ? decoder.decode(outBuf.subarray(0, outBuf.indexOf(0))) : "";
+      return { ok: false, error: message || `native eval failed (code ${n})` };
     }
     const text = decoder.decode(outBuf.subarray(0, n));
     return { ok: true, value: text === "" ? undefined : JSON.parse(text), backend: "bun:ffi" };
@@ -213,7 +238,7 @@ export async function evalNative(code, options = {}) {
     return { ok: false, error: `bloodjs-jit is not available on ${process.platform}-${process.arch}` };
   }
   try {
-    const out = execFileSync(native.binPath, ["-e", code], {
+    const out = execFileSync(native.binPath, ["-e", code, "--max-steps", String(maxSteps), "--max-mem-kb", String(maxMemKb)], {
       encoding: "utf8",
       stdio: ["pipe", "pipe", "pipe"],
     }).trim();

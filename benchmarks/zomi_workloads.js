@@ -1,6 +1,7 @@
 // Portable ES6 benchmark suite for comparing JS engines:
-// QuickJS-NG, Meta Hermes (-O), Apple JSC (--useJIT=false), Node (V8 JIT), Bun (JSC JIT).
-// Every workload matches BloodJS (`bench.blood` / `aot_kernels.blood`) bit-for-bit.
+// BloodJS VM, QuickJS-NG, Meta Hermes (-O), Apple JSC (--useJIT=false), Node (V8 JIT), Bun (JSC JIT).
+// The BloodJS VM runs this same file. `score` and `checksum` (the sum of the entity transforms after
+// PARITY_FRAMES frames) must be equal in every engine.
 
 (function () {
   "use strict";
@@ -13,8 +14,12 @@
       ? function () { return preciseTime() * 1000.0; }
       : function () { return Date.now(); };
 
+  var PARITY_FRAMES = 60;
+  var seeded = null; // the buffer of the workload created last
+
   function seedTransforms(n) {
     var buf = new Float32Array(n * 12);
+    seeded = buf;
     for (var i = 0; i < n; i++) {
       var angle = i * 0.13;
       var radius = 2.0 + i * 0.05;
@@ -878,7 +883,10 @@
   var out = [];
   for (var idx = 0; idx < benchmarks.length; idx++) {
     var b = benchmarks[idx];
-    var parityScore = b.create()(b.suite === "zomi" ? 5 : 1);
+    seeded = null;
+    var parityScore = b.create()(b.suite === "zomi" ? PARITY_FRAMES : 1);
+    var checksum = 0;
+    if (seeded) for (var ci = 0; ci < seeded.length; ci++) checksum += seeded[ci];
     var runner = b.create();
     // Warm up
     runner(b.initBatch);
@@ -908,7 +916,8 @@
       suite: b.suite,
       name: b.name,
       p50_us: Math.round(p50 * 100) / 100,
-      score: Math.round(parityScore * 10000) / 10000,
+      score: parityScore,
+      checksum: checksum,
       batch: batch,
     });
   }
