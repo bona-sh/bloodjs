@@ -355,6 +355,8 @@ uint64_t bjs_jit_entropy(void) {
 #define BJS_TAG_STR        0xFFFB000000000000ULL
 #define BJS_TAG_OBJ        0xFFFC000000000000ULL
 #define BJS_TAG_ARR        0xFFFD000000000000ULL
+// In the length of a frozen array: machine code compares it as a signed number before it writes.
+#define BJS_LEN_FROZEN     0x8000000000000000ULL
 #define BJS_TAG_TA         0xFFFE000000000000ULL
 #define BJS_TAG_FN         0xFFFF000000000000ULL
 
@@ -709,7 +711,7 @@ static uint64_t bjs_tier_get_elem(BjsTierCtx *ctx, uint64_t arr_v, uint64_t idx_
         uint64_t aid = arr_v & BJS_PAYLOAD_MASK;
         if (aid < ctx->arr_count) {
             BjsBufDesc d = ((const BjsBufDesc *)(uintptr_t)ctx->arr_descs)[aid];
-            if (d.ptr && idx < d.len) {
+            if (d.ptr && idx < (d.len & ~BJS_LEN_FROZEN)) {
                 uint64_t ev = ((const uint64_t *)(uintptr_t)d.ptr)[idx];
                 if (bjs_is_getter(ev)) {
                     ctx->helper_ok = 0;
@@ -782,12 +784,12 @@ static uint32_t bjs_tier_set_elem(BjsTierCtx *ctx, uint64_t arr_v, uint64_t idx_
         uint64_t aid = arr_v & BJS_PAYLOAD_MASK;
         if (aid < ctx->arr_count) {
             BjsBufDesc d = ((const BjsBufDesc *)(uintptr_t)ctx->arr_descs)[aid];
-            if (d.ptr && idx < d.len) {
+            if (d.ptr && !(d.len & BJS_LEN_FROZEN) && idx < d.len) {
                 ((uint64_t *)(uintptr_t)d.ptr)[idx] = val;
                 return 1U;
             }
         }
-        return 0U; // out-of-bounds grow -> deopt to VM for charge_mem
+        return 0U; // out-of-bounds grow or frozen -> deopt to VM
     }
     return 0U;
 }
@@ -811,6 +813,7 @@ static uint64_t bjs_tier_get_prop_len(BjsTierCtx *ctx, uint64_t v) {
         uint64_t aid = v & BJS_PAYLOAD_MASK;
         if (aid < ctx->arr_count) {
             BjsBufDesc d = ((const BjsBufDesc *)(uintptr_t)ctx->arr_descs)[aid];
+            d.len &= ~BJS_LEN_FROZEN;
             if (d.ptr || d.len == 0) {
                 return d.len <= 2147483647ULL ? bjs_val_int((int32_t)d.len) : bjs_val_f64((double)d.len);
             }
@@ -1069,6 +1072,10 @@ void bjs_jit_tier_set_arr(uint64_t ctx_addr, uint64_t idx, uint64_t *ptr, size_t
         BjsBufDesc *d = &((BjsBufDesc *)(uintptr_t)ctx->arr_descs)[idx];
         d->ptr = (uint64_t)(uintptr_t)ptr; d->len = (uint64_t)len;
     }
+}
+void bjs_jit_tier_freeze_arr(uint64_t ctx_addr, uint64_t idx) {
+    BjsTierCtx *ctx = (BjsTierCtx *)(uintptr_t)ctx_addr;
+    if (ctx && idx < ctx->arr_count) ((BjsBufDesc *)(uintptr_t)ctx->arr_descs)[idx].len |= BJS_LEN_FROZEN;
 }
 void bjs_jit_tier_set_dead(uint64_t ctx_addr, uint32_t kind, uint64_t idx) {
     BjsTierCtx *ctx = (BjsTierCtx *)(uintptr_t)ctx_addr;
