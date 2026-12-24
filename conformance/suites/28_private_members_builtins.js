@@ -75,5 +75,25 @@ export default {
       name: "a_name_added_to_Object_prototype_later",
       code: "const seen = [];\nfor (let i = 0; i < 4; i++) { const o = {}; seen.push(o.late === undefined, [].late === undefined, 'late' in o); if (i === 1) Object.prototype.late = 7; if (i === 2) delete Object.prototype.late; }\nreturn seen;",
     },
+    {
+      name: "set_methods_check_the_receiver_and_the_other_set",
+      code: "const t = f => { try { const r = f(); return r instanceof Set ? [...r] : r; } catch (e) { return e.name; } };\nconst methods = ['union', 'intersection', 'difference', 'symmetricDifference', 'isSubsetOf', 'isSupersetOf', 'isDisjointFrom'];\nconst others = [new Set([2, 3, 9]), new Set([1]), new Set([1, 2, 3, 4, 5, 6]), new Map([[3, 1], [1, 2]]), new Set(), [1, 2], new WeakSet(), null, 5, { has() {}, keys() {} }, { size: -2, has() {}, keys() {} }, { size: 1, keys() {} }, { size: 1, has() {} }, { size: 1, has() {}, keys() { return 1; } }, { size: Infinity, has: x => x % 2, keys: () => [7, 1][Symbol.iterator]() }, { size: '2', has: x => x === 1, keys() { return new Set([1, 8]).keys(); } }];\nconst receivers = [[1], new Map(), {}, Object.create(Set.prototype), undefined];\nreturn methods.map(m => [others.map(o => t(() => new Set([1, 2, 3, 3])[m](o))), receivers.map(r => t(() => Set.prototype[m].call(r, new Set())))]);",
+    },
+    {
+      name: "set_methods_read_the_other_set_in_order",
+      code: "const l = [];\nconst o = { get size() { l.push('size'); return { valueOf() { l.push('num'); return 1; } }; }, get has() { l.push('has'); return x => { l.push('h' + x); return true; }; }, get keys() { l.push('keys'); return () => { l.push('call'); let i = 0; return { get next() { l.push('next'); return () => ({ done: i > 2, value: i++ }); }, return() { l.push('ret'); return {}; } }; }; } };\nfor (const m of ['union', 'intersection', 'difference', 'symmetricDifference', 'isSubsetOf', 'isSupersetOf', 'isDisjointFrom']) { l.push(m); new Set([5, 6])[m](o); }\nnew Set([5]).isSupersetOf({ size: 1, has: () => true, keys: () => { let i = 5; return { next: () => ({ done: false, value: i++ }), return() { l.push('closed'); return {}; } }; } });\nreturn l;",
+    },
+    {
+      name: "typed_array_with_checks_the_index",
+      code: "const t = f => { try { return [...f()]; } catch (e) { return e.name + ': ' + e.message; } };\nconst a = new Uint8Array([1, 2, 3]);\nreturn [[0, -1, 1.7, -0.5, '2', NaN, undefined, 3, -4, Infinity, -Infinity].map(i => t(() => a.with(i, 300))), [...a], [1, 2].with(0.5, 9), [1, 2].with(-1, 9)];",
+    },
+    {
+      name: "array_from_reads_and_maps_one_element_at_a_time",
+      code: "const l = [];\nconst s = { get length() { l.push('len'); return 2; }, get 0() { l.push('g0'); return 5; }, get 1() { l.push('g1'); return 6; } };\nconst r = Array.from(s, (v, i) => { l.push('m' + i); return v * 2; });\nconst shrinks = [1, 2, 3, 4, 5], grows = [1, 2], late = { length: 2, 0: 'a' };\nreturn [l, r, Array.from(shrinks, () => { shrinks.pop(); return 1; }), Array.from(grows, x => { if (grows.length < 5) grows.push(x); return x; }), Array.from(late, (v, i) => { if (i === 0) late[1] = 'late'; return v; }), Array.from('héy', c => c + c), Array.from({ length: 3 }, (_, i) => i * i), Array.from(new Map([[1, 2]]), ([a, b]) => a + b), Array.from({ length: -1 }, x => x), Array.from([1, 2], function (x) { return x + this.k; }, { k: 5 }), [...Uint8Array.from([1, 2], function (x) { return x + this.k; }, { k: 5 })]];",
+    },
+    {
+      name: "array_from_and_of_build_with_their_receiver",
+      code: "const t = f => { try { return f(); } catch (e) { return e.name; } };\nfunction C(n) { this.n = n; this.a = arguments.length; }\nconst from = Array.from, of = Array.of;\nlet closed = 0;\nconst endless = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; } };\nclass Shut { constructor() { Object.preventExtensions(this); } }\nclass S { set length(v) { this.l = v; } }\nreturn [of.call(C, 1, 2), from.call(C, [1, 2]), from.call(C, { length: 1, 0: 4 }, x => x + 1), from.call(C, new Set([7])), from.call(C, []) instanceof C, from([1]), of(1), from.call({}, [2]), from.call(() => 1, [3]), from.call(Math.max, [3]), of.call(null, 4), Array.isArray(from.call(Array, [1])), from.call(S, [1]), t(() => of.call(Shut, 1)), t(() => from.call(Shut, endless)), closed, t(() => from([1], 5)), t(() => from(null))];",
+    },
   ],
 };
