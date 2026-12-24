@@ -1,6 +1,6 @@
 // node conformance/aot/jit.mjs [--bin PATH] [--seed N] [--count N]
 //
-// The programs of corpus.mjs and fuzz.mjs through the JIT: `bloodjs-jit --parity` compiles each one and
+// The programs of corpus.mjs, fuzz.mjs and math.mjs through the JIT: `bloodjs-jit --parity` compiles each one and
 // compares every score and transform with the interpreter, bit for bit. A module that must be refused by
 // `--aot` runs in the interpreter here, but for what only Blood source cannot hold.
 import { execFile } from 'node:child_process';
@@ -10,6 +10,7 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generate } from './gen.mjs';
 import { ROOT, STEPS } from './harness.mjs';
+import { mathModules } from './math.mjs';
 
 const arg = (name, dflt) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -26,6 +27,11 @@ const seed = Number(arg('seed', 1));
 const count = Number(arg('count', 500));
 const dir = join(tmpdir(), `bloodjs-jit-fuzz-${process.pid}`);
 mkdirSync(dir, { recursive: true });
+for (const [name, src] of mathModules()) {
+  const f = join(dir, `${name}.js`);
+  writeFileSync(f, src);
+  files.push(f);
+}
 for (let i = seed; i < seed + count; i++) {
   const g = generate(i);
   const f = join(dir, `seed${i}.js`);
