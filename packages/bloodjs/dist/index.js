@@ -474,7 +474,9 @@ class WorkerSession {
       this._onAbort = null;
     }
     try {
-      this._worker.terminate();
+      if (typeof this._worker.unref === "function") this._worker.unref();
+      const term = this._worker.terminate();
+      if (term && typeof term.catch === "function") term.catch(() => {});
     } catch {}
   }
 }

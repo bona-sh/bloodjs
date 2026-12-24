@@ -526,5 +526,54 @@ await test("edge cases: mixed async+sync same namespace, exit(null/0/false), and
   assert.equal(workerOk.value, "val_w");
 });
 
+await test("0.2.1: per-iteration for-of / for-let closures, arguments, globalThis", async () => {
+  const loops = await evalSync(`
+    const ofFns = [];
+    for (const x of [1, 2, 3]) ofFns.push(() => x);
+    const letFns = [];
+    for (let i = 0; i < 3; i++) letFns.push(() => i);
+    const inFns = [];
+    for (const k in { a: 1, b: 2 }) inFns.push(() => k);
+    ({ of: ofFns.map(f => f()), let: letFns.map(f => f()), in: inFns.map(f => f()) });
+  `);
+  assert.equal(loops.ok, true);
+  assert.deepEqual(loops.value, { of: [1, 2, 3], let: [0, 1, 2], in: ["a", "b"] });
+
+  const argsRes = await evalSync(`
+    function sumArgs(a) {
+      const inner = () => arguments.length;
+      return [a, arguments.length, arguments[0], arguments[2], inner()];
+    }
+    function restAndArgs(a, ...rest) {
+      return [a, rest, arguments.length, arguments[1]];
+    }
+    ({ s: sumArgs(10, 20, 30), r: restAndArgs("x", "y", "z") });
+  `);
+  assert.equal(argsRes.ok, true);
+  assert.deepEqual(argsRes.value, {
+    s: [10, 3, 10, 30, 3],
+    r: ["x", ["y", "z"], 3, "y"],
+  });
+
+  const rt = Runtime.make({
+    globals: { seedVal: 7 },
+  });
+  const gtRes = await rt.execute(`
+    globalThis.dynVal = 35;
+    globalThis["bracketVal"] = 100;
+    return [
+      globalThis === globalThis.globalThis,
+      typeof globalThis,
+      globalThis.seedVal,
+      dynVal,
+      globalThis.dynVal,
+      bracketVal,
+      globalThis["bracketVal"],
+    ];
+  `);
+  assert.equal(gtRes.ok, true);
+  assert.deepEqual(gtRes.value, [true, "object", 7, 35, 35, 100, 100]);
+});
+
 console.log(`\n${runtimeName}: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
