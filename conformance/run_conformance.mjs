@@ -44,6 +44,7 @@ function parseArgs(argv) {
     updateBaseline: false,
     maxSteps: 10_000_000,
     timeoutMs: 5_000,
+    gcStress: false,
     jobs: Math.max(1, Math.min(os.cpus().length || 4, 10)),
     verbose: false,
     help: false,
@@ -84,6 +85,8 @@ function parseArgs(argv) {
       opts.maxSteps = Number(requireNext(argv, ++i, "--max-steps"));
     } else if (arg === "--timeout") {
       opts.timeoutMs = Number(requireNext(argv, ++i, "--timeout"));
+    } else if (arg === "--gc-stress") {
+      opts.gcStress = true;
     } else if (arg === "--jobs" || arg === "-j") {
       opts.jobs = Math.max(1, Number(requireNext(argv, ++i, arg)));
     } else if (arg.startsWith("--jobs=")) {
@@ -120,6 +123,7 @@ Options:
   --update-baseline     Write/update conformance/baseline.json (or --baseline path)
   --max-steps <N>       Default --max-steps for BloodJS (default: 10000000)
   --timeout <ms>        Per-process timeout in milliseconds (default: 5000)
+  --gc-stress           Run BloodJS with its collector at every chance, and check its memory at the end
   -j, --jobs <N>        Concurrent suite workers (default: min(cpus, 10))
   -v, --verbose         Print individual test details
   -h, --help            Show this help message`);
@@ -349,6 +353,7 @@ async function runBatchEngine(engine, tests, isAsync, tmpDir, suiteId, opts, sta
       cmd = opts.bin;
       args = [];
       if (isAsync) args.push("--async");
+      if (opts.gcStress) args.push("--gc-stress");
       args.push("--max-steps", String(opts.maxSteps));
       args.push(filePath);
     }
