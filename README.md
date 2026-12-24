@@ -121,7 +121,7 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **Allocation budgets:** `@budget(max_heap_allocs: 0)` traps on any heap allocation in steady-state hot paths.
 - **Mutation testing:** a deliberately broken sandbox mutant must be caught, or the suite fails.
 - **AOT against the VM and Node:** 426 fixed programs and thousands of random ones must give the same results bit for bit, or be refused by the compiler.
-- **Conformance against Node:** [`conformance/`](conformance/) runs 2,627 snippets in BloodJS and Node and compares the results. BloodJS passes **2,600 (99.0%)**. The 27 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
+- **Conformance against Node:** [`conformance/`](conformance/) runs 2,673 snippets in BloodJS and Node and compares the results. BloodJS passes **2,646 (99.0%)**. The 27 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
 
 These run in the Blood test suite and the conformance runner. The CI workflows are set up for Linux x64, Linux arm64, and macOS arm64, but haven't completed a run yet. The published results come from running the same steps by hand on macOS arm64 and Linux arm64. Linux x64 is untested for this release.
 
@@ -133,7 +133,7 @@ BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020*
 
 - **Syntax:** `new.target`, `import`, and classes that extend a built-in other than the error types and `Iterator`
 - **Globals:** `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `BigInt64Array`, `SharedArrayBuffer`, `Atomics`, `setTimeout`, and wrapper objects such as `new Number(1)`
-- **Methods:** `Promise.withResolvers`, `Promise.try`, `Array.fromAsync`, `isWellFormed`, `Error.captureStackTrace`
+- **Methods:** `Promise.withResolvers`, `Promise.try`, `Array.fromAsync`, `isWellFormed`, `Error.captureStackTrace`, and `toLocaleString` of arrays
 - **RegExp:** the `v` flag, and setting your own properties on a RegExp
 - **Left out for safety:** `eval`, `Function`, `import()`
 
@@ -158,18 +158,18 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - Letters outside ASCII in identifiers work for Latin, Greek, Cyrillic, Armenian, Hebrew, Arabic, Chinese, Japanese, and Korean. Other scripts and `\u` escapes in identifiers are refused.
 - Very large functions are refused with an error. The limits are about 240 local variables, call arguments, `else if` branches, or operands in one expression, 120 chained method calls or `? :`, 40 to 60 nested parentheses, and ten `finally` blocks nested in each other.
 - Built-in methods can't be replaced (`Array.prototype.map = …`), and neither can `Math`, those of its functions that compile to instructions (such as `Math.sin`), `NaN`, and `Infinity`: that throws a `TypeError`. Their property descriptors say so too.
-- You can add properties to the prototypes of `Object`, `Array`, `String`, `Number`, `BigInt`, `Map`, `Set`, `RegExp`, and the typed arrays, which all share one. The other built-in prototypes, such as those of `Date`, `Promise`, `WeakMap`, and functions, throw a `TypeError`.
-- `Object.create(Array.prototype)` doesn't inherit the built-in methods, and the same goes for other built-in types except `Object`.
+- You can add properties to the prototypes of `Object`, `Array`, `String`, `Number`, `BigInt`, `Map`, `Set`, `RegExp`, `ArrayBuffer`, `Iterator`, the error types, and the typed arrays, which all share one. All values see them, and `for…in` lists them. Accessors are refused there. The other built-in prototypes, such as those of `Boolean`, `Symbol`, `Date`, `Promise`, `WeakMap`, and functions, throw a `TypeError`.
+- An array, function, `Map`, or other built-in value can't be the prototype of an object: that throws a `TypeError`. Built-in prototypes can: `Object.create(Array.prototype)` inherits `map` and the rest.
+- Array methods that change the array (such as `push`), and `concat`, `with`, `toSorted`, `toReversed`, and `toSpliced`, only work on real arrays. On an array-like object they throw a `TypeError`.
 - `arguments` is a real array: `Array.isArray(arguments)` is `true`.
-- Functions keep no source text: `String(fn)` gives `function () { [native code] }`. `delete fn.name` throws, and so does changing the prototype of a function or array.
-- When a parent constructor returns another object, `super()` adds the fields of the subclass to it, but not its private methods.
+- Functions keep no source text: `String(fn)` gives `function name() { [native code] }`. `delete fn.name` throws, and so does changing the prototype of a function or array.
 - `next` of one kind of built-in iterator also accepts an iterator of another kind.
 - `structuredClone` throws a plain `Error` for what it can't copy, such as a function.
 - Promise callbacks can run in a slightly different order when a promise resolves to another promise.
 
 ## Limits
 
-- **`maxSteps`** counts VM instructions, plus built-in work (string, array, JSON, BigInt, and RegExp operations, and walks along prototype chains) roughly by how much data it touches. It bounds the work, not the time. A script written to be slow can run for several seconds within the default 10 million steps, so set `timeoutMs` too when you need a time limit.
+- **`maxSteps`** counts jumps back, calls, and exceptions, one step for about 128 simple instructions without any of these, and built-in work (string, array, JSON, BigInt, and RegExp operations, and walks along prototype chains) roughly by how much data it touches. It bounds the work, not the time. A script written to be slow can run for more than ten seconds within the default 10 million steps, so set `timeoutMs` too when you need a time limit.
 - **`maxMemoryBytes`** limits the script's own data. The Wasm memory behind it can grow to 3–4 times that.
 - **`timeoutMs`** runs the script in a Worker. On Bun, your call returns on time, but Bun can't stop Wasm that's already running, so the Worker keeps going until it reaches `maxSteps`. Always keep `maxSteps` finite. On Node, a time limit can take effect a second or more late in the first runs after start-up on a busy machine, while V8 is still optimising the engine's Wasm.
 
