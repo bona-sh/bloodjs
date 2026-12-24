@@ -13,9 +13,22 @@ priv struct LocalVar {
     // Declared further down in the scope being compiled: same-function reads are a certain ReferenceError.
     // An uncaptured pending local has no register yet (`reg` is NO_REG).
     pending: bool
+    // Kept in slot `slot` of the scope array `scope` instead of a register (NO_SCOPE: it is not).
+    // `reg` then holds the scope array, and `is_cell` is true.
+    scope: u32
+    slot: u8
 }
 
+priv const NO_SCOPE: u32 = 0xFFFF_FFFFu32
+/// A scope that declares more names than this keeps them in scope arrays: registers are a byte, and so are
+/// the captured variables of a closure.
+priv const MAX_REG_NAMES: u64 = 100u64
+
 priv const NO_REG: u8 = 255u8
+/// A literal whose values would need registers beyond this is built one element at a time.
+priv const MAX_LIT_TOP: u64 = 200u64
+/// An array literal this long may be built element by element, so its destination is written early.
+priv const MAX_LIT_ELEMS: u64 = 32u64
 
 priv struct LoopCtx {
     break_jumps: Vec<u64>
@@ -26,6 +39,8 @@ priv struct LoopCtx {
     try_depth: u32
     finally_len: u64   // enclosing `finally` blocks that a break/continue does not leave
     is_switch: bool    // `break` target only: `continue` belongs to the loop outside
+    is_block: bool     // a labelled block: only `break label` leaves it
+    labels: Vec<str>
 }
 
 /// A `finally` block that every exit from the current position must run.
@@ -55,6 +70,7 @@ priv struct FuncComp {
     captured_names: std.SecureMap<str, bool>
     loops: Vec<LoopCtx>
     finally_stack: Vec<FinallyCtx>
+    pending_labels: Vec<str>   // labels in front of the statement about to be compiled
     is_arrow: bool
     is_async: bool
 }
@@ -75,6 +91,7 @@ priv struct Compiler {
     class_ctor: bool             // the next function compiled is a class constructor
     ctor_fields: str        // same, for the constructor about to be compiled
     name_hint: str          // name for an anonymous function being assigned to a binding or property
+    next_scope: u32
     fold_pending: bool      // let constant folding see same-scope consts that precede the one being folded
 }
 
@@ -110,6 +127,7 @@ priv fn FuncComp.new(name: str, param_count: u8, sip_key: std.crypto.SipKey) -> 
         captured_names: std.SecureMap.with_key(sip_key),
         loops: [],
         finally_stack: [],
+        pending_labels: [],
         is_arrow: false,
         is_async: false,
     }
@@ -133,7 +151,7 @@ priv fn Compiler.alloc_reg(mut c: Compiler) -> u8 fails { JsError } {
     let fi: u64 = c.cur_idx()
     let r: u8 = c.funcs[fi].next_reg
     if r >= 250u8 {
-        fail js_compile_err("function exceeded 250 registers")
+        fail js_compile_err("function '${c.funcs[fi].name}' exceeded 250 registers")
     }
     c.funcs[fi].next_reg = r + 1u8
     if c.funcs[fi].next_reg > c.funcs[fi].max_regs {
@@ -146,7 +164,7 @@ priv fn Compiler.alloc_regs(mut c: Compiler, count: u64) -> u8 fails { JsError }
     let fi: u64 = c.cur_idx()
     let base: u8 = c.funcs[fi].next_reg
     if count >= 250u64 || base.to_u64() + count >= 250u64 {
-        fail js_compile_err("function exceeded 250 registers")
+        fail js_compile_err("function '${c.funcs[fi].name}' exceeded 250 registers")
     }
     c.funcs[fi].next_reg = (base.to_u64() + count).to_u8()
     if c.funcs[fi].next_reg > c.funcs[fi].max_regs {
@@ -216,6 +234,8 @@ priv fn Compiler.add_local(mut c: Compiler, name: str, reg: u8, is_const: bool, 
         is_const,
         const_val,
         pending: false,
+        scope: NO_SCOPE,
+        slot: 0u8,
     })
     is_cell
 }
@@ -288,12 +308,98 @@ priv fn add_upval_to(mut c: Compiler, func_idx: u64, is_local: bool, idx: u8) ->
     slot.to_u8()
 }
 
-/// Resolve `name` as an upvalue for `func_idx` by walking enclosing functions.
+/// Where a variable lives when it is a slot of a scope array.
+@derive(Copy, Eq)
+priv struct SlotRef {
+    func_idx: u64
+    scope: u32
+    slot: u8
+    reg: u8
+}
+
+/// The scope-array slot of the innermost binding of `name`, if that is where it is kept.
+priv fn find_slot(c: Compiler, name: str) -> Option<SlotRef> {
+    if c.next_scope == 0u32 { return .None }
+    let fi: u64 = c.funcs.len()
+    while fi > 0u64 {
+        fi -= 1u64
+        let i: u64 = c.funcs[fi].locals.len()
+        while i > 0u64 {
+            i -= 1u64
+            if c.funcs[fi].locals[i].name == name {
+                let lv: view LocalVar = c.funcs[fi].locals[i]
+                if lv.scope == NO_SCOPE { return .None }
+                return .Some(SlotRef { func_idx: fi, scope: lv.scope, slot: lv.slot, reg: lv.reg })
+            }
+        }
+    }
+    .None
+}
+
+/// Register holding the scope array of `s`; `tmp` is used when an enclosing function owns it.
+priv fn emit_scope_ref(mut c: Compiler, s: SlotRef, tmp: u8) -> u8 fails { JsError } {
+    let fi: u64 = c.cur_idx()
+    if s.func_idx == fi { return s.reg }
+    let .Some(uv) = resolve_upval(mut c, fi, scope_name(s.scope))? else { fail js_compile_err("scope array is not captured") }
+    let _ = c.emit(enc_op(OP_GET_UPVAL, tmp, uv, 1u8, 0u32))
+    tmp
+}
+
+priv fn scope_name(scope: u32) -> str { "\x01scope${scope}" }
+
+/// Allocate scope arrays for `count` variables of the current scope and return the first array's id and
+/// register. Each array takes two registers: the array itself, and the cell closures capture it through.
+priv fn open_scope_arrays(mut c: Compiler, count: u64) -> (u32, u8) fails { JsError } {
+    let fi: u64 = c.cur_idx()
+    let first: u32 = c.next_scope
+    let first_reg: u8 = c.top()
+    let left: u64 = count
+    while left > 0u64 {
+        let n: u64 = std.num.min(left, SCOPE_SLOTS)
+        let reg: u8 = c.alloc_regs(2u64)?
+        let _ = c.emit(enc_op(OP_NEW_SCOPE, reg, 0u8, 0u8, n.to_u32()))
+        let _ = c.emit(enc_op(OP_NEW_CELL, reg + 1u8, reg, 0u8, 0u32))
+        let depth: u32 = c.funcs[fi].depth
+        c.funcs[fi].locals.push(LocalVar { name: scope_name(c.next_scope), reg: reg + 1u8, depth, is_cell: true, is_const: true, const_val: .None, pending: false, scope: NO_SCOPE, slot: 0u8 })
+        c.next_scope += 1u32
+        left -= n
+    }
+    (first, first_reg)
+}
+
+/// Bind `name` to slot number `n` of the arrays that `open_scope_arrays` returned.
+priv fn add_slot_local(mut c: Compiler, name: str, arrays: (u32, u8), n: u64, is_const: bool, const_val: Option<u64>, pending: bool) {
+    let fi: u64 = c.cur_idx()
+    let k: u64 = n / SCOPE_SLOTS
+    let depth: u32 = c.funcs[fi].depth
+    c.funcs[fi].locals.push(LocalVar {
+        name: name.clone(),
+        reg: (arrays.1.to_u64() + 2u64 * k).to_u8(),
+        depth,
+        is_cell: true,
+        is_const,
+        const_val,
+        pending,
+        scope: arrays.0 + k.to_u32(),
+        slot: (n % SCOPE_SLOTS).to_u8(),
+    })
+}
+
+/// Give the captured or scope-array variable `li` its first value.
+priv fn emit_init_cell(mut c: Compiler, li: u64, val_reg: u8) {
+    let fi: u64 = c.cur_idx()
+    let (reg, scope, slot) = (c.funcs[fi].locals[li].reg, c.funcs[fi].locals[li].scope, c.funcs[fi].locals[li].slot)
+    let _ = if scope == NO_SCOPE { c.emit(enc_op(OP_SET_CELL, reg, val_reg, 0u8, 0u32)) } else { c.emit(enc_op(OP_SET_SLOT, reg, val_reg, slot, 0u32)) }
+}
+
+/// Resolve `name` as an upvalue for `func_idx` by walking enclosing functions. A variable kept in a scope
+/// array is not an upvalue itself; see `find_slot`.
 priv fn resolve_upval(mut c: Compiler, func_idx: u64, name: str) -> Option<u8> fails { JsError } {
     if func_idx == 0 {
         return .None
     }
     let parent: u64 = func_idx - 1
+    if func_idx == c.cur_idx() && find_slot(c, name).is_some() { return .None }
     if find_local_in(c, parent, name) is .Some((reg, _, _)) {
         let slot: u8 = add_upval_to(mut c, func_idx, true, reg)?
         return .Some(slot)
@@ -441,6 +547,7 @@ priv fn scan_const_upval_cands_stmt(ast: Ast, id: u32, mut cands: Vec<str>, mut 
             scan_const_upval_cands_stmt(ast, finally_body, mut cands, mut seen, mut decls, nd)?
         },
         .Throw { arg } => scan_const_upval_cands_expr(ast, arg, mut cands, mut seen, nd)?,
+        .Labeled { body, .. } => scan_const_upval_cands_stmt(ast, body, mut cands, mut seen, mut decls, nd)?,
         _ => {},
     }
 }
@@ -607,6 +714,7 @@ priv fn scan_all_idents_stmt(ast: Ast, id: u32, mut out: std.SecureMap<str, bool
             scan_all_idents_stmt(ast, finally_body, mut out, nd)?
         },
         .Throw { arg } => scan_all_idents_expr(ast, arg, mut out, nd)?,
+        .Labeled { body, .. } => scan_all_idents_stmt(ast, body, mut out, nd)?,
         _ => {},
     }
 }
@@ -729,6 +837,7 @@ priv fn scan_nested_captures_stmt(ast: Ast, id: u32, mut out: std.SecureMap<str,
             scan_nested_captures_stmt(ast, finally_body, mut out, nd)?
         },
         .Throw { arg } => scan_nested_captures_expr(ast, arg, mut out, nd)?,
+        .Labeled { body, .. } => scan_nested_captures_stmt(ast, body, mut out, nd)?,
         _ => {},
     }
 }
@@ -998,7 +1107,7 @@ priv fn writes_dst_early(ast: Ast, id: u32, depth: u32) -> bool {
         .Comma { .. } | .Assign { .. } | .Update { .. } | .Spread { .. } | .ComputedProp { .. } => true,
         .Unary { op, .. } => op == .Void || op == .Delete,
         .ArrayLit { elems } => {
-            if elems.len() >= 200u64 { return true }
+            if elems.len() >= MAX_LIT_ELEMS { return true }
             for e in elems { if ast.exprs[e.to_u64()] is .Spread { .. } { return true } }
             false
         },
@@ -1078,7 +1187,7 @@ priv fn collect_var_names(ast: Ast, id: u32, mut out: Vec<str>, depth: u32) fail
             collect_var_names(ast, cons, mut out, nd)?
             collect_var_names(ast, alt, mut out, nd)?
         },
-        .While { body, .. } | .DoWhile { body, .. } => collect_var_names(ast, body, mut out, nd)?,
+        .While { body, .. } | .DoWhile { body, .. } | .Labeled { body, .. } => collect_var_names(ast, body, mut out, nd)?,
         .For { init_stmt, body, .. } => {
             collect_var_names(ast, init_stmt, mut out, nd)?
             collect_var_names(ast, body, mut out, nd)?
@@ -1102,6 +1211,26 @@ priv fn collect_var_names(ast: Ast, id: u32, mut out: Vec<str>, depth: u32) fail
 /// Create the function-scoped `var` bindings, initialised to undefined.
 priv fn declare_vars(mut c: Compiler, names: Vec<str>) fails { JsError } {
     let fi: u64 = c.cur_idx()
+    if names.len() > MAX_REG_NAMES {
+        let fresh: Vec<str> = []
+        let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(c.sip_key)
+        for n in names {
+            if seen.contains(n) || find_local_in(c, fi, n).is_some() { continue }
+            seen.insert(n.clone(), true)
+            fresh.push(n.clone())
+        }
+        if fresh.len() > MAX_REG_NAMES {
+            let arrays: (u32, u8) = open_scope_arrays(mut c, fresh.len())?
+            let undef: u8 = c.alloc_reg()?
+            let _ = c.emit(enc_op(OP_LOAD_PRIM, undef, 0u8, 0u8, 0u32))
+            for i in 0u64..fresh.len() {
+                add_slot_local(mut c, fresh[i], arrays, i, false, .None, false)
+                emit_init_cell(mut c, c.funcs[fi].locals.len() - 1u64, undef)
+            }
+            c.set_top(undef)
+            return
+        }
+    }
     for n in names {
         if find_local_in(c, fi, n).is_some() { continue }
         let r: u8 = c.alloc_reg()?
@@ -1116,8 +1245,20 @@ priv fn declare_vars(mut c: Compiler, names: Vec<str>) fails { JsError } {
 priv fn predeclare(mut c: Compiler, stmts: [u32], eager: bool) fails { JsError } {
     let fi: u64 = c.cur_idx()
     let depth: u32 = c.funcs[fi].depth
-    let first: u64 = c.funcs[fi].locals.len()
     let fns: Vec<(str, u32)> = []
+    let total: u64 = 0u64
+    for sid in stmts {
+        match c.ast.stmts[sid.to_u64()] {
+            .VarDecl { kind, items, .. } => { if kind != .Var { total += items.len() } },
+            .ClassDecl { .. } | .FuncDecl { .. } => { total += 1u64 },
+            _ => {},
+        }
+    }
+    let spill: bool = total > MAX_REG_NAMES
+    let arrays: (u32, u8) = if spill { open_scope_arrays(mut c, total)? } else { (NO_SCOPE, 0u8) }
+    let used: u64 = 0u64
+    // Names of this list, to find duplicates: scanning the locals would be quadratic in a large scope
+    let lexical: std.SecureMap<str, bool> = std.SecureMap.with_key(c.sip_key)
     for sid in stmts {
         let lex: Vec<(str, bool, u32)> = []
         match c.ast.stmts[sid.to_u64()] {
@@ -1131,14 +1272,16 @@ priv fn predeclare(mut c: Compiler, stmts: [u32], eager: bool) fails { JsError }
         for l in lex {
             let name: str = l.0.clone()
             let (is_const, init) = (l.1, l.2)
-            for i in first..c.funcs[fi].locals.len() {
-                if c.funcs[fi].locals[i].name == name {
-                    fail js_compile_err("Identifier '$name' has already been declared")
-                }
-            }
+            if lexical.contains(name) { fail js_compile_err("Identifier '$name' has already been declared") }
+            lexical.insert(name.clone(), true)
             c.fold_pending = true
             let const_val: Option<u64> = if is_const && init != NO_NODE { try_const_num(c, init) } else { .None }
             c.fold_pending = false
+            if spill {
+                add_slot_local(mut c, name, arrays, used, is_const, const_val, true)
+                used += 1u64
+                continue
+            }
             let is_cell: bool = c.funcs[fi].captured_names.contains(name)
             let reg: u8 = if is_cell || eager { c.alloc_reg()? } else { NO_REG }
             if is_cell {
@@ -1147,17 +1290,23 @@ priv fn predeclare(mut c: Compiler, stmts: [u32], eager: bool) fails { JsError }
             } else if eager {
                 let _ = c.emit(enc_op(OP_LOAD_PRIM, reg, 0u8, 0u8, 0u32))
             }
-            c.funcs[fi].locals.push(LocalVar { name, reg, depth, is_cell, is_const, const_val, pending: true })
+            c.funcs[fi].locals.push(LocalVar { name, reg, depth, is_cell, is_const, const_val, pending: true, scope: NO_SCOPE, slot: 0u8 })
         }
     }
     for f in fns {
-        let known: bool = for i in 0u64..c.funcs[fi].locals.len() {
-            if c.funcs[fi].locals[i].name == f.0 && c.funcs[fi].locals[i].depth == depth {
-                if c.funcs[fi].locals[i].pending { fail js_compile_err("Identifier '${f.0}' has already been declared") }
-                break true
-            }
-        } else { false }
+        if lexical.contains(f.0) { fail js_compile_err("Identifier '${f.0}' has already been declared") }
+        let known: bool = false
+        let i: u64 = c.funcs[fi].locals.len()
+        while i > 0u64 && c.funcs[fi].locals[i - 1u64].depth == depth && !known {
+            i -= 1u64
+            known = c.funcs[fi].locals[i].name == f.0
+        }
         if known { continue }
+        if spill {
+            add_slot_local(mut c, f.0, arrays, used, false, .None, false)
+            used += 1u64
+            continue
+        }
         let r: u8 = c.alloc_reg()?
         let _ = c.emit(enc_op(OP_LOAD_PRIM, r, 0u8, 0u8, 0u32))
         if c.add_local(f.0, r, false, .None) { let _ = c.emit(enc_op(OP_NEW_CELL, r, r, 0u8, 0u32)) }
@@ -1198,7 +1347,7 @@ priv fn take_pending(mut c: Compiler, name: str, is_const: bool) -> u64 fails { 
         let _ = c.emit(enc_op(OP_LOAD_PRIM, reg, 4u8, 0u8, 0u32))
         let _ = c.emit(enc_op(OP_NEW_CELL, reg, reg, 0u8, 0u32))
     }
-    c.funcs[fi].locals.push(LocalVar { name: name.clone(), reg, depth: c.funcs[fi].depth, is_cell, is_const, const_val: .None, pending: true })
+    c.funcs[fi].locals.push(LocalVar { name: name.clone(), reg, depth: c.funcs[fi].depth, is_cell, is_const, const_val: .None, pending: true, scope: NO_SCOPE, slot: 0u8 })
     c.funcs[fi].locals.len() - 1u64
 }
 
@@ -1266,6 +1415,7 @@ priv fn emit_unwind(mut c: Compiler, finally_to: u64, try_to: u32) fails { JsErr
 
 priv fn Compiler.push_loop(mut c: Compiler, continue_target: Option<u32>, is_switch: bool) {
     let fi: u64 = c.cur_idx()
+    let labels: Vec<str> = std.mem.take(mut c.funcs[fi].pending_labels)
     c.funcs[fi].loops.push(LoopCtx {
         break_jumps: [],
         continue_jumps: [],
@@ -1275,6 +1425,8 @@ priv fn Compiler.push_loop(mut c: Compiler, continue_target: Option<u32>, is_swi
         try_depth: c.funcs[fi].try_depth,
         finally_len: c.funcs[fi].finally_stack.len(),
         is_switch,
+        is_block: false,
+        labels,
     })
 }
 
@@ -1367,6 +1519,11 @@ priv fn emit_load_ident(mut c: Compiler, name: str, dst: u8) fails { JsError } {
         return
     }
     let sid: u32 = c.intern_str(name)
+    if find_slot(c, name) is .Some(s) {
+        let arr: u8 = emit_scope_ref(mut c, s, dst)?
+        let _ = c.emit(enc_op(OP_GET_SLOT, dst, arr, s.slot, sid))
+        return
+    }
     if find_local_in(c, fi, name) is .Some((reg, is_cell, _)) {
         if is_cell {
             let _ = c.emit(enc_op(OP_GET_CELL, dst, reg, 0u8, sid))
@@ -1386,6 +1543,19 @@ priv fn emit_store_ident(mut c: Compiler, name: str, val_reg: u8) fails { JsErro
     let fi: u64 = c.cur_idx()
     if is_pending_local(c, name) {
         emit_tdz_err(mut c, name)
+        return
+    }
+    if find_slot(c, name) is .Some(s) {
+        let is_const: bool = if find_local_in(c, s.func_idx, name) is .Some((_, _, k)) { k } else { false }
+        if is_const {
+            emit_throw_err(mut c, 1u8, "Assignment to constant variable.")
+            return
+        }
+        let top: u8 = c.top()
+        let tmp: u8 = c.alloc_reg()?
+        let arr: u8 = emit_scope_ref(mut c, s, tmp)?
+        let _ = c.emit(enc_op(OP_SET_SLOT, arr, val_reg, s.slot, 0u32))
+        c.set_top(top)
         return
     }
     if find_local_in(c, fi, name) is .Some((reg, is_cell, is_const)) {
@@ -1522,6 +1692,7 @@ priv fn stmt_uses_arguments(ast: Ast, id: u32, depth: u32) -> bool {
         .For { init_stmt, cond, update, body } => {
             stmt_uses_arguments(ast, init_stmt, nd) || expr_uses_arguments(ast, cond, nd) || expr_uses_arguments(ast, update, nd) || stmt_uses_arguments(ast, body, nd)
         },
+        .Labeled { body, .. } => stmt_uses_arguments(ast, body, nd),
         .ForOf { iter, body, .. } => expr_uses_arguments(ast, iter, nd) || stmt_uses_arguments(ast, body, nd),
         .Switch { disc, cases } => {
             if expr_uses_arguments(ast, disc, nd) { return true }
@@ -1670,6 +1841,14 @@ priv fn compile_func_proto(mut c: Compiler, name: str, params: Vec<str>, body: u
             if find_local_in(c, cur_fi, cname).is_some() { continue }
             if find_const_val(c, cname).is_some() { continue }
             if !is_const_upval_in_enclosing(c, cur_fi, cname) { continue }
+            if find_slot(c, cname) is .Some(s) {
+                let r: u8 = c.alloc_reg()?
+                let arr: u8 = emit_scope_ref(mut c, s, r)?
+                let _ = c.emit(enc_op(OP_GET_SLOT, r, arr, s.slot, NO_NAME))
+                let _ = c.add_local(cname, r, true, .None)
+                cached_count += 1u64
+                continue
+            }
             if resolve_upval(mut c, cur_fi, cname)? is .Some(uv_idx) {
                 let r: u8 = c.alloc_reg()?
                 // c = 1: caching is speculative, so an uninitialised binding must not throw here
@@ -2468,9 +2647,18 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
             let has_spread: bool = for eid in elem_ids {
                 if c.ast.exprs[eid.to_u64()] is .Spread { .. } { break true }
             } else { false }
-            if has_spread || cnt >= 200u64 {
-                let _ = c.emit(enc_op(OP_NEW_ARR, dst, 0u8, 0u8, 0u32))
-                compile_append(mut c, dst, elem_ids)?
+            if has_spread || cnt >= 200u64 || c.top().to_u64() + cnt > MAX_LIT_TOP {
+                // A short literal only comes here for want of registers; `writes_dst_early` does not know, so
+                // it is built in a register of its own.
+                let short: bool = !has_spread && cnt < MAX_LIT_ELEMS
+                let top: u8 = c.top()
+                let out: u8 = if short { c.alloc_reg()? } else { dst }
+                let _ = c.emit(enc_op(OP_NEW_ARR, out, 0u8, 0u8, 0u32))
+                compile_append(mut c, out, elem_ids)?
+                if short {
+                    let _ = c.emit(enc_op(OP_MOVE, dst, out, 0u8, 0u32))
+                    c.set_top(top)
+                }
             } else {
                 let base: u8 = c.alloc_regs(cnt)?
                 for i in 0u64..cnt {
@@ -2500,7 +2688,7 @@ priv fn compile_expr_into(mut c: Compiler, expr_id: u32, dst: u8) fails { JsErro
             }
             if cnt == 0 {
                 let _ = c.emit(enc_op(OP_NEW_OBJ, dst, 0u8, 0u8, 0u32))
-            } else if !has_dynamic && cnt <= 32 && !has_dup_key {
+            } else if !has_dynamic && cnt <= 32 && !has_dup_key && c.top().to_u64() + cnt <= MAX_LIT_TOP {
                 let keys: Vec<u32> = Vec.with_capacity(cnt)
                 let val_ids: Vec<u32> = Vec.with_capacity(cnt)
                 for p in props {
@@ -2919,7 +3107,7 @@ priv fn compile_stmt(mut c: Compiler, stmt_id: u32) fails { JsError } {
                     } else {
                         let _ = c.emit(enc_op(OP_LOAD_PRIM, vr, 0u8, 0u8, 0u32))
                     }
-                    if is_cell { let _ = c.emit(enc_op(OP_SET_CELL, reg, vr, 0u8, 0u32)) }
+                    if is_cell { emit_init_cell(mut c, li, vr) }
                     if is_const && init != NO_NODE { c.funcs[fi].locals[li].const_val = try_const_num(c, init) }
                     c.funcs[fi].locals[li].reg = reg
                     c.funcs[fi].locals[li].pending = false
@@ -3163,33 +3351,39 @@ priv fn compile_stmt(mut c: Compiler, stmt_id: u32) fails { JsError } {
             for bj in lctx.break_jumps { c.patch_imm(bj, exit_pc) }
             end_scope(mut c)
         },
-        .Break => {
-            let fi: u64 = c.cur_idx()
-            if c.funcs[fi].loops.len() == 0 {
-                fail js_compile_err("break outside loop or switch")
-            }
-            let li: u64 = c.funcs[fi].loops.len() - 1
-            emit_unwind(mut c, c.funcs[fi].loops[li].finally_len, c.funcs[fi].loops[li].try_depth)?
-            let j: u64 = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, 0u32))
-            c.funcs[fi].loops[li].break_jumps.push(j)
+        .Break => compile_break(mut c, "")?,
+        .Continue => compile_continue(mut c, "")?,
+        .Jump { label, is_break } => {
+            let lbl: str = label.clone()
+            if is_break { compile_break(mut c, lbl)? } else { compile_continue(mut c, lbl)? }
         },
-        .Continue => {
+        .Labeled { label, body } => {
             let fi: u64 = c.cur_idx()
-            let li: u64 = c.funcs[fi].loops.len()
-            loop {
-                if li == 0u64 { fail js_compile_err("continue outside loop") }
-                li -= 1u64
-                if !c.funcs[fi].loops[li].is_switch { break }
+            let lbl: str = label.clone()
+            if c.funcs[fi].pending_labels.contains(lbl) || label_target(c, lbl, false).is_some() {
+                fail js_compile_err("Label '${lbl}' has already been declared")
             }
-            emit_unwind(mut c, c.funcs[fi].loops[li].finally_len, c.funcs[fi].loops[li].try_depth)?
-            if c.funcs[fi].loops[li].patch_continue {
-                let j: u64 = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, 0u32))
-                c.funcs[fi].loops[li].continue_jumps.push(j)
+            let takes_label: bool = match c.ast.stmts[body.to_u64()] {
+                .While { .. } | .DoWhile { .. } | .For { .. } | .ForOf { .. } | .Switch { .. } | .Labeled { .. } => true,
+                _ => false,
+            }
+            c.funcs[fi].pending_labels.push(lbl)
+            if takes_label {
+                compile_stmt(mut c, body)?
             } else {
-                let target: u32 = c.funcs[fi].loops[li].continue_target
-                let _ = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, target))
+                c.push_loop(.None, false)
+                let li: u64 = c.funcs[fi].loops.len() - 1u64
+                c.funcs[fi].loops[li].is_block = true
+                compile_stmt(mut c, body)?
+                let exit_pc: u32 = c.cur_pc()
+                let lctx: LoopCtx = c.funcs[fi].loops.pop() catch {
+                    std.NotFound { .. } => fail js_compile_err("loop stack underflow")
+                }
+                for bj in lctx.break_jumps { c.patch_imm(bj, exit_pc) }
             }
         },
+        // Compiled at the end of the module, once every binding has its value
+        .ExportList { .. } => {},
         .Switch { disc, cases } => {
             let case_conds: Vec<u32> = Vec.with_capacity(cases.len())
             let case_bodies: Vec<Vec<u32>> = Vec.with_capacity(cases.len())
@@ -3335,6 +3529,62 @@ priv fn compile_stmt(mut c: Compiler, stmt_id: u32) fails { JsError } {
     }
 }
 
+/// The enclosing statement that `break`/`continue` (`is_continue`) with `label` refers to; "" is the nearest.
+priv fn label_target(c: Compiler, label: str, is_continue: bool) -> Option<u64> {
+    let fi: u64 = c.cur_idx()
+    let li: u64 = c.funcs[fi].loops.len()
+    while li > 0u64 {
+        li -= 1u64
+        let l: view LoopCtx = c.funcs[fi].loops[li]
+        if is_continue && (l.is_switch || l.is_block) { continue }
+        let hit: bool = if label.is_empty() { !l.is_block } else { l.labels.contains(label) }
+        if hit { return .Some(li) }
+    }
+    .None
+}
+
+priv fn compile_break(mut c: Compiler, label: str) fails { JsError } {
+    let fi: u64 = c.cur_idx()
+    let .Some(li) = label_target(c, label, false) else {
+        fail js_compile_err(if label.is_empty() { "break outside loop or switch" } else { "Undefined label '${label}'" })
+    }
+    emit_unwind(mut c, c.funcs[fi].loops[li].finally_len, c.funcs[fi].loops[li].try_depth)?
+    let j: u64 = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, 0u32))
+    c.funcs[fi].loops[li].break_jumps.push(j)
+}
+
+priv fn compile_continue(mut c: Compiler, label: str) fails { JsError } {
+    let fi: u64 = c.cur_idx()
+    let .Some(li) = label_target(c, label, true) else {
+        fail js_compile_err(if label.is_empty() { "continue outside loop" } else { "'${label}' does not label an enclosing loop" })
+    }
+    emit_unwind(mut c, c.funcs[fi].loops[li].finally_len, c.funcs[fi].loops[li].try_depth)?
+    if c.funcs[fi].loops[li].patch_continue {
+        let j: u64 = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, 0u32))
+        c.funcs[fi].loops[li].continue_jumps.push(j)
+    } else {
+        let target: u32 = c.funcs[fi].loops[li].continue_target
+        let _ = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, target))
+    }
+}
+
+/// `export { a, b as c }`, run after the rest of the module.
+priv fn compile_export_lists(mut c: Compiler, root_stmts: Vec<u32>) fails { JsError } {
+    let lists: Vec<(str, str)> = []
+    for sid in root_stmts {
+        if c.ast.stmts[sid.to_u64()] is .ExportList { bindings } { for b in bindings { lists.push((b.0.clone(), b.1.clone())) } }
+    }
+    let top: u8 = c.top()
+    for b in lists {
+        if !is_name_bound_locally(c, b.0) { fail js_compile_err("Export '${b.0}' is not defined in module") }
+        let r: u8 = c.alloc_reg()?
+        emit_load_ident(mut c, b.0, r)?
+        let sid: u32 = c.intern_str(b.1)
+        let _ = c.emit(enc_op(OP_EXPORT, r, 0u8, 0u8, sid))
+        c.set_top(top)
+    }
+}
+
 /// Compile a class declaration into its already predeclared binding.
 priv fn compile_class(mut c: Compiler, stmt_id: u32) fails { JsError } {
     let .ClassDecl { name, super_name, ctor, methods, statics, fields, static_init, exported } = c.ast.stmts[stmt_id.to_u64()] else { return }
@@ -3406,7 +3656,7 @@ priv fn compile_class(mut c: Compiler, stmt_id: u32) fails { JsError } {
         let sid: u32 = c.intern_str(KEY_FIELDS)
         let _ = c.emit(enc_op(OP_SET_PROP, cls_r, f, c.alloc_ic(), sid))
     }
-    if is_cell { let _ = c.emit(enc_op(OP_SET_CELL, reg, cls_r, 0u8, 0u32)) }
+    if is_cell { emit_init_cell(mut c, li, cls_r) }
     c.funcs[fi].locals[li].pending = false
     if !static_ids.is_empty() {
         c.cur_super_static = true
@@ -3494,6 +3744,7 @@ priv fn compile_module_opts(name: str, src: str, sip_key: std.crypto.SipKey, top
         ctor_fields: "",
         class_ctor: false,
         name_hint: "",
+        next_scope: 0u32,
         fold_pending: false,
     }
 
@@ -3505,18 +3756,21 @@ priv fn compile_module_opts(name: str, src: str, sip_key: std.crypto.SipKey, top
 
     // Compile all top-level statements; return the last ExprStmt's value (REPL/eval semantics!)
     let n: u64 = root_stmts.len()
+    while n > 0u64 && c.ast.stmts[root_stmts[n - 1u64].to_u64()] is .ExportList { .. } { n -= 1u64 }
     for i in 0u64..n {
         let sid: u32 = root_stmts[i]
         if i + 1 == n {
             if c.ast.stmts[sid.to_u64()] is .ExprStmt { expr } {
                 let ret_r: u8 = c.alloc_reg()?
                 compile_expr_into(mut c, expr, ret_r)?
+                compile_export_lists(mut c, root_stmts)?
                 let _ = c.emit(enc_op(OP_RET, ret_r, 0u8, 0u8, 0u32))
                 break
             }
         }
         compile_stmt(mut c, sid)?
     }
+    compile_export_lists(mut c, root_stmts)?
     let _ = c.emit(enc_op(OP_RET_UNDEF, 0u8, 0u8, 0u8, 0u32))
 
     let main_done: FuncComp = c.funcs.pop() catch {
