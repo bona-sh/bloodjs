@@ -1,5 +1,5 @@
 export default {
-  id: "28_private_members_builtins",
+  id: "29_private_members_builtins",
   title: "Private Members, Built-in Prototypes & Class Details",
   spec: "ECMA-262 §7.3.21, §7.3.28-32, §10.1.11, §13.10.2, §15.7, §23.1.2, §23.2.3.36, §24.2.4",
   tests: [
@@ -94,6 +94,14 @@ export default {
     {
       name: "array_from_and_of_build_with_their_receiver",
       code: "const t = f => { try { return f(); } catch (e) { return e.name; } };\nfunction C(n) { this.n = n; this.a = arguments.length; }\nconst from = Array.from, of = Array.of;\nlet closed = 0;\nconst endless = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; } };\nclass Shut { constructor() { Object.preventExtensions(this); } }\nclass S { set length(v) { this.l = v; } }\nreturn [of.call(C, 1, 2), from.call(C, [1, 2]), from.call(C, { length: 1, 0: 4 }, x => x + 1), from.call(C, new Set([7])), from.call(C, []) instanceof C, from([1]), of(1), from.call({}, [2]), from.call(() => 1, [3]), from.call(Math.max, [3]), of.call(null, 4), Array.isArray(from.call(Array, [1])), from.call(S, [1]), t(() => of.call(Shut, 1)), t(() => from.call(Shut, endless)), closed, t(() => from([1], 5)), t(() => from(null))];",
+    },
+    {
+      name: "object_methods_taken_to_a_typed_array",
+      code: "const t = f => { try { return f(); } catch (e) { return e.name; } };\nconst a = new Int8Array(2);\nreturn ['toString', 'valueOf', 'hasOwnProperty', 'propertyIsEnumerable', 'isPrototypeOf'].map(m => t(() => ({})[m].call(a, 0) === a || ({})[m].call(a, 0))).concat(t(() => Map.prototype.get.call(a, 0)), t(() => ''.trim.call(a)), t(() => (5).toFixed.call(a, 1)));",
+    },
+    {
+      name: "for_in_while_names_go_and_come_back",
+      code: "const walk = (o, f) => { const l = []; for (const k in o) { l.push(k); f(o, k); } return l; };\nconst make = () => ({ a: 1, b: 2, c: 3, d: 4 });\nconst up = Object.create({ b: 5, z: 6 }, { a: { value: 1, enumerable: true, configurable: true }, b: { value: 2, enumerable: true, configurable: true } });\nreturn [walk(make(), (o, k) => { if (k === 'a') delete o.b; }), walk(make(), (o, k) => { if (k === 'b') { delete o.a; } }), walk(make(), (o, k) => { if (k === 'a') { delete o.b; o.b = 9; } }), walk(make(), (o, k) => { if (k === 'a') { delete o.c; o.e = 1; } }), walk(make(), o => { for (const k in o) delete o[k]; }), walk(make(), (o, k) => { o[k + k] = 1; }), walk(up, (o, k) => { delete o.b; }), walk(make(), (o, k) => { if (k === 'a') Object.defineProperty(o, 'b', { get() { return 1; } }); })];",
     },
   ],
 };
