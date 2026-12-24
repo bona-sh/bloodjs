@@ -1,0 +1,741 @@
+namespace bloodjs
+
+// Garbage collector: generational mark and sweep, with the full collection done in small steps.
+//
+// Everything allocated since the last collection is young and listed in `gc_young`. A minor collection
+// marks from the roots, does not look inside old things, and frees the young things it did not reach. The
+// survivors keep their mark, which is what makes them old. Its cost depends on the roots and the
+// young things, not on the size of the heap.
+//
+// Old garbage needs a full collection. It starts when enough things have become old: `gc_epoch` changes,
+// so every old mark is out of date at once, and marking then proceeds a little at a time between
+// instructions of the script. When it is done, whatever still has the previous epoch's mark is garbage and
+// is freed a little at a time too.
+//
+// Both need to know when something marked is changed to point at something unmarked. Every write of a
+// value into an object, array, closure, cell, map, set or promise therefore calls `gc_wrote`, which clears
+// the mark and lists the owner in `gc_dirty` to be looked at again.
+
+pub const GC_IDLE: u8 = 0u8
+pub const GC_MARK: u8 = 1u8
+pub const GC_SWEEP: u8 = 2u8
+
+/// Mark of things that no collection has seen. Marks of the two alternating epochs are 1 and 2.
+pub const GC_NEW: u8 = 0u8
+pub const GC_FIRST_EPOCH: u8 = 1u8
+
+/// Allocations between minor collections, and the memory growth that also causes one.
+pub const GC_YOUNG_ALLOCS: u64 = 8192u64
+priv const GC_YOUNG_BYTES: u64 = 16_777_216u64
+/// While a full collection marks: values looked at in one step, and allocations between steps.
+priv const GC_MARK_WORK: u64 = 8192u64
+priv const GC_MARK_EVERY: u64 = 512u64
+/// Heap slots checked in one step of the full collection's sweep.
+priv const GC_SWEEP_WORK: u64 = 32_768u64
+/// The least number of things that must become old before a full collection starts.
+priv const GC_FULL_MIN: u64 = 32_768u64
+
+/// Things of one kind the full collection's sweep has to visit, in the order of `gc_sweep_kind`.
+priv const GC_KINDS: u64 = 18u64
+
+/// Can `v` refer to something on the heap?
+@inline(always)
+priv fn gc_is_ref(v: u64) -> bool { v >= TAG_STR || (v & 0xFFFF_FFFF_0000_0000u64) == TAG_CELL }
+
+/// Note that `v` was written into object `oi`.
+@inline(always)
+priv fn gc_wrote_obj(mut vm: Vm, oi: u64, v: u64) {
+    if v >= TAG_STR && vm.objects[oi].mark == vm.gc_epoch { gc_redo_obj(mut vm, oi) }
+}
+
+@inline(always)
+priv fn gc_wrote_arr(mut vm: Vm, ai: u64, v: u64) {
+    if v >= TAG_STR && vm.arrays[ai].mark == vm.gc_epoch { gc_redo_arr(mut vm, ai) }
+}
+
+@inline(always)
+priv fn gc_wrote_cell(mut vm: Vm, ci: u64, v: u64) {
+    if v >= TAG_STR && vm.cell_mark[ci] == vm.gc_epoch { gc_redo_cell(mut vm, ci) }
+}
+
+/// Look at object `oi` again: some of its slots or its prototype changed.
+@inline(never)
+pub fn gc_redo_obj(mut vm: Vm, oi: u64) {
+    if vm.objects[oi].mark != vm.gc_epoch { return }
+    vm.objects[oi].mark = GC_NEW
+    vm.gc_dirty.push(val_obj(oi.to_u32()))
+}
+
+/// The same for the elements of array `ai`. Code that replaces many elements calls this once.
+@inline(never)
+pub fn gc_redo_arr(mut vm: Vm, ai: u64) {
+    if vm.arrays[ai].mark != vm.gc_epoch { return }
+    vm.arrays[ai].mark = GC_NEW
+    vm.gc_dirty.push(val_arr(ai.to_u32()))
+}
+
+@inline(never)
+priv fn gc_redo_cell(mut vm: Vm, ci: u64) {
+    vm.cell_mark[ci] = GC_NEW
+    vm.gc_dirty.push(val_cell(ci.to_u32()))
+}
+
+priv fn gc_redo_closure(mut vm: Vm, ci: u64) {
+    if vm.closures[ci].mark != vm.gc_epoch { return }
+    vm.closures[ci].mark = GC_NEW
+    vm.gc_dirty.push(val_closure(ci.to_u32()))
+}
+
+priv fn gc_redo_map(mut vm: Vm, mi: u64) {
+    if vm.maps[mi].mark != vm.gc_epoch { return }
+    vm.maps[mi].mark = GC_NEW
+    vm.gc_dirty.push(val_ta(TA_MAP, mi.to_u32()))
+}
+
+priv fn gc_redo_set(mut vm: Vm, si: u64) {
+    if vm.sets[si].mark != vm.gc_epoch { return }
+    vm.sets[si].mark = GC_NEW
+    vm.gc_dirty.push(val_ta(TA_SET, si.to_u32()))
+}
+
+priv fn gc_redo_promise(mut vm: Vm, pi: u64) {
+    if vm.promises[pi].mark != vm.gc_epoch { return }
+    vm.promises[pi].mark = GC_NEW
+    vm.gc_dirty.push(val_promise(pi.to_u32()))
+}
+
+@inline(always)
+priv fn gc_push_val(mut vm: Vm, v: u64) {
+    if gc_is_ref(v) { vm.gc_worklist.push(v) }
+}
+
+/// Values the embedding program passed to a call or got from one stay alive for this many more of them, so that
+/// it can use a result after another call. What it keeps for longer must be pinned.
+priv const GC_HELD: u64 = 256u64
+
+priv fn gc_hold(mut vm: Vm, v: u64) {
+    if !gc_is_ref(v) { return }
+    if vm.gc_held.len() < GC_HELD { vm.gc_held.push(v); return }
+    vm.gc_held[vm.gc_held_at] = v
+    vm.gc_held_at = (vm.gc_held_at + 1u64) % GC_HELD
+}
+
+priv fn gc_push_roots(mut vm: Vm) {
+    for v in vm.gc_held { vm.gc_worklist.push(v) }
+    // Pinned host roots, temporary native roots, globals, module exports, host entities/UI/storage, active frames/regs
+    for i in 0u64..vm.pinned_roots.len() {
+        let v: u64 = vm.pinned_roots[i]
+        gc_push_val(mut vm, v)
+    }
+    for i in 0u64..vm.temp_roots.len() {
+        let v: u64 = vm.temp_roots[i]
+        gc_push_val(mut vm, v)
+    }
+    for oid in vm.err_protos { vm.gc_worklist.push(val_obj(oid)) }
+    gc_push_val(mut vm, vm.array_ctor_val)
+    gc_push_val(mut vm, vm.promise_ctor_val)
+    gc_push_val(mut vm, vm.date_ctor_val)
+    gc_push_val(mut vm, vm.object_ctor_val)
+    if vm.global_this_oid != NO_PID { vm.gc_worklist.push(val_obj(vm.global_this_oid)) }
+    let lvals: [u64] = vm.big_lits.values_view()
+    for i in 0u64..lvals.len() { gc_push_val(mut vm, lvals[i]) }
+    let fvals: [u64] = vm.helper_fns.values_view()
+    for i in 0u64..fvals.len() { vm.gc_worklist.push(fvals[i]) }
+    let gvals: [u64] = vm.globals.values_view()
+    for i in 0u64..gvals.len() {
+        let v: u64 = gvals[i]
+        gc_push_val(mut vm, v)
+    }
+    let evals: [u64] = vm.module_exports.values_view()
+    for i in 0u64..evals.len() {
+        let v: u64 = evals[i]
+        gc_push_val(mut vm, v)
+    }
+    let hkeys: [u32] = vm.host_entities.keys_view()
+    for i in 0u64..hkeys.len() {
+        vm.gc_worklist.push(val_str(hkeys[i]))
+    }
+    let hvals: [u64] = vm.host_entities.values_view()
+    for i in 0u64..hvals.len() {
+        let v: u64 = hvals[i]
+        gc_push_val(mut vm, v)
+    }
+    let uikeys: [u32] = vm.host_ui_text.keys_view()
+    for i in 0u64..uikeys.len() {
+        vm.gc_worklist.push(val_str(uikeys[i]))
+    }
+    let uivals: [u32] = vm.host_ui_text.values_view()
+    for i in 0u64..uivals.len() {
+        vm.gc_worklist.push(val_str(uivals[i]))
+    }
+    let skeys: [u32] = vm.host_storage.keys_view()
+    for i in 0u64..skeys.len() {
+        vm.gc_worklist.push(val_str(skeys[i]))
+    }
+    let svals: [u64] = vm.host_storage.values_view()
+    for i in 0u64..svals.len() {
+        let v: u64 = svals[i]
+        gc_push_val(mut vm, v)
+    }
+    for fi in 0u64..vm.frames.len() {
+        let fr: CallFrame = vm.frames[fi]
+        gc_push_val(mut vm, fr.this_val)
+        gc_push_val(mut vm, val_closure(fr.closure_id))
+        if fr.async_pid != NO_PID { gc_push_val(mut vm, val_promise(fr.async_pid)) }
+        let max_r: u64 = fr.max_regs.to_u64()
+        let end_r: u64 = fr.base + max_r
+        for r in fr.base..end_r {
+            let rv: u64 = vm.regs[r]
+            gc_push_val(mut vm, rv)
+        }
+    }
+    for ci in 0u64..vm.async_conts.len() {
+        if vm.async_conts[ci].alive {
+            gc_push_val(mut vm, vm.async_conts[ci].frame.this_val)
+            gc_push_val(mut vm, val_closure(vm.async_conts[ci].frame.closure_id))
+            gc_push_val(mut vm, val_promise(vm.async_conts[ci].promise_id))
+            for rv in vm.async_conts[ci].saved_regs { gc_push_val(mut vm, rv) }
+        }
+    }
+    for mi in 0u64..vm.microtasks.len() {
+        let mt: Microtask = vm.microtasks[mi]
+        gc_push_val(mut vm, mt.fn_val)
+        gc_push_val(mut vm, mt.arg_val)
+        if mt.promise_id != NO_PID { gc_push_val(mut vm, val_promise(mt.promise_id)) }
+        if mt.child_pid != NO_PID { gc_push_val(mut vm, val_promise(mt.child_pid)) }
+    }
+    for ai in 0u64..vm.promise_alls.len() {
+        if !vm.promise_alls[ai].settled {
+            gc_push_val(mut vm, val_promise(vm.promise_alls[ai].out_pid))
+            gc_push_val(mut vm, val_arr(vm.promise_alls[ai].results_aid))
+        }
+    }
+    for hi in 0u64..vm.pending_host_calls.len() {
+        gc_push_val(mut vm, val_promise(vm.pending_host_calls[hi].promise_id))
+        for av in vm.pending_host_calls[hi].args { gc_push_val(mut vm, av) }
+    }
+    if vm.active_root_pid != NO_PID {
+        gc_push_val(mut vm, val_promise(vm.active_root_pid))
+    }
+    // Keep all in-flight host-backed pending promises rooted even after `take_pending_calls()`!
+    for pi in 0u64..vm.promises.len() {
+        if vm.promises[pi].alive && vm.promises[pi].host_op_id != 0u32 && vm.promises[pi].state == PROMISE_PENDING {
+            gc_push_val(mut vm, val_promise(pi.to_u32()))
+        }
+    }
+}
+
+/// Mark what the worklist reaches, until it is empty or about `work` values were looked at.
+priv fn gc_drain(mut vm: Vm, work: u64) {
+    let ep: u8 = vm.gc_epoch
+    let done: u64 = 0u64
+    while vm.gc_worklist.len() > 0u64 && done < work {
+        let last: u64 = vm.gc_worklist.len() - 1u64
+        let v: u64 = vm.gc_worklist[last]
+        vm.gc_worklist.truncate(last)
+        done += 1u64
+        let id: u64 = as_id(v).to_u64()
+        if (v & 0xFFFF_FFFF_0000_0000u64) == TAG_CELL {
+            if id < vm.cells.len() && vm.cell_alive[id] && vm.cell_mark[id] != ep {
+                vm.cell_mark[id] = ep
+                gc_push_val(mut vm, vm.cells[id])
+            }
+            continue
+        }
+        if is_big(v) {
+            if is_big_heap(v) && id < vm.bigs.len() && vm.bigs[id].alive { vm.bigs[id].mark = ep }
+            continue
+        }
+        let tag: u64 = v & TAG_MASK
+        if tag == TAG_OBJ {
+            if id < vm.objects.len() && vm.objects[id].alive && vm.objects[id].mark != ep {
+                vm.objects[id].mark = ep
+                if vm.objects[id].proto != NO_PID { vm.gc_worklist.push(val_obj(vm.objects[id].proto)) }
+                for sv in vm.objects[id].slots { if sv >= TAG_STR { vm.gc_worklist.push(sv) } }
+                done += vm.objects[id].slots.len()
+            }
+        } else if tag == TAG_ARR {
+            if id < vm.arrays.len() && vm.arrays[id].alive && vm.arrays[id].mark != ep {
+                vm.arrays[id].mark = ep
+                if vm.arrays[id].props_oid != NO_PID { vm.gc_worklist.push(val_obj(vm.arrays[id].props_oid)) }
+                for ev in vm.arrays[id].elems { if ev >= TAG_STR { vm.gc_worklist.push(ev) } }
+                done += vm.arrays[id].elems.len()
+            }
+        } else if tag == TAG_STR {
+            if id < vm.strings.len() && vm.str_alive[id] { vm.str_mark[id] = ep }
+        } else if is_native_fn(v) {
+            // The resolve/reject functions of a promise keep it alive
+            let nid: u32 = as_id(v)
+            if nid >= NAT_PROMISE_RES_BASE {
+                let pid: u32 = if nid >= NAT_PROMISE_REJ_BASE { nid - NAT_PROMISE_REJ_BASE } else { nid - NAT_PROMISE_RES_BASE }
+                vm.gc_worklist.push(val_promise(pid))
+            }
+        } else if tag == TAG_FN {
+            if id < vm.closures.len() && vm.closures[id].alive && vm.closures[id].mark != ep {
+                vm.closures[id].mark = ep
+                if vm.closures[id].props_oid != NO_PID { vm.gc_worklist.push(val_obj(vm.closures[id].props_oid)) }
+                for cid in vm.closures[id].upvals { vm.gc_worklist.push(val_cell(cid)) }
+                done += vm.closures[id].upvals.len()
+            }
+        } else if tag == TAG_TA {
+            // A typed array and its ArrayBuffer live and die together
+            if vm.ta_buffers.len() > 0u64 && vm.ta_buffers.get_cloned(v) is .Some(b) && gc_ta_mark(vm, as_ta_kind(v), id) != ep { vm.gc_worklist.push(b.buf) }
+            match as_ta_kind(v) {
+                TA_VIEW => if id < vm.ta_views.len() && vm.ta_views[id].alive && vm.ta_views[id].mark != ep {
+                    vm.ta_views[id].mark = ep
+                    vm.gc_worklist.push(vm.ta_views[id].store)
+                },
+                TA_F32 => if id < vm.f32_mark.len() && vm.f32_alive[id] { vm.f32_mark[id] = ep },
+                TA_F64 => if id < vm.f64_mark.len() && vm.f64_alive[id] { vm.f64_mark[id] = ep },
+                TA_I32 => if id < vm.i32_mark.len() && vm.i32_alive[id] { vm.i32_mark[id] = ep },
+                TA_U32 => if id < vm.u32_mark.len() && vm.u32_alive[id] { vm.u32_mark[id] = ep },
+                TA_U16 => if id < vm.u16_mark.len() && vm.u16_alive[id] { vm.u16_mark[id] = ep },
+                TA_I16 => if id < vm.i16_mark.len() && vm.i16_alive[id] { vm.i16_mark[id] = ep },
+                TA_U8 => if id < vm.u8_mark.len() && vm.u8_alive[id] { vm.u8_mark[id] = ep },
+                TA_MAP => if id < vm.maps.len() && vm.maps[id].alive && vm.maps[id].mark != ep {
+                    vm.maps[id].mark = ep
+                    for mk in vm.maps[id].keys { if mk >= TAG_STR { vm.gc_worklist.push(mk) } }
+                    for mv in vm.maps[id].vals { if mv >= TAG_STR { vm.gc_worklist.push(mv) } }
+                    done += vm.maps[id].keys.len() * 2u64
+                },
+                TA_SET => if id < vm.sets.len() && vm.sets[id].alive && vm.sets[id].mark != ep {
+                    vm.sets[id].mark = ep
+                    for sv in vm.sets[id].items { if sv >= TAG_STR { vm.gc_worklist.push(sv) } }
+                    done += vm.sets[id].items.len()
+                },
+                TA_PROMISE => if id < vm.promises.len() && vm.promises[id].alive && vm.promises[id].mark != ep {
+                    vm.promises[id].mark = ep
+                    gc_push_val(mut vm, vm.promises[id].value)
+                    for rxi in 0u64..vm.promises[id].reactions.len() {
+                        let rx: PromiseReaction = vm.promises[id].reactions[rxi]
+                        gc_push_val(mut vm, rx.on_fulfill)
+                        gc_push_val(mut vm, rx.on_reject)
+                        if rx.child_pid != NO_PID { gc_push_val(mut vm, val_promise(rx.child_pid)) }
+                    }
+                },
+                TA_REGEX => if id < vm.regexes.len() && vm.regexes[id].alive { vm.regexes[id].mark = ep },
+                _ => {},
+            }
+        }
+    }
+}
+
+/// Drop the storage of a dead array or object slot. Small buffers stay with the slot for its next use; large
+/// ones go back to the allocator, or every slot would end up owning one.
+priv const GC_KEEP_CAP: u64 = 16u64
+
+priv fn gc_free_obj(mut vm: Vm, i: u64) {
+    release_mem(mut vm, vm.objects[i].charged)
+    vm.objects[i].charged = 0u64
+    vm.objects[i].shape_id = IC_INVALID_SHAPE
+    vm.objects[i].alive = false
+    if vm.objects[i].slots.cap() > GC_KEEP_CAP { vm.objects[i].slots = [] } else { vm.objects[i].slots.clear() }
+    vm.free_objects.push(i.to_u32())
+}
+
+priv fn gc_free_arr(mut vm: Vm, i: u64) {
+    release_mem(mut vm, vm.arrays[i].charged)
+    vm.arrays[i].charged = 0u64
+    vm.arrays[i].alive = false
+    if vm.arrays[i].elems.cap() > GC_KEEP_CAP { vm.arrays[i].elems = [] } else { vm.arrays[i].elems.clear() }
+    vm.free_arrays.push(i.to_u32())
+}
+
+priv fn gc_free_closure(mut vm: Vm, i: u64) {
+    release_mem(mut vm, vm.closures[i].charged)
+    vm.closures[i].charged = 0u64
+    vm.closures[i].alive = false
+    vm.closures[i].upvals.clear()
+    vm.free_closures.push(i.to_u32())
+}
+
+priv fn gc_free_cell(mut vm: Vm, i: u64) {
+    release_mem(mut vm, 16u64)
+    vm.cell_alive[i] = false
+    vm.cells[i] = VAL_UNDEFINED
+    vm.free_cells.push(i.to_u32())
+}
+
+priv fn gc_free_str(mut vm: Vm, i: u64) {
+    let bytes: u64 = vm.strings[i].len() + 24u64
+    release_mem(mut vm, bytes)
+    if vm.str_is_interned[i] { let _ = vm.str_intern.remove(vm.strings[i]) }
+    vm.str_alive[i] = false
+    vm.strings[i] = ""
+    vm.free_strings.push(i.to_u32())
+}
+
+priv fn gc_free_big(mut vm: Vm, i: u64) {
+    if vm.bigs[i].keyed { let _ = vm.big_ids.remove(big_to_text(vm, TAG_BIG | i, 32u32)) }
+    release_mem(mut vm, vm.bigs[i].charged)
+    vm.bigs[i].alive = false
+    vm.bigs[i].mag = []
+    vm.free_bigs.push(i.to_u32())
+}
+
+/// Free typed array, map, set, promise or regular expression `i` of `kind`.
+priv fn gc_free_ta(mut vm: Vm, kind: u64, i: u64) {
+    if vm.ta_buffers.len() > 0u64 { let _ = vm.ta_buffers.remove(val_ta(kind, i.to_u32())) }
+    match kind {
+        TA_F32 => {
+            let bytes: u64 = vm.f32_arrays[i].len() * 4u64 + 32u64
+            release_mem(mut vm, bytes)
+            vm.f32_alive[i] = false
+            vm.f32_arrays[i] = []
+            vm.free_f32.push(i.to_u32())
+        },
+        TA_F64 => {
+            let bytes: u64 = vm.f64_arrays[i].len() * 8u64 + 32u64
+            release_mem(mut vm, bytes)
+            vm.f64_alive[i] = false
+            vm.f64_arrays[i] = []
+            vm.free_f64.push(i.to_u32())
+        },
+        TA_I32 => {
+            let bytes: u64 = vm.i32_arrays[i].len() * 4u64 + 32u64
+            release_mem(mut vm, bytes)
+            vm.i32_alive[i] = false
+            vm.i32_arrays[i] = []
+            vm.free_i32.push(i.to_u32())
+        },
+        TA_U32 => {
+            let bytes: u64 = vm.u32_arrays[i].len() * 4u64 + 32u64
+            release_mem(mut vm, bytes)
+            vm.u32_alive[i] = false
+            vm.u32_arrays[i] = []
+            vm.free_u32.push(i.to_u32())
+        },
+        TA_U16 => {
+            let bytes: u64 = vm.u16_arrays[i].len() * 2u64 + 32u64
+            release_mem(mut vm, bytes)
+            vm.u16_alive[i] = false
+            vm.u16_arrays[i] = []
+            vm.free_u16.push(i.to_u32())
+        },
+        TA_I16 => {
+            let bytes: u64 = vm.i16_arrays[i].len() * 2u64 + 32u64
+            release_mem(mut vm, bytes)
+            vm.i16_alive[i] = false
+            vm.i16_arrays[i] = []
+            vm.free_i16.push(i.to_u32())
+        },
+        TA_U8 => {
+            let bytes: u64 = vm.u8_arrays[i].len() * 1u64 + 32u64
+            release_mem(mut vm, bytes)
+            vm.u8_alive[i] = false
+            vm.u8_arrays[i] = []
+            vm.free_u8.push(i.to_u32())
+        },
+        TA_VIEW => {
+            release_mem(mut vm, TA_VIEW_BYTES)
+            vm.ta_views[i].alive = false
+            vm.free_views.push(i.to_u32())
+        },
+        TA_MAP => {
+            release_mem(mut vm, vm.maps[i].charged)
+            vm.maps[i].charged = 0u64
+            vm.maps[i].alive = false
+            vm.maps[i].wipe()
+            vm.free_maps.push(i.to_u32())
+        },
+        TA_SET => {
+            release_mem(mut vm, vm.sets[i].charged)
+            vm.sets[i].charged = 0u64
+            vm.sets[i].alive = false
+            vm.sets[i].items.clear()
+            vm.sets[i].index.clear()
+            vm.free_sets.push(i.to_u32())
+        },
+        TA_PROMISE => {
+            release_mem(mut vm, vm.promises[i].charged)
+            vm.promises[i].charged = 0u64
+            vm.promises[i].alive = false
+            vm.promises[i].reactions.clear()
+            vm.promises[i].waiters.clear()
+            vm.promises[i].all_waiters.clear()
+            vm.free_promises.push(i.to_u32())
+        },
+        TA_REGEX => {
+            release_mem(mut vm, vm.regexes[i].charged)
+            vm.regexes[i].charged = 0u64
+            vm.regexes[i].alive = false
+            vm.regexes[i].pattern = ""
+            vm.regexes[i].flags = ""
+            vm.free_regexes.push(i.to_u32())
+        },
+        _ => {},
+    }
+}
+
+/// Mark of typed array, map, set, promise or regular expression `i` of `kind`.
+priv fn gc_ta_mark(vm: Vm, kind: u64, i: u64) -> u8 {
+    match kind {
+        TA_F32 => vm.f32_mark[i],
+        TA_F64 => vm.f64_mark[i],
+        TA_I32 => vm.i32_mark[i],
+        TA_U32 => vm.u32_mark[i],
+        TA_U16 => vm.u16_mark[i],
+        TA_I16 => vm.i16_mark[i],
+        TA_U8 => vm.u8_mark[i],
+        TA_VIEW => vm.ta_views[i].mark,
+        TA_MAP => vm.maps[i].mark,
+        TA_SET => vm.sets[i].mark,
+        TA_PROMISE => vm.promises[i].mark,
+        TA_REGEX => vm.regexes[i].mark,
+        _ => vm.gc_epoch,
+    }
+}
+
+/// Free the young things that marking did not reach; the others are old from now on.
+priv fn gc_sweep_young(mut vm: Vm) {
+    let ep: u8 = vm.gc_epoch
+    let young: Vec<u64> = std.mem.take(mut vm.gc_young)
+    let kept: u64 = 0u64
+    for v in young {
+        let id: u64 = as_id(v).to_u64()
+        let tag: u64 = v & TAG_MASK
+        if is_big(v) {
+            if vm.bigs[id].mark == ep { kept += 1u64 } else { gc_free_big(mut vm, id) }
+        } else if tag == TAG_OBJ {
+            if vm.objects[id].mark == ep { kept += 1u64 } else { gc_free_obj(mut vm, id) }
+        } else if tag == TAG_STR {
+            if (vm.str_is_interned[id] && !vm.str_is_key[id]) || vm.str_mark[id] == ep { kept += 1u64 } else { gc_free_str(mut vm, id) }
+        } else if tag == TAG_ARR {
+            if vm.arrays[id].mark == ep { kept += 1u64 } else { gc_free_arr(mut vm, id) }
+        } else if tag == TAG_FN {
+            if vm.closures[id].mark == ep { kept += 1u64 } else { gc_free_closure(mut vm, id) }
+        } else if tag == TAG_TA {
+            if gc_ta_mark(vm, as_ta_kind(v), id) == ep { kept += 1u64 } else { gc_free_ta(mut vm, as_ta_kind(v), id) }
+        } else {
+            if vm.cell_mark[id] == ep { kept += 1u64 } else { gc_free_cell(mut vm, id) }
+        }
+    }
+    young.clear()
+    vm.gc_young = move young
+    vm.gc_old += kept
+    vm.gc_promoted += kept
+    vm.allocs_since_gc = 0u64
+    vm.gc_runs += 1u64
+    vm.gc_mem_next = sat_add_u64(vm.memory_used, GC_YOUNG_BYTES)
+}
+
+/// Mark from the roots and from everything written to since the last collection.
+priv fn gc_mark_all(mut vm: Vm) {
+    gc_push_roots(mut vm)
+    let dirty: Vec<u64> = std.mem.take(mut vm.gc_dirty)
+    for v in dirty { vm.gc_worklist.push(v) }
+    dirty.clear()
+    vm.gc_dirty = move dirty
+    gc_drain(mut vm, 0xFFFF_FFFF_FFFF_FFFFu64)
+}
+
+priv fn gc_minor(mut vm: Vm) {
+    gc_mark_all(mut vm)
+    gc_sweep_young(mut vm)
+    vm.gc_next = std.num.max(vm.gc_threshold, 1u64)
+}
+
+priv fn gc_start_full(mut vm: Vm) {
+    vm.gc_epoch = 3u8 - vm.gc_epoch
+    vm.gc_phase = GC_MARK
+    vm.gc_next = GC_MARK_EVERY
+    gc_push_roots(mut vm)
+}
+
+priv fn gc_finish_mark(mut vm: Vm) {
+    gc_mark_all(mut vm)
+    gc_sweep_young(mut vm)
+    vm.gc_phase = GC_SWEEP
+    vm.gc_sweep_kind = 0u64
+    vm.gc_sweep_at = 0u64
+    vm.gc_next = std.num.max(vm.gc_threshold, 1u64)
+}
+
+/// Number of heap slots of one kind.
+priv fn gc_kind_len(vm: Vm, kind: u64) -> u64 {
+    match kind {
+        0u64 => vm.objects.len(),
+        1u64 => vm.arrays.len(),
+        2u64 => vm.closures.len(),
+        3u64 => vm.cells.len(),
+        4u64 => vm.strings.len(),
+        5u64 => vm.f32_arrays.len(),
+        6u64 => vm.f64_arrays.len(),
+        7u64 => vm.i32_arrays.len(),
+        8u64 => vm.u32_arrays.len(),
+        9u64 => vm.u16_arrays.len(),
+        10u64 => vm.i16_arrays.len(),
+        11u64 => vm.u8_arrays.len(),
+        12u64 => vm.maps.len(),
+        13u64 => vm.sets.len(),
+        14u64 => vm.promises.len(),
+        15u64 => vm.regexes.len(),
+        16u64 => vm.ta_views.len(),
+        _ => vm.bigs.len(),
+    }
+}
+
+/// Check about `work` heap slots for garbage of the full collection.
+priv fn gc_sweep_old(mut vm: Vm, work: u64) {
+    let dead: u8 = 3u8 - vm.gc_epoch
+    let left: u64 = work
+    while vm.gc_sweep_kind < GC_KINDS {
+        let kind: u64 = vm.gc_sweep_kind
+        let from: u64 = vm.gc_sweep_at
+        let n: u64 = gc_kind_len(vm, kind)
+        let to: u64 = std.num.min(n, sat_add_u64(from, left))
+        let freed: u64 = 0u64
+        for i in from..to {
+            match kind {
+                0u64 => if vm.objects[i].mark == dead && vm.objects[i].alive { gc_free_obj(mut vm, i); freed += 1u64 },
+                1u64 => if vm.arrays[i].mark == dead && vm.arrays[i].alive { gc_free_arr(mut vm, i); freed += 1u64 },
+                2u64 => if vm.closures[i].mark == dead && vm.closures[i].alive { gc_free_closure(mut vm, i); freed += 1u64 },
+                3u64 => if vm.cell_mark[i] == dead && vm.cell_alive[i] { gc_free_cell(mut vm, i); freed += 1u64 },
+                4u64 => if vm.str_mark[i] == dead && vm.str_alive[i] && (!vm.str_is_interned[i] || vm.str_is_key[i]) { gc_free_str(mut vm, i); freed += 1u64 },
+                5u64 => if vm.f32_mark[i] == dead && vm.f32_alive[i] { gc_free_ta(mut vm, TA_F32, i); freed += 1u64 },
+                6u64 => if vm.f64_mark[i] == dead && vm.f64_alive[i] { gc_free_ta(mut vm, TA_F64, i); freed += 1u64 },
+                7u64 => if vm.i32_mark[i] == dead && vm.i32_alive[i] { gc_free_ta(mut vm, TA_I32, i); freed += 1u64 },
+                8u64 => if vm.u32_mark[i] == dead && vm.u32_alive[i] { gc_free_ta(mut vm, TA_U32, i); freed += 1u64 },
+                9u64 => if vm.u16_mark[i] == dead && vm.u16_alive[i] { gc_free_ta(mut vm, TA_U16, i); freed += 1u64 },
+                10u64 => if vm.i16_mark[i] == dead && vm.i16_alive[i] { gc_free_ta(mut vm, TA_I16, i); freed += 1u64 },
+                11u64 => if vm.u8_mark[i] == dead && vm.u8_alive[i] { gc_free_ta(mut vm, TA_U8, i); freed += 1u64 },
+                12u64 => if vm.maps[i].mark == dead && vm.maps[i].alive { gc_free_ta(mut vm, TA_MAP, i); freed += 1u64 },
+                13u64 => if vm.sets[i].mark == dead && vm.sets[i].alive { gc_free_ta(mut vm, TA_SET, i); freed += 1u64 },
+                14u64 => if vm.promises[i].mark == dead && vm.promises[i].alive { gc_free_ta(mut vm, TA_PROMISE, i); freed += 1u64 },
+                15u64 => if vm.regexes[i].mark == dead && vm.regexes[i].alive { gc_free_ta(mut vm, TA_REGEX, i); freed += 1u64 },
+                16u64 => if vm.ta_views[i].mark == dead && vm.ta_views[i].alive { gc_free_ta(mut vm, TA_VIEW, i); freed += 1u64 },
+                _ => if vm.bigs[i].mark == dead && vm.bigs[i].alive { gc_free_big(mut vm, i); freed += 1u64 },
+            }
+        }
+        vm.gc_old -= std.num.min(freed, vm.gc_old)
+        vm.gc_sweep_at = to
+        left -= to - from
+        if to < n { return }
+        vm.gc_sweep_kind += 1u64
+        vm.gc_sweep_at = 0u64
+    }
+    vm.gc_phase = GC_IDLE
+    vm.gc_promoted = 0u64
+    vm.gc_full_at = std.num.max(GC_FULL_MIN, vm.gc_old)
+    vm.gc_full_bytes = sat_add_u64(vm.memory_used, std.num.max(vm.memory_used, GC_YOUNG_BYTES * 2u64))
+}
+
+/// One short pause of collection work. The VM calls this between instructions when enough was allocated;
+/// a program that embeds it may call it as well when it has time to spare, such as after a frame.
+pub fn Vm.gc_step(mut vm: Vm) {
+    vm.jit_descs_dirty = true
+    if vm.jit_enabled {
+        gc_full(mut vm)
+        vm.gc_next = std.num.max(vm.gc_threshold, vm.gc_old * 2u64)
+        return
+    }
+    if vm.gc_phase == GC_MARK {
+        gc_drain(mut vm, if vm.memory_used >= vm.gc_mem_next { 0xFFFF_FFFF_FFFF_FFFFu64 } else { GC_MARK_WORK })
+        if vm.gc_worklist.is_empty() { gc_finish_mark(mut vm) } else { vm.gc_next = vm.allocs_since_gc + GC_MARK_EVERY }
+        return
+    }
+    gc_minor(mut vm)
+    if vm.gc_phase == GC_SWEEP {
+        gc_sweep_old(mut vm, GC_SWEEP_WORK)
+    } else if vm.gc_promoted >= vm.gc_full_at || vm.memory_used >= vm.gc_full_bytes {
+        gc_start_full(mut vm)
+    }
+}
+
+/// Free everything the script cannot reach, in one go. Call it only when no script is running, and pin
+/// (`Vm.pin_root`) what the embedding program still needs.
+pub fn Vm.gc_collect(mut vm: Vm) {
+    vm.gc_held.clear()
+    vm.gc_held_at = 0u64
+    gc_full(mut vm)
+}
+
+/// Switch the VM to running machine code. That code does not report what it writes, so from here on only
+/// complete collections are correct, and only between calls, because it keeps values in machine registers.
+pub fn Vm.enable_jit(mut vm: Vm) {
+    if vm.jit_enabled { return }
+    gc_full(mut vm)
+    vm.jit_enabled = true
+}
+
+priv fn gc_full(mut vm: Vm) {
+    vm.jit_descs_dirty = true
+    if !vm.jit_enabled {
+        if vm.gc_phase == GC_MARK { gc_finish_mark(mut vm) }
+        // Marks what is in use before anything is swept
+        gc_minor(mut vm)
+        if vm.gc_phase == GC_SWEEP { gc_sweep_old(mut vm, 0xFFFF_FFFF_FFFF_FFFFu64) }
+    }
+    gc_start_full(mut vm)
+    gc_finish_mark(mut vm)
+    gc_sweep_old(mut vm, 0xFFFF_FFFF_FFFF_FFFFu64)
+}
+
+/// Does a pause of collection work, if enough was allocated since the last.
+@inline(always)
+pub fn Vm.maybe_gc(mut vm: Vm) {
+    if vm.allocs_since_gc >= vm.gc_next || vm.memory_used >= vm.gc_mem_next { vm.gc_step() }
+}
+
+/// For tests: how many things the script can reach were freed already. Anything but 0 is a bug.
+pub fn Vm.gc_check(mut vm: Vm) -> u64 {
+    let saved: Vec<u64> = std.mem.take(mut vm.gc_worklist)
+    let seen: std.Set<u64> = std.Set.new<u64>()
+    let bad: u64 = 0u64
+    gc_push_roots(mut vm)
+    while vm.gc_worklist.len() > 0u64 {
+        let v: u64 = vm.gc_worklist.pop() ?? VAL_UNDEFINED
+        if !gc_is_ref(v) || !seen.insert(v) { continue }
+        let id: u64 = as_id(v).to_u64()
+        if (v & 0xFFFF_FFFF_0000_0000u64) == TAG_CELL {
+            if !vm.cell_alive[id] { bad += 1u64; continue }
+            vm.gc_worklist.push(vm.cells[id])
+        } else if is_big(v) {
+            if is_big_heap(v) && !vm.bigs[id].alive { bad += 1u64 }
+        } else if is_obj(v) {
+            if !vm.objects[id].alive { bad += 1u64; continue }
+            if vm.objects[id].proto != NO_PID { vm.gc_worklist.push(val_obj(vm.objects[id].proto)) }
+            for x in vm.objects[id].slots { vm.gc_worklist.push(x) }
+        } else if is_arr(v) {
+            if !vm.arrays[id].alive { bad += 1u64; continue }
+            if vm.arrays[id].props_oid != NO_PID { vm.gc_worklist.push(val_obj(vm.arrays[id].props_oid)) }
+            for x in vm.arrays[id].elems { vm.gc_worklist.push(x) }
+        } else if is_str(v) {
+            if !vm.str_alive[id] { bad += 1u64 }
+        } else if is_fn(v) && !is_native_fn(v) {
+            if !vm.closures[id].alive { bad += 1u64; continue }
+            if vm.closures[id].props_oid != NO_PID { vm.gc_worklist.push(val_obj(vm.closures[id].props_oid)) }
+            for c in vm.closures[id].upvals { vm.gc_worklist.push(val_cell(c)) }
+        } else if is_ta(v) {
+            let alive: bool = match as_ta_kind(v) {
+                TA_F32 => vm.f32_alive[id],
+                TA_F64 => vm.f64_alive[id],
+                TA_I32 => vm.i32_alive[id],
+                TA_U32 => vm.u32_alive[id],
+                TA_U16 => vm.u16_alive[id],
+                TA_I16 => vm.i16_alive[id],
+                TA_U8 => vm.u8_alive[id],
+                TA_VIEW => vm.ta_views[id].alive,
+                TA_MAP => vm.maps[id].alive,
+                TA_SET => vm.sets[id].alive,
+                TA_PROMISE => vm.promises[id].alive,
+                TA_REGEX => vm.regexes[id].alive,
+                _ => true,
+            }
+            if !alive { bad += 1u64; continue }
+            if vm.ta_buffers.get_cloned(v) is .Some(b) { vm.gc_worklist.push(b.buf) }
+            if as_ta_kind(v) == TA_VIEW { vm.gc_worklist.push(vm.ta_views[id].store) }
+            if as_ta_kind(v) == TA_MAP {
+                for x in vm.maps[id].keys { vm.gc_worklist.push(x) }
+                for x in vm.maps[id].vals { vm.gc_worklist.push(x) }
+            } else if as_ta_kind(v) == TA_SET {
+                for x in vm.sets[id].items { vm.gc_worklist.push(x) }
+            } else if as_ta_kind(v) == TA_PROMISE {
+                vm.gc_worklist.push(vm.promises[id].value)
+                for rx in vm.promises[id].reactions { vm.gc_worklist.push(rx.on_fulfill); vm.gc_worklist.push(rx.on_reject) }
+            }
+        }
+    }
+    vm.gc_worklist = move saved
+    bad
+}
