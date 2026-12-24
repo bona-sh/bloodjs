@@ -33,7 +33,7 @@ export type JitFnResult =
   | { ok: false; error: string };
 
 export type JitKernelResult =
-  | { ok: true; score: number; compileUs: number; perFrameUs: number; totalUs: number; usedJit: boolean; backend: "bun:ffi" | "native-cli" }
+  | { ok: true; score: number; compileUs: number; perFrameUs: number; totalUs: number; usedJit: boolean; /** Only with the "native-cli" backend. */ fallbackReason?: string; backend: "bun:ffi" | "native-cli" }
   | { ok: false; error: string };
 
 export type NativeEvalResult<T = unknown> =

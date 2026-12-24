@@ -1,8 +1,8 @@
-// node conformance/aot/corpus.mjs
+// node conformance/aot/corpus.mjs [--wasm] [PART-OF-A-NAME]
 //
 // Fixed programs. Those in `match/` must compile and give the interpreter's and Node's results bit for bit;
 // those in `refuse/` must be refused. A first line may say `// entities: N`. Files named `*.libm.js` call
-// functions like sin, whose last bit belongs to the C library, and are not compared with Node.
+// functions like sin, whose last bit JavaScript leaves open, and are not compared with Node.
 import { readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { check, findBin } from './harness.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const only = process.argv[2] ?? '';
+const only = process.argv.slice(2).find((a) => !a.startsWith('--')) ?? '';
 const kernels = ['match', 'refuse'].flatMap((want) =>
   readdirSync(join(here, want))
     .filter((f) => f.endsWith('.js') && `${want}/${f}`.includes(only))
@@ -21,7 +21,7 @@ const kernels = ['match', 'refuse'].flatMap((want) =>
     }),
 ).map((k, i) => ({ ...k, name: `k${i}` }));
 
-const res = await check(kernels, { bin: findBin(), dir: join(tmpdir(), `bloodjs-aot-corpus-${process.pid}`), opt: '1' });
+const res = await check(kernels, { bin: findBin(), dir: join(tmpdir(), `bloodjs-aot-corpus-${process.pid}`), opt: '1', wasm: process.argv.includes('--wasm') });
 const refused = new Map(res.refused.map((x) => [x.kernel.name, x.why]));
 const wrong = new Map(res.bad.map((x) => [x.kernel.name, x.why]));
 let failed = 0;

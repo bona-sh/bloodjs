@@ -73,11 +73,13 @@ BloodJS was first built to script a game engine. It has three ways to run code:
 |---|---|---|
 | **VM** *(default)* | Untrusted scripts, AI agents, plugins, general JS | Register VM with step and memory limits, `async`/`await`, and snapshots. It generates no machine code, so it also works where that's forbidden. |
 | **AOT** (`--aot`) | Shipping your own numeric kernels, including on iOS and Wasm | Turns a numeric JS module into Blood source, which you compile into your app with the Blood toolchain. Nothing is compiled at run time. |
-| **JIT** (`bloodjs-jit`) | Hot reload of your own numeric kernels on ARM64 | Emits ARM64 + NEON code in 11–120 µs per kernel. Code it can't compile runs in the VM instead, and the result tells you which one ran. |
+| **JIT** (`bloodjs-jit`) | Hot reload of your own numeric kernels on ARM64 | Emits ARM64 + NEON code in @JC@ per kernel. Code it can't compile runs in the VM instead, and the result tells you which one ran. |
 
-**`--aot` gives the VM's results bit for bit, or refuses to compile.** It accepts numbers, booleans, typed arrays, config objects, functions, and ordinary control flow. Anything else (strings, closures over changing variables, recursion, dynamic arrays, `Math.random`) is a compile error that says what to change. Random programs and a fixed set are checked against both the VM and Node ([`conformance/aot/`](conformance/aot/)). Functions like `Math.sin` come from the C library, so their last digit can differ from Node's, as it can in the VM.
+**`--aot` gives the VM's results bit for bit, or refuses to compile.** It accepts numbers, booleans, typed arrays, config objects, functions, and ordinary control flow. Anything else (strings, closures over changing variables, recursion, dynamic arrays, `Math.random`) is a compile error that says what to change. Random programs and a fixed set are checked against both the VM and Node ([`conformance/aot/`](conformance/aot/)).
 
-**JIT kernels don't give exactly the same numbers as JavaScript.** `runKernel` computes in 32-bit floats, so results can differ by rounding, and in a chaotic simulation that adds up. Use the VM or `--aot` when you need exact results. The JIT's function mode (`compileAndRunFn`) is exact or falls back to the VM.
+**The JIT gives the VM's results bit for bit too, or runs the code in the VM.** It is checked against the VM with the same programs. Up to 0.3.0, its kernels computed in 32-bit floats and could differ from JavaScript.
+
+**`Math.sin` and similar functions can differ from Node's in the last digit.** BloodJS has its own implementation of them. The VM, `--aot`, and the JIT all give the same result.
 
 **Use only trusted code with AOT and the JIT.** Array accesses are bounds-checked, but compiled code has no step or memory limit, so an endless loop won't stop.
 
@@ -93,7 +95,7 @@ Measured on one Apple Silicon Mac, using 19 small workloads written for this pro
 | vs Hermes (`-O`) | **1.4× faster** | 16/19 |
 | vs JSC with its JIT off | **2.1× faster** | 18/19 |
 
-**Numeric kernels against engines with a JIT.** `--aot` gives the same results as V8, bit for bit. The JIT's kernels compute in 32-bit floats, which is part of why they're faster:
+**Numeric kernels against engines with a JIT.** `--aot` and the JIT give the same results as V8 on these kernels, bit for bit:
 
 | | vs Node V8 | vs Bun JSC |
 |---|---:|---:|
@@ -120,7 +122,8 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **Contracts:** `requires`/`ensures` clauses guard the NaN-boxed value representation, so a number can't be mistaken for an object handle.
 - **Allocation budgets:** `@budget(max_heap_allocs: 0)` traps on any heap allocation in steady-state hot paths.
 - **Mutation testing:** a deliberately broken sandbox mutant must be caught, or the suite fails.
-- **AOT against the VM and Node:** 425 fixed programs and thousands of random ones must give the same results bit for bit, or be refused by the compiler.
+- **AOT against the VM and Node:** 450 fixed programs and thousands of random ones must give the same results bit for bit, or be refused by the compiler.
+- **JIT against the VM:** the same programs, and modules that call the `Math` functions on hard inputs, must give the same results bit for bit.
 - **Conformance against Node:** [`conformance/`](conformance/) runs 2,021 snippets in BloodJS and Node and compares the results. BloodJS passes **1,948 (96.4%)**. The 73 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
 
 These run in the Blood test suite and the conformance runner. The CI workflows are set up for Linux x64, Linux arm64, and macOS arm64, but haven't completed a run yet. The published results come from running the same steps by hand on macOS arm64 and Linux arm64. Linux x64 is untested for this release.

@@ -182,7 +182,7 @@ export async function compileAndRunFn(code, fnName, arg0) {
 
 /**
  * JIT-compile a numeric/ECS JS kernel module (`export const systems = [{ run(ctx) { ... } }]`)
- * to ARM64 + 4-wide NEON and step it for `frames` frames. Runs in the
+ * to ARM64 + NEON and step it for `frames` frames. Runs in the
  * BloodJS VM instead when it does not compile or meets a value the compiled code cannot represent.
  */
 export async function runKernel(code, options = {}) {

@@ -2,8 +2,9 @@
 //   - Node, the reference for the language
 //   - the BloodJS interpreter
 //   - native code from `bloodjs --aot`, compiled by Blood
+//   - on request, the same code compiled to Wasm and run by Node
 import { execFile } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { cpus } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -100,6 +101,9 @@ const PACKAGE = `Package {
     deps: [
         Dep { name: "bloodjs", source: .Path { path: "../bloodjs" } }
     ]
+    ffi: Ffi {
+        symbols: ["aot_*"]
+    }
 }
 `;
 
@@ -187,12 +191,63 @@ ${kernels.map((k) => `                "${k.name}" => run_${k.name}(mut out, src)
   return lines.join('\n');
 }
 
+/** Kernel `i` writes the text of `run_NAME` to `out`. The caller passes a buffer that is long enough. */
+function wasmSource(kernels) {
+  return `namespace aotcheck
+
+@export("aot_run")
+pub fn aot_run(i: u32, src: [u8], mut dst: [u8]) -> u32 {
+    let code: str = std.text.from_utf8_slice(src) catch { std.Malformed { .. } => return 0u32 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match i {
+${kernels.map((k, i) => `        ${i}u32 => run_${k.name}(mut out, code),`).join('\n')}
+        _ => return 0u32,
+    }
+    for j in 0u64..out.len() { dst[j] = out.view_of()[j] }
+    out.len().to_u32()
+}
+`;
+}
+
+function parse(text) {
+  const out = {};
+  let cur = null;
+  for (const l of text.trim().split('\n')) {
+    if (l.startsWith('# ')) out[(cur = l.slice(2))] = [];
+    else out[cur].push(l);
+  }
+  return out;
+}
+
+/** The output of every kernel as Wasm, in an instance of its own. */
+async function runWasm(kernels, dir, blood, opt) {
+  const file = join(dir, 'run.wasm');
+  await run(blood, ['build', 'aotcheck', '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '--opt', opt, '-o', file], { cwd: dir, maxBuffer: 1 << 28 });
+  const module = await WebAssembly.compile(readFileSync(file));
+  const outs = {};
+  for (const [i, k] of kernels.entries()) {
+    try {
+      const { exports } = await WebAssembly.instantiate(module, {});
+      const src = Buffer.from(k.src);
+      const size = 1 << 16;
+      const from = exports.blood_alloc(src.length, 16) >>> 0;
+      const to = exports.blood_alloc(size, 16) >>> 0;
+      new Uint8Array(exports.memory.buffer).set(src, from);
+      const n = exports.aot_run(i, from, src.length, to, size);
+      Object.assign(outs, parse(Buffer.from(exports.memory.buffer, to, n).toString()));
+    } catch (e) {
+      outs[`${k.name} aot`] = [`crashed: ${e}`];
+    }
+  }
+  return outs;
+}
+
 /**
  * Check a batch. Each kernel is `{ name, src, entities, node }`; `node: false` skips the comparison
- * with Node (for functions like sin, whose last bit belongs to the C library).
+ * with Node (for functions like sin, whose last bit JavaScript leaves open). `wasm` also builds and runs them as Wasm.
  * Returns `{ matched, refused: [{kernel, why}], bad: [{kernel, why}] }`.
  */
-export async function check(kernels, { bin, dir, blood = 'blood', opt = '3', keep = false }) {
+export async function check(kernels, { bin, dir, blood = 'blood', opt = '3', wasm = false, keep = false }) {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(join(dir, 'js'), { recursive: true });
   // Blood finds a path dependency only inside one workspace, so the engine's sources are copied in
@@ -253,13 +308,7 @@ export async function check(kernels, { bin, dir, blood = 'blood', opt = '3', kee
   const native = async (ks) => {
     try {
       const { stdout } = await run(exe, [join(dir, 'js'), ...ks.map((k) => k.name)], { maxBuffer: 1 << 28, timeout: 15_000 });
-      const out = {};
-      let cur = null;
-      for (const l of stdout.trim().split('\n')) {
-        if (l.startsWith('# ')) out[(cur = l.slice(2))] = [];
-        else out[cur].push(l);
-      }
-      return out;
+      return parse(stdout);
     } catch (e) {
       if (ks.length === 1) return { crash: `exit ${e.code} ${e.signal ?? ''} ${`${e.stderr}`.slice(0, 600)}` };
       return Object.assign({}, ...(await Promise.all(ks.map(async (k) => {
@@ -269,6 +318,8 @@ export async function check(kernels, { bin, dir, blood = 'blood', opt = '3', kee
     }
   };
   const outs = Object.assign({}, ...(await pool(groups, width, native)));
+  if (wasm) writeFileSync(join(pkg, 'wasm.blood'), wasmSource(built));
+  const wasmOuts = wasm ? await runWasm(built, dir, blood, opt) : {};
   let matched = 0;
   for (const k of built) {
     if (outs[`${k.name} crash`]) {
@@ -288,6 +339,10 @@ export async function check(kernels, { bin, dir, blood = 'blood', opt = '3', kee
     if (aot !== vm || (node !== null && node !== aot)) {
       const who = node === null ? 'compiled code and the interpreter differ' : aot === vm ? 'Node differs from both' : node === vm ? 'compiled code is wrong' : node === aot ? 'the interpreter is wrong' : 'all three differ';
       bad.push({ kernel: k, why: `${who}\n--- compiled\n${aot}\n--- interpreter\n${vm}${node === null ? '' : `\n--- node\n${node}`}` });
+      continue;
+    }
+    if (wasm && wasmOuts[`${k.name} aot`].join('\n') !== aot) {
+      bad.push({ kernel: k, why: `the Wasm build differs from the native one\n--- Wasm\n${wasmOuts[`${k.name} aot`].join('\n')}\n--- native\n${aot}` });
       continue;
     }
     matched++;
