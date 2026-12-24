@@ -137,14 +137,20 @@ double bjs_jit_run_step(uint64_t fn_addr, uint64_t state, uint64_t transforms, u
     return ((jit_step_fn)(uintptr_t)fn_addr)((void *)(uintptr_t)state, (void *)(uintptr_t)transforms, len, tick, dt, time);
 }
 
-// Whether the CPU has FJCVTZS, which is JavaScript's ToInt32.
-int32_t bjs_jit_has_jscvt(void) {
-#if defined(__APPLE__)
+// Which code this CPU runs: see CPU_* in ffi.blood, or -1 for none.
+int32_t bjs_jit_cpu(void) {
+#if defined(__x86_64__)
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2") &&
+                   __builtin_cpu_supports("fma") && __builtin_cpu_supports("lzcnt") ? 2 : -1;
+#elif defined(__aarch64__) && defined(__APPLE__)
     return 1;
-#elif defined(__linux__) && defined(HWCAP_JSCVT)
+#elif defined(__aarch64__) && defined(__linux__) && defined(HWCAP_JSCVT)
     return (getauxval(AT_HWCAP) & HWCAP_JSCVT) != 0;
-#else
+#elif defined(__aarch64__)
     return 0;
+#else
+    return -1;
 #endif
 }
 
