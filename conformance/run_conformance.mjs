@@ -123,7 +123,8 @@ Options:
   --update-baseline     Write/update conformance/baseline.json (or --baseline path)
   --max-steps <N>       Default --max-steps for BloodJS (default: 10000000)
   --timeout <ms>        Per-process timeout in milliseconds (default: 5000)
-  --gc-stress           Run BloodJS with its collector at every chance, and check its memory at the end
+  --gc-stress           Run BloodJS with its collector at every chance, and with a save, restore and
+                        check of its memory between promise jobs and at the end
   -j, --jobs <N>        Concurrent suite workers (default: min(cpus, 10))
   -v, --verbose         Print individual test details
   -h, --help            Show this help message`);
