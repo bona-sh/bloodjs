@@ -324,6 +324,23 @@ export function generate(seed) {
     const seer = r.chance(0.1) ? fresh('fn') : null;
     if (seer) out.push(`let ${i} = 0;`, `function ${seer}() { return ${i} * ${r.pick(['0.5', '3', '-1'])} + ${r.int(3)}; }`);
     const own = arrays.filter((a) => a.len >= 4);
+    // A function with a loop of its own, called in the loop
+    const looper = r.chance(0.15) ? fresh('fn') : null;
+    if (looper) {
+      const [k, q] = [fresh('k'), fresh('q')];
+      const typed = own.filter((a) => !a.js);
+      const some = () => (typed.length ? r.pick(typed) : null);
+      const steps = Array.from({ length: 1 + r.int(3) }, () => {
+        const a = some();
+        const c = r.int(7);
+        if (c < 1) return `if (${k} * ${k} >= x) return ${r.pick([k, q, 'x'])};`;
+        if (c < 2) return `if (${q} > ${r.int(40)}) ${r.pick(['break', 'continue'])};`;
+        if (c < 4 && a) return `${q} ${r.pick(['+=', '-='])} ${a.name}[${k}${a.len > 8 && r.chance(0.5) ? ' + 1' : ''}] * 0.5;`;
+        if (c < 6 && a) return `${a.name}[${k}] = ${r.pick([q, 'x', `${q} * 0.25 + x`, k])};`;
+        return `${q} = ${q} * 0.5 + x;`;
+      });
+      out.push(`function ${looper}(x) {`, `  let ${q} = ${r.pick(['0', '1', 'x'])};`, `  for (let ${k} = 0; ${k} < ${r.pick([4, 4, 3, 1, 0])}; ${k}++) { ${steps.join(' ')} }`, `  return ${q};`, '}');
+    }
     const lo = r.pick([0, 0, 0, 1, 2]);
     const spare = r.pick([0, 0, 1, 2, 3]);
 
@@ -374,6 +391,7 @@ export function generate(seed) {
     const value = (d) => {
       if (maybe.length && r.chance(0.2)) return careful();
       if (seer && r.chance(0.12)) return `${seer}()`;
+      if (looper && r.chance(0.2)) return `${looper}(${leaf()})`;
       if (s.buf && r.chance(n > entities ? 0.12 : 0.02)) return `(${i} < ${1 + r.int(entities)} ? ${s.buf}[${i} * 12 + ${r.int(12)}] : ${leaf()})`;
       if (d <= 0) return leaf();
       const a = () => value(d - 1 - r.int(2));
