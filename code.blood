@@ -1,0 +1,172 @@
+namespace bloodjs
+
+// The code of loaded functions (`Vm.protos`): what it costs, when it goes, and how its place is used again.
+//
+// A function's code is needed while a closure of it exists, or while a function that makes such closures is
+// needed. Everything that runs has a closure, so frames and suspended calls add nothing. Marking a closure
+// marks its prototype (`proto_mark`); once a full collection has swept, `free_unused_code` follows
+// `RuntimeProto.kids` from the marked ones and frees the rest. Freed places are reused, so whatever is kept by
+// prototype id outside the VM must be dropped when `proto_jit_state` says JIT_STATE_COLD.
+
+/// What the entry of a function in the VM's tables costs, besides its lists.
+priv const PROTO_BYTES: u64 = 256u64
+/// Code loaded between two searches for unused functions, when no script is running; less under a small limit.
+priv const CODE_STEP: u64 = 4_194_304u64
+/// Of the results the embedding program did not pin, how many survive loading that much code. Only the last one
+/// does when the heap is over half its limit.
+priv const HELD_AFTER_CODE: u64 = 8u64
+
+/// Which entries of a module's table one function uses, and the numbers they get in its own.
+priv struct TableUse {
+    local: Vec<u32>   // module index -> own number, or NO_PID
+    used: Vec<u32>    // own number -> module index
+}
+
+priv fn table_use(size: u64) -> TableUse { TableUse { local: std.Vec.filled(size, NO_PID), used: [] } }
+
+priv fn use_entry(mut t: TableUse, at: u32) -> u32 {
+    if t.local[at.to_u64()] == NO_PID {
+        t.local[at.to_u64()] = t.used.len().to_u32()
+        t.used.push(at)
+    }
+    t.local[at.to_u64()]
+}
+
+/// Entry `at` and the one after it, next to each other.
+priv fn use_pair(mut t: TableUse, at: u32) -> u32 {
+    t.used.push(at)
+    t.used.push(at + 1u32)
+    (t.used.len() - 2u64).to_u32()
+}
+
+/// The function's own table, and a fresh start for the next one.
+priv fn own_table(mut t: TableUse, table: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(t.used.len())
+    for at in t.used {
+        out.push(table[at.to_u64()])
+        t.local[at.to_u64()] = NO_PID
+    }
+    t.used.clear()
+    out
+}
+
+@inline(always)
+priv fn with_imm(ins: u64, imm: u32) -> u64 { (ins & 0xFFFF_FFFFu64) | (imm.to_u64() << 32) }
+
+/// Memory of a function with `ics` inline caches, as charged to the limit.
+priv fn code_bytes(p: RuntimeProto, ics: u64) -> u64 {
+    PROTO_BYTES + p.name.len() + (p.code.len() + p.fast.len() + p.consts.len() + ics) * 8u64
+        + (p.str_ids.len() + p.tpl_shapes.len() + p.kids.len()) * 4u64 + p.upvals.len() * 2u64 + p.captured_params.len()
+}
+
+priv fn cold_ics(count: u64) -> Vec<IcEntry> { std.Vec.filled(count, IcEntry { shape_id: IC_INVALID_SHAPE, slot: 0u32 }) }
+
+priv fn no_function() -> RuntimeProto {
+    RuntimeProto {
+        name: "", param_count: 0u8, js_length: 0u8, max_regs: 0u8, is_async: false, has_rest: false, call_tree: false,
+        code: [], fast: [], consts: [], upvals: [], captured_params: [], str_ids: [], tpl_shapes: [], kids: [],
+    }
+}
+
+/// Give the functions of module `m` their places in the VM; returns the place of the first. Memory is charged.
+priv fn install_code(mut vm: Vm, move linked: Vec<RuntimeProto>, m: ModuleBytecode) -> u32 {
+    let ids: Vec<u32> = Vec.with_capacity(linked.len())
+    for _ in 0u64..linked.len() {
+        if vm.free_protos.len() > 0u64 {
+            ids.push(vm.free_protos[vm.free_protos.len() - 1u64])
+            vm.free_protos.truncate(vm.free_protos.len() - 1u64)
+        } else {
+            ids.push(vm.protos.len().to_u32())
+            vm.protos.push(no_function())
+            vm.proto_ics.push([])
+            vm.proto_hot.push(0u32)
+            vm.proto_jit_state.push(JIT_STATE_COLD)
+            vm.proto_mark.push(GC_NEW)
+        }
+    }
+    for n in 0u64..linked.len() {
+        let p: RuntimeProto = std.mem.replace(mut linked[n], no_function())
+        for ins in mut p.code { if dec_op(ins) == OP_CLOSURE { ins = with_imm(ins, ids[dec_imm(ins).to_u64()]) } }
+        for k in mut p.kids { k = ids[k.to_u64()] }
+        let at: u64 = ids[n].to_u64()
+        vm.proto_ics[at] = cold_ics(m.protos[n].ic_count.to_u64())
+        vm.proto_mark[at] = vm.gc_epoch
+        vm.protos[at] = move p
+    }
+    vm.jit_descs_dirty = true
+    ids[0]
+}
+
+/// Link `m` and make the closure that runs it. The caller has to keep that alive.
+priv fn link_closure(mut vm: Vm, m: ModuleBytecode) -> u32 fails { JsError } {
+    vm.charge_mem(48u64)?
+    errdefer release_mem(mut vm, 48u64)
+    let entry: u32 = link_module_bytecode(mut vm, m)?
+    vm.alloc_closure_charged(entry, [], 48u64)
+}
+
+/// Before code is loaded: free what is unused once enough was loaded, so that a program that loads new versions
+/// of a script again and again stays level even when its scripts hardly allocate.
+priv fn make_code_room(mut vm: Vm) {
+    let step: u64 = if vm.memory_limit > 0u64 { std.num.min(CODE_STEP, vm.memory_limit / 8u64) } else { CODE_STEP }
+    if vm.code_loaded < step || vm.code_loaded < vm.memory_used / 4u64 || vm.frames.len() > 0u64 || vm.draining || vm.native_top > 0u64 { return }
+    vm.code_loaded = 0u64
+    // A result of loading a script tends to keep all of the script
+    keep_held(mut vm, HELD_AFTER_CODE)
+    gc_full(mut vm)
+    if vm.memory_limit > 0u64 && vm.memory_used > vm.memory_limit / 2u64 {
+        keep_held(mut vm, 1u64)
+        gc_full(mut vm)
+    }
+}
+
+/// Let go of the values the embedding program passed or got, but for the last `count`.
+priv fn keep_held(mut vm: Vm, count: u64) {
+    let n: u64 = vm.gc_held.len()
+    let kept: Vec<u64> = []
+    let first: u64 = n - std.num.min(n, count)
+    for i in first..n { kept.push(vm.gc_held[(vm.gc_held_at + i) % n]) }
+    vm.gc_held = move kept
+    vm.gc_held_at = 0u64
+}
+
+/// Free the functions that the full collection just done did not reach.
+priv fn free_unused_code(mut vm: Vm) {
+    // The interpreter holds the table while it runs an instruction: then this waits for the next pause
+    if vm.protos.len() != vm.proto_mark.len() { return }
+    vm.gc_code_due = false
+    let ep: u8 = vm.gc_epoch
+    let todo: Vec<u32> = []
+    for i in 0u64..vm.protos.len() { if vm.proto_mark[i] == ep && !vm.protos[i].kids.is_empty() { todo.push(i.to_u32()) } }
+    while !todo.is_empty() {
+        let p: u64 = todo[todo.len() - 1u64].to_u64()
+        todo.truncate(todo.len() - 1u64)
+        for k in vm.protos[p].kids {
+            if vm.proto_mark[k.to_u64()] == ep { continue }
+            vm.proto_mark[k.to_u64()] = ep
+            todo.push(k)
+        }
+    }
+    for i in 0u64..vm.protos.len() {
+        if vm.proto_mark[i] == ep || vm.protos[i].code.is_empty() { continue }
+        release_mem(mut vm, code_bytes(vm.protos[i], vm.proto_ics[i].len()))
+        vm.protos[i] = no_function()
+        vm.proto_ics[i] = []
+        vm.proto_hot[i] = 0u32
+        vm.proto_jit_state[i] = JIT_STATE_COLD
+        vm.free_protos.push(i.to_u32())
+    }
+}
+
+/// Make the code that the interpreter loop runs for function `at` of the table it holds. Most functions of a
+/// large program never run, so this waits until one does.
+@cold
+priv fn fuse_function(mut vm: Vm, mut protos: Vec<RuntimeProto>, at: u64) fails { JsError } {
+    if at >= protos.len() || protos[at].code.is_empty() { fail JsError.BadBytecode { msg: "call of a function that is gone" } }
+    let bytes: u64 = protos[at].code.len() * 8u64
+    vm.protos = move protos
+    let charged: Result<(), JsError> = try vm.charge_mem(bytes)
+    protos = std.mem.take(mut vm.protos)
+    charged?
+    protos[at].fast = fuse_code(protos[at].code)
+}
