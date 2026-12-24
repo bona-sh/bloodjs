@@ -269,6 +269,18 @@ const GROUPS = {
     "const q=new Uint8Array(2);q[0]+=[3];q[[1]]=[4];return q",
     "return [[]*2,[[]]*2,[null]*2,[undefined]-1,[[3]]*2,['4']*2,[true]*1,[1n]*2]",
   ],
+  fixed_globals: [
+    "return [E(()=>{globalThis.Infinity=3;return Infinity}),Infinity]",
+    "return [E(()=>{globalThis.NaN=3;return 1}),E(()=>{NaN=3}),E(()=>{Infinity=1}),E(()=>{Infinity++}),NaN]",
+    "return [E(()=>{globalThis.undefined=3;return typeof undefined}),'undefined' in globalThis]",
+    "return [Reflect.defineProperty(globalThis,'NaN',{value:1}),Reflect.deleteProperty(globalThis,'NaN'),Reflect.set(globalThis,'Infinity',1),E(()=>{delete globalThis.undefined})]",
+    "return [Object.getOwnPropertyDescriptor(globalThis,'NaN')?.writable,'Infinity' in globalThis,globalThis.Infinity,globalThis.undefined]",
+    "Math.zork=()=>1;const r=Math.random;Math.random=()=>5;const v=[Math.zork(3),Math.random()];Math.random=r;delete Math.zork;return [v,Math.zork]",
+    "const {sin,max}=Math;return [sin(0),max(1,2),Math['max'](3,4),Reflect.has(Math,'sin'),Object.keys(Math)]",
+    "{const Math={sin:()=>9};globalThis.q=Math.sin(1)}const v=q;delete globalThis.q;return v",
+    "const f=(Math)=>Math.sin(1);return f({sin:()=>4})",
+    "globalThis.zz=1;zz=2;zz++;const v=zz;delete globalThis.zz;return v",
+  ],
 };
 // Programs that are refused before they run.
 const REFUSED = [
