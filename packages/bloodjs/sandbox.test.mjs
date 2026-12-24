@@ -1056,33 +1056,33 @@ await test("step() ignores answers to calls it does not know", async () => {
 });
 
 // ---------------------------------------------------------------- 9. Known bugs
-await bug("Promise.all, race and allSettled settle one microtask after their inputs", async () => {
+await test("Promise.all, race and allSettled settle one microtask after their inputs", async () => {
   await sameRun(`await val(0); const out = []; for (const k of ["all", "race", "allSettled"]) { const log = [], p = Promise[k]([1, 2]).then(() => log.push(k)); await Promise.all([p, Promise.resolve().then(() => log.push("then"))]); out.push(log); }
     return [out, await Promise.race([Promise.all([1]).then(() => "all"), Promise.resolve().then(() => "plain")])]`, "all", 1);
 });
-await bug("a parameter default cannot read a parameter that is not initialised yet", async () => {
+await test("a parameter default cannot read a parameter that is not initialised yet", async () => {
   await sameRun(`await val(0); const o = []; const x = 1; for (const f of [(a, b = b) => b, (a = b, b = 2) => a, (x = x) => x, (a = (() => b)(), b = 2) => a]) { try { o.push([f()]); } catch (e) { o.push(e.name); } } return o`, "all", 1);
 });
-await bug("identifiers may contain letters outside ASCII", async () => {
+await test("identifiers may contain letters outside ASCII", async () => {
   await sameRun(`const año = await val(1); const o = { é: 2 }; return año + o.é`, "all", 1);
 });
 await bug("identifiers may contain \\u escapes", async () => {
   await sameRun("let \\u0061b = await val(1); return ab", "all", 1);
 });
-await bug("a script that made 510,000 short-lived promises under the default limits resumes after a host call", async () => {
+await test("a script that made 510,000 short-lived promises under the default limits resumes after a host call", async () => {
   assert.equal(await value({ f: async () => "back" }, `for (let i = 0; i < 510000; i++) Promise.resolve(i); return await f()`), "back");
-}, 10_000);
-await bug("an object with 4,097 keys survives a host call when memory allows", async () => {
+});
+await test("an object with 4,097 keys survives a host call when memory allows", async () => {
   assert.equal(await value({ f: async () => 1 }, `const o = {}; for (let i = 0; i < 4097; i++) o["p" + i] = i; await f(); return o.p4096`, { maxMemoryBytes: 2 ** 29 }), 4096);
-}, 10_000);
-await bug("300,000 text keys fit in a Set with a 512 MB limit", async () => {
+});
+await test("300,000 text keys fit in a Set with a 512 MB limit", async () => {
   const r = await evalSync(`const s = new Set(); for (let i = 0; i < 300000; i++) s.add("x" + i); s.size`, { maxMemoryBytes: 2 ** 29, maxSteps: 1e8 });
   assert.equal(r.value, 300000, r.error);
-}, 10_000);
-await bug("300,000 text keys added to a Map and deleted again fit in the default limits", async () => {
+});
+await test("300,000 text keys added to a Map and deleted again fit in the default limits", async () => {
   const r = await evalSync(`const m = new Map(); for (let i = 0; i < 300000; i++) { m.set("x" + i, i); m.delete("x" + i); } m.size`);
   assert.equal(r.value, 0, r.error);
-}, 10_000);
+});
 
 console.log(`\n${runtimeName}: ${passed} passed, ${failed} failed, ${known} known bugs`);
 process.exit(failed > 0 ? 1 : 0);

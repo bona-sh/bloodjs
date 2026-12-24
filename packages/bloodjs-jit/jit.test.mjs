@@ -252,7 +252,8 @@ await test("api: evalNative values, errors and limits", async () => {
   assert.match((await evalNative("1 +")).error, /Syntax/);
   assert.match((await evalNative("while (true) {}", { maxSteps: 1000 })).error, /StepBudgetExceeded \{ limit: 1000 \}/);
   assert.match((await evalNative("let s = 'x'; while (true) s += s;", { maxMemoryBytes: 1 << 20 })).error, /MemoryLimitExceeded/);
-  assert.match((await evalNative("const f = (n) => n ? f(n - 1) : 0; f(500)")).error, /StackOverflow/);
+  assert.match((await evalNative("const f = (n) => f(n + 1); f(0)")).error, /StackOverflow/);
+  assert.equal((await evalNative("const f = (n) => n ? f(n - 1) : 0; f(9000)")).value, 0);
   // Limits past u32 are clamped, not wrapped to a tiny number.
   assert.equal((await evalNative("let s = 0; for (let i = 0; i < 5000; i++) s += i; s", { maxSteps: 2 ** 32 + 1, maxMemoryBytes: 2 ** 43 })).value, 12497500);
 });

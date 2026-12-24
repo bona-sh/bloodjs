@@ -615,9 +615,9 @@ await test("runaway recursion and deep code never break the engine for the next 
   const deep = (n) => `const walk = (n) => n.c.map(walk).length; let t = { c: [] }; for (let i = 0; i < ${n}; i++) t = { c: [t] }; walk(t)`;
   const bad = [
     `const f = () => [1].forEach(f); f()`,
-    `const f = () => { try { [1].map(f); } catch {} }; f(); [1, 2].sort(f)`,
     `const f = () => "a".replace(/a/, f); f()`,
-    `const f = () => new Promise(f); f()`,
+    `function* g() { yield* g(); } [...g()]`,
+    `function* g() { for (const x of g()) yield x; } [...g()]`,
     `const o = { toString() { return String(o); } }; String(o)`,
     `const o = { toJSON() { return JSON.stringify(o); } }; JSON.stringify(o)`,
     `const f = () => f.apply(null, []); f()`,
@@ -634,6 +634,9 @@ await test("runaway recursion and deep code never break the engine for the next 
     assert.equal(r.ok, false, code.slice(0, 60));
     assert.doesNotMatch(r.error, /crashed the engine/, code.slice(0, 60));
   }
+  // A script can catch the overflow and go on, as a promise does
+  assert.equal((await evalSync(`const f = () => new Promise(f); f() instanceof Promise`)).value, true);
+  assert.deepEqual((await evalSync(`const f = () => { try { [1].map(f); } catch {} }; f(); [1, 2].sort(f)`)).value, [1, 2]);
   assert.equal((await evalSync(deep(100))).value, 1);
   assert.equal((await evalSync(`let a = 1; ${"a + ".repeat(200)}a`)).value, 201);
   assert.equal(paused.step([{ promiseId: paused.pendingCalls[0].promiseId, ok: true }]).value, 7);
@@ -677,7 +680,7 @@ await test("host functions receive arguments as they were at the time of the cal
 await test("a result that cannot be turned into JSON is an error, not null", async () => {
   for (const [setup, value, want] of [
     [`const a = {}; a.a = a;`, `a`, /circular/],
-    [`let a = []; for (let i = 0; i < 600; i++) a = [a];`, `a`, /depth/],
+    [`let a = []; for (let i = 0; i < 6000; i++) a = [a];`, `a`, /depth/],
     [``, `({ toJSON() { throw new Error("boom"); } })`, /boom/],
     [``, `({ get a() { while (1); } })`, /StepBudgetExceeded/],
   ]) {
