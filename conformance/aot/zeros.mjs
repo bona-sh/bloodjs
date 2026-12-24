@@ -46,9 +46,10 @@ for (const [an, a] of Object.entries(LEFT)) {
   for (const [bn, b] of Object.entries(RIGHT)) {
     for (const out of ['R', 'Q']) {
       let top = '';
-      let body = '';
+      const bodies = [];
       let loops = 0;
-      for (const [way, write] of Object.entries(WAYS)) {
+      for (const write of Object.values(WAYS)) {
+        let body = '';
         for (const f of forms()) {
           const w = write(f, a, b, `${out}[i]`, `f${loops}`);
           if (!w) continue;
@@ -57,19 +58,20 @@ for (const [an, a] of Object.entries(LEFT)) {
           body += `  for (let i = 0; i < ${N}; i++) { ${w.code ?? w} }\n  for (let i = 0; i < ${N}; i++) t[${loops * N} + i] = ${out}[i] === 0 ? 1 / ${out}[i] : ${out}[i];\n`;
           loops++;
         }
+        bodies.push(body);
       }
       const src = `const F = new Float32Array(${N}), G = new Float32Array(${N}), D = new Float64Array(${N}), E = new Float64Array(${N});
 const I = new Int32Array(${N}), J = new Int32Array(${N}), U = new Uint8Array(${N}), R = new Float64Array(${N}), Q = new Float32Array(${N}), V = new Float64Array(12);
 let z = -0;
 function zero(x) { return x; }
-${top}export const systems = [{ name: 'zeros', run(ctx) { const t = ctx.transforms;
+${top}export const systems = [{ name: 'fill', run(ctx) {
   V[0] = -0; V[1] = 0; V[2] = NaN; V[3] = -0; V[4] = 1; V[5] = -1; V[6] = 5e-324; V[7] = -0; V[8] = -1.5; V[9] = 0; V[10] = Infinity; V[11] = 0.1;
   for (let i = 0; i < ${N}; i++) {
     F[i] = V[(i * 5 + ctx.tick) % 12]; G[i] = V[(i * 7 + ctx.tick * 5) % 12]; D[i] = V[(i * 7 + ctx.tick) % 12]; E[i] = V[(i * 5 + ctx.tick * 5) % 12];
     I[i] = (i + ctx.tick) % 5 - 2; J[i] = (i * 3 + ctx.tick) % 5 - 2; U[i] = (i + ctx.tick) % 3;
   }
-${body}  z = ctx.tick & 1 ? 0 : -0;
-} }];\n`;
+} }${bodies.map((body, i) => `, { name: 'way${i}', run(ctx) { const t = ctx.transforms;\n${body}} }`).join('')}, { name: 'next', run(ctx) { z = ctx.tick & 1 ? 0 : -0; } }];
+`;
       for (const wide of [false, true]) kernels.push({ name: `${an}_${bn}_${out}${wide ? 'w' : ''}`, src, entities: Math.ceil((loops * N) / 12), node: true, wide });
     }
   }
