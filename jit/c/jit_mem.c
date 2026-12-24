@@ -13,9 +13,12 @@
 #if defined(__APPLE__)
 #include <sys/random.h>
 #endif
-#if defined(__linux__)
+#if defined(__linux__) && defined(__aarch64__)
 #include <sys/auxv.h>
 #include <asm/hwcap.h>
+#endif
+#if defined(__x86_64__)
+#include <cpuid.h>
 #endif
 
 #if defined(__APPLE__)
@@ -140,9 +143,12 @@ double bjs_jit_run_step(uint64_t fn_addr, uint64_t state, uint64_t transforms, u
 // Which code this CPU runs: see CPU_* in ffi.blood, or -1 for none.
 int32_t bjs_jit_cpu(void) {
 #if defined(__x86_64__)
+    // Clang before 19 does not know "lzcnt" as a name here
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid(0x80000001u, &a, &b, &c, &d) || (c & (1u << 5)) == 0) return -1;
     __builtin_cpu_init();
     return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2") &&
-                   __builtin_cpu_supports("fma") && __builtin_cpu_supports("lzcnt") ? 2 : -1;
+                   __builtin_cpu_supports("fma") ? 2 : -1;
 #elif defined(__aarch64__) && defined(__APPLE__)
     return 1;
 #elif defined(__aarch64__) && defined(__linux__) && defined(HWCAP_JSCVT)
