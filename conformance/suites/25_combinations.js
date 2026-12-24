@@ -64,6 +64,13 @@ export default {
       const own = () => { const f = () => mine; const r = [why(f), why(() => { inner; let inner = 1; return () => inner; })]; let mine = 1; return r; };
       class A {} class B extends A { constructor() { const f = () => this; f(); super(); } }
       const r = [why(up), why(add), why(() => gen().next()), own(), why(() => { later3 = 1; }), why(() => typeof later), why(() => new B())]; let later = 1, later2 = 2, later3 = 3; return r;`),
+    T("errors_name_the_callee", `
+      const why = (f) => { try { return f(); } catch (e) { return e.message; } }; const v599 = 599, o = { a: { n: 1 }, x: 1, list: [1], f: () => ({}) }, k = "q"; let one = 1; const id = () => 1;
+      class A { #p = 1; m() { this.#p(); } n() { this.nope(1); } } class B extends A { x() { super.x(); } }
+      return [why(() => v599()), why(() => one(5)), why(() => { const q = 5; return one(q - 1); }), why(() => { const e = {}; e.foo(); }), why(() => o.a.foo(1, 2)), why(() => o.x()), why(() => o[k]()), why(() => o["x"]()), why(() => o[o.x]()), why(() => o.list[0]()), why(() => o.list[1.5].z),
+        why(() => o[s]()), why(() => id()()), why(() => id(1)(2)), why(() => o.f().g()), why(() => o.f().g.h()), why(() => (() => 1)()()), why(() => "abc"()), why(() => "abc".foo()), why(() => 5..foo()), why(() => null()), why(() => undefined()), why(() => true.x()),
+        why(() => o?.foo()), why(() => o?.a.b()), why(() => o.x?.()), why(() => o.a?.b(1)), why(() => o?.["x"]()), why(() => o?.[1]()), why(() => o.foo(...[1])), why(() => v599(...[1])), why(() => o[k](...[1])), why(() => (o.foo)()),
+        why(() => new B().m()), why(() => new B().n()), why(() => new B().x()), why(function () { this(); }), why(() => { o.foo\`a\`; }), why(() => { v599\`a\`; }), why(() => Math.nope()), why(() => new Map().foo()), why(() => new o.x()), why(() => new o.x(...[1])), why(() => new v599()), why(() => new id()), why(() => new id), why(() => new (() => 1)())];`),
     T("symbols_in_text", `
       const o = { [Symbol.toPrimitive]: (h) => h };
       return [String.raw\`\${o}\`, escape(o), btoa(o), E(() => btoa(s)), E(() => String.raw\`\${s}\`), String.raw\`\${String(s)}\`];`),
@@ -86,5 +93,43 @@ export default {
         settle({ get then() { Promise.all([never, 5]).then(() => log.push("wrong")); return undefined; } });
       }
       for (let i = 0; i < 20; i++) await null; return log;`),
+    T("values_only_native_code_holds", `
+      const out = new Set(), junk = (n) => { const a = []; for (let i = 0; i < n; i++) a.push({ i, s: "j" + i }); return a.length; };
+      for (let i = 0; i < 200; i++) {
+        const pairs = () => new Map([["k" + i, { v: "v" + i }]]).entries(), text = (t) => ({ toString() { junk(3); return t + (junk(2), i); } });
+        const [[k, { v }]] = [...pairs()], [[k2, { v: v2 }]] = Array.from(pairs()), first = ["f" + i].entries().next();
+        const json = JSON.stringify({ o: { get toJSON() { junk(3); return () => ({ s: "s" + i }); } } });
+        const nums = new Float64Array(3); nums.set([text("1"), text("2"), text("3")]);
+        out.add([k === k2 && k === "k" + i, v === v2 && v === "v" + i, first.value.join() === "0,f" + i, json === '{"o":{"s":"s' + i + '"}}',
+          nums.join() === [1, 2, 3].map((n) => n + "" + i).join(), Math.max(...[text("4"), text("5")]) === +("5" + i), "a-b".replace(/[ab]/g, (c) => text(c)) === "a" + i + "-b" + i,
+          [text("x"), text("y")].join() === "x" + i + ",y" + i, new Float32Array([text("6")])[0] === +("6" + i)].join());
+      }
+      return [...out];`),
+    A("functions_their_getter_just_made", `
+      const out = new Set(), junk = () => { const a = []; for (let i = 0; i < 4; i++) a.push("j" + i, (...x) => i + x.length); return a.length; };
+      for (let i = 0; i < 60; i++) {
+        const t = "t" + i, o = {
+          get m() { const u = t + "m"; return (...a) => (junk(), u + a.join("")); }, get late() { const u = t + "l"; return async (...a) => { junk(); await null; return u + a.length; }; },
+          get gen() { const u = t + "g"; return function* (...a) { junk(); yield u + a[0]; }; }, get K() { const u = t + "K"; return class { constructor(...a) { junk(); this.v = u + a.length; } }; },
+          get [Symbol.iterator]() { let n = 0; return (...a) => ({ get next() { return (...b) => ({ done: n > 1, value: t + n++ + a.length + b.length }); } }); } };
+        const got = [o.m(1, "a" + i), o["m"]("b" + i), o?.m(2), o.m(...["c" + i, 3]), o.m\`x\${"d" + i}y\`, o.m.call(null, "e" + i), new o.K(1, 2).v, new (o.K)(...[1]).v, [...o.gen("f" + i)], [...o], await o.late(1)];
+        out.add(got.join().replaceAll(t, "T").replace(/([a-f])(\\d+)/g, (all, c, n) => +n === i ? c : all));
+      }
+      return [...out];`),
+    T("arithmetic_on_typed_arrays", `
+      const a = new Float32Array([1, 2]), b = new Float32Array([5]), c = new Float32Array(0), f = (x, y) => [x * y, x - y, x / y, x % y, x < y, x >= y];
+      return [a, b, c].map((t) => [f(t, 2), f(2, t), -t, +t, ~t, t ** 2, t + 1, [t] * 1]);`),
+    A("promises_whose_inputs_all_fail_settle", `
+      let caught = 0, passed = 0;
+      for (let i = 0; i < 300; i++) {
+        Promise.any([Promise.reject(i)]).catch((e) => { caught += e.errors[0] === i; });
+        Promise.allSettled([Promise.reject(i), i]).then((r) => { passed += r[0].reason === i && r[1].value === i; });
+        if (i % 3 === 0) await null;
+      }
+      for (let i = 0; i < 20; i++) await null; return [caught, passed];`),
+    T("many_objects_with_names_of_their_own", `
+      let n = 0;
+      for (let i = 0; i < 9000; i++) { const s = Symbol(), k = "own" + i, o = { [s]: i, [k]: s }; n += o[s] === i && o[k] === s && Object.keys({ ...o })[0] === k; }
+      return n;`),
   ],
 };
