@@ -26,7 +26,9 @@ const TYPES = ['Float32Array', 'Float64Array', 'Int32Array', 'Uint32Array', 'Uin
 export function generate(seed) {
   const r = rng(seed);
   const libm = r.chance(0.35);
-  const entities = r.pick([4, 6, 6, 8, 10]);
+  // Some modules are little else than loops over longer arrays
+  const loopy = r.chance(0.4);
+  const entities = r.pick(loopy ? [6, 9, 13, 16] : [4, 6, 6, 8, 10]);
   let uid = 0;
   const fresh = (p) => `${p}${uid++}`;
   const out = [];
@@ -306,7 +308,144 @@ export function generate(seed) {
     return [`${ind};`];
   }
 
+  // Loops over arrays as games write them, which the compiler may run several iterations at a time: linear
+  // indices with overlapping neighbours, conditional stores, `continue`, sums and minima.
+  function vectorLoop(s, ind) {
+    const i = fresh('i');
+    const own = arrays.filter((a) => a.len >= 4);
+    const lo = r.pick([0, 0, 0, 1, 2]);
+    const spare = r.pick([0, 0, 1, 2, 3]);
+    const n = Math.max(lo + r.int(6), r.pick([entities, entities, ...own.map((a) => a.len)]) - spare);
+    const step = r.pick([1, 1, 1, 1, 2, 3]);
+    const down = r.chance(0.2);
+    const stride = r.pick([12, 12, 12, 3, 1]);
+    const floats = [];
+    const lets = [];
+    const bools = [];
+    const bases = [];
+    const lines = [];
+    const carried = [];
+    const at = (a) => {
+      const k = r.int(16);
+      const reach = a.len - n;
+      if (k < 7) return i;
+      if (k < 10) return `${i} + ${reach > 0 ? 1 + r.int(reach) : r.int(2)}`;
+      if (k < 12) return lo > 0 ? `${i} - ${1 + r.int(lo)}` : `${n - 1} - ${i}`;
+      if (k < 13) return `${a.len - 1} - ${i}`;
+      if (k < 14) return `(${i} * ${2 + r.int(6)}) % ${a.len}`;
+      if (k < 15) return `${i} * 2`;
+      return String(r.int(a.len));
+    };
+    const place = () => {
+      if (s.buf && (!own.length || r.chance(0.6))) return `${s.buf}[${r.chance(0.8) && bases.length ? `${r.pick(bases)} + ${r.int(12)}` : `${i} * ${r.chance(0.95) ? stride : 2} + ${r.int(12)}`}]`;
+      if (!own.length) return lit();
+      const a = r.pick(own);
+      return `${a.name}[${at(a)}]`;
+    };
+    const leaf = () => {
+      const k = r.int(12);
+      if (k < 5) return place();
+      if (k < 8 && floats.length) return r.pick(floats);
+      if (k < 9) return i;
+      if (k < 10 && [...s.nums, ...consts].length) return r.pick([...s.nums, ...consts]);
+      return lit();
+    };
+    const value = (d) => {
+      if (d <= 0) return leaf();
+      const a = () => value(d - 1 - r.int(2));
+      const k = r.int(20);
+      if (k < 10) return `(${a()} ${r.pick(['+', '-', '*', '+', '-', '*', '/'])} ${a()})`;
+      if (k < 13) return `${r.pick(['Math.abs', 'Math.floor', 'Math.ceil', 'Math.round', 'Math.trunc', 'Math.sign', 'Math.sqrt', 'Math.fround'])}(${a()})`;
+      if (k < 15) return `Math.${r.pick(['min', 'max'])}(${a()}, ${a()})`;
+      if (k < 16) return `(${test(d - 1)} ? ${a()} : ${a()})`;
+      if (k < 17) return libm ? r.pick([`Math.sin(${a()})`, `Math.cos(${a()})`, `Math.hypot(${a()}, ${a()})`, `Math.atan2(${a()}, ${a()})`]) : `(-${a()})`;
+      if (k < 18) return `(${a()} ${r.pick(['||', '&&'])} ${a()})`;
+      if (k < 19) return `((${a()} | 0) ${r.pick(['%', '&', '^', '>>'])} ${1 + r.int(9)})`;
+      return leaf();
+    };
+    const test = (d) => {
+      const k = r.int(8);
+      if (d > 0 && k < 1) return `(${test(d - 1)} && ${test(d - 1)})`;
+      if (d > 0 && k < 2) return `(${test(d - 1)} || ${test(d - 1)})`;
+      if (k < 3 && bools.length) return r.pick(bools);
+      if (k < 4) return `(${i} % ${2 + r.int(3)} === ${r.int(2)})`;
+      return `(${value(d)} ${r.pick(['<', '>', '<=', '>=', '<', '>', '!==', '==='])} ${value(d - 1)})`;
+    };
+    const sum = (pad) => {
+      const v = r.pick(carried);
+      const k = r.int(8);
+      if (k > 5) {
+        const add = () => `${r.pick(carried)} ${r.pick(['+=', '-='])} ${value(1)};`;
+        return [`${pad}if (${test(1)}) { ${v}++; ${add()} ${r.chance(0.4) ? `if (${test(0)}) { ${add()} } else { ${add()} }` : add()} }`];
+      }
+      if (k < 3) return [`${pad}${v} ${r.pick(['+=', '+=', '-=', '*='])} ${value(1)};`];
+      if (k < 4) return [`${pad}if (${test(1)}) ${v}++;`];
+      const x = floats.length ? r.pick(floats) : value(1);
+      return r.chance(0.5) ? [`${pad}if (${x} ${r.pick(['<', '>'])} ${v}) ${v} = ${x};`] : [`${pad}${v} = Math.${r.pick(['min', 'max'])}(${v}, ${x});`];
+    };
+    const some = (pad, count, depth, last = () => []) => {
+      const mark = [floats.length, lets.length, bools.length, bases.length];
+      const ls = [];
+      for (let j = 0; j < count; j++) ls.push(...one(pad, depth));
+      ls.push(...last());
+      [floats, lets, bools, bases].forEach((x, j) => { x.length = mark[j]; });
+      return ls;
+    };
+    const one = (pad, depth) => {
+      const k = r.int(20);
+      if (k < 5) {
+        const v = fresh('v');
+        const line = `${pad}${r.chance(0.4) ? 'const' : 'let'} ${v} = ${value(depth ? 2 : 3)};`;
+        if (line.includes(' let ')) lets.push(v);
+        floats.push(v);
+        return [line];
+      }
+      if (k < 6) {
+        const v = fresh('n');
+        const line = `${pad}const ${v} = ${i} * ${stride}${r.chance(0.3) ? ` + ${r.int(3)}` : ''};`;
+        bases.push(v);
+        return [line];
+      }
+      if (k < 7) {
+        const v = fresh('q');
+        const line = `${pad}const ${v} = ${test(1)};`;
+        bools.push(v);
+        return [line];
+      }
+      if (k < (depth ? 13 : 9) && lets.length) return [`${pad}${r.pick(lets)} ${r.pick(['=', '+=', '*='])} ${value(1)};`];
+      if (k < 14) return [`${pad}${place().replace(/^[^[]*$/, 'ctxless')} ${r.pick(['=', '=', '=', '+=', '-=', '*='])} ${value(2)};`].filter((l) => !l.includes('ctxless'));
+      if (k < 16 && carried.length) return sum(pad);
+      if (k < 17 && depth === 0) return [`${pad}if (${test(1)}) ${r.chance(0.5) ? 'continue;' : `{ ${some('', 1, 2).join(' ')} continue; }`}`];
+      if (k < 18 && depth === 0 && r.chance(0.15)) return [`${pad}if (${test(0)}) break;`];
+      if (depth > 1) return [];
+      const ls = [`${pad}if (${test(1)}) {`, ...some(`${pad}  `, 1 + r.int(3), depth + 1)];
+      if (r.chance(0.4)) ls.push(`${pad}} else {`, ...some(`${pad}  `, 1 + r.int(2), depth + 1));
+      return [...ls, `${pad}}`];
+    };
+    for (let j = r.int(3); j > 0; j--) {
+      const v = fresh('v');
+      carried.push(v);
+      lines.push(`${ind}let ${v} = ${r.pick(['0', '0', '-0', '1', 'Infinity', '-Infinity', lit()])};`);
+    }
+    const head = down ? `let ${i} = ${n - 1}; ${i} >= ${lo}; ${i}${step === 1 ? '--' : ` -= ${step}`}` : `let ${i} = ${lo}; ${i} ${r.pick([`< ${n}`, `< ${n}`, `<= ${n - 1}`])}; ${i}${step === 1 ? '++' : ` += ${step}`}`;
+    lines.push(`${ind}for (${head}) {`);
+    if (r.chance(0.6)) {
+      const b = fresh('n');
+      bases.push(b);
+      lines.push(`${ind}  const ${b} = ${i} * ${stride};`);
+    }
+    // What the iteration computed decides something everyone can see
+    const see = () => (s.buf && floats.length ? [`${ind}  ${s.buf}[${i} * ${stride} + ${r.int(12)}] = ${[...floats].slice(-3).map((v, j) => `${v} * ${j + 0.5}`).join(' + ')};`] : []);
+    lines.push(...some(`${ind}  `, 2 + r.int(5), 0, see), `${ind}}`);
+    for (const v of carried) {
+      s.nums.push(v);
+      s.muts.push(v);
+    }
+    return lines;
+  }
+
   function loop(s, ind) {
+    if (r.chance(0.5)) return vectorLoop(s, ind);
     const i = fresh('i');
     const n = r.pick([entities, 4, 5, 7, ...arrays.map((a) => a.len)]);
     const body = (extra) => block({ ...s, idx: [...s.idx, { name: i, max: n }], loops: s.loops + 1, jump: true, switches: undefined, ...extra }, 1 + r.int(4), `${ind}  `);
@@ -339,7 +478,7 @@ export function generate(seed) {
     consts.push(c);
   }
   const N = fresh('N');
-  const n = 5 + r.int(12);
+  const n = (loopy ? 9 : 5) + r.int(12);
   out.push(`const ${N} = ${n};`);
   for (let i = 1 + r.int(4); i > 0; i--) {
     const a = fresh('a');
@@ -440,7 +579,8 @@ export function generate(seed) {
     const hud = style === 1 ? 'hud' : 'ctx.hud';
     s.buf = 'buf';
     if (r.chance(0.5)) lines.push(newObject(s, '      '));
-    lines.push(...block(s, 3 + r.int(7), '      '));
+    lines.push(...block(s, loopy ? r.int(3) : 3 + r.int(7), '      '));
+    if (loopy) for (let j = 2 + r.int(3); j > 0; j--) lines.push(...vectorLoop(s, '      '));
     if (r.chance(0.5)) lines.push(`      ${hud}.score ${r.pick(['=', '+=', '-='])} ${num({ ...s, nums: [...s.nums] }, 2)};`);
     // Make the module's state visible in the transforms
     arrays.forEach((a, j) => lines.push(`      for (let i = 0; i < ${Math.min(a.len, 12)}; i++) buf[${(j % entities) * 12} + i] = ${a.name}[i];`));
