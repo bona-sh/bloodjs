@@ -23,29 +23,45 @@ const LINES = {
   repeat: (i) => `while (n < ${i * 7}) { n += 3; if (n % 5 === 0) continue; q += 0.1; }`,
   nested: (i) => `for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) a[i * 8 + j] += b[j] * ${i};`,
 };
+// Nested one inside the other
+const range = (n, f, by = '') => Array.from({ length: n }, (_, i) => f(i)).join(by);
+const CHAINS = {
+  else_if: (n) => range(n, (i) => `if (q < ${i} && b[${i % 64}] > 0) q += ${i};`, ' else '),
+  properties: (n) => `const p = { ${range(n, (i) => `a${i}: a[${i % 64}] + ${i}`, ', ')} };\n${range(n, (i) => (i % 9 ? '' : `if (q < ${i}) p.a${i} += q;\n`))}q += ${range(n / 20, (i) => `p.a${i * 20}`, ' + ')};`,
+  // With an expression nested about as deeply as the interpreter allows
+  properties_deep: (n) => `const p = { ${range(n, (i) => `a${i}: a[${i % 64}] + ${i}`, ', ')} };\nq = ${range(20, (i) => `(b[${i}] - `)}p.a0${')'.repeat(20)};\nq += ${range(n / 20, (i) => `p.a${i * 20}`, ' + ')};`,
+};
 const SIZES = [60, 100, 140, 180, 220, 260, 300, 340, 380, 450, 600, 900, 1200];
 
 const kernels = [];
-for (const [name, line] of Object.entries(LINES)) {
+const bodies = { ...CHAINS };
+for (const [name, line] of Object.entries(LINES)) bodies[name] = (n) => range(n, line, '\n');
+for (const [name, body] of Object.entries(bodies)) {
   for (const n of SIZES) {
     const src = `const a = new Float64Array(64), b = new Float64Array(64);
 for (let i = 0; i < 64; i++) { a[i] = i * 0.3; b[i] = 1 - i * 0.1; }
 export const systems = [{ name: 'x', run(ctx) { let q = 0, n = 0;
-${Array.from({ length: n }, (_, i) => line(i)).join('\n')}
+${body(n)}
 ctx.transforms[0] = q; ctx.transforms[1] = a[5]; ctx.transforms[2] = b[7]; } }];
 `;
     kernels.push({ name: `${name}_${n}`, src, entities: 1, node: true, wide: false });
   }
 }
 
-const { matched, refused, bad } = await check(kernels, {
+const result = await check(kernels, {
   bin: findBin(),
   dir: join(tmpdir(), `bloodjs-aot-large-${process.pid}`),
   opt: String(arg('opt', 1)),
   wasm: process.argv.includes('--wasm'),
 });
+const { matched, refused } = result;
+// The interpreter has limits as well
+const limit = /JsError\.Compile \{ msg: (maximum compilation nesting|function exceeded|function is too large)/;
+const bad = result.bad.filter((x) => !limit.test(x.why));
+refused.push(...result.bad.filter((x) => limit.test(x.why)));
 for (const { kernel, why } of refused) {
-  if (kernel.name.endsWith(`_${SIZES[0]}`) || !/too (large|complex)/.test(why)) bad.push({ kernel, why: `should not be refused: ${why}` });
+  const known = limit.test(why) || /too (large|complex)/.test(why);
+  if (kernel.name.endsWith(`_${SIZES[0]}`) || !known) bad.push({ kernel, why: `should not be refused: ${why}` });
 }
 console.log(`${kernels.length} modules: ${matched} identical, ${refused.length} refused, ${bad.length} wrong`);
 for (const { kernel, why } of bad.slice(0, 5)) console.log(`\n=== ${kernel.name}: ${why.slice(0, 600)}`);
