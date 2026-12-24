@@ -1,0 +1,626 @@
+namespace bloodjs
+
+// Iteration.
+//
+// Arrays, typed arrays, strings, maps and sets are iterated without iterator objects, unless a script replaced
+// their iterator (`iterates_as_built_in`). Everything else goes through an iterator record: an object of kind
+// OBJ_ITER_REC that no script can see. Destructuring reads its elements from the record itself, a loop has it
+// inside a list (`loop_list`).
+//
+// The objects that `array.values()` and the like return have kind OBJ_ITER. Their slots, like those of a
+// record, have names that a script could guess, so nothing here relies on what they hold.
+
+/// Which prototype object an iterator uses: index into `Vm.iter_protos`.
+pub const IP_ITERATOR: u64 = 0u64
+pub const IP_ARRAY: u64 = 1u64
+pub const IP_STRING: u64 = 2u64
+pub const IP_MAP: u64 = 3u64
+pub const IP_SET: u64 = 4u64
+pub const IP_REGEX: u64 = 5u64
+pub const IP_COUNT: u64 = 6u64
+
+// Slots of an OBJ_ITER
+priv const IT_SOURCE: u64 = 0u64     // undefined once it is done
+priv const IT_POS: u64 = 1u64        // index, byte of a string, or number of a table's next entry
+priv const IT_MODE: u64 = 2u64
+priv const IT_SLOTS: u64 = 3u64
+priv const IT_VALUES: i32 = 0i32
+priv const IT_KEYS: i32 = 1i32
+priv const IT_ENTRIES: i32 = 2i32
+
+// Slots of an OBJ_ITER_REC
+priv const REC_ITER: u64 = 0u64
+priv const REC_NEXT: u64 = 1u64
+priv const REC_DONE: u64 = 2u64
+priv const REC_TAKEN: u64 = 3u64     // elements a pattern has taken so far
+priv const REC_COUNT: u64 = 4u64     // the record closes itself after this many
+
+/// REC_COUNT of a record that something else closes.
+pub const ITER_NO_END: u32 = 0x7FFF_FFFFu32
+
+/// Object of an internal kind whose slots hold `vals`.
+priv fn hidden_object(mut vm: Vm, kind: u8, proto: u32, vals: [u64]) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    for v in vals { vm.temp_roots.push(v) }
+    defer vm.temp_roots.truncate(mark)
+    let shape: u32 = 0u32
+    for i in 0u64..vals.len() { shape = vm.shape_transition_checked(shape, vm.intern("\x01i${i}"))? }
+    let cost: u64 = 64u64 + vals.len() * 8u64
+    vm.charge_mem(cost)?
+    let oid: u32 = vm.alloc_obj_of(shape, vals, cost)
+    vm.objects[oid.to_u64()].kind = kind
+    vm.objects[oid.to_u64()].proto = proto
+    val_obj(oid)
+}
+
+/// Is `v` an object of internal kind `kind`?
+priv fn is_kind(vm: Vm, v: u64, kind: u8) -> bool { is_obj(v) && vm.objects[as_id(v).to_u64()].kind == kind }
+
+priv fn hidden_slot(vm: Vm, oid: u32, i: u64) -> u64 {
+    let slots: view Vec<u64> = vm.objects[oid.to_u64()].slots
+    if i < slots.len() { slots[i] } else { VAL_UNDEFINED }
+}
+
+priv fn set_hidden_slot(mut vm: Vm, oid: u32, i: u64, v: u64) {
+    let oi: u64 = oid.to_u64()
+    if i < vm.objects[oi].slots.len() { vm.objects[oi].slots[i] = v; gc_wrote_obj(mut vm, oi, v) }
+}
+
+// ---------------------------------------------------------------------------
+// Prototypes
+// ---------------------------------------------------------------------------
+
+priv fn no_ids(n: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in 0u64..n { out.push(NO_PID) }
+    out
+}
+
+/// The prototype object of a kind of iterator, made when it is first needed.
+priv fn iter_proto(mut vm: Vm, k: u64) -> u32 fails { JsError } {
+    if vm.iter_protos[k] != NO_PID { return vm.iter_protos[k] }
+    let parent: u32 = if k == IP_ITERATOR { NO_PID } else { iter_proto(mut vm, IP_ITERATOR)? }
+    vm.charge_mem(256u64)?
+    let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 256u64)
+    vm.iter_protos[k] = oid
+    vm.objects[oid.to_u64()].proto = parent
+    if k == IP_ITERATOR {
+        vm.obj_set_by_id_checked(oid, vm.wk.sym_iterator, val_native(NAT_ITER_SELF))?
+    } else {
+        // `iterates_as_built_in` expects `next` in the first slot
+        vm.obj_set_by_id_checked(oid, vm.wk.next, val_native(NAT_ITER_NEXT))?
+        let tag: str = match k {
+            IP_ARRAY => "Array Iterator",
+            IP_STRING => "String Iterator",
+            IP_MAP => "Map Iterator",
+            IP_SET => "Set Iterator",
+            _ => "RegExp String Iterator",
+        }
+        vm.obj_set_by_id_checked(oid, vm.wk.sym_to_string_tag, val_str(vm.intern(tag)))?
+    }
+    hide_keys(mut vm, oid)?
+    oid
+}
+
+/// Table and next entry number in the slots of an OBJ_ITER over a Map or Set.
+priv fn iterated_table(slots: Vec<u64>) -> Option<(u64, u64)> {
+    if slots.len() < IT_SLOTS || !(is_map(slots[IT_SOURCE]) || is_set(slots[IT_SOURCE])) { return .None }
+    let .Some(from) = val_to_index(slots[IT_POS]) else { return .None }
+    .Some((slots[IT_SOURCE], from))
+}
+
+/// Prototype of the iterators over a built-in value of kind `lib`.
+priv fn iter_proto_index(lib: u64) -> u64 {
+    match lib {
+        LIB_STRING => IP_STRING,
+        LIB_MAP => IP_MAP,
+        LIB_SET => IP_SET,
+        _ => IP_ARRAY,
+    }
+}
+
+/// Is the `next` of iterators over values of kind `lib` still the one it was made with?
+@inline(always)
+priv fn keeps_next(vm: Vm, lib: u64) -> bool {
+    let p: u32 = vm.iter_protos[iter_proto_index(lib)]
+    p == NO_PID || (!vm.objects[p.to_u64()].slots.is_empty() && vm.objects[p.to_u64()].slots[0] == val_native(NAT_ITER_NEXT))
+}
+
+/// Has nothing changed since `iterates_as_built_in` last looked at the prototype of values of kind `lib`?
+@inline(always)
+pub fn iterates_plainly(vm: Vm, lib: u64) -> bool {
+    (vm.lib_protos.is_empty() || vm.objects[vm.lib_protos[lib].to_u64()].shape_id == vm.iter_shapes[lib]) && keeps_next(vm, lib)
+}
+
+/// Can the interpreter loop read the items of `v` straight from it?
+@inline(always)
+priv fn loops_in_place(vm: Vm, v: u64) -> bool {
+    if is_arr(v) { vm.arrays[as_id(v).to_u64()].props_oid == NO_PID && iterates_plainly(vm, LIB_ARRAY) } else { is_num_ta(v) && iterates_plainly(vm, LIB_TYPED) }
+}
+
+/// Is `v` an array, typed array, string, map or set that still iterates the way it was made to?
+pub fn iterates_as_built_in(mut vm: Vm, v: u64) -> bool {
+    let lib: u64 = lib_kind(v)
+    if lib != LIB_ARRAY && lib != LIB_TYPED && lib != LIB_STRING && lib != LIB_MAP && lib != LIB_SET { return false }
+    if is_arr(v) && vm.arrays[as_id(v).to_u64()].props_oid != NO_PID && slot_of(vm, vm.arrays[as_id(v).to_u64()].props_oid.to_u64(), vm.wk.sym_iterator).is_some() { return false }
+    if !vm.lib_protos.is_empty() {
+        let p: u64 = vm.lib_protos[lib].to_u64()
+        if slot_of(vm, p, vm.wk.sym_iterator).is_some() { return false }
+        // A shape that belongs to one object changes in place, so it says nothing the next time
+        let shape: u32 = vm.objects[p].shape_id
+        if vm.shapes[shape.to_u64()].owner == NO_PID { vm.iter_shapes[lib] = shape }
+    }
+    keeps_next(vm, lib)
+}
+
+// ---------------------------------------------------------------------------
+// Built-in iterators
+// ---------------------------------------------------------------------------
+
+/// `source.values()`, `.keys()` or `.entries()`.
+priv fn new_iterator(mut vm: Vm, proto: u64, source: u64, mode: i32) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(source)
+    defer vm.temp_roots.truncate(mark)
+    hidden_object(mut vm, OBJ_ITER, iter_proto(mut vm, proto)?, [source, val_int(0i32), val_int(mode)])?
+}
+
+/// `v[method]()` for the three methods of arrays, typed arrays, maps and sets that make an iterator.
+priv fn iterator_method(mut vm: Vm, v: u64, key_id: u32) -> Option<u64> fails { JsError } {
+    let mode: i32 = if key_id == vm.wk.values { IT_VALUES } else if key_id == vm.wk.keys { IT_KEYS } else if key_id == vm.wk.entries { IT_ENTRIES } else { return .None }
+    .Some(new_iterator(mut vm, iter_proto_index(lib_kind(v)), v, mode)?)
+}
+
+/// Bytes of the character of `s` that starts at `at`.
+priv fn char_bytes(s: str, at: u64) -> u64 {
+    let b: u8 = s.byte(at)
+    let n: u64 = if b < 0x80u8 { 1u64 } else if b < 0xE0u8 { 2u64 } else if b < 0xF0u8 { 3u64 } else { 4u64 }
+    std.num.min(n, s.len() - at)
+}
+
+/// Next value of the built-in iterator `oid`.
+priv fn iterator_step(mut vm: Vm, oid: u32) -> Option<u64> fails { JsError } {
+    let src: u64 = hidden_slot(vm, oid, IT_SOURCE)
+    let mode: u64 = hidden_slot(vm, oid, IT_MODE)
+    let pos: u64 = val_to_index(hidden_slot(vm, oid, IT_POS)) ?? 0u64
+    let found: Option<(u64, u64, u64)> = if is_map(src) || is_set(src) {
+        table_step(mut vm, src, pos)?
+    } else if is_str(src) {
+        let si: u64 = as_id(src).to_u64()
+        if pos < vm.strings[si].len() {
+            let end: u64 = pos + char_bytes(vm.strings[si], pos)
+            .Some((VAL_UNDEFINED, val_str(vm.alloc_dyn_str(vm.strings[si][pos..end].clone())?), end))
+        } else { .None }
+    } else if is_arr(src) && pos < vm.arrays[as_id(src).to_u64()].elems.len() {
+        .Some((val_int(pos.to_i32()), vm.arrays[as_id(src).to_u64()].elems[pos], pos + 1u64))
+    } else if is_num_ta(src) && pos < ta_len(vm, src) {
+        .Some((val_int(pos.to_i32()), op_get_elem_slow(vm, src, val_int(pos.to_i32()), 0u32), pos + 1u64))
+    } else { .None }
+    let .Some((k, v, next)) = found else {
+        set_hidden_slot(mut vm, oid, IT_SOURCE, VAL_UNDEFINED)
+        return .None
+    }
+    set_hidden_slot(mut vm, oid, IT_POS, val_f64(next.to_f64()))
+    if mode == val_int(IT_KEYS) { return .Some(k) }
+    if mode == val_int(IT_ENTRIES) { return .Some(vm.new_array_of([k, v])?) }
+    .Some(v)
+}
+
+/// `{ value, done }`
+priv fn iter_result(mut vm: Vm, v: u64, done: bool) -> u64 fails { JsError } {
+    charge_rooted(mut vm, [v], 80u64)?
+    let shape: u32 = vm.shape_transition_checked(vm.shape_transition_checked(0u32, vm.wk.value)?, vm.wk.done)?
+    let vals: [u64; 2] = [v, val_bool(done)]
+    val_obj(vm.alloc_obj_of(shape, vals, 80u64))
+}
+
+/// The native functions that belong to iterators.
+priv fn call_iter_native(mut vm: Vm, nid: u32, this_val: u64) -> u64 fails { JsError } {
+    match nid {
+        NAT_ITER_NEXT => {
+            if !is_kind(vm, this_val, OBJ_ITER) { fail vm_throw_type_err(mut vm, "next method called on incompatible receiver ${vm.val_to_str(this_val)}") }
+            let v: Option<u64> = iterator_step(mut vm, as_id(this_val))?
+            iter_result(mut vm, v ?? VAL_UNDEFINED, v.is_none())?
+        },
+        _ => this_val,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Iterator records
+// ---------------------------------------------------------------------------
+
+/// `v[Symbol.iterator]()` and its `next`.
+priv fn get_iterator(mut vm: Vm, v: u64) -> (u64, u64) fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(v)
+    defer vm.temp_roots.truncate(mark)
+    let make: u64 = if v == VAL_NULL || v == VAL_UNDEFINED { VAL_UNDEFINED } else { vm.get_prop(v, vm.wk.sym_iterator)? }
+    if !is_callable(vm, make) { fail vm_throw_type_err(mut vm, "${vm.val_to_str(v)} is not iterable") }
+    let none: [u64; 0] = []
+    let it: u64 = vm.call_val(make, v, none)?
+    if !is_object_value(it) { fail vm_throw_type_err(mut vm, "Result of the Symbol.iterator method is not an object") }
+    vm.temp_roots.push(it)
+    (it, vm.get_prop(it, vm.wk.next)?)
+}
+
+/// `count`: see REC_COUNT.
+priv fn new_record(mut vm: Vm, it: u64, next: u64, count: u32) -> u64 fails { JsError } {
+    hidden_object(mut vm, OBJ_ITER_REC, NO_PID, [it, next, VAL_FALSE, val_int(0i32), val_int(count.to_i32())])?
+}
+
+/// What a loop over `v` steps through: an iterator record, or the iterator itself if it is a built-in one,
+/// which runs no code of the script and needs no closing.
+priv fn open_source(mut vm: Vm, v: u64) -> u32 fails { JsError } {
+    let (it, next) = get_iterator(mut vm, v)?
+    as_id(if is_kind(vm, it, OBJ_ITER) && next == val_native(NAT_ITER_NEXT) { it } else { new_record(mut vm, it, next, ITER_NO_END)? })
+}
+
+priv fn source_step(mut vm: Vm, src: u32) -> Option<u64> fails { JsError } {
+    if vm.objects[src.to_u64()].kind == OBJ_ITER { iterator_step(mut vm, src)? } else { record_step(mut vm, src)? }
+}
+
+/// The value of iterator result `r`, or None when it says the iterator is done.
+priv fn result_value(mut vm: Vm, r: u64) -> Option<u64> fails { JsError } {
+    if !is_object_value(r) { fail vm_throw_type_err(mut vm, "Iterator result ${vm.val_to_str(r)} is not an object") }
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(r)
+    defer vm.temp_roots.truncate(mark)
+    let done: u64 = vm.get_prop(r, vm.wk.done)?
+    if vm.is_truthy(done) { return .None }
+    .Some(vm.get_prop(r, vm.wk.value)?)
+}
+
+/// Next value of record `rec`. A record whose iterator fails counts as done: nothing closes it any more.
+/// The caller charges the step.
+priv fn record_step(mut vm: Vm, rec: u32) -> Option<u64> fails { JsError } {
+    if hidden_slot(vm, rec, REC_DONE) != VAL_FALSE { return .None }
+    let it: u64 = hidden_slot(vm, rec, REC_ITER)
+    let next: u64 = hidden_slot(vm, rec, REC_NEXT)
+    set_hidden_slot(mut vm, rec, REC_DONE, VAL_TRUE)
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(val_obj(rec))
+    defer vm.temp_roots.truncate(mark)
+    let none: [u64; 0] = []
+    let v: Option<u64> = if next == val_native(NAT_ITER_NEXT) && is_kind(vm, it, OBJ_ITER) { iterator_step(mut vm, as_id(it))? }
+        else { result_value(mut vm, vm.call_val(next, it, none)?)? }
+    if v.is_some() { set_hidden_slot(mut vm, rec, REC_DONE, VAL_FALSE) }
+    v
+}
+
+/// Tell the iterator of `rec` that nobody asks for more, unless it is done.
+priv fn close_record(mut vm: Vm, rec: u32) fails { JsError } {
+    if hidden_slot(vm, rec, REC_DONE) != VAL_FALSE { return }
+    set_hidden_slot(mut vm, rec, REC_DONE, VAL_TRUE)
+    let it: u64 = hidden_slot(vm, rec, REC_ITER)
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(it)
+    defer vm.temp_roots.truncate(mark)
+    let f: u64 = vm.get_prop(it, vm.wk.return_fn)?
+    if f == VAL_UNDEFINED || f == VAL_NULL { return }
+    let none: [u64; 0] = []
+    let r: u64 = vm.call_val(f, it, none)?
+    if !is_object_value(r) { fail vm_throw_type_err(mut vm, "${vm.val_to_str(r)} is not an object") }
+}
+
+/// Close `rec` because of the exception `err`, which hides whatever goes wrong meanwhile. Only a limit stops the program.
+priv fn close_record_for(mut vm: Vm, rec: u32, err: u64) fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(err)
+    defer vm.temp_roots.truncate(mark)
+    let r: Result<(), JsError> = try close_record(mut vm, rec)
+    if r is .Err(e) { let _ = catchable(mut vm, e)? }
+}
+
+/// What native code iterates over, item by item. `src` is NO_PID for built-in values, whose items are all there.
+priv struct ItemSource {
+    items: Vec<u64>
+    at: u64
+    src: u32
+}
+
+/// Items of iterable `v`. They stay alive until the caller truncates `temp_roots`.
+priv fn open_items(mut vm: Vm, v: u64) -> ItemSource fails { JsError } {
+    if !iterates_as_built_in(mut vm, v) {
+        let src: u32 = open_source(mut vm, v)?
+        vm.temp_roots.push(val_obj(src))
+        return ItemSource { items: [], at: 0u64, src }
+    }
+    let items: Vec<u64> = built_in_items(mut vm, v)?
+    for it in items { vm.temp_roots.push(it) }
+    ItemSource { items, at: 0u64, src: NO_PID }
+}
+
+priv fn next_item(mut vm: Vm, mut s: ItemSource) -> Option<u64> fails { JsError } {
+    if s.src != NO_PID {
+        charge_steps(mut vm, 1u64)?
+        return source_step(mut vm, s.src)?
+    }
+    s.at += 1u64
+    if s.at <= s.items.len() { .Some(s.items[s.at - 1u64]) } else { .None }
+}
+
+/// Close `s` after `e` stopped the work on one of its items. Returns what to fail with.
+priv fn stop_items(mut vm: Vm, s: ItemSource, move e: JsError) -> JsError {
+    if s.src == NO_PID || !is_kind(vm, val_obj(s.src), OBJ_ITER_REC) { return e }
+    let r: Result<u64, JsError> = try {
+        let err: u64 = catchable(mut vm, e)?
+        close_record_for(mut vm, s.src, err)?
+        err
+    }
+    match r {
+        .Ok(err) => JsError.JsThrow { val: err },
+        .Err(limit) => limit,
+    }
+}
+
+/// Values of an iterable. The caller must keep them alive (`temp_roots`) before allocating.
+pub fn vm_collect_iterable(mut vm: Vm, v: u64) -> Vec<u64> fails { JsError } {
+    if iterates_as_built_in(mut vm, v) { return built_in_items(mut vm, v)? }
+    let mark: u64 = vm.temp_roots.len()
+    let src: ItemSource = open_items(mut vm, v)?
+    let charged: u64 = 0u64
+    defer {
+        release_mem(mut vm, charged)
+        vm.temp_roots.truncate(mark)
+    }
+    let out: Vec<u64> = []
+    while next_item(mut vm, mut src)? is .Some(it) {
+        // An iterator may never end
+        if out.len() % 64u64 == 0u64 { vm.charge_mem(1024u64)?; charged += 1024u64 }
+        vm.temp_roots.push(it)
+        out.push(it)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Loops and patterns
+// ---------------------------------------------------------------------------
+
+/// `ITER_NONNULL`: object patterns refuse null and undefined even when they read no property.
+@cold
+priv fn require_destructurable(mut vm: Vm, v: u64) fails { JsError } {
+    if v != VAL_NULL && v != VAL_UNDEFINED { return }
+    let who: str = if v == VAL_NULL { "null" } else { "undefined" }
+    fail vm_throw_type_err(mut vm, "Cannot destructure '${who}' as it is ${who}.")
+}
+
+/// Keys that `for (k in v)` visits.
+priv fn loop_keys(mut vm: Vm, v: u64) -> Vec<u64> fails { JsError } {
+    let keys: Vec<u64> = vm.enum_keys(v)?
+    let own: u32 = if is_obj(v) { as_id(v) } else if is_fn(v) && !is_native_fn(v) { vm.closures[as_id(v).to_u64()].props_oid } else { NO_PID }
+    if own == NO_PID { return keys }
+    let cur: u32 = vm.objects[own.to_u64()].proto
+    for _ in 0u64..MAX_PROTO_DEPTH {
+        if cur == NO_PID { break }
+        for k in vm.own_keys(cur)? {
+            if is_fn(v) && k == vm.wk.prototype { continue }
+            if !keys.contains(val_str(k)) { keys.push(val_str(k)) }
+        }
+        cur = vm.objects[cur.to_u64()].proto
+    }
+    keys
+}
+
+/// OP_ITER_LIST: what a loop or pattern reads the items of `v` from, by its `ITER_*` mode. Arrays and typed
+/// arrays are iterated live. `n`: elements of the pattern, or for ITER_REST those before the rest.
+priv fn op_iter_list(mut vm: Vm, v: u64, mode: u64, n: u32) -> u64 fails { JsError } {
+    match mode {
+        ITER_KEYS => return vm.new_array_of(loop_keys(mut vm, v)?)?,
+        ITER_NONNULL => {
+            require_destructurable(mut vm, v)?
+            return v
+        },
+        ITER_PROTO => return object_get_proto(mut vm, v)?,
+        ITER_REST => return rest_items(mut vm, v, n)?,
+        _ => {},
+    }
+    if iterates_as_built_in(mut vm, v) {
+        if mode == ITER_LOOP && (is_map(v) || is_set(v)) { return loop_list(mut vm, v)? }
+        if is_arr(v) || is_num_ta(v) { return v }
+        return vm.new_array_of(built_in_items(mut vm, v)?)?
+    }
+    if mode == ITER_LOOP { return loop_list(mut vm, val_obj(open_source(mut vm, v)?))? }
+    let (it, next) = get_iterator(mut vm, v)?
+    let rec: u64 = new_record(mut vm, it, next, n)?
+    if n == 0u32 { close_record(mut vm, as_id(rec))? }
+    rec
+}
+
+/// `[a, b, ...rest]`: the elements of `list` from number `from` on.
+priv fn rest_items(mut vm: Vm, list: u64, from: u32) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(list)
+    defer vm.temp_roots.truncate(mark)
+    if !is_kind(vm, list, OBJ_ITER_REC) {
+        let all: Vec<u64> = built_in_items(mut vm, list)?
+        let out: Vec<u64> = []
+        for i in from.to_u64()..all.len() { out.push(all[i]) }
+        return vm.new_array_of(out)?
+    }
+    let rec: u32 = as_id(list)
+    skip_to(mut vm, rec, from.to_u64())?
+    vm.charge_mem(32u64)?
+    let out: u32 = vm.alloc_arr_charged(0u64, 32u64)
+    vm.temp_roots.push(val_arr(out))
+    while record_step(mut vm, rec)? is .Some(it) {
+        charge_steps(mut vm, 1u64)?
+        vm.temp_roots.push(it)
+        vm.charge_mem(8u64)?
+        vm.temp_roots.truncate(mark + 2u64)
+        vm.arrays[out.to_u64()].charged += 8u64
+        arr_push(mut vm, out.to_u64(), it)
+    }
+    val_arr(out)
+}
+
+/// Pass over the holes of a pattern in front of its element number `i`.
+priv fn skip_to(mut vm: Vm, rec: u32, i: u64) fails { JsError } {
+    while hidden_slot(vm, rec, REC_DONE) == VAL_FALSE && (val_to_index(hidden_slot(vm, rec, REC_TAKEN)) ?? i) < i { let _ = pattern_item(mut vm, rec)? }
+}
+
+priv fn pattern_item(mut vm: Vm, rec: u32) -> u64 fails { JsError } {
+    charge_steps(mut vm, 1u64)?
+    let taken: u64 = val_int(((val_to_index(hidden_slot(vm, rec, REC_TAKEN)) ?? 0u64) + 1u64).to_i32())
+    let v: u64 = record_step(mut vm, rec)? ?? VAL_UNDEFINED
+    set_hidden_slot(mut vm, rec, REC_TAKEN, taken)
+    if hidden_slot(vm, rec, REC_COUNT) == taken {
+        let mark: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(v)
+        defer vm.temp_roots.truncate(mark)
+        close_record(mut vm, rec)?
+    }
+    v
+}
+
+/// Element number `i` of the pattern that takes its elements from record `rec`.
+priv fn pattern_elem(mut vm: Vm, rec: u32, i: u64) -> u64 fails { JsError } {
+    skip_to(mut vm, rec, i)?
+    pattern_item(mut vm, rec)?
+}
+
+/// List of a `for`-`of` loop over `from`, a Map, a Set or what `open_source` gave: the current item, `from`,
+/// NAT_LOOP_LIST (which no array of a script contains, so it marks these lists), and for tables the number
+/// of the next entry to visit.
+priv fn loop_list(mut vm: Vm, from: u64) -> u64 fails { JsError } {
+    vm.new_array_of([VAL_UNDEFINED, from, val_native(NAT_LOOP_LIST), val_int(0i32)])?
+}
+
+/// What such a list loops over, or undefined for any other array.
+@inline(always)
+priv fn loop_source(elems: Vec<u64>) -> u64 { if elems.len() == 4u64 && elems[2] == val_native(NAT_LOOP_LIST) { elems[1] } else { VAL_UNDEFINED } }
+
+/// Table and next entry number of the list of a loop over a Map or Set.
+priv fn cursor_state(elems: Vec<u64>) -> Option<(u64, u64)> {
+    let t: u64 = loop_source(elems)
+    if !is_map(t) && !is_set(t) { return .None }
+    let .Some(from) = val_to_index(elems[3]) else { return .None }
+    .Some((t, from))
+}
+
+/// The iterator record behind what OP_ITER_LIST made, or NO_PID.
+priv fn record_of(vm: Vm, list: u64) -> u32 {
+    let v: u64 = if is_arr(list) { loop_source(vm.arrays[as_id(list).to_u64()].elems) } else { list }
+    if is_kind(vm, v, OBJ_ITER_REC) { as_id(v) } else { NO_PID }
+}
+
+/// OP_FOR_OF_STEP: index in `list` of the next element to visit after `idx`, or None when the loop is done.
+/// Map and Set loops skip entries deleted, and pick up entries added, while the loop runs.
+priv fn op_for_of_step(mut vm: Vm, list: u64, idx: i64) -> Option<u64> fails { JsError } {
+    let i: u64 = (idx + 1i64).to_u64()
+    if is_ta(list) { return if i < ta_len(vm, list) { .Some(i) } else { .None } }
+    let li: u64 = as_id(list).to_u64()
+    let src: u64 = loop_source(vm.arrays[li].elems)
+    let item: u64 = if is_obj(src) {
+        let .Some(v) = source_step(mut vm, as_id(src))? else { return .None }
+        v
+    } else if cursor_state(vm.arrays[li].elems) is .Some((t, from)) {
+        let .Some((k, v, next)) = table_step(mut vm, t, from)? else { return .None }
+        vm.arrays[li].elems[3] = val_f64(next.to_f64())
+        if is_set(t) { k } else { vm.new_array_of([k, v])? }
+    } else {
+        return if i < vm.arrays[li].elems.len() { .Some(i) } else { .None }
+    }
+    vm.arrays[li].elems[0] = item; gc_wrote_arr(mut vm, li, item)
+    .Some(0u64)
+}
+
+/// Next item of the loop with this list, for the interpreter loop. VAL_TDZ when the general code has to find
+/// it, or that there is none: then nothing has changed.
+@inline(never)
+priv fn next_in_loop(mut vm: Vm, list: u64) -> u64 {
+    if !is_arr(list) { return VAL_TDZ }
+    let li: u64 = as_id(list).to_u64()
+    let src: u64 = loop_source(vm.arrays[li].elems)
+    let it: u32 = NO_PID
+    let from: u64 = 0u64
+    let mode: i32 = if is_map(src) { IT_ENTRIES } else { IT_VALUES }
+    if is_kind(vm, src, OBJ_ITER) {
+        it = as_id(src)
+        let slots: view Vec<u64> = vm.objects[it.to_u64()].slots
+        if slots.len() < IT_SLOTS { return VAL_TDZ }
+        src = slots[IT_SOURCE]
+        from = val_to_index(slots[IT_POS]) ?? 0u64
+        mode = val_to_i32(slots[IT_MODE])
+    } else if is_map(src) || is_set(src) {
+        from = val_to_index(vm.arrays[li].elems[3]) ?? 0u64
+    }
+    if mode == IT_ENTRIES && !vm.has_room(48u64) { return VAL_TDZ }
+    let found: Option<(u64, u64, u64)> = if is_map(src) || is_set(src) {
+        let (start, p) = table_find(vm, src, from)
+        if p - start >= 16u64 { return VAL_TDZ }
+        table_entry(vm, src, p)
+    } else if is_arr(src) && from < vm.arrays[as_id(src).to_u64()].elems.len() {
+        .Some((val_int(from.to_i32()), vm.arrays[as_id(src).to_u64()].elems[from], from + 1u64))
+    } else { .None }
+    let .Some((k, v, next)) = found else { return VAL_TDZ }
+    let at: u64 = val_f64(next.to_f64())
+    if it == NO_PID { vm.arrays[li].elems[3] = at } else { vm.objects[it.to_u64()].slots[IT_POS] = at }
+    if mode == IT_VALUES { return v }
+    if mode == IT_KEYS { return k }
+    vm.memory_used += 48u64
+    let pair: u64 = vm.alloc_arr_charged(2u64, 48u64).to_u64()
+    vm.arrays[pair].elems.push(k)
+    vm.arrays[pair].elems.push(v)
+    val_arr(pair.to_u32())
+}
+
+/// The instructions of loops and patterns, which may run code of the script. Expects `vm.protos` to be in place.
+/// `at` is register 0 of frame `fi`. True when the instruction jumps.
+priv fn run_iter_op(mut vm: Vm, ins: u64, fi: u64, at: u64) -> bool fails { JsError } {
+    let r: u64 = at + dec_a(ins)
+    match dec_op(ins) {
+        OP_ITER_LIST => {
+            let mode: u64 = dec_c(ins)
+            let src: u64 = vm.regs[at + dec_b(ins)]
+            let list: u64 = op_iter_list(mut vm, src, mode, dec_imm(ins))?
+            vm.regs[r] = list
+            // The interpreter loop steps through a list that is its own source by itself
+            if mode == ITER_LOOP && is_arr(list) && loop_source(vm.arrays[as_id(list).to_u64()].elems) == VAL_UNDEFINED { vm.regs[at + dec_b(ins)] = list }
+            let rec: u32 = record_of(vm, list)
+            if (mode == ITER_LOOP || mode == ITER_OPEN) && rec != NO_PID {
+                push_handler(mut vm, TryHandler { frame_idx: fi, catch_reg: 0u8, catch_pc: rec.to_u64(), kind: TRY_ITER })?
+            }
+        },
+        OP_ITER_CLOSE => {
+            let rec: u32 = record_of(vm, vm.regs[r])
+            if rec == NO_PID { return false }
+            pop_iter_handler(mut vm, fi)
+            if dec_imm(ins) > 0u32 { skip_to(mut vm, rec, dec_imm(ins).to_u64())? }
+            close_record(mut vm, rec)?
+        },
+        _ => {
+            charge_steps(mut vm, 1u64)?
+            if op_for_of_step(mut vm, vm.regs[r + 1u64], val_to_i32(vm.regs[r + 2u64]).to_i64())? is .Some(i) {
+                vm.regs[r + 2u64] = val_int(i.to_i32())
+                return true
+            }
+            if record_of(vm, vm.regs[r + 1u64]) != NO_PID { pop_iter_handler(mut vm, fi) }
+        },
+    }
+    false
+}
+
+/// Forget the handler that would close the iterator that frame `fi` is done with: always its innermost one.
+priv fn pop_iter_handler(mut vm: Vm, fi: u64) {
+    let n: u64 = vm.tries.len()
+    if n == vm.frames[fi].try_base { return }
+    let h: TryHandler = vm.tries[n - 1u64]
+    if h.kind == TRY_ITER && h.frame_idx == fi { vm.tries.truncate(n - 1u64) }
+}
+
+/// Close the iterators of the loops and patterns that `err` leaves on its way to the handler that gets it.
+/// Expects `vm.protos` to be in place.
+priv fn leave_iterators(mut vm: Vm, target_depth: u64, err: u64) fails { JsError } {
+    while vm.tries.len() > vm.frames[target_depth].try_base {
+        let h: TryHandler = vm.tries[vm.tries.len() - 1u64]
+        if h.kind != TRY_ITER || h.frame_idx >= vm.frames.len() { return }
+        // An async function that fails goes no further: its caller gets the promise
+        for i in h.frame_idx + 1u64..vm.frames.len() { if vm.frames[i].async_pid != NO_PID { return } }
+        vm.tries.truncate(vm.tries.len() - 1u64)
+        vm.frames.truncate(h.frame_idx + 1u64)
+        if h.catch_pc >= vm.objects.len() || !vm.objects[h.catch_pc].alive || vm.objects[h.catch_pc].kind != OBJ_ITER_REC { continue }
+        close_record_for(mut vm, h.catch_pc.to_u32(), err)?
+    }
+}
