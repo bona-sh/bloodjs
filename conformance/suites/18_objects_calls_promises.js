@@ -36,8 +36,77 @@ export default {
     {
       name: "queue_microtask_order",
       async: true,
-      code: "const log = []; queueMicrotask(() => { log.push(1); queueMicrotask(() => log.push(4)); }); Promise.resolve().then(() => log.push(2)); queueMicrotask((...a) => log.push(3 + a.length)); log.push(0); await null; await null; return [log, queueMicrotask(() => {}), queueMicrotask.length];",
+      code: "const log = []; queueMicrotask(() => { log.push(1); queueMicrotask(() => log.push(4)); }); Promise.resolve().then(() => log.push(2)); queueMicrotask((...a) => log.push(3 + a.length)); log.push(0); await null; await null; return [log, queueMicrotask(() => {}), queueMicrotask.length, queueMicrotask.name];",
     },
     { name: "queue_microtask_needs_a_function", expectThrow: true, code: "queueMicrotask(5);" },
+    // Property descriptors, preventExtensions / seal / freeze, Reflect
+    {
+      name: "define_property_defaults_and_updates",
+      code: "const o = {}; Object.defineProperty(o, 'a', { value: 1 }); const first = Object.getOwnPropertyDescriptor(o, 'a'); const p = { b: 1 }; Object.defineProperty(p, 'b', { writable: false }); const second = Object.getOwnPropertyDescriptor(p, 'b'); Object.defineProperty(p, 'b', { writable: true, enumerable: false }); p.b = 3; return [first, second, Object.getOwnPropertyDescriptor(p, 'b'), Object.keys(o), Object.keys(p), JSON.stringify(p)];",
+    },
+    {
+      name: "read_only_and_fixed_properties_throw_in_strict_code",
+      code: "'use strict'; const names = (...fs) => fs.map((f) => { try { f(); return 'ok'; } catch (e) { return e.name; } }); const o = { v: 0 }; Object.defineProperty(o, 'a', { value: 1 }); const child = Object.create(o); return [names(() => { o.a = 2; }, () => { o['a'] += 1; }, () => { delete o.a; }, () => { child.a = 2; }, () => { o.v++; }, () => Object.defineProperty(o, 'a', { value: 2 }), () => Object.defineProperty(o, 'a', { value: 1 }), () => Object.defineProperty(o, 'a', { enumerable: true }), () => Object.defineProperty(o, 'a', { get() {} }), () => Object.defineProperty(child, 'a', { value: 5 })), o.a, o.v, child.a];",
+    },
+    {
+      name: "define_property_in_a_loop_keeps_read_only",
+      code: "'use strict'; const mk = () => ({ x: 1 }); const os = [mk(), mk(), mk()]; Object.defineProperty(os[1], 'x', { writable: false }); let n = 0; for (let k = 0; k < 40; k++) for (const o of os) { try { o.x = k; } catch (e) { n++; } } class P {} Object.defineProperty(P.prototype, 'v', { value: 1 }); for (let i = 0; i < 40; i++) { try { new P().v = 1; } catch (e) { n++; } } return [n, os.map((o) => o.x)];",
+    },
+    {
+      name: "accessors_by_descriptor",
+      code: "'use strict'; const names = (...fs) => fs.map((f) => { try { f(); return 'ok'; } catch (e) { return e.name; } }); const o = { a: 1, b: 2, c: 3 }; Object.defineProperty(o, 'b', { get() { return this.a + 1; }, enumerable: true }); Object.defineProperty(o, 'w', { set(v) { this.a = v; }, configurable: true }); o.w = 5; const d = Object.getOwnPropertyDescriptor(o, 'w'); Object.defineProperty(o, 'w', { value: 7 }); return [Object.keys(o), o.b, typeof d.set, d.get, d.enumerable, Object.getOwnPropertyDescriptor(o, 'w'), names(() => { o.b = 1; }, () => Object.defineProperty({}, 'x', { get: 3 }), () => Object.defineProperty({}, 'x', { get() {}, value: 1 }), () => Object.defineProperty({}, 'x', 5), () => Object.defineProperty(5, 'x', {}))];",
+    },
+    {
+      name: "descriptor_fields_are_read_in_order",
+      code: "const log = []; const d = {}; for (const k of ['set', 'get', 'writable', 'value', 'configurable', 'enumerable']) Object.defineProperty(d, k, { get() { log.push(k); } }); try { Object.defineProperty({}, { toString() { log.push('key'); return 'k'; } }, d); } catch (e) { log.push(e.name); } return log;",
+    },
+    {
+      name: "define_properties_and_create",
+      code: "const o = Object.create({ z: 1 }, { x: { value: 1 }, y: { value: 2, enumerable: true, writable: true, configurable: true } }); Object.defineProperties(o, { g: { get() { return this.x + this.y; } }, h: { value: 4, enumerable: true } }); let e; try { Object.defineProperties(o, { ok: { value: 1 }, bad: 3 }); } catch (x) { e = x.name; } return [o.z, o.g, Object.keys(o), Object.getOwnPropertyNames(o), e, Object.getOwnPropertyDescriptors({ q: 1 }), Object.getOwnPropertyDescriptors('ab')];",
+    },
+    {
+      name: "prevent_extensions_seal_freeze",
+      code: "'use strict'; const names = (...fs) => fs.map((f) => { try { f(); return 'ok'; } catch (e) { return e.name; } }); const state = (o) => [Object.isExtensible(o), Object.isSealed(o), Object.isFrozen(o)]; const make = () => ({ a: 1, get b() { return 2; }, set b(v) {} }); const tries = (o) => names(() => { o.a = 5; }, () => { o.n = 1; }, () => { o.b = 1; }, () => { delete o.a; }, () => Object.setPrototypeOf(o, {}), () => Object.setPrototypeOf(o, Object.prototype)); return [make(), Object.preventExtensions(make()), Object.seal(make()), Object.freeze(make()), Object.preventExtensions({}), Object.seal({ a: 1 })].map((o) => [state(o), tries(o), state(o), Object.keys(o)]);",
+    },
+    {
+      name: "sealed_with_read_only_properties_is_frozen",
+      code: "const o = Object.seal({ a: 1, b: 2 }); Object.defineProperty(o, 'a', { writable: false }); const half = Object.isFrozen(o); Object.defineProperty(o, 'b', { writable: false }); return [half, Object.isFrozen(o), Object.isFrozen(1), Object.isSealed('a'), Object.isExtensible(1), Object.seal(2)];",
+    },
+    {
+      name: "closed_arrays",
+      code: "'use strict'; const names = (...fs) => fs.map((f) => { try { f(); return 'ok'; } catch (e) { return e.name; } }); const run = (close) => { const a = close([3, 1, 2]); return [names(() => { a[0] = 9; }, () => { a[3] = 1; }, () => a.push(1), () => a.unshift(1), () => a.splice(0, 1, 7), () => a.sort(), () => a.reverse(), () => { a.named = 1; }, () => a.splice(0, 2), () => a.pop(), () => { delete a[0]; }), a.length, Object.isSealed(a), Object.isFrozen(a)]; }; return [run((a) => Object.seal(a)), run((a) => Object.freeze(a)), names(() => Object.preventExtensions([1]).push(2), () => Object.preventExtensions([1]).pop(), () => { Object.preventExtensions([1])[1] = 1; })];",
+    },
+    {
+      name: "frozen_functions_and_classes",
+      code: "'use strict'; const names = (...fs) => fs.map((f) => { try { f(); return 'ok'; } catch (e) { return e.name; } }); class A { static a = 1; static #n = 1; static next() { return ++A.#n; } #p = 1; get p() { return this.#p; } inc() { this.#p++; } } Object.freeze(A); class B extends A {} const i = Object.freeze(new A()); i.inc(); return [names(() => { A.a = 2; }, () => { A.b = 2; }, () => { B.a = 2; }, () => { A.prototype = 1; }), A.next(), i.p, Object.isFrozen(A)];",
+    },
+    {
+      name: "descriptors_of_functions_and_classes",
+      code: "'use strict'; const pick = (o, k) => { const { writable, enumerable, configurable } = Object.getOwnPropertyDescriptor(o, k); return [writable, enumerable, configurable]; }; class A { static m() {} static x = 1; get y() { return 1; } z() {} } function f(a, b) {} let e; try { f.name = 'x'; } catch (x) { e = x.name; } Object.defineProperty(f, 'name', { value: 'renamed' }); return [pick(A, 'm'), pick(A, 'x'), pick(A, 'prototype'), pick(A.prototype, 'z'), pick(A.prototype, 'constructor'), Object.getOwnPropertyDescriptor(A.prototype, 'y').set, pick(f, 'length'), pick(f, 'prototype'), e, f.name, Object.getOwnPropertyNames(A), Object.getOwnPropertyNames(A.prototype)];",
+    },
+    {
+      name: "descriptors_of_built_ins",
+      code: "'use strict'; const names = (...fs) => fs.map((f) => { try { f(); return 'ok'; } catch (e) { return e.name; } }); const D = Object.getOwnPropertyDescriptor; return [D(Math, 'PI'), D(Number, 'MAX_VALUE'), D(Uint8Array, 'BYTES_PER_ELEMENT'), D('abc', 1), D('abc', 'length'), D([1], 'length'), D(/a/g, 'lastIndex'), D(5, 'a'), D(new Error('m'), 'message'), D(Array, 'isArray').enumerable, [Object, Array, Reflect, Math, JSON, Promise].map((o) => Object.keys(o).length), names(() => { Math.PI = 3; }, () => { delete Math.PI; }, () => { Array.name = 'x'; }, () => D(null, 'a'))];",
+    },
+    {
+      name: "hidden_property_in_listings",
+      code: "const o = { a: 1, b: 2, c: 3 }; Object.defineProperty(o, 'b', { enumerable: false }); const seen = []; for (const k in o) seen.push(k); const { a, ...rest } = o; const copy = { ...o }; Object.defineProperty(o, 'b', { enumerable: true }); const again = Object.keys(o).sort(); Object.defineProperty(o, 'b', { enumerable: false }); delete o.b; o.b = 4; return [seen, rest, copy, again, o, o.propertyIsEnumerable('b')];",
+    },
+    {
+      name: "reflect_apply_and_construct",
+      code: "const names = (...fs) => fs.map((f) => { try { f(); return 'ok'; } catch (e) { return e.name; } }); class A { constructor(a) { this.a = a; } } class B { get k() { return 'b'; } } const o = Reflect.construct(A, [1], B); class E2 extends Error {} const e = Reflect.construct(Error, ['m'], E2); const bound = function (a, b) { this.s = a + b; }.bind(null, 1); return [Reflect.apply(Math.max, null, [1, 3, 2]), Reflect.apply(function (x) { return [this.q, x]; }, { q: 1 }, { length: 1, 0: 'z' }), o.a, o.k, o instanceof A, o instanceof B, e.message, e instanceof E2, Reflect.construct(bound, [2]).s, Reflect.construct(Array, [1, 2, 3]), names(() => Reflect.apply(1, null, []), () => Reflect.apply(Math.max, null), () => Reflect.construct(() => 1, []), () => Reflect.construct(A, [], 1), () => Reflect.construct(A))];",
+    },
+    {
+      name: "reflect_answers_instead_of_throwing",
+      code: "const names = (...fs) => fs.map((f) => { try { f(); return 'ok'; } catch (e) { return e.name; } }); const f = Object.freeze({ a: 1 }); const g = { get x() { return this.y; }, y: 1 }; const s = { set x(v) { this.y = v; } }; const r = {}; const p = { q: 1 }; const c = {}; return [Reflect.set(f, 'a', 2), Reflect.set(f, 'b', 2), Reflect.set(f, 'a', 1), Reflect.deleteProperty(f, 'a'), Reflect.deleteProperty(f, 'zz'), Reflect.defineProperty(f, 'a', { value: 2 }), Reflect.defineProperty(f, 'a', { value: 1 }), Reflect.isExtensible(f), Reflect.preventExtensions(f), Reflect.get(g, 'x', { y: 9 }), Reflect.set(g, 'x', 1), Reflect.set(s, 'x', 4, r), r, s.y, Reflect.set({}, 'n', 1, r), r, Reflect.setPrototypeOf(c, p), c.q, Reflect.setPrototypeOf(p, c), Reflect.setPrototypeOf(f, p), Reflect.getPrototypeOf(c) === p, Reflect.has(c, 'q'), Reflect.ownKeys({ b: 1, a: 2, 1: 0, 0: 0 }), Reflect.ownKeys([1, 2]), Reflect.getOwnPropertyDescriptor(f, 'a'), names(() => Reflect.ownKeys(1), () => Reflect.get('a', 0), () => Reflect.setPrototypeOf({}, 1), () => Reflect.getPrototypeOf(1))];",
+    },
+    {
+      name: "global_variable_attributes",
+      code: "'use strict'; const names = (...fs) => fs.map((f) => { try { f(); return 'ok'; } catch (e) { return e.name; } }); Object.defineProperty(globalThis, 'fixedGlobal', { value: 1, configurable: true }); const r = names(() => { globalThis.fixedGlobal = 2; }, () => { fixedGlobal = 3; }); const d = Object.getOwnPropertyDescriptor(globalThis, 'fixedGlobal'); delete globalThis.fixedGlobal; return [r, d, typeof fixedGlobal];",
+    },
+    {
+      name: "names_and_lengths_of_native_functions",
+      code: "return [new Uint8Array(1).set, new Map().set, [].push, Math.max, isNaN, parseInt, queueMicrotask, Object.assign, JSON.stringify, Number.isInteger, String.raw, Promise.all, Promise.any, Date.UTC, Array.isArray, new DataView(new ArrayBuffer(8)).setInt8, ...['get', 'set', 'has', 'ownKeys', 'apply', 'construct', 'defineProperty', 'deleteProperty', 'getOwnPropertyDescriptor', 'getPrototypeOf', 'setPrototypeOf', 'isExtensible', 'preventExtensions'].map((k) => Reflect[k])].map((f) => [f.name, f.length]);",
+    },
   ],
 };
