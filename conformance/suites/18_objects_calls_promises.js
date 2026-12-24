@@ -108,5 +108,15 @@ export default {
       name: "names_and_lengths_of_native_functions",
       code: "return [new Uint8Array(1).set, new Map().set, [].push, Math.max, isNaN, parseInt, queueMicrotask, Object.assign, JSON.stringify, Number.isInteger, String.raw, Promise.all, Promise.any, Date.UTC, Array.isArray, new DataView(new ArrayBuffer(8)).setInt8, ...['get', 'set', 'has', 'ownKeys', 'apply', 'construct', 'defineProperty', 'deleteProperty', 'getOwnPropertyDescriptor', 'getPrototypeOf', 'setPrototypeOf', 'isExtensible', 'preventExtensions'].map((k) => Reflect[k])].map((f) => [f.name, f.length]);",
     },
+    {
+      name: "promise_combinators_settle_in_order",
+      async: true,
+      code: "const log = []; const t = (n) => () => log.push(n); const p = Promise.resolve(1); let open; const later = new Promise((r) => { open = r; }); Promise.all([p, 2]).then(t('all')); Promise.race([p]).then(t('race')); Promise.allSettled([p]).then(t('settled')); Promise.any([p]).then(t('any')); Promise.all([]).then(t('empty')); Promise.all([later]).then(t('later')); Promise.all([Promise.reject(1), Promise.reject(2)]).catch((e) => log.push('rejected' + e)); Promise.all([Promise.all([p]), Promise.all([Promise.all([3])])]).then((v) => log.push(v)); p.then(() => open(3)); let q = Promise.resolve(); for (let i = 0; i < 10; i++) { q = q.then(t(i)); } await q; return log;",
+    },
+    {
+      name: "promise_all_nested_deeply",
+      async: true,
+      code: "let p = Promise.resolve(7); for (let i = 0; i < 20000; i++) p = Promise.race([p]); return p;",
+    },
   ],
 };
