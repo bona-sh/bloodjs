@@ -249,6 +249,26 @@ const GROUPS = {
     "return [Object.entries('ab'),{...'ab'},{...[1,2]},{...null},Object.entries(new Uint8Array([4])),Object.values(5)]",
     "const f=function(){};f.a=1;f[1]=2;return [Object.entries(f),{...f}]",
   ],
+  objects_in_arithmetic: [
+    "return [new Float32Array([4,5])*2,E(()=>new Float32Array([4,5])*2),new Float32Array([4])*2,new Uint8Array([7])-1,-new Uint8Array([7])]",
+    "const r=[];for(let i=0;i<5;i++)r.push(new Float32Array([4,5])*2);return r",
+    "const a=[7];a.valueOf=()=>3;return [a*2,a-1,-a,a/1,a%2,a+1,a**2,a>2,+a,~a,a|0,a<<1]",
+    "const a=[7];a.toString=()=>'3';return [a*2,a-1,-a,a%2,a+1,a>5]",
+    "const a=[7];a[Symbol.toPrimitive]=()=>3;const r=[];for(let i=0;i<4;i++)r.push(a*2,a%2);return r",
+    "const f=new Float32Array(3);f[0]=[5];f[1]=new Date(7);f[2]={valueOf(){return 4}};return f",
+    "const f=new Float64Array(3),u=new Uint8Array(3);f[0]=[5];f[1]=new Date(7);u[0]=[6];u[1]=new Date(9);u[2]=new Float32Array([3]);return [f,u]",
+    "return [Math.abs([-5]),Math.floor(new Date(5)),Math.max([3],[9]),Math.sqrt([16]),Math.pow([2],[3]),Math.round([2.5]),Math.sin([0]),Math.min(new Uint8Array([4]),7),Math.hypot([3],[4]),Math.atan2([0],[1]),Math.sign([-3]),Math.log([1]),Math.exp([0]),Math.cos([0]),Math.trunc([1.5])]",
+    "const d=new Date(1000);d.valueOf=()=>3;return [d*2,d-1,d/1,-d,+d,d>5]",
+    "const d=new Date(1000);return [d*2,d-1,-d,d/4,new Date(5)-new Date(2),d>999,d%7]",
+    "const f=new Float32Array([1,2]);f[0]+=[3];f[1]*=[4];return f",
+    "let x=[5];x++;let y=[5];y--;let z=[5];z+=1;let w=[5];w-=1;return [x,y,z,w]",
+    "const a=[2],b=[3];return [a*b,a*b+1,1+a*b,a*b-a*b,a**b,(a*b)*0.5,a*0.5,2-a,2/a]",
+    "const o={n:[4]};let s=0;for(let i=0;i<3;i++)s+=o.n*2;return s",
+    "const f=new Float32Array(2);const g=new Float32Array([9]);return [f[0]+g*1,g*g,f*1,g-0,isNaN(g),Number(g),Math.abs(g),parseInt(g)]",
+    "const a=[1,2,3];let r=[];for(let i=[0];i<3;i++)r.push(i);return r",
+    "const q=new Uint8Array(2);q[0]+=[3];q[[1]]=[4];return q",
+    "return [[]*2,[[]]*2,[null]*2,[undefined]-1,[[3]]*2,['4']*2,[true]*1,[1n]*2]",
+  ],
 };
 // Programs that are refused before they run.
 const REFUSED = [
