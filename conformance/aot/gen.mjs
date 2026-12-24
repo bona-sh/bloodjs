@@ -364,10 +364,11 @@ export function generate(seed) {
       if (k < 12) return lo > 0 ? `${i} - ${1 + r.int(lo)}` : `${n - 1} - ${i}`;
       if (k < 13) return `${a.len - 1} - ${i}`;
       if (k < 14) return `(${i} * ${2 + r.int(6)}) % ${a.len}`;
-      if (k < 15) return `${i} * 2`;
+      if (k < 15) return r.chance(0.5) ? `${i} * 2 - ${i}` : `${i} * 2`;
       return String(r.int(a.len));
     };
     const place = () => {
+      if (s.buf && r.chance(0.04)) return `${s.buf}[${i} * ${2 + r.int(2)} - ${i}]`;
       if (s.buf && (!own.length || r.chance(0.6))) return `${s.buf}[${r.chance(0.8) && bases.length ? `${r.pick(bases)} + ${r.int(12)}` : `${i} * ${r.chance(0.95) ? stride : 2} + ${r.int(12)}`}]`;
       if (!own.length) return lit();
       const a = r.pick(own);
@@ -441,6 +442,18 @@ export function generate(seed) {
         const line = `${pad}const ${v} = ${a.name}[${r.pick([`${i} + ${1 + r.int(5)}`, `${i} * 2`, `${i} - 2`, `${i} * 3 - 1`])}];`;
         maybe.push(v);
         return [line];
+      }
+      if (floats.length && r.chance(0.05)) {
+        const q = fresh('q');
+        const v = fresh('v');
+        const a = own.length ? r.pick(own) : null;
+        const ls = [
+          `${pad}let ${q} = ${test(1)}, ${v} = ${value(1)};`,
+          `${pad}${r.pick([`${q} && (`, `!${q} || (`, `if (${q}) (`, `if (!(${q} && ${test(0)})) (`])}${q} = ${r.pick(['false', 'true', `!${q}`])}, ${v} = ${value(2)}${a && !a.js && r.chance(0.6) ? `, ${a.name}[${i}] = ${v}` : ''});`,
+        ];
+        floats.push(v);
+        bools.push(q);
+        return ls;
       }
       if (own.length && r.chance(0.04)) {
         const v = fresh('v');
