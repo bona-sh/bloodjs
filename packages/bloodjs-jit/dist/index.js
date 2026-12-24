@@ -117,6 +117,17 @@ function toU32Limit(n) {
   return n >= 0xffffffff ? 0xffffffff : n >>> 0;
 }
 
+// Arguments are converted before a backend is chosen, so that both see the same numbers.
+function toCount(name, value) {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) throw new RangeError(`${name} must be an integer from 0 to 4294967295`);
+  return n;
+}
+
+function numberArg(n) {
+  return Object.is(n, -0) ? "-0" : String(n);
+}
+
 const SPECIAL_VALUES = { undefined, NaN: NaN, "-0": -0, Infinity: Infinity, "-Infinity": -Infinity };
 
 // `special` carries the results JSON cannot.
@@ -132,15 +143,21 @@ function decodeResult(text, backend, key = "value") {
  * Runs in-process via `bun:ffi` on Bun, or via the native CLI on Node.
  */
 export async function compileAndRunFn(code, fnName, arg0) {
+  let arg;
+  try {
+    arg = Number(arg0);
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
   const ffi = await getBunFfi();
   if (ffi) {
     const src = encoder.encode(code);
     const name = encoder.encode(fnName);
     let out = new Uint8Array(65536);
-    let n = ffi.bjs_jit_eval_fn_json(src, BigInt(src.length), name, BigInt(name.length), Number(arg0), out, BigInt(out.length));
+    let n = ffi.bjs_jit_eval_fn_json(src, BigInt(src.length), name, BigInt(name.length), arg, out, BigInt(out.length));
     if (n === -3) {
       out = new Uint8Array(16 * 1024 * 1024);
-      n = ffi.bjs_jit_eval_fn_json(src, BigInt(src.length), name, BigInt(name.length), Number(arg0), out, BigInt(out.length));
+      n = ffi.bjs_jit_eval_fn_json(src, BigInt(src.length), name, BigInt(name.length), arg, out, BigInt(out.length));
     }
     if (n < 0) {
       return { ok: false, error: n === -2 ? `'${fnName}' threw or failed to compile` : `native call failed (code ${n})` };
@@ -153,8 +170,7 @@ export async function compileAndRunFn(code, fnName, arg0) {
     return { ok: false, error: `bloodjs-jit is not available on ${process.platform}-${process.arch}` };
   }
   try {
-    const arg = Object.is(arg0, -0) ? "-0" : String(Number(arg0));
-    const out = execFileSync(native.binPath, ["--eval-fn", fnName, arg, "-e", code], {
+    const out = execFileSync(native.binPath, ["--eval-fn", fnName, numberArg(arg), "-e", code], {
       encoding: "utf8",
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -170,15 +186,20 @@ export async function compileAndRunFn(code, fnName, arg0) {
  * BloodJS VM instead when it does not compile or meets a value the compiled code cannot represent.
  */
 export async function runKernel(code, options = {}) {
-  const entities = options.entities ?? 1;
-  const frames = options.frames ?? 1;
-  const dt = options.dt ?? 1 / 60;
+  let entities, frames, dt;
+  try {
+    entities = toCount("entities", options.entities ?? 1);
+    frames = toCount("frames", options.frames ?? 1);
+    dt = Number(options.dt ?? 1 / 60);
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
 
   const ffi = await getBunFfi();
   if (ffi) {
     const src = encoder.encode(code);
     const outInfo = new Float64Array(4);
-    const rc = ffi.bjs_jit_run_kernel(src, BigInt(src.length), entities >>> 0, frames >>> 0, dt, outInfo, 4n);
+    const rc = ffi.bjs_jit_run_kernel(src, BigInt(src.length), entities, frames, dt, outInfo, 4n);
     if (rc !== 0) {
       return { ok: false, error: rc === -2 ? "kernel threw or failed to load" : `kernel execution failed (code ${rc})` };
     }
@@ -199,7 +220,7 @@ export async function runKernel(code, options = {}) {
     return { ok: false, error: `bloodjs-jit is not available on ${process.platform}-${process.arch}` };
   }
   try {
-    const out = execFileSync(native.binPath, ["--kernel", String(entities), String(frames), "-e", code, "--dt", String(dt)], {
+    const out = execFileSync(native.binPath, ["--kernel", String(entities), String(frames), "-e", code, "--dt", numberArg(dt)], {
       encoding: "utf8",
       stdio: ["pipe", "pipe", "pipe"],
     }).trim();
@@ -211,6 +232,7 @@ export async function runKernel(code, options = {}) {
 
 /**
  * Evaluate general confined JS natively on the BloodJS pure-Blood VM (no Wasm overhead).
+ * The value arrives as JSON, so `NaN` and `Infinity` become `null`; `undefined` stays `undefined`.
  */
 export async function evalNative(code, options = {}) {
   const maxSteps = toU32Limit(options.maxSteps ?? 10_000_000);

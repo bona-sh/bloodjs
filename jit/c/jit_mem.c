@@ -258,13 +258,13 @@ void bjs_jit_init_math_consts(uint64_t ctx_addr) {
     tbl[19 * 4 + 3] = 3.0f;
     // 20: [4.0f, 4.0f, 4.0f, 4.0f] (off 416)
     for (int k = 0; k < 4; k++) tbl[20 * 4 + k] = 4.0f;
-    // 21: [0, 1, 2, 3] as int32x4 (off 432)
+    // 21: 126 as int32x4 (off 432)
     int32_t *itbl = (int32_t *)((uint8_t *)(uintptr_t)ctx_addr + 432);
-    itbl[0] = 0; itbl[1] = 1; itbl[2] = 2; itbl[3] = 3;
+    for (int k = 0; k < 4; k++) itbl[k] = 126;
     // 22: 0.0001f (off 448)
     for (int k = 0; k < 4; k++) tbl[22 * 4 + k] = 0.0001f;
-    // 23: 1e-12f (off 464)
-    for (int k = 0; k < 4; k++) tbl[23 * 4 + k] = 1e-12f;
+    // 23: smallest positive float (off 464)
+    for (int k = 0; k < 4; k++) tbl[23 * 4 + k] = 0x1p-149f;
     // 24..28: lane masks for rem=0..4 (off 480..544)
     uint32_t *mtbl = (uint32_t *)((uint8_t *)(uintptr_t)ctx_addr + 480);
     for (int r = 0; r <= 4; r++) {
@@ -282,12 +282,12 @@ void bjs_jit_init_math_consts(uint64_t ctx_addr) {
     const float exp_log_vals[13] = {
         1.4426950408889634f,   // 31: inv_ln2      off 592
         0.6931471805599453f,   // 32: ln2          off 608
-        88.3762626647949f,     // 33: exp_hi       off 624
+        89.0f,                 // 33: exp_hi       off 624
         -87.3365447504f,       // 34: exp_lo       off 640
         0.5f,                  // 35: 0.5f         off 656
-        0.16666667f,           // 36: 1/6          off 672
-        0.041666668f,          // 37: 1/24         off 688
-        0.008333334f,          // 38: 1/120        off 704
+        0.33333334f,           // 36: 2/6          off 672
+        0.083333336f,          // 37: 2/24         off 688
+        0.016666668f,          // 38: 2/120        off 704
         1.4142135623730951f,   // 39: sqrt2        off 720
         2.0f,                  // 40: 2.0f         off 736
         0.33333334f,           // 41: 1/3          off 752
@@ -307,7 +307,7 @@ void bjs_jit_init_math_consts(uint64_t ctx_addr) {
 static double bjs_jit_sin_f64(double x) { return sin(x); }
 static double bjs_jit_cos_f64(double x) { return cos(x); }
 static double bjs_jit_atan2_f64(double y, double x) { return atan2(y, x); }
-static double bjs_jit_pow_f64(double a, double b) { return pow(a, b); }
+static double bjs_jit_hypot_f64(double a, double b) { return hypot(a, b); }
 static double bjs_jit_fmod_f64(double a, double b) { return fmod(a, b); }
 static double bjs_jit_exp_f64(double x) { return exp(x); }
 static double bjs_jit_log_f64(double x) { return log(x); }
@@ -317,7 +317,7 @@ uint64_t bjs_jit_helper_addr(uint32_t id) {
         case 0: return (uint64_t)(uintptr_t)&bjs_jit_sin_f64;
         case 1: return (uint64_t)(uintptr_t)&bjs_jit_cos_f64;
         case 2: return (uint64_t)(uintptr_t)&bjs_jit_atan2_f64;
-        case 3: return (uint64_t)(uintptr_t)&bjs_jit_pow_f64;
+        case 3: return (uint64_t)(uintptr_t)&bjs_jit_hypot_f64;
         case 4: return (uint64_t)(uintptr_t)&bjs_jit_fmod_f64;
         case 5: return (uint64_t)(uintptr_t)&bjs_jit_exp_f64;
         case 6: return (uint64_t)(uintptr_t)&bjs_jit_log_f64;

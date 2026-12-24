@@ -437,7 +437,9 @@ async function runIsolatedTest(test, tmpDir, suiteId, opts, nodeStats, bloodStat
     const bRes = await execProcess(opts.bin, bArgs, opts.timeoutMs);
     bloodStats.elapsedMs += bRes.elapsedMs;
 
-    const bloodRejected = bRes.status !== 0 && !bRes.timedOut && !bRes.signal;
+    // Failing while it runs does not count: the program has to be refused up front.
+    const refusedUpFront = /JsError\.(Syntax|Compile)/.test(`${bRes.stderr}${bRes.stdout}`);
+    const bloodRejected = bRes.status !== 0 && !bRes.timedOut && !bRes.signal && refusedUpFront;
     if (bloodRejected) {
       return {
         suiteId,
@@ -458,7 +460,7 @@ async function runIsolatedTest(test, tmpDir, suiteId, opts, nodeStats, bloodStat
       category: bRes.timedOut ? "TIMEOUT" : "ACCEPTED_INVALID_SYNTAX",
       detail: bRes.timedOut
         ? "BloodJS timed out instead of rejecting syntax"
-        : `Expected SyntaxError, but BloodJS exited 0 (stdout: ${firstLine(bRes.stdout)})`,
+        : `Expected SyntaxError, but BloodJS exited ${bRes.status} (${firstLine(bRes.stderr || bRes.stdout)})`,
     };
   }
 
