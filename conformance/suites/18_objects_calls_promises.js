@@ -118,5 +118,18 @@ export default {
       async: true,
       code: "let p = Promise.resolve(7); for (let i = 0; i < 20000; i++) p = Promise.race([p]); return p;",
     },
+    {
+      name: "deep_recursion",
+      code: "const down = (n) => n ? 1 + down(n - 1) : 0; class Link { constructor(n) { this.next = n ? new Link(n - 1) : null; } } class Field { static left = 1500; next = Field.left-- > 0 ? new Field() : null; } const count = (l) => { let n = 0; for (; l; l = l.next) n++; return n; }; const even = (n) => n === 0 ? true : odd(n - 1), odd = (n) => n === 0 ? false : even(n - 1); function viaCall(n) { return n ? viaCall.call(this, n - 1) + 1 : 0; } function viaApply(n) { return n ? viaApply.apply(this, [n - 1]) + 1 : 0; } const tried = (n) => { try { return n ? tried(n - 1) : 0; } finally { tried.n = (tried.n || 0) + 1; } }; tried(3000); return [down(7000), count(new Link(3000)), count(new Field()), even(7001), viaCall(4000), viaApply(4000), tried.n];",
+    },
+    {
+      name: "stack_overflow_is_a_range_error",
+      code: "const o = { toString: () => String(o) }, v = { valueOf: () => v * 1 }, j = { toJSON: () => JSON.stringify(j) }, g = { get x() { return this.x; } }; const ways = [function f() { return f(); }, function f() { return f() + 1; }, function f() { [2, 1].sort(() => f()); }, function f() { [1].forEach(f); }, function f() { 'a'.replace(/a/, f); }, function f() { return f.bind(null)(); }, function f() { return Reflect.apply(f, null, []); }, () => String(o), () => v * 1, () => JSON.stringify(j), () => g.x, function F() { new F(); }, function f() { return new Map([[1, 1]]).forEach(f); }]; return ways.map((f) => { try { f(); return 'no error'; } catch (e) { return [e.constructor === RangeError, e.name, e.message]; } });",
+    },
+    {
+      name: "stack_overflow_leaves_things_in_order",
+      async: true,
+      code: "let depth = 0, left = 0; const f = () => { depth++; try { f(); } finally { left++; } }; let name = ''; try { f(); } catch (e) { name = e.name; } const g = async () => { const h = () => h(); h(); }; const inAsync = await g().catch((e) => e.name); const later = await new Promise((r) => { const h = () => h(); h(); }).catch((e) => e.name); return [name, Math.abs(depth - left) <= 1, inAsync, later];",
+    },
   ],
 };
