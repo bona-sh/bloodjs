@@ -2,7 +2,7 @@
 
 Runs JavaScript snippets in BloodJS and in **Node.js**, and compares the results. Node is the reference.
 
-**Current result: 1,066 of 1,123 pass (94.9%).** The 57 known failures are recorded in [`baseline.json`](baseline.json), and CI fails if a new one appears. Most are features BloodJS doesn't have: labels, generators, `Symbol`, `BigInt`, private fields, `Object.defineProperty`, `ArrayBuffer`, and some typed arrays.
+**Current result: 1,091 of 1,123 pass (97.2%).** The 32 known failures are recorded in [`baseline.json`](baseline.json), and CI fails if a new one appears. Most are features BloodJS doesn't have, such as generators and `Symbol`.
 
 This suite was written for BloodJS. It isn't the official [test262](https://github.com/tc39/test262), and passing it doesn't make an engine ECMA-262 compliant.
 
