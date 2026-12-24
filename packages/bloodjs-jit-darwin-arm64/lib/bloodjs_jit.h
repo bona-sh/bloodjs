@@ -25,6 +25,31 @@ extern "C" {
 extern int32_t bjs_jit_eval_fn_json(const uint8_t *src_ptr, size_t src_len, const uint8_t *fn_name_ptr, size_t fn_name_len, double arg0, uint8_t *out_ptr, size_t out_len);
 extern int64_t bjs_jit_eval_i64_fn(const uint8_t *src_ptr, size_t src_len, const uint8_t *fn_name_ptr, size_t fn_name_len, int64_t arg0, uint8_t *out_ok_ptr, size_t out_ok_len);
 extern int32_t bjs_jit_eval_json(const uint8_t *src_ptr, size_t src_len, uint32_t max_steps, uint32_t max_mem_kb, uint8_t *out_ptr, size_t out_len);
+extern double bjs_jit_m_acos(double x);
+extern double bjs_jit_m_acosh(double x);
+extern double bjs_jit_m_asin(double x);
+extern double bjs_jit_m_asinh(double x);
+extern double bjs_jit_m_atan(double x);
+extern double bjs_jit_m_atan2(double y, double x);
+extern double bjs_jit_m_atanh(double x);
+extern double bjs_jit_m_cbrt(double x);
+extern double bjs_jit_m_cos(double x);
+extern double bjs_jit_m_cosh(double x);
+extern double bjs_jit_m_exp(double x);
+extern double bjs_jit_m_expm1(double x);
+extern double bjs_jit_m_fmod(double a, double b);
+extern double bjs_jit_m_hypot(double a, double b);
+extern double bjs_jit_m_hypot8(double a, double b, double c, double d, double e, double f, double g, double h);
+extern double bjs_jit_m_ln(double x);
+extern double bjs_jit_m_log10(double x);
+extern double bjs_jit_m_log1p(double x);
+extern double bjs_jit_m_log2(double x);
+extern double bjs_jit_m_pow(double base, double exp);
+extern double bjs_jit_m_sin(double x);
+extern double bjs_jit_m_sinh(double x);
+extern double bjs_jit_m_tan(double x);
+extern double bjs_jit_m_tanh(double x);
+extern double bjs_jit_m_toi32(double x, double _y);
 extern int32_t bjs_jit_run_kernel(const uint8_t *src_ptr, size_t src_len, uint32_t entity_count, uint32_t frames, double dt, double *out_info_ptr, size_t out_info_len);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted
