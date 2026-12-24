@@ -490,7 +490,9 @@ async function runIsolatedTest(test, tmpDir, suiteId, opts, nodeStats, bloodStat
 
     bloodStats.invocations++;
     const bArgs = [...(test.bloodjsArgs || []), filePath];
-    const bRes = await execProcess(opts.bin, bArgs, test.timeoutMs || opts.timeoutMs);
+    // The other programs of a stress run take the processor from this one: the plain run checks its own limit
+    const timeoutMs = (!opts.gcStress && test.timeoutMs) || opts.timeoutMs;
+    const bRes = await execProcess(opts.bin, bArgs, timeoutMs);
     bloodStats.elapsedMs += bRes.elapsedMs;
 
     if (bRes.timedOut) {
@@ -502,7 +504,7 @@ async function runIsolatedTest(test, tmpDir, suiteId, opts, nodeStats, bloodStat
         oracleError: false,
         pass: false,
         category: "TIMEOUT",
-        detail: `BloodJS hung past ${test.timeoutMs || opts.timeoutMs}ms without enforcing sandbox limit`,
+        detail: `BloodJS hung past ${timeoutMs}ms without enforcing sandbox limit`,
       };
     }
     if (bRes.signal) {
