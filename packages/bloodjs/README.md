@@ -49,8 +49,8 @@ Host calls run at the same time, and the script goes on as soon as one of them f
 
 ## Limits
 
-- **`maxSteps`** counts VM instructions, plus built-in work (string, array, JSON, and RegExp operations) roughly by how much data it touches. It bounds the work, not the time.
-- **`timeoutMs`** sets a time limit by running the script in a Worker. A script written to be slow can run for several seconds within the default 10 million steps, so set this when time matters. On Bun, your call returns on time, but the Worker keeps running until it reaches `maxSteps`, so keep `maxSteps` finite.
+- **`maxSteps`** counts jumps back, calls, and exceptions, one step for about 128 simple instructions without any of these, and built-in work (string, array, JSON, BigInt, and RegExp operations) roughly by how much data it touches. It bounds the work, not the time.
+- **`timeoutMs`** sets a time limit by running the script in a Worker. A script written to be slow can run for more than ten seconds within the default 10 million steps, so set this when time matters. On Bun, your call returns on time, but the Worker keeps running until it reaches `maxSteps`, so keep `maxSteps` finite.
 - **`maxMemoryBytes`** limits the script's own data, and the text it logs in one `execute()`. The Wasm memory behind it can grow to 3–4 times that. One object with more than about 4,000 different keys uses up the default 32 MB, so use a `Map` for large dictionaries.
 
 Options passed to `execute()` replace those of the `Runtime`. One set to `undefined` or `null` keeps the `Runtime`'s value; `timeoutMs: 0` means no time limit.
