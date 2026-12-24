@@ -5,7 +5,7 @@ const I = (o) => ({ [Symbol.iterator]: () => o });
 const R = (ret) => ({ [Symbol.iterator]: () => ({ next: () => ({ value: 1, done: false }), return: ret }) });
 const t = (f) => { try { return ["ok", f()]; } catch (e) { return e.name || e; } };
 `;
-const T = (name, code) => ({ name, code: PRE + code });
+const T = (name, code) => ({ name, async: code.includes("await"), code: PRE + code });
 
 export default {
   id: "19_iteration",
