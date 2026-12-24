@@ -118,11 +118,14 @@ function toU32Limit(n) {
 }
 
 // Arguments are converted before a backend is chosen, so that both see the same numbers.
-function toCount(name, value) {
+function toCount(name, value, max) {
   const n = Number(value);
-  if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) throw new RangeError(`${name} must be an integer from 0 to 4294967295`);
+  if (!Number.isInteger(n) || n < 0 || n > max) throw new RangeError(`${name} must be an integer from 0 to ${max}`);
   return n;
 }
+
+// Node stops a program whose output is longer than `maxBuffer`, 1 MB by default.
+const CLI_OPTIONS = { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 };
 
 function numberArg(n) {
   return Object.is(n, -0) ? "-0" : String(n);
@@ -170,10 +173,7 @@ export async function compileAndRunFn(code, fnName, arg0) {
     return { ok: false, error: `bloodjs-jit is not available on ${process.platform}-${process.arch}` };
   }
   try {
-    const out = execFileSync(native.binPath, ["--eval-fn", fnName, numberArg(arg), "-e", code], {
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    const out = execFileSync(native.binPath, ["--eval-fn", fnName, numberArg(arg), "-e", code], CLI_OPTIONS);
     return decodeResult(out.trim(), "native-cli");
   } catch (err) {
     return { ok: false, error: String(err.stderr || err.message || err).trim() };
@@ -188,8 +188,8 @@ export async function compileAndRunFn(code, fnName, arg0) {
 export async function runKernel(code, options = {}) {
   let entities, frames, dt;
   try {
-    entities = toCount("entities", options.entities ?? 1);
-    frames = toCount("frames", options.frames ?? 1);
+    entities = toCount("entities", options.entities ?? 1, 1_000_000);
+    frames = toCount("frames", options.frames ?? 1, 0xffffffff);
     dt = Number(options.dt ?? 1 / 60);
   } catch (err) {
     return { ok: false, error: String(err) };
@@ -220,10 +220,7 @@ export async function runKernel(code, options = {}) {
     return { ok: false, error: `bloodjs-jit is not available on ${process.platform}-${process.arch}` };
   }
   try {
-    const out = execFileSync(native.binPath, ["--kernel", String(entities), String(frames), "-e", code, "--dt", numberArg(dt)], {
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-    }).trim();
+    const out = execFileSync(native.binPath, ["--kernel", String(entities), String(frames), "-e", code, "--dt", numberArg(dt)], CLI_OPTIONS).trim();
     return decodeResult(out, "native-cli", "score");
   } catch (err) {
     return { ok: false, error: String(err.stderr || err.message || err).trim() };
@@ -260,10 +257,7 @@ export async function evalNative(code, options = {}) {
     return { ok: false, error: `bloodjs-jit is not available on ${process.platform}-${process.arch}` };
   }
   try {
-    const out = execFileSync(native.binPath, ["-e", code, "--max-steps", String(maxSteps), "--max-mem-kb", String(maxMemKb)], {
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-    }).trim();
+    const out = execFileSync(native.binPath, ["-e", code, "--max-steps", String(maxSteps), "--max-mem-kb", String(maxMemKb)], CLI_OPTIONS).trim();
     return { ok: true, value: out === "" ? undefined : JSON.parse(out), backend: "native-cli" };
   } catch (err) {
     return { ok: false, error: String(err.stderr || err.message || err).trim() };

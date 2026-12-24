@@ -6,7 +6,7 @@ export interface NativePaths {
 }
 
 export interface KernelOptions {
-  /** Integer from 0 to 4294967295; 0 means 1. Default 1. */
+  /** Integer from 0 to 1000000; 0 means 1. Default 1. */
   entities?: number;
   /** Integer from 0 to 4294967295; 0 means 1. Default 1. */
   frames?: number;

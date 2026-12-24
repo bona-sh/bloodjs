@@ -225,11 +225,18 @@ await test("api: arguments are converted and checked the same way on both backen
   const src = kernel("ctx.hud.score = ctx.transforms.length + ctx.tick * 1000 + ctx.dt;");
   assert.equal((await runKernel(src, { entities: "2", frames: "3", dt: "0.5" })).score, 3024.5);
   assert.ok(Object.is((await runKernel(kernel("ctx.hud.score = ctx.dt;"), { dt: -0 })).score, -0));
-  for (const o of [{ entities: -1 }, { entities: 2.5 }, { frames: NaN }, { frames: 2 ** 32 }, { entities: Symbol() }, { dt: Symbol() }]) {
+  for (const o of [{ entities: -1 }, { entities: 2.5 }, { entities: 1_000_001 }, { frames: NaN }, { frames: 2 ** 32 }, { entities: Symbol() }, { dt: Symbol() }]) {
     const r = await runKernel(src, o);
     assert.deepEqual([r.ok, typeof r.error], [false, "string"]);
   }
   assert.equal((await compileAndRunFn(ID, "f", Symbol())).ok, false);
+});
+
+await test("api: results of several megabytes", async () => {
+  const r = await compileAndRunFn('function f(n) { return "x".repeat(n); }', "f", 3_000_000);
+  assert.equal(r.ok && r.value.length, 3_000_000, r.error);
+  const e = await evalNative('"x".repeat(3000000)');
+  assert.equal(e.ok && e.value.length, 3_000_000, e.error);
 });
 
 await test("api: programs that JavaScript rejects are errors", async () => {
