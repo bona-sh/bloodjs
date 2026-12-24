@@ -98,6 +98,17 @@ export default {
           [text("x"), text("y")].join() === "x" + i + ",y" + i, new Float32Array([text("6")])[0] === +("6" + i)].join());
       }
       return [...out];`),
+    A("functions_their_getter_just_made", `
+      const out = new Set(), junk = () => { const a = []; for (let i = 0; i < 4; i++) a.push("j" + i, (...x) => i + x.length); return a.length; };
+      for (let i = 0; i < 60; i++) {
+        const t = "t" + i, o = {
+          get m() { const u = t + "m"; return (...a) => (junk(), u + a.join("")); }, get late() { const u = t + "l"; return async (...a) => { junk(); await null; return u + a.length; }; },
+          get gen() { const u = t + "g"; return function* (...a) { junk(); yield u + a[0]; }; }, get K() { const u = t + "K"; return class { constructor(...a) { junk(); this.v = u + a.length; } }; },
+          get [Symbol.iterator]() { let n = 0; return (...a) => ({ get next() { return (...b) => ({ done: n > 1, value: t + n++ + a.length + b.length }); } }); } };
+        const got = [o.m(1, "a" + i), o["m"]("b" + i), o?.m(2), o.m(...["c" + i, 3]), o.m\`x\${"d" + i}y\`, o.m.call(null, "e" + i), new o.K(1, 2).v, new (o.K)(...[1]).v, [...o.gen("f" + i)], [...o], await o.late(1)];
+        out.add(got.join().replaceAll(t, "T").replace(/([a-f])(\\d+)/g, (all, c, n) => +n === i ? c : all));
+      }
+      return [...out];`),
     T("arithmetic_on_typed_arrays", `
       const a = new Float32Array([1, 2]), b = new Float32Array([5]), c = new Float32Array(0), f = (x, y) => [x * y, x - y, x / y, x % y, x < y, x >= y];
       return [a, b, c].map((t) => [f(t, 2), f(2, t), -t, +t, ~t, t ** 2, t + 1, [t] * 1]);`),
