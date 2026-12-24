@@ -59,6 +59,11 @@ export default {
       const id = (x, ...v) => ({ x, v }); function* sites() { for (let i = 0; i < 3; i++) yield id\`a\${i}b\`.x; }
       const r = [...sites(), ...sites()]; class P { static #t = id\`p\`; static get() { return P.#t.x.raw[0]; } *[Symbol.iterator]() { yield id\`\${1}\`.v[0]; } }
       return [r.every((x) => x === r[0]), r[0].raw, P.get(), [...new P()], names(r[0]), D(r[0], "raw")[3], E(() => { r[0].raw[0] = 1; })];`),
+    T("errors_name_the_variable", `
+      const why = (f) => { try { return f(); } catch (e) { return e.message; } }; const up = () => later, add = () => later2 + 1; function* gen() { yield later; }
+      const own = () => { const f = () => mine; const r = [why(f), why(() => { inner; let inner = 1; return () => inner; })]; let mine = 1; return r; };
+      class A {} class B extends A { constructor() { const f = () => this; f(); super(); } }
+      const r = [why(up), why(add), why(() => gen().next()), own(), why(() => { later3 = 1; }), why(() => typeof later), why(() => new B())]; let later = 1, later2 = 2, later3 = 3; return r;`),
     T("symbols_in_text", `
       const o = { [Symbol.toPrimitive]: (h) => h };
       return [String.raw\`\${o}\`, escape(o), btoa(o), E(() => btoa(s)), E(() => String.raw\`\${s}\`), String.raw\`\${String(s)}\`];`),
