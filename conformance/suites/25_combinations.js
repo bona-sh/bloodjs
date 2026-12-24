@@ -86,5 +86,32 @@ export default {
         settle({ get then() { Promise.all([never, 5]).then(() => log.push("wrong")); return undefined; } });
       }
       for (let i = 0; i < 20; i++) await null; return log;`),
+    T("values_only_native_code_holds", `
+      const out = new Set(), junk = (n) => { const a = []; for (let i = 0; i < n; i++) a.push({ i, s: "j" + i }); return a.length; };
+      for (let i = 0; i < 200; i++) {
+        const pairs = () => new Map([["k" + i, { v: "v" + i }]]).entries(), text = (t) => ({ toString() { junk(3); return t + (junk(2), i); } });
+        const [[k, { v }]] = [...pairs()], [[k2, { v: v2 }]] = Array.from(pairs()), first = ["f" + i].entries().next();
+        const json = JSON.stringify({ o: { get toJSON() { junk(3); return () => ({ s: "s" + i }); } } });
+        const nums = new Float64Array(3); nums.set([text("1"), text("2"), text("3")]);
+        out.add([k === k2 && k === "k" + i, v === v2 && v === "v" + i, first.value.join() === "0,f" + i, json === '{"o":{"s":"s' + i + '"}}',
+          nums.join() === [1, 2, 3].map((n) => n + "" + i).join(), Math.max(...[text("4"), text("5")]) === +("5" + i), "a-b".replace(/[ab]/g, (c) => text(c)) === "a" + i + "-b" + i,
+          [text("x"), text("y")].join() === "x" + i + ",y" + i, new Float32Array([text("6")])[0] === +("6" + i)].join());
+      }
+      return [...out];`),
+    T("arithmetic_on_typed_arrays", `
+      const a = new Float32Array([1, 2]), b = new Float32Array([5]), c = new Float32Array(0), f = (x, y) => [x * y, x - y, x / y, x % y, x < y, x >= y];
+      return [a, b, c].map((t) => [f(t, 2), f(2, t), -t, +t, ~t, t ** 2, t + 1, [t] * 1]);`),
+    A("promises_whose_inputs_all_fail_settle", `
+      let caught = 0, passed = 0;
+      for (let i = 0; i < 300; i++) {
+        Promise.any([Promise.reject(i)]).catch((e) => { caught += e.errors[0] === i; });
+        Promise.allSettled([Promise.reject(i), i]).then((r) => { passed += r[0].reason === i && r[1].value === i; });
+        if (i % 3 === 0) await null;
+      }
+      for (let i = 0; i < 20; i++) await null; return [caught, passed];`),
+    T("many_objects_with_names_of_their_own", `
+      let n = 0;
+      for (let i = 0; i < 9000; i++) { const s = Symbol(), k = "own" + i, o = { [s]: i, [k]: s }; n += o[s] === i && o[k] === s && Object.keys({ ...o })[0] === k; }
+      return n;`),
   ],
 };
