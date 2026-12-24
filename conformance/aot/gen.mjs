@@ -26,6 +26,7 @@ const TYPES = ['Float32Array', 'Float64Array', 'Int32Array', 'Uint32Array', 'Uin
 export function generate(seed) {
   const r = rng(seed);
   const libm = r.chance(0.35);
+  let cube = false;
   // Some modules are little else than loops over longer arrays
   const loopy = r.chance(0.4);
   const entities = r.pick(loopy ? [6, 9, 13, 16] : [4, 6, 6, 8, 10]);
@@ -137,7 +138,13 @@ export function generate(seed) {
       case 5: if (a && !a.js) return `(${a.name}[${r.int(a.len)}]${r.pick(['++', '--'])})`; break;
       case 6: if (v) return `(${num(s, d - 1)}, ${v} *= 0.5, ${num(s, d - 1)})`; break;
       case 7: return `(${num(s, d - 1)} ?? ${num(s, d - 1)})`;
-      case 8: return `((${num(s, d - 1)}) ** ${r.pick(['2', '3', '0.5', '0', '-1'])})`;
+      case 8: {
+        const x = num(s, d - 1);
+        const e = r.pick(['2', '3', '0.5', '0', '-1']);
+        // The last bit of a cube belongs to the C library
+        cube ||= e === '3';
+        return `((${x}) ** ${e})`;
+      }
       case 9: if (g) return `(${g} ${r.pick(['=', '+=', '-='])} ${num(s, d - 1)})`; break;
       case 10: if (n) return `(${r.pick([`${n}++`, `${n}--`, `++${n}`, `--${n}`])} ${r.pick(['+', '-', '*'])} ${n})`; break;
       case 11: if (v) return `(${bool(s, d - 1)} && (${v} = ${num(s, d - 1)}) ? ${v} : ${num(s, d - 1)})`; break;
@@ -309,12 +316,17 @@ export function generate(seed) {
   }
 
   // Loops over arrays as games write them, which the compiler may run several iterations at a time: linear
-  // indices with overlapping neighbours, conditional stores, `continue`, sums and minima.
+  // indices with overlapping neighbours, conditional stores, `continue`, sums and minima. Some conditions keep
+  // the iterations they skip from reading past the end or from doing integer arithmetic on undefined.
   function vectorLoop(s, ind) {
     const i = fresh('i');
+    // A module variable as the loop variable, which a function called in the loop reads
+    const seer = r.chance(0.1) ? fresh('fn') : null;
+    if (seer) out.push(`let ${i} = 0;`, `function ${seer}() { return ${i} * ${r.pick(['0.5', '3', '-1'])} + ${r.int(3)}; }`);
     const own = arrays.filter((a) => a.len >= 4);
     const lo = r.pick([0, 0, 0, 1, 2]);
     const spare = r.pick([0, 0, 1, 2, 3]);
+
     const n = Math.max(lo + r.int(6), r.pick([entities, entities, ...own.map((a) => a.len)]) - spare);
     const step = r.pick([1, 1, 1, 1, 2, 3]);
     const down = r.chance(0.2);
@@ -323,8 +335,10 @@ export function generate(seed) {
     const lets = [];
     const bools = [];
     const bases = [];
+    const maybe = [];
     const lines = [];
     const carried = [];
+    const whole = own.filter((a) => /^U?[iI]nt/.test(a.ty));
     const at = (a) => {
       const k = r.int(16);
       const reach = a.len - n;
@@ -350,7 +364,17 @@ export function generate(seed) {
       if (k < 10 && [...s.nums, ...consts].length) return r.pick([...s.nums, ...consts]);
       return lit();
     };
+    // Integer arithmetic on what an array may not have
+    const careful = () => {
+      const u = r.pick(maybe);
+      const c = r.pick([`${u} !== undefined`, `${u} > -100`, `${u} < 1000`, `${u} >= 0`]);
+      const x = r.pick([`Math.abs(${u})`, `-${u}`, `Math.imul(-${u}, 3)`, `Math.clz32(-${u})`, `Math.imul(Math.abs(${u}), 5)`, `${u} * 3 - 1`, `${u} % 5`, `(${u} << 2)`, `~${u}`, `(${u} | 0)`, `Math.max(-${u}, 2)`]);
+      return `(${r.chance(0.3) ? r.pick([`${test(0)} && ${c}`, `${c} && ${test(0)}`]) : c} ? ${x} : ${leaf()})`;
+    };
     const value = (d) => {
+      if (maybe.length && r.chance(0.2)) return careful();
+      if (seer && r.chance(0.12)) return `${seer}()`;
+      if (s.buf && r.chance(n > entities ? 0.12 : 0.02)) return `(${i} < ${1 + r.int(entities)} ? ${s.buf}[${i} * 12 + ${r.int(12)}] : ${leaf()})`;
       if (d <= 0) return leaf();
       const a = () => value(d - 1 - r.int(2));
       const k = r.int(20);
@@ -384,15 +408,30 @@ export function generate(seed) {
       return r.chance(0.5) ? [`${pad}if (${x} ${r.pick(['<', '>'])} ${v}) ${v} = ${x};`] : [`${pad}${v} = Math.${r.pick(['min', 'max'])}(${v}, ${x});`];
     };
     const some = (pad, count, depth, last = () => []) => {
-      const mark = [floats.length, lets.length, bools.length, bases.length];
+      const mark = [floats.length, lets.length, bools.length, bases.length, maybe.length];
       const ls = [];
       for (let j = 0; j < count; j++) ls.push(...one(pad, depth));
       ls.push(...last());
-      [floats, lets, bools, bases].forEach((x, j) => { x.length = mark[j]; });
+      [floats, lets, bools, bases, maybe].forEach((x, j) => { x.length = mark[j]; });
       return ls;
     };
     const one = (pad, depth) => {
       const k = r.int(20);
+      if (whole.length && r.chance(0.08)) {
+        const v = fresh('u');
+        const a = r.pick(whole);
+        const line = `${pad}const ${v} = ${a.name}[${r.pick([`${i} + ${1 + r.int(5)}`, `${i} * 2`, `${i} - 2`, `${i} * 3 - 1`])}];`;
+        maybe.push(v);
+        return [line];
+      }
+      if (own.length && r.chance(0.04)) {
+        const v = fresh('v');
+        const a = r.pick(own.filter((x) => !x.js).concat(own));
+        const ls = [`${pad}let ${v} = 0;`, a.js || r.chance(0.5) ? `${pad}const ${v}b = ${a.name}[${v} = ${at(a)}];` : `${pad}${a.name}[${v} = ${at(a)}] = ${value(1)};`];
+        floats.push(v);
+        if (ls[1].includes('const')) floats.push(`${v}b`);
+        return ls;
+      }
       if (k < 5) {
         const v = fresh('v');
         const line = `${pad}${r.chance(0.4) ? 'const' : 'let'} ${v} = ${value(depth ? 2 : 3)};`;
@@ -427,8 +466,17 @@ export function generate(seed) {
       carried.push(v);
       lines.push(`${ind}let ${v} = ${r.pick(['0', '0', '-0', '1', 'Infinity', '-Infinity', lit()])};`);
     }
-    const head = down ? `let ${i} = ${n - 1}; ${i} >= ${lo}; ${i}${step === 1 ? '--' : ` -= ${step}`}` : `let ${i} = ${lo}; ${i} ${r.pick([`< ${n}`, `< ${n}`, `<= ${n - 1}`])}; ${i}${step === 1 ? '++' : ` += ${step}`}`;
+    // One that is the same in all iterations
+    if (whole.length && s.ints.length && r.chance(0.5)) {
+      const u = fresh('u');
+      lines.push(`${ind}const ${u} = ${r.pick(whole).name}[${r.pick(s.ints)} * ${1 + r.int(6)}];`);
+      maybe.push(u);
+    }
+    const decl = seer ? '' : 'let ';
+    const head = down ? `${decl}${i} = ${n - 1}; ${i} >= ${lo}; ${i}${step === 1 ? '--' : ` -= ${step}`}` : `${decl}${i} = ${lo}; ${i} ${r.pick([`< ${n}`, `< ${n}`, `<= ${n - 1}`])}; ${i}${step === 1 ? '++' : ` += ${step}`}`;
     lines.push(`${ind}for (${head}) {`);
+    // More slots than entities
+    if (n > entities && r.chance(0.4)) lines.push(`${ind}  if (${i} >= ${entities - r.int(3)}) continue;`);
     if (r.chance(0.6)) {
       const b = fresh('n');
       bases.push(b);
@@ -486,14 +534,14 @@ export function generate(seed) {
     const k = r.int(10);
     if (k < 5) {
       out.push(`const ${a} = new ${ty}(${N});`);
-      arrays.push({ name: a, len: n });
+      arrays.push({ name: a, len: n, ty });
     } else if (k < 7) {
       out.push(`const ${a} = new ${ty}(${n + 3}).fill(${lit()});`);
-      arrays.push({ name: a, len: n + 3 });
+      arrays.push({ name: a, len: n + 3, ty });
     } else if (k < 9) {
       const xs = Array.from({ length: 4 + r.int(5) }, lit);
       out.push(`const ${a} = new ${ty}([${xs.join(', ')}]);`);
-      arrays.push({ name: a, len: xs.length });
+      arrays.push({ name: a, len: xs.length, ty });
     } else {
       const xs = Array.from({ length: 4 + r.int(5) }, lit);
       out.push(`const ${a} = [${xs.join(', ')}];`);
@@ -591,5 +639,5 @@ export function generate(seed) {
     bodies.push(`  {\n    name: "s${k}",\n    ${head}\n${lines.join('\n')}\n    },\n  }`);
   }
   out.push(`export const systems = [\n${bodies.join(',\n')}\n];`);
-  return { src: `${out.join('\n')}\n`, entities, node: !libm };
+  return { src: `${out.join('\n')}\n`, entities, node: !libm && !cube };
 }

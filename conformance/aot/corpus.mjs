@@ -2,7 +2,8 @@
 //
 // Fixed programs. Those in `match/` must compile and give the interpreter's and Node's results bit for bit;
 // those in `refuse/` must be refused. A first line may say `// entities: N`. Files named `*.libm.js` call
-// functions like sin, whose last bit JavaScript leaves open, and are not compared with Node.
+// functions like sin, whose last bit JavaScript leaves open, and are not compared with Node. Files named `simd_*`
+// run a second time with every loop as a vector loop that may be one (`--aot-wide`).
 import { readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -19,7 +20,7 @@ const kernels = ['match', 'refuse'].flatMap((want) =>
       const src = readFileSync(join(here, want, f), 'utf8');
       return { file: `${want}/${f}`, want, src, entities: Number(/^\/\/ entities: (\d+)/m.exec(src)?.[1] ?? 6), node: !f.endsWith('.libm.js') };
     }),
-).map((k, i) => ({ ...k, name: `k${i}` }));
+).flatMap((k) => (k.file.startsWith('match/simd_') ? [k, { ...k, file: `${k.file} (wide)`, wide: true }] : [k])).map((k, i) => ({ ...k, name: `k${i}` }));
 
 const res = await check(kernels, { bin: findBin(), dir: join(tmpdir(), `bloodjs-aot-corpus-${process.pid}`), opt: '1', wasm: process.argv.includes('--wasm') });
 const refused = new Map(res.refused.map((x) => [x.kernel.name, x.why]));
