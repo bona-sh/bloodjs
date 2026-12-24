@@ -8,7 +8,7 @@ const t = (f) => { try { return ["ok", f()]; } catch (e) { return e.name || e; }
 const T = (name, code) => ({ name, async: code.includes("await"), code: PRE + code });
 
 export default {
-  id: "19_iteration",
+  id: "20_iteration",
   title: "The Iteration Protocol and Built-in Iterators",
   spec: "ECMA-262 §7.4, §8.6.2, §14.7.5, §23.1.5, §24.1.5, §27.1",
   tests: [

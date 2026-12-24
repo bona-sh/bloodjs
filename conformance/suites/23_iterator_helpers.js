@@ -5,7 +5,7 @@ const make = (n, extra = {}) => { let i = 0; return { __proto__: Iterator.protot
 const T = (name, code) => ({ name, async: code.includes("await"), code: PRE + code });
 
 export default {
-  id: "22_iterator_helpers",
+  id: "23_iterator_helpers",
   title: "Iterator helpers",
   spec: "ECMA-262 §27.1.3, §27.1.4",
   tests: [

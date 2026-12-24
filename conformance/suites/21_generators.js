@@ -5,7 +5,7 @@ const run = (it, ...steps) => steps.map(([how, v]) => t(() => { const r = it[how
 const T = (name, code) => ({ name, code: PRE + code });
 
 export default {
-  id: "20_generators",
+  id: "21_generators",
   title: "Generators",
   spec: "ECMA-262 §15.5, §27.3, §27.5",
   tests: [

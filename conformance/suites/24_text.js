@@ -1,5 +1,5 @@
 export default {
-  id: "18_text",
+  id: "24_text",
   title: "Unicode Text, RegExp Properties & Tagged Templates",
   spec: "ECMA-262 §13.2.8, §13.3.11, §21.1.3.4, §22.1.3, §22.2, §B.2.1",
   tests: [

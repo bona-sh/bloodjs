@@ -3,7 +3,7 @@ const THROWN = "const thrown = (f) => { try { return ['ok', f()]; } catch (e) { 
 const E = (name, code) => ({ name, code: THROWN + code });
 
 export default {
-  id: "18_symbols",
+  id: "19_symbols",
   title: "Symbols and Symbol-Keyed Properties",
   spec: "ECMA-262 §20.4, §6.1.5",
   tests: [

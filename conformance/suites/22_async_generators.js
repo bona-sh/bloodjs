@@ -7,7 +7,7 @@ const later = (v, n = 3) => tick(n).then(() => v);
 const T = (name, code) => ({ name, async: true, code: PRE + code });
 
 export default {
-  id: "21_async_generators",
+  id: "22_async_generators",
   title: "Async Generators and for await",
   spec: "ECMA-262 §14.7.5, §15.6, §27.1.6, §27.6",
   tests: [
