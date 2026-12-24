@@ -121,20 +121,20 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **Allocation budgets:** `@budget(max_heap_allocs: 0)` traps on any heap allocation in steady-state hot paths.
 - **Mutation testing:** a deliberately broken sandbox mutant must be caught, or the suite fails.
 - **AOT against the VM and Node:** 425 fixed programs and thousands of random ones must give the same results bit for bit, or be refused by the compiler.
-- **Conformance against Node:** [`conformance/`](conformance/) runs 2,021 snippets in BloodJS and Node and compares the results. BloodJS passes **1,979 (97.9%)**. The 42 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
+- **Conformance against Node:** [`conformance/`](conformance/) runs 2,229 snippets in BloodJS and Node and compares the results. BloodJS passes **2,200 (98.7%)**. The 29 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
 
 These run in the Blood test suite and the conformance runner. The CI workflows are set up for Linux x64, Linux arm64, and macOS arm64, but haven't completed a run yet. The published results come from running the same steps by hand on macOS arm64 and Linux arm64. Linux x64 is untested for this release.
 
 ## Language support
 
-BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020**: classes, closures, destructuring, spread, template literals, `async`/`await`, `Promise.{all,race,allSettled}`, optional chaining, `??`, labels, private class members, `BigInt`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Reflect`, `JSON`, `Date`, and typed arrays (`Float32Array`, `Float64Array`, `Int32Array`, `Uint32Array`, `Int16Array`, `Uint16Array`, `Uint8Array`, `Int8Array`, `Uint8ClampedArray`), which can share an `ArrayBuffer`. RegExp has lookahead, lookbehind, named groups, and backreferences, and matching counts towards the step limit, so a bad pattern can't hang the host.
+BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020**: classes, closures, destructuring, spread, template literals, `async`/`await`, `Promise.{all,race,allSettled,any}`, optional chaining, `??`, labels, private class members, generators, async generators, `for await`, tagged templates, `Symbol`, property descriptors, `BigInt`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Reflect`, `JSON`, `Date`, and typed arrays (`Float32Array`, `Float64Array`, `Int32Array`, `Uint32Array`, `Int16Array`, `Uint16Array`, `Uint8Array`, `Int8Array`, `Uint8ClampedArray`), which can share an `ArrayBuffer`. Iterator helpers such as `map` and `take` work too. RegExp has lookahead, lookbehind, named groups, backreferences, `\p{…}`, and the `d` flag, and matching counts towards the step limit, so a bad pattern can't hang the host.
 
 **Not supported.** Using one of these gives an error:
 
-- **Syntax:** generators, `for await`, tagged templates, computed class field names, `new.target`, and classes that extend a built-in other than the error types
-- **Globals:** `Symbol`, `Proxy`, `Intl`, `WeakRef`, `AggregateError`, `EvalError`, `BigInt64Array`, `queueMicrotask`, `atob`/`btoa`, `escape`/`unescape`, and wrapper objects such as `new Number(1)`
-- **Methods:** `Promise.any`, `Object.isSealed`/`isExtensible`
-- **RegExp:** `\p{…}`, the `d` and `v` flags, and setting your own properties on a RegExp
+- **Syntax:** computed class field names, `new.target`, `import`, and classes that extend a built-in other than the error types and `Iterator`
+- **Globals:** `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `BigInt64Array`, `SharedArrayBuffer`, `Atomics`, `setTimeout`, and wrapper objects such as `new Number(1)`
+- **Methods:** `Promise.withResolvers`, `Promise.try`, `Array.fromAsync`, `isWellFormed`, `Error.captureStackTrace`
+- **RegExp:** the `v` flag, and setting your own properties on a RegExp
 - **Left out for safety:** `eval`, `Function`, `import()`
 
 This list covers what we know about. Anything else added after ES2020 is probably missing too.
@@ -143,17 +143,17 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 
 - All code is strict: assigning to an undeclared name throws, and `this` is `undefined` in a plain call.
 - `return` is allowed at the top level. Without it, a script's result is its last expression statement. A value inside `if`, `try`, or a loop doesn't count.
-- `keys()`, `values()`, and `entries()` on arrays, Maps, and Sets return arrays: a copy of what was there at the time of the call. `.next()` works on them, and exists on every other array too.
 - Splitting an emoji by index (`"😀"[0]`) doesn't give the same half-character. Half of a surrogate pair on its own (`"\ud83d"`) is stored as U+FFFD, so two halves can't be joined back.
 - Arrays never have holes: `delete arr[i]`, `new Array(3)`, `[1, , 3]`, and raising `length` all leave `undefined`, which `forEach` and the like then visit.
-- A stack overflow ends the script and can't be caught. Calls can nest up to 128 deep, so deep recursion needs a loop instead.
+- Plain calls can nest 10,000 deep. Calls that go through a built-in function, such as a callback of `map`, a getter, or `toString`, use the host's stack and nest far less: from about 20 deep on a small thread. Going over throws a `RangeError`, which a script can catch.
 - Objects used as large dictionaries are slow and use a lot of memory. One object with more than about 4,000 different keys runs out of memory at the default 32 MB. Use `Map`, or raise the limit. This applies to large JSON objects too.
 - Without the `u` flag, a RegExp still treats an emoji as one character: `.` matches all of it, and `[\uD800-\uDFFF]` matches nothing.
 - `lastIndex` of a RegExp is a whole number: `re.lastIndex = -1` reads back as `0`.
 - The state of a RegExp match counts towards the memory limit, about 300 bytes for each repeat of a group (`(?:a|b)*`). Repeating a single character or class (`[ab]*`) takes none. Groups can nest up to 255 deep.
-- `JSON.parse` and `JSON.stringify` throw a `RangeError` for data nested more than 500 deep, and so does making a prototype chain longer than 1,000 objects.
-- Typed arrays only hold numbers: a named property such as `samples.rate = 44100` throws a `TypeError`.
-- `localeCompare` orders accented letters after `z`, and `normalize()` returns the string unchanged.
+- `JSON.parse` throws a `RangeError` for data nested more than 500 deep, and so does making a prototype chain longer than 1,000 objects.
+- Typed arrays, Maps, and Sets take no named properties: `samples.rate = 44100` throws a `TypeError`.
+- `localeCompare` and the `toLocale…` methods follow the rules of English. A locale with other rules throws an error: `es` for sorting, `tr` for upper case, `de` for numbers.
+- `Symbol.match`, `matchAll`, `replace`, `search`, `split`, `isConcatSpreadable`, and `species` exist, but built-in functions don't look for them on your objects.
 - A `BigInt` can have at most 2^20 bits. Going over throws a `RangeError`.
 - Letters outside ASCII in identifiers work for Latin, Greek, Cyrillic, Armenian, Hebrew, Arabic, Chinese, Japanese, and Korean. Other scripts and `\u` escapes in identifiers are refused.
 - Very large functions are refused with an error. The limits are about 240 local variables, call arguments, `else if` branches, or operands in one expression, 120 chained method calls or `? :`, 40 to 60 nested parentheses, and ten `finally` blocks nested in each other.
