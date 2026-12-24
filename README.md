@@ -120,18 +120,18 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **Contracts:** `requires`/`ensures` clauses guard the NaN-boxed value representation, so a number can't be mistaken for an object handle.
 - **Allocation budgets:** `@budget(max_heap_allocs: 0)` traps on any heap allocation in steady-state hot paths.
 - **Mutation testing:** a deliberately broken sandbox mutant must be caught, or the suite fails.
-- **Conformance against Node:** [`conformance/`](conformance/) runs 1,123 snippets in BloodJS and Node and compares the results. BloodJS passes **1,091 (97.2%)**. The 32 failures are listed in [`baseline.json`](conformance/baseline.json), and almost all are missing features. This is our own suite, not the official test262.
+- **Conformance against Node:** [`conformance/`](conformance/) runs 1,123 snippets in BloodJS and Node and compares the results. BloodJS passes **1,095 (97.5%)**. The 28 failures are listed in [`baseline.json`](conformance/baseline.json), and almost all are missing features. This is our own suite, not the official test262.
 
 These run in the Blood test suite and the conformance runner. The CI workflows are set up for Linux x64, Linux arm64, and macOS arm64, but haven't completed a run yet. The published results come from running the same steps by hand on macOS arm64 and Linux arm64. Linux x64 is untested for this release.
 
 ## Language support
 
-BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020**: classes, closures, destructuring, spread, template literals, `async`/`await`, `Promise.{all,race,allSettled}`, optional chaining, `??`, labels, private class members, `BigInt`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Reflect`, `JSON`, `Date`, and typed arrays (`Float32Array`, `Float64Array`, `Int32Array`, `Uint32Array`, `Int16Array`, `Uint16Array`, `Uint8Array`). RegExp has lookahead, lookbehind, named groups, and backreferences, and matching counts towards the step limit, so a bad pattern can't hang the host.
+BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020**: classes, closures, destructuring, spread, template literals, `async`/`await`, `Promise.{all,race,allSettled}`, optional chaining, `??`, labels, private class members, `BigInt`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Reflect`, `JSON`, `Date`, and typed arrays (`Float32Array`, `Float64Array`, `Int32Array`, `Uint32Array`, `Int16Array`, `Uint16Array`, `Uint8Array`, `Int8Array`, `Uint8ClampedArray`), which can share an `ArrayBuffer`. RegExp has lookahead, lookbehind, named groups, and backreferences, and matching counts towards the step limit, so a bad pattern can't hang the host.
 
 **Not supported.** Using one of these gives an error:
 
 - **Syntax:** generators, `for await`, tagged templates, computed class field names, `new.target`
-- **Globals:** `Symbol`, `Proxy`, `Intl`, `WeakRef`, `AggregateError`, `Int8Array`, `Uint8ClampedArray`, `BigInt64Array`, `queueMicrotask`, `atob`/`btoa`, `escape`/`unescape`, and wrapper objects such as `new Number(1)`
+- **Globals:** `Symbol`, `Proxy`, `Intl`, `WeakRef`, `AggregateError`, `BigInt64Array`, `queueMicrotask`, `atob`/`btoa`, `escape`/`unescape`, and wrapper objects such as `new Number(1)`
 - **Methods:** `Promise.any`, `Object.isSealed`/`isExtensible`
 - **RegExp:** `\p{…}`, the `d` and `v` flags, and `replace` with `g` and `y` together
 - **Left out for safety:** `eval`, `Function`, `import()`
