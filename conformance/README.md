@@ -39,7 +39,7 @@ Intentionally out of scope for the confined sandbox: `eval`, `new Function`, dyn
 | `16_numbers_math_date.js` | Number parsing and formatting, `Math`, bitwise operators, `Date` | 133 |
 | `17_early_errors.js` | Programs JavaScript refuses before running them, next to valid ones that look almost the same | 154 |
 
-[`aot/`](aot/) holds the checks for `--aot`: `corpus.mjs` runs 425 fixed programs and `fuzz.mjs` runs random ones. Each must give the results of the VM and Node bit for bit, or be refused by the compiler. `reduce.mjs` shrinks a failing program.
+[`aot/`](aot/) holds the checks for `--aot`: `corpus.mjs` runs 462 fixed programs and `fuzz.mjs` runs random ones. Each must give the results of the VM and Node bit for bit, or be refused by the compiler. `reduce.mjs` shrinks a failing program. Half of the random programs are compiled with `--aot-wide`, and the `simd_*` programs a second time: it turns every loop that may be one into a vector loop, whether that is faster or not.
 
 ## How Differential Verification Works
 
