@@ -4,8 +4,9 @@
 //   node benchmarks/run_compare.mjs [--passes 3] [--bloodjs ./bloodjs] [--jit ./bloodjs-jit]
 //
 // Engines take turns; each row keeps its fastest pass, which filters out other load on the machine.
-// Exits 1 if any engine's score or checksum differs from Node's. The JIT and AOT tiers compute in single
-// precision, so theirs are reported as relative differences instead.
+// Exits 1 if any engine's score or checksum differs from Node's. The JIT's kernels compute in single precision,
+// so theirs are reported as relative differences instead. `--aot` rows time the kernels in aot_kernels.blood,
+// whose results are checked by conformance/aot/ and benchmarks/run_wasm_aot.mjs.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
