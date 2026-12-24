@@ -49,15 +49,15 @@ export function transforms(entities) {
 }
 
 /** Run a module in this process. Returns one line per frame, or throws what the module throws. */
-export function runNode(src, entities, init) {
+export function runNode(src, entities, init, dt = DT) {
   const body = src.replace('export const systems', 'const systems');
   const systems = new Function(`"use strict";${body}\n;return systems;`)();
   const t = init.slice(0, entities * 12);
-  const ctx = { dt: DT, time: 0, tick: 0, transforms: t, hud: { score: 0 } };
+  const ctx = { dt, time: 0, tick: 0, transforms: t, hud: { score: 0 } };
   const lines = [];
   for (let s = 0; s < STEPS; s++) {
-    ctx.dt = DT;
-    ctx.time += DT;
+    ctx.dt = dt;
+    ctx.time += dt;
     ctx.tick++;
     for (const sys of systems) sys.run(ctx);
     let h = 0xcbf29ce484222325n;
@@ -134,12 +134,12 @@ priv fn hex(x: u64) -> str {
     s
 }
 
-priv fn vm(mut out: std.bytes.Bytes, src: str, entities: u64) {
+priv fn vm(mut out: std.bytes.Bytes, src: str, entities: u64, dt: f64) {
     let r: Result<(), bloodjs.JsError> = try {
         let host: bloodjs.GameHost = bloodjs.GameHost.new(entities)
         let _ = host.load_module("m.js", src)?
         for _ in 0u64..${STEPS}u64 {
-            host.step(1.0 / 60.0)?
+            host.step(dt)?
             out.push_str("\${hex(score(host.hud_score()))} \${hex(hash(host.vm.f32_arrays[0]))}\\n")
         }
     }
@@ -152,15 +152,16 @@ priv fn vm(mut out: std.bytes.Bytes, src: str, entities: u64) {
     let host: bloodjs.GameHost = bloodjs.GameHost.new(${k.entities}u64)
     let buf: Vec<f32> = host.vm.f32_arrays[0].clone()
     let st: ${k.name}State = ${k.name}State.new()
+    let dt: f64 = ${k.dt === 0 ? '0.0' : '1.0 / 60.0'}
     let time: f64 = 0.0
     for i in 0u64..${STEPS}u64 {
-        time += 1.0 / 60.0
+        time += dt
         let n: u64 = buf.len()
-        let sc: f64 = ${k.name}_step(mut st, mut buf.slice_mut(0u64, n), 1.0 / 60.0, time, (i + 1u64).to_i32())
+        let sc: f64 = ${k.name}_step(mut st, mut buf.slice_mut(0u64, n), dt, time, (i + 1u64).to_i32())
         out.push_str("\${hex(score(sc))} \${hex(hash(buf))}\\n")
     }
     out.push_str("# ${k.name} vm\\n")
-    vm(mut out, src, ${k.entities}u64)
+    vm(mut out, src, ${k.entities}u64, dt)
 }
 `);
   }
@@ -331,7 +332,7 @@ export async function check(kernels, { bin, dir, blood = 'blood', opt = '3', was
     let node = null;
     if (k.node !== false) {
       try {
-        node = runNode(k.src, k.entities, init).join('\n');
+        node = runNode(k.src, k.entities, init, k.dt).join('\n');
       } catch (e) {
         node = `error ${e}`;
       }

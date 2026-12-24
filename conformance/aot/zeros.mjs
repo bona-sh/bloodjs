@@ -15,8 +15,8 @@ const arg = (name, dflt) => {
   return i < 0 ? dflt : process.argv[i + 1];
 };
 
-const LEFT = { f32: 'F[i]', f64: 'D[i]', i32: 'I[i]', neg: '-I[i]', half: '-I[i] * 0.5', u8: 'U[i]', abs: 'Math.abs(D[i])', sub: 'D[i] - F[i]' };
-const RIGHT = { zero: '0', minus: '-0', f32: 'G[i]', f64: 'E[i]', i32: 'J[i]', neg: '-J[i]', module: 'z', call: 'zero(0)', five: '5' };
+const LEFT = { f32: 'F[i]', f64: 'D[i]', i32: 'I[i]', neg: '-I[i]', half: '-I[i] * 0.5', u8: 'U[i]', abs: 'Math.abs(D[i])', sub: 'D[i] - F[i]', minus: '0 - U[i] * 0.5', plus: 'U[i] * -0.5 + 0', floor: 'Math.floor(U[i] * -0.5)' };
+const RIGHT = { zero: '0', minus: '-0', f32: 'G[i]', f64: 'E[i]', i32: 'J[i]', neg: '-J[i]', module: 'z', call: 'zero(0)', five: '5', bits: '(ctx.tick * 4 & 3) * 0.25', root: 'Math.sqrt(U[i]) * 0' };
 const N = 14;
 
 function* forms() {
