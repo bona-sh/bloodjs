@@ -1,0 +1,5 @@
+// particle pool with default parameters and swap-remove
+const M = 60, P = { x: new Float32Array(M), y: new Float32Array(M), vx: new Float32Array(M), vy: new Float32Array(M), life: new Float32Array(M), color: new Uint32Array(M), n: 0 }; let seed = 1; const rand = (a = 0, b = 1) => { seed = seed * 16807 % 2147483647; return a + (b - a) * (seed - 1) / 2147483646; }; function emit(k) { for (; k-- > 0 && P.n < M;) { const i = P.n++; P.x[i] = P.y[i] = 0; P.vx[i] = rand(-1, 1); P.vy[i] = rand(2, 4); P.life[i] = rand(0.02, 0.1); P.color[i] = rand() * 0xffffff << 8 | 255; } } function kill(i) { const l = --P.n; P.x[i] = P.x[l]; P.y[i] = P.y[l]; P.vx[i] = P.vx[l]; P.vy[i] = P.vy[l]; P.life[i] = P.life[l]; P.color[i] = P.color[l]; }
+export const systems = [{ name: "x", run(ctx) { const t = ctx.transforms;
+emit(17); for (let i = P.n - 1; i >= 0; i--) { P.life[i] -= ctx.dt; if (P.life[i] <= 0) { kill(i); continue; } P.vy[i] -= 9.8 * ctx.dt; P.x[i] += P.vx[i] * ctx.dt; P.y[i] += P.vy[i] * ctx.dt; } let s = 0; for (let i = 0; i < P.n; i++) s += P.x[i] + P.y[i] * 2 + P.color[i] % 97; ctx.hud.score = s + P.n * 1000;
+} }];

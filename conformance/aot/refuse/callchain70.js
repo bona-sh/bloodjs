@@ -1,0 +1,75 @@
+// calls nested too deeply
+function f0(x) { return x + 1; }
+function f1(x) { return f0(x); }
+function f2(x) { return f1(x); }
+function f3(x) { return f2(x); }
+function f4(x) { return f3(x); }
+function f5(x) { return f4(x); }
+function f6(x) { return f5(x); }
+function f7(x) { return f6(x); }
+function f8(x) { return f7(x); }
+function f9(x) { return f8(x); }
+function f10(x) { return f9(x); }
+function f11(x) { return f10(x); }
+function f12(x) { return f11(x); }
+function f13(x) { return f12(x); }
+function f14(x) { return f13(x); }
+function f15(x) { return f14(x); }
+function f16(x) { return f15(x); }
+function f17(x) { return f16(x); }
+function f18(x) { return f17(x); }
+function f19(x) { return f18(x); }
+function f20(x) { return f19(x); }
+function f21(x) { return f20(x); }
+function f22(x) { return f21(x); }
+function f23(x) { return f22(x); }
+function f24(x) { return f23(x); }
+function f25(x) { return f24(x); }
+function f26(x) { return f25(x); }
+function f27(x) { return f26(x); }
+function f28(x) { return f27(x); }
+function f29(x) { return f28(x); }
+function f30(x) { return f29(x); }
+function f31(x) { return f30(x); }
+function f32(x) { return f31(x); }
+function f33(x) { return f32(x); }
+function f34(x) { return f33(x); }
+function f35(x) { return f34(x); }
+function f36(x) { return f35(x); }
+function f37(x) { return f36(x); }
+function f38(x) { return f37(x); }
+function f39(x) { return f38(x); }
+function f40(x) { return f39(x); }
+function f41(x) { return f40(x); }
+function f42(x) { return f41(x); }
+function f43(x) { return f42(x); }
+function f44(x) { return f43(x); }
+function f45(x) { return f44(x); }
+function f46(x) { return f45(x); }
+function f47(x) { return f46(x); }
+function f48(x) { return f47(x); }
+function f49(x) { return f48(x); }
+function f50(x) { return f49(x); }
+function f51(x) { return f50(x); }
+function f52(x) { return f51(x); }
+function f53(x) { return f52(x); }
+function f54(x) { return f53(x); }
+function f55(x) { return f54(x); }
+function f56(x) { return f55(x); }
+function f57(x) { return f56(x); }
+function f58(x) { return f57(x); }
+function f59(x) { return f58(x); }
+function f60(x) { return f59(x); }
+function f61(x) { return f60(x); }
+function f62(x) { return f61(x); }
+function f63(x) { return f62(x); }
+function f64(x) { return f63(x); }
+function f65(x) { return f64(x); }
+function f66(x) { return f65(x); }
+function f67(x) { return f66(x); }
+function f68(x) { return f67(x); }
+function f69(x) { return f68(x); }
+
+export const systems = [{ name: "x", run(ctx) {
+ctx.hud.score = f69(1);
+} }];

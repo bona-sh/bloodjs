@@ -1,0 +1,5 @@
+// euler to quaternion and slerp
+const Q = new Float32Array(8 * 4), tmp = new Float64Array(4); function euler(o, i, x, y, z) { const c1 = Math.cos(x / 2), c2 = Math.cos(y / 2), c3 = Math.cos(z / 2), s1 = Math.sin(x / 2), s2 = Math.sin(y / 2), s3 = Math.sin(z / 2); o[i] = s1 * c2 * c3 + c1 * s2 * s3; o[i + 1] = c1 * s2 * c3 - s1 * c2 * s3; o[i + 2] = c1 * c2 * s3 + s1 * s2 * c3; o[i + 3] = c1 * c2 * c3 - s1 * s2 * s3; } function slerp(o, a, i, b, j, t) { let c = a[i] * b[j] + a[i + 1] * b[j + 1] + a[i + 2] * b[j + 2] + a[i + 3] * b[j + 3], sg = 1; if (c < 0) { c = -c; sg = -1; } let k0 = 1 - t, k1 = t; if (1 - c > 1e-6) { const th = Math.acos(c), s = Math.sin(th); k0 = Math.sin(k0 * th) / s; k1 = Math.sin(k1 * th) / s; } for (let q = 0; q < 4; q++) o[q] = a[i + q] * k0 + b[j + q] * k1 * sg; }
+export const systems = [{ name: "x", run(ctx) { const t = ctx.transforms;
+for (let i = 0; i < 8; i++) euler(Q, i * 4, i + ctx.time, i * 0.5, -i * ctx.time); let s = 0; for (let i = 0; i < 7; i++) { slerp(tmp, Q, i * 4, Q, i * 4 + 4, (ctx.time * 5) % 1); for (let k = 0; k < 4; k++) { t[i * 4 + k] = tmp[k]; s += tmp[k] * (k + 1); } } ctx.hud.score = s;
+} }];
