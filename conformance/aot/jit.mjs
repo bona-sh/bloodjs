@@ -61,12 +61,14 @@ await Promise.all(Array.from({ length: Math.max(2, availableParallelism() >> 1) 
 }));
 
 const ONLY_AOT = ['too_many_variables.js'];
+// Leaves a score that is undefined or NaN, which the module loaded next could tell apart
+const NOT_JIT = ['und_noreturn_nan.js'];
 let failed = 0;
 let compiled = 0;
 for (const f of files) {
   const r = answers.get(f);
   const dirName = basename(dirname(f));
-  const ok = r === 'same' ? dirName !== 'refuse' || ONLY_AOT.includes(basename(f)) : r.startsWith('vm: ') && dirName !== 'match';
+  const ok = r === 'same' ? dirName !== 'refuse' || ONLY_AOT.includes(basename(f)) : r.startsWith('vm: ') && (dirName !== 'match' || NOT_JIT.includes(basename(f)));
   if (r === 'same') compiled++;
   if (ok) continue;
   failed++;
