@@ -15,6 +15,11 @@ namespace bloodjs
 // Both need to know when something marked is changed to point at something unmarked. Every write of a
 // value into an object, array, closure, cell, map, set or promise therefore calls `gc_wrote`, which clears
 // the mark and lists the owner in `gc_dirty` to be looked at again.
+//
+// A WeakMap or WeakSet does not keep its keys, and keeps a value only while the key is in use. Marking notes
+// the weak tables it reaches in `gc_weak`; when nothing else is left to mark, `gc_mark_weak` finds out which
+// of their keys are in use and deletes the other entries. What stays has marked keys, so a collection need
+// not look at an old weak table that was not written to.
 
 pub const GC_IDLE: u8 = 0u8
 pub const GC_MARK: u8 = 1u8
@@ -89,7 +94,7 @@ priv fn gc_redo_closure(mut vm: Vm, ci: u64) {
 priv fn gc_redo_map(mut vm: Vm, mi: u64) {
     if vm.maps[mi].mark != vm.gc_epoch { return }
     vm.maps[mi].mark = GC_NEW
-    vm.gc_dirty.push(val_ta(TA_MAP, mi.to_u32()))
+    vm.gc_dirty.push(val_ta(vm.maps[mi].kind, mi.to_u32()))
 }
 
 priv fn gc_redo_set(mut vm: Vm, si: u64) {
@@ -310,6 +315,10 @@ priv fn gc_drain(mut vm: Vm, work: u64) {
                     for mk in vm.maps[id].keys { if mk >= TAG_STR { vm.gc_worklist.push(mk) } }
                     for mv in vm.maps[id].vals { if mv >= TAG_STR { vm.gc_worklist.push(mv) } }
                     done += vm.maps[id].keys.len() * 2u64
+                },
+                TA_WEAK_MAP | TA_WEAK_SET => if id < vm.maps.len() && vm.maps[id].alive && vm.maps[id].mark != ep {
+                    vm.maps[id].mark = ep
+                    vm.gc_weak.push(as_id(v))
                 },
                 TA_SET => if id < vm.sets.len() && vm.sets[id].alive && vm.sets[id].mark != ep {
                     vm.sets[id].mark = ep
@@ -549,7 +558,7 @@ priv fn gc_free_ta(mut vm: Vm, kind: u64, i: u64) {
             vm.ta_views[i].alive = false
             vm.free_views.push(i.to_u32())
         },
-        TA_MAP => {
+        TA_MAP | TA_WEAK_MAP | TA_WEAK_SET => {
             release_mem(mut vm, vm.maps[i].charged)
             vm.maps[i].charged = 0u64
             vm.maps[i].alive = false
@@ -595,7 +604,7 @@ priv fn gc_ta_mark(vm: Vm, kind: u64, i: u64) -> u8 {
         TA_I16 => vm.i16_mark[i],
         TA_U8 => vm.u8_mark[i],
         TA_VIEW => vm.ta_views[i].mark,
-        TA_MAP => vm.maps[i].mark,
+        TA_MAP | TA_WEAK_MAP | TA_WEAK_SET => vm.maps[i].mark,
         TA_SET => vm.sets[i].mark,
         TA_PROMISE => vm.promises[i].mark,
         TA_REGEX => vm.regexes[i].mark,
@@ -646,6 +655,88 @@ priv fn gc_sweep_young(mut vm: Vm) {
     vm.gc_mem_next = sat_add_u64(vm.memory_used, GC_YOUNG_BYTES)
 }
 
+priv const GC_EVERYTHING: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Is weak key `k` in use? Asked when all marking is done. Permanent strings and native functions always are,
+/// except for the resolve and reject functions of a promise, which live as long as it does.
+priv fn gc_key_used(vm: Vm, k: u64) -> bool {
+    let id: u64 = as_id(k).to_u64()
+    let ep: u8 = vm.gc_epoch
+    if is_obj(k) { return vm.objects[id].mark == ep }
+    if is_arr(k) { return vm.arrays[id].mark == ep }
+    if is_native_fn(k) {
+        let pid: u64 = (as_id(k) & (NAT_PROMISE_RES_BASE - 1u32)).to_u64()
+        return as_id(k) < NAT_PROMISE_RES_BASE || pid >= vm.promises.len() || vm.promises[pid].mark == ep
+    }
+    if is_fn(k) { return vm.closures[id].mark == ep }
+    if is_symbol(k) { return is_permanent(vm, val_str(as_id(k))) || vm.str_mark[id] == ep }
+    gc_ta_mark(vm, as_ta_kind(k), id) == ep
+}
+
+/// Values of weak entries whose key was not in use so far, in one list per key.
+priv struct GcWaiting {
+    lists: KeyTable               // key -> position of its first value
+    vals: Vec<(u64, u64)>         // value, and the position + 1 of the key's next one
+}
+
+priv fn GcWaiting.add(mut w: GcWaiting, key: u64, val: u64) {
+    let next: u64 = if w.lists.get_cloned(key) is .Some(first) { first + 1u64 } else { 0u64 }
+    w.lists.insert(key, w.vals.len())
+    w.vals.push((val, next))
+}
+
+/// `key` is in use: so are the values that wait for it.
+priv fn GcWaiting.wake(mut w: GcWaiting, key: u64, mut work: Vec<u64>) {
+    let .Some(first) = w.lists.remove(key) else { return }
+    let next: u64 = first + 1u64
+    while next > 0u64 {
+        let (val, after) = w.vals[next - 1u64]
+        work.push(val)
+        next = after
+    }
+}
+
+/// Finish marking with the weak tables, then delete the entries whose key is not in use. Looks at every entry
+/// of the tables once, however they refer to each other, and once more if any has to go.
+@cold
+priv fn gc_mark_weak(mut vm: Vm) {
+    let waiting: GcWaiting = GcWaiting { lists: KeyTable.with_key(vm.sip_key), vals: [] }
+    let doubtful: Vec<u32> = []
+    let at: u64 = 0u64
+    while at < vm.gc_weak.len() {
+        let mi: u64 = vm.gc_weak[at].to_u64()
+        at += 1u64
+        let all: bool = true
+        for i in 0u64..vm.maps[mi].keys.len() {
+            let (k, v) = (vm.maps[mi].keys[i], vm.maps[mi].vals[i])
+            if k == VAL_TDZ { continue }
+            if gc_key_used(vm, k) { gc_push_val(mut vm, v); continue }
+            all = false
+            if gc_is_ref(v) { waiting.add(k, v) }
+        }
+        if !all { doubtful.push(mi.to_u32()) }
+        while vm.gc_worklist.len() > 0u64 && waiting.lists.len() > 0u64 {
+            let v: u64 = vm.gc_worklist[vm.gc_worklist.len() - 1u64]
+            gc_drain(mut vm, 1u64)
+            waiting.wake(v, mut vm.gc_worklist)
+            if is_str(v) { waiting.wake(val_symbol(as_id(v)), mut vm.gc_worklist) }
+            if is_promise(v) {
+                waiting.wake(val_native(NAT_PROMISE_RES_BASE + as_id(v)), mut vm.gc_worklist)
+                waiting.wake(val_native(NAT_PROMISE_REJ_BASE + as_id(v)), mut vm.gc_worklist)
+            }
+        }
+        gc_drain(mut vm, GC_EVERYTHING)
+    }
+    vm.gc_weak.clear()
+    for t in doubtful {
+        let mi: u64 = t.to_u64()
+        let dead: Vec<u64> = []
+        for k in vm.maps[mi].keys { if k != VAL_TDZ && !gc_key_used(vm, k) { dead.push(k) } }
+        for k in dead { let _ = vm.maps[mi].del(k) }
+        release_table(mut vm, val_ta(vm.maps[mi].kind, t))
+    }
+}
+
 /// Mark from the roots and from everything written to since the last collection.
 priv fn gc_mark_all(mut vm: Vm) {
     gc_push_roots(mut vm)
@@ -653,7 +744,8 @@ priv fn gc_mark_all(mut vm: Vm) {
     for v in dirty { vm.gc_worklist.push(v) }
     dirty.clear()
     vm.gc_dirty = move dirty
-    gc_drain(mut vm, 0xFFFF_FFFF_FFFF_FFFFu64)
+    gc_drain(mut vm, GC_EVERYTHING)
+    if vm.gc_weak.len() > 0u64 { gc_mark_weak(mut vm) }
 }
 
 priv fn gc_minor(mut vm: Vm) {
@@ -784,7 +876,7 @@ priv fn gc_work(mut vm: Vm) {
         return
     }
     if vm.gc_phase == GC_MARK {
-        gc_drain(mut vm, if vm.memory_used >= vm.gc_mem_next { 0xFFFF_FFFF_FFFF_FFFFu64 } else { GC_MARK_WORK })
+        gc_drain(mut vm, if vm.memory_used >= vm.gc_mem_next { GC_EVERYTHING } else { GC_MARK_WORK })
         if vm.gc_worklist.is_empty() { gc_finish_mark(mut vm) } else { vm.gc_next = vm.allocs_since_gc + GC_MARK_EVERY }
         return
     }
@@ -826,11 +918,11 @@ priv fn gc_all(mut vm: Vm) {
         if vm.gc_phase == GC_MARK { gc_finish_mark(mut vm) }
         // Marks what is in use before anything is swept
         gc_minor(mut vm)
-        if vm.gc_phase == GC_SWEEP { gc_sweep_old(mut vm, 0xFFFF_FFFF_FFFF_FFFFu64) }
+        if vm.gc_phase == GC_SWEEP { gc_sweep_old(mut vm, GC_EVERYTHING) }
     }
     gc_start_full(mut vm)
     gc_finish_mark(mut vm)
-    gc_sweep_old(mut vm, 0xFFFF_FFFF_FFFF_FFFFu64)
+    gc_sweep_old(mut vm, GC_EVERYTHING)
 }
 
 /// Was enough allocated since the last pause of collection work for another?
@@ -843,7 +935,8 @@ pub fn Vm.maybe_gc(mut vm: Vm) {
     if gc_wanted(vm) { vm.gc_step() }
 }
 
-/// For tests: how many things the script can reach were freed already. Anything but 0 is a bug.
+/// For tests: how many things the script can reach were freed already. Anything but 0 is a bug. Keys of weak
+/// tables count too: a freed one would name whatever takes its place.
 priv fn gc_check(mut vm: Vm) -> u64 {
     let saved: Vec<u64> = std.mem.take(mut vm.gc_worklist)
     let seen: std.Set<u64> = std.Set.new<u64>()
@@ -885,7 +978,7 @@ priv fn gc_check(mut vm: Vm) -> u64 {
                 TA_I16 => vm.i16_alive[id],
                 TA_U8 => vm.u8_alive[id],
                 TA_VIEW => vm.ta_views[id].alive,
-                TA_MAP => vm.maps[id].alive,
+                TA_MAP | TA_WEAK_MAP | TA_WEAK_SET => vm.maps[id].alive,
                 TA_SET => vm.sets[id].alive,
                 TA_PROMISE => vm.promises[id].alive,
                 TA_REGEX => vm.regexes[id].alive,
@@ -894,7 +987,7 @@ priv fn gc_check(mut vm: Vm) -> u64 {
             if !alive { bad += 1u64; continue }
             if vm.ta_buffers.get_cloned(v) is .Some(b) { vm.gc_worklist.push(b.buf) }
             if as_ta_kind(v) == TA_VIEW { vm.gc_worklist.push(vm.ta_views[id].store) }
-            if as_ta_kind(v) == TA_MAP {
+            if as_ta_kind(v) == TA_MAP || is_weak(v) {
                 for x in vm.maps[id].keys { vm.gc_worklist.push(x) }
                 for x in vm.maps[id].vals { vm.gc_worklist.push(x) }
             } else if as_ta_kind(v) == TA_SET {
