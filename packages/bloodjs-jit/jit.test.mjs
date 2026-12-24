@@ -380,6 +380,11 @@ const FN_CASES = [
   ["a boolean result is not a number", "vm", "function f(n) { return n > 3; }", [1, 5]],
   ["&& and || return an operand", "vm", "function f(n) { return (n && 5) + (n || 7); }", [0, 2]],
   ["try, catch and finally", "vm", "function f(n) { let log = ''; try { try { if (n) throw new RangeError('r' + n); log += 'a'; } finally { log += 'b'; } } catch (e) { log += e.name + e.message; } return log; }", [0, 1]],
+  // Names that mean something else than they seem to
+  ["a var declared in a branch that doesn't run", null, "function f(n) { if (n > 5) var y = 2; return y; }", [1, 9]],
+  ["a var declared in a loop that doesn't run", null, "function f(n) { for (let i = 0; i < n; i++) { var y = i; } return y; }", [0, 3]],
+  ["let and var with the same name", null, "function f(n) { { var b = 1; } let b = 2; return b; }", [0]],
+  ["a parameter named like an array type", null, "function f(Uint8Array) { const a = new Uint8Array(3); return a.length; }", [0]],
   ["switch with fallthrough", "vm", "function f(n) { let s = 0; switch (n) { case 1: s += 1; case 2: s += 2; break; default: s += 100; case 3: s += 3; } return s; }", [1, 2, 3, 4]],
 ];
 
