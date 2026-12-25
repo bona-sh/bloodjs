@@ -287,7 +287,7 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 
 ## Limits
 
-- **`maxSteps`** counts jumps back, calls, and exceptions, one step for about 128 simple instructions without any of these, and built-in work (string, array, JSON, BigInt, and RegExp operations, and walks along prototype chains) roughly by how much data it touches. It bounds the work, not the time. A script written to be slow can run for more than ten seconds within the default 10 million steps, so set `timeoutMs` too when you need a time limit.
+- **`maxSteps`** counts jumps back, calls, and exceptions, one step for about 128 simple instructions without any of these, and built-in work (string, array, JSON, BigInt, and RegExp operations, and walks along prototype chains) roughly by how much data it touches. The count for the same script can change between versions. It bounds the work, not the time. A script written to be slow can run for more than ten seconds within the default 10 million steps, so set `timeoutMs` too when you need a time limit.
 - **`maxMemoryBytes`** limits the script's own data. The Wasm memory behind it can grow to 3–4 times that.
 - **`timeoutMs`** runs the script in a Worker. On Bun, your call returns on time, but Bun can't stop Wasm that's already running, so the Worker keeps going until it reaches `maxSteps`. Always keep `maxSteps` finite. On Node, a time limit can take effect a second or more late in the first runs after start-up on a busy machine, while V8 is still optimising the engine's Wasm.
 
