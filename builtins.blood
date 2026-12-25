@@ -748,22 +748,10 @@ pub fn Vm.promise_resolve_val(mut vm: Vm, pid: u32, val: u64) fails { JsError } 
         vm.promises[pi].locked = false
     }
     if is_promise(val) {
-        let inner_pid: u32 = as_id(val)
-        let ipi: u64 = inner_pid.to_u64()
-        if ipi < vm.promises.len() && vm.promises[ipi].alive {
-            let iv: u64 = vm.promises[ipi].value
-            if vm.promises[ipi].state == PROMISE_FULFILLED {
-                vm.promise_resolve_val(pid, iv)?
-            } else if vm.promises[ipi].state == PROMISE_REJECTED {
-                now_handled(mut vm, inner_pid)
-                vm.promise_reject_val(pid, iv)
-            } else {
-                vm.promises[pi].locked = true
-                vm.promises[ipi].reactions.push(PromiseReaction { on_fulfill: VAL_UNDEFINED, on_reject: VAL_UNDEFINED, child_pid: pid, is_finally: false })
-                gc_redo_promise(mut vm, ipi)
-            }
-            return
-        }
+        vm.promises[pi].locked = true
+        let paid: bool = vm.promises[as_id(val).to_u64()].state == PROMISE_PENDING
+        vm.microtasks.push(Microtask { kind: JOB_ADOPT, promise_id: NO_PID, fn_val: VAL_UNDEFINED, arg_val: val, child_pid: pid, cont_id: 0u32, is_reject: false, is_finally: paid })
+        return
     }
     vm.promises[pi].state = PROMISE_FULFILLED
     vm.promises[pi].value = val
@@ -851,6 +839,7 @@ priv fn all_settle(mut vm: Vm, all_id: u64, slot: u64, is_reject: bool, val: u64
     let st: PromiseAllState = vm.promise_alls[all_id]
     if st.mode == ALL_RACE || (is_reject && st.mode == ALL_FULFILLED) || (!is_reject && st.mode == ALL_ANY) {
         vm.promise_alls[all_id].settled = true
+        if vm.promises[st.out_pid.to_u64()].locked { return }
         if is_reject { vm.promise_reject_val(st.out_pid, val) } else { vm.promise_resolve_val(st.out_pid, val)? }
         return
     }
@@ -878,8 +867,10 @@ priv fn all_settle(mut vm: Vm, all_id: u64, slot: u64, is_reject: bool, val: u64
     }
 }
 
-/// Settle the promise of a Promise.all, allSettled or any whose inputs have all been recorded in `results`.
+/// Settle the promise of a Promise.all, allSettled or any whose inputs have all been recorded in `results`, unless the
+/// `then` of one has already resolved it with something that is still pending.
 priv fn finish_all(mut vm: Vm, out_pid: u32, mode: u8, results: u64) fails { JsError } {
+    if vm.promises[out_pid.to_u64()].locked { return }
     if mode != ALL_ANY { return vm.promise_resolve_val(out_pid, results)? }
     let err: u64 = new_error(mut vm, "AggregateError", "All promises were rejected", .None, .Some(results))?
     vm.promise_reject_val(out_pid, err)
@@ -926,6 +917,16 @@ priv fn Vm.finally_after(mut vm: Vm, child: u32, returned: u64, is_reject: bool,
     vm.temp_roots.push(outcome)
     vm.temp_roots.push(val_promise(child))
     defer vm.temp_roots.truncate(mark)
+    if is_promise(returned) && (has_then(mut vm, returned)? || is_foreign(mut vm, returned)?) {
+        let args: [u64; 4] = [returned, val_bool(is_reject), outcome, vm.promise_ctor_val]
+        let r: Result<u64, JsError> = try vm.call_val(vm.get_prop(js_helper(mut vm, JS_PROMISES)?, vm.intern("after"))?, VAL_UNDEFINED, args)
+        match r {
+            .Ok(v) => vm.promise_resolve_val(child, v)?,
+            .Err(JsError.JsThrow { val }) => vm.promise_reject_val(child, val),
+            .Err(e) => fail e,
+        }
+        return
+    }
     let kept: u64 = vm.new_array_of(if is_reject { [outcome, VAL_TRUE] } else { [outcome] })?
     vm.temp_roots.push(kept)
     let pid: u32 = if is_promise(returned) { as_id(returned) } else { vm.alloc_promise()? }
@@ -936,36 +937,41 @@ priv fn Vm.finally_after(mut vm: Vm, child: u32, returned: u64, is_reject: bool,
     vm.promise_react(pid, PromiseReaction { on_fulfill: kept, on_reject: VAL_UNDEFINED, child_pid: child, is_finally: true })
 }
 
+/// `Promise.all`, `allSettled`, `race` or `any`: `mode` is one of ALL_*.
 priv fn Vm.promise_all_impl(mut vm: Vm, iter_v: u64, mode: u8) -> u64 fails { JsError } {
     let out_pid: u32 = vm.alloc_promise()?
     let mark: u64 = vm.temp_roots.len()
     vm.temp_roots.push(val_promise(out_pid))
     defer vm.temp_roots.truncate(mark)
-    let iter_res: Result<Vec<u64>, JsError> = try vm_collect_iterable(mut vm, iter_v)
-    let items: Vec<u64> = match iter_res {
-        .Ok(xs) => xs,
-        .Err(JsError.JsThrow { val }) => {
-            vm.promise_reject_val(out_pid, val)
-            return val_promise(out_pid)
-        },
-        .Err(e) => fail e,
+    let r: Result<(), JsError> = try combine_items(mut vm, out_pid, iter_v, mode)
+    if r is .Err(e) {
+        let reason: u64 = catchable(mut vm, e.clone())?
+        if !vm.promises[out_pid.to_u64()].locked { vm.promise_reject_val(out_pid, reason) }
     }
-    for it in items { vm.temp_roots.push(it) }
-    for it in items {
-        // Such a `then` gets the functions that settle the result, which may call them at once
-        if is_promise(it) && has_then(mut vm, it)? { return vm.combine_in_js(out_pid, items, mode)? }
-    }
-    let n: u64 = items.len()
-    if n == 0u64 {
+    val_promise(out_pid)
+}
+
+/// Wait for each item of `iter_v` before asking for the next one. What an item throws closes the iterator.
+priv fn combine_items(mut vm: Vm, out_pid: u32, iter_v: u64, mode: u8) fails { JsError } {
+    let make: u64 = vm.get_prop(vm.promise_ctor_val, vm.intern("resolve"))?
+    if !is_callable(vm, make) { fail vm_throw_type_err(mut vm, "resolve is not a function") }
+    vm.temp_roots.push(make) // the caller truncates
+    let src: ItemSource = open_items(mut vm, iter_v)?
+    // Not known for an iterator, whose items come one by one
+    let n: u64 = src.items.len()
+    if n == 0u64 && src.src == NO_PID {
         if mode != ALL_RACE { finish_all(mut vm, out_pid, mode, vm.new_array_of([])?)? }
-        return val_promise(out_pid)
+        return
     }
     let cost: u64 = 32u64 + n * 8u64
     vm.charge_mem(cost)?
     let res_aid: u32 = vm.alloc_arr_charged(n, cost)
-    for _ in 0u64..n { vm.arrays[res_aid.to_u64()].elems.push(VAL_UNDEFINED) }
+    let ra: u64 = res_aid.to_u64()
+    for _ in 0u64..n { vm.arrays[ra].elems.push(VAL_UNDEFINED) }
+    vm.temp_roots.push(val_arr(res_aid))
 
-    let state: PromiseAllState = PromiseAllState { out_pid, results_aid: res_aid, remaining: n, settled: false, mode }
+    // One more than the items, so that nothing finishes it, and no other call takes its place, before the last one has come
+    let state: PromiseAllState = PromiseAllState { out_pid, results_aid: res_aid, remaining: n + 1u64, settled: false, mode }
     let all_id: u32 = vm.promise_alls.len().to_u32()
     if vm.free_alls.len() > 0u64 {
         all_id = vm.free_alls[vm.free_alls.len() - 1u64]
@@ -975,49 +981,126 @@ priv fn Vm.promise_all_impl(mut vm: Vm, iter_v: u64, mode: u8) -> u64 fails { Js
         vm.promise_alls.push(state)
     }
 
-    vm.temp_roots.push(val_arr(res_aid))
-    for i in 0u64..n {
-        let it: u64 = items[i]
-        if has_then(mut vm, it)? {
-            let p: u32 = vm.alloc_promise()?
-            vm.temp_roots.push(val_promise(p))
-            vm.promise_resolve_val(p, it)?
-            it = val_promise(p)
+    let ai: u64 = all_id.to_u64()
+    let top: u64 = vm.temp_roots.len()
+    let i: u64 = 0u64
+    while next_item(mut vm, mut src)? is .Some(it) {
+        vm.temp_roots.push(it)
+        if i >= n {
+            vm.charge_mem(8u64)?
+            vm.arrays[ra].charged += 8u64
+            arr_push(mut vm, ra, VAL_UNDEFINED)
+            vm.promise_alls[ai].remaining += 1u64
         }
-        if is_promise(it) {
-            let ipi: u64 = as_id(it).to_u64()
-            if vm.promises[ipi].state == PROMISE_PENDING {
-                vm.promises[ipi].all_waiters.push((all_id, i.to_u32()))
-                gc_redo_promise(mut vm, ipi)
-                continue
-            }
-            now_handled(mut vm, as_id(it))
-            vm.charge_mem(0u64)?
-            queue_all_job(mut vm, all_id, i.to_u32(), vm.promises[ipi].state == PROMISE_REJECTED, vm.promises[ipi].value)
-        } else {
-            vm.charge_mem(0u64)?
-            queue_all_job(mut vm, all_id, i.to_u32(), false, it)
-        }
+        let r: Result<(), JsError> = try wait_for_item(mut vm, all_id, i.to_u32(), it, if make == val_native(NAT_PROMISE_RESOLVE) { VAL_UNDEFINED } else { make })
+        if r is .Err(e) { fail stop_items(mut vm, src, e.clone()) }
+        vm.temp_roots.truncate(top)
+        i += 1u64
     }
-    val_promise(out_pid)
+    vm.promise_alls[ai].remaining -= 1u64
+    if vm.promise_alls[ai].remaining == 0u64 && mode != ALL_RACE {
+        vm.promise_alls[ai].settled = true
+        finish_all(mut vm, out_pid, mode, val_arr(res_aid))?
+    }
 }
 
-/// `promise_all_impl` for `items`, one of which is a promise with its own `then`.
-priv fn Vm.combine_in_js(mut vm: Vm, out_pid: u32, items: Vec<u64>, mode: u8) -> u64 fails { JsError } {
-    let list: u64 = vm.new_array_of(items)?
-    vm.temp_roots.push(list) // the caller truncates
-    let args: [u64; 4] = [val_int(mode.to_i32()), list, val_native(NAT_PROMISE_RES_BASE + out_pid), val_native(NAT_PROMISE_REJ_BASE + out_pid)]
-    let r: Result<u64, JsError> = try vm.call_val(js_helper(mut vm, JS_COMBINE)?, vm.promise_ctor_val, args)
-    match r {
-        .Ok(_) => {},
-        .Err(JsError.JsThrow { val }) => if !vm.promises[out_pid.to_u64()].locked { vm.promise_reject_val(out_pid, val) },
-        .Err(e) => fail e,
+/// Have the outcome of `item` recorded as input `slot` of `Promise.all` call `all_id`. `make` is what a script put in
+/// the place of `Promise.resolve`, or undefined.
+priv fn wait_for_item(mut vm: Vm, all_id: u32, slot: u32, item: u64, make: u64) fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    let it: u64 = item
+    if make != VAL_UNDEFINED {
+        let args: [u64; 1] = [item]
+        it = vm.call_val(make, vm.promise_ctor_val, args)?
+        vm.temp_roots.push(it)
+    } else if (is_promise(item) && is_foreign(mut vm, item)?) || (!is_promise(item) && has_then(mut vm, item)?) {
+        let p: u32 = vm.alloc_promise()?
+        vm.temp_roots.push(val_promise(p))
+        vm.promise_resolve_val(p, item)?
+        it = val_promise(p)
     }
-    val_promise(out_pid)
+    if (is_promise(it) && has_then(mut vm, it)?) || (!is_promise(it) && make != VAL_UNDEFINED) {
+        let st: PromiseAllState = vm.promise_alls[all_id.to_u64()]
+        let fns: [u64; 2] = [val_native(NAT_PROMISE_RES_BASE + st.out_pid), val_native(NAT_PROMISE_REJ_BASE + st.out_pid)]
+        if st.mode != ALL_RACE {
+            let p: u32 = vm.alloc_promise()?
+            vm.promises[p.to_u64()].state = PROMISE_INPUT
+            vm.promises[p.to_u64()].all_waiters.push((all_id, slot))
+            vm.temp_roots.push(val_promise(p))
+            if st.mode != ALL_ANY { fns[0] = val_native(NAT_PROMISE_RES_BASE + p) }
+            if st.mode != ALL_FULFILLED { fns[1] = val_native(NAT_PROMISE_REJ_BASE + p) }
+        }
+        let _ = call_method_of(mut vm, it, vm.wk.then_fn, fns)?
+        return
+    }
+    let (is_reject, val) = (false, it)
+    if is_promise(it) {
+        let ipi: u64 = as_id(it).to_u64()
+        if vm.promises[ipi].state == PROMISE_PENDING {
+            vm.promises[ipi].all_waiters.push((all_id, slot))
+            gc_redo_promise(mut vm, ipi)
+            return
+        }
+        now_handled(mut vm, as_id(it))
+        is_reject = vm.promises[ipi].state == PROMISE_REJECTED
+        val = vm.promises[ipi].value
+    }
+    vm.charge_mem(0u64)?
+    queue_all_job(mut vm, all_id, slot, is_reject, val)
+}
+
+/// Was the `constructor` of promise `p` changed, so that `Promise.resolve(p)` is another promise?
+priv fn is_foreign(mut vm: Vm, p: u64) -> bool fails { JsError } {
+    let oid: u32 = own_props(vm, p)
+    oid != NO_PID && find_prop(mut vm, oid, vm.wk.constructor, false)?.kind != PROP_NONE && vm.get_prop(p, vm.wk.constructor)? != vm.promise_ctor_val
+}
+
+/// The first call of a function of `pid`, a PROMISE_INPUT. It stands for an input of `Promise.all`, whose outcome is
+/// recorded at once, or for the thenable that another promise was resolved with. Later calls do nothing.
+@cold
+priv fn settle_input(mut vm: Vm, pid: u32, is_reject: bool, val: u64) fails { JsError } {
+    let pi: u64 = pid.to_u64()
+    vm.promises[pi].state = PROMISE_FULFILLED
+    let inputs: Vec<(u32, u32)> = std.mem.take(mut vm.promises[pi].all_waiters)
+    let waiting: Vec<PromiseReaction> = std.mem.take(mut vm.promises[pi].reactions)
+    for aw in inputs { all_settle(mut vm, aw.0.to_u64(), aw.1.to_u64(), is_reject, val)? }
+    for rx in waiting {
+        if rx.child_pid == NO_PID { continue }
+        vm.promises[rx.child_pid.to_u64()].locked = false
+        if is_reject { vm.promise_reject_val(rx.child_pid, val) } else { vm.promise_resolve_val(rx.child_pid, val)? }
+    }
+}
+
+/// `Promise[name](...args)` with another constructor as `this`.
+@inline(never)
+priv fn with_constructor(mut vm: Vm, ctor: u64, name: str, args: [u64]) -> u64 fails { JsError } {
+    need_constructor(mut vm, ctor)?
+    let f: u64 = vm.get_prop(js_helper(mut vm, JS_PROMISES)?, vm.intern(name))?
+    vm.call_val(f, ctor, args)?
+}
+
+/// `Promise.all` and the others.
+@inline(never)
+priv fn combine_promises(mut vm: Vm, this_val: u64, items: u64, mode: u8) -> u64 fails { JsError } {
+    if this_val == vm.promise_ctor_val { return vm.promise_all_impl(items, mode)? }
+    let args: [u64; 2] = [items, val_int(mode.to_i32())]
+    with_constructor(mut vm, this_val, "combine", args)?
 }
 
 /// Memory charged for a job that no promise stands for.
 priv const JOB_BYTES: u64 = 64u64
+
+priv fn is_charged_job(mt: Microtask) -> bool { mt.kind == 3u8 || mt.kind == 4u8 }
+
+/// Steps that job `mt` costs, besides what it runs. The jobs that only pass on the outcome of a promise are there for
+/// the order of callbacks. To wait for a promise costs one step if it was pending, however many jobs that takes.
+priv fn job_steps(mt: Microtask) -> u64 { if mt.kind == JOB_ADOPT || (mt.kind == JOB_SETTLE && !mt.is_finally) { 0u64 } else { 1u64 } }
+
+/// Queue the job that settles promise `child` with `val`. It costs a step if `paid`.
+priv fn queue_settle(mut vm: Vm, child: u32, is_reject: bool, val: u64, paid: bool) {
+    vm.microtasks.push(Microtask { kind: JOB_SETTLE, promise_id: NO_PID, fn_val: VAL_UNDEFINED, arg_val: val, child_pid: child, cont_id: 0u32, is_reject, is_finally: paid })
+}
 
 /// Run queued promise jobs. They share one step budget, so a chain that keeps queueing more still hits the limit.
 /// An error (a limit, or an exception in a `queueMicrotask` callback) ends the job it came from; the jobs behind
@@ -1062,8 +1145,8 @@ priv fn run_later_jobs(mut vm: Vm, e: Earlier) fails { JsError } {
     let (kept, head): (u64, u64) = (e.jobs, e.jobs)
     let r: Result<(), JsError> = try {
         while head < vm.microtasks.len() {
-            charge_steps(mut vm, 1u64)?
             let mt: Microtask = vm.microtasks[head]
+            charge_steps(mut vm, job_steps(mt))?
             head += 1u64
             if e.owns(vm, mt) {
                 vm.microtasks[kept] = mt
@@ -1103,7 +1186,7 @@ priv fn drop_later_jobs(mut vm: Vm, e: Earlier) {
             continue
         }
         if mt.kind == 1u8 { free_cont(mut vm, mt.cont_id) }
-        if mt.kind >= 3u8 { release_mem(mut vm, JOB_BYTES) }
+        if is_charged_job(mt) { release_mem(mut vm, JOB_BYTES) }
     }
     vm.microtasks.truncate(kept)
 }
@@ -1121,7 +1204,10 @@ priv fn run_job(mut vm: Vm, mt: Microtask) fails { JsError } {
         if mt.is_finally && is_arr(mt.fn_val) {
             let kept: Vec<u64> = vm.arrays[as_id(mt.fn_val).to_u64()].elems.clone()
             let outcome: u64 = if kept.is_empty() { VAL_UNDEFINED } else { kept[0] }
-            if kept.len() > 1u64 { vm.promise_reject_val(mt.child_pid, outcome) } else { vm.promise_resolve_val(mt.child_pid, outcome)? }
+            queue_settle(mut vm, mt.child_pid, kept.len() > 1u64, outcome, false)
+        } else if mt.is_finally && !is_fn(mt.fn_val) {
+            // What the callback of `finally` returned was rejected
+            queue_settle(mut vm, mt.child_pid, mt.is_reject, mt.arg_val, false)
         } else if !is_fn(mt.fn_val) {
             if mt.is_reject {
                 vm.promise_reject_val(mt.child_pid, mt.arg_val)
@@ -1150,14 +1236,29 @@ priv fn run_job(mut vm: Vm, mt: Microtask) fails { JsError } {
         vm.resume_async_cont(mt.cont_id, mt.is_reject, mt.arg_val)?
     } else if mt.kind == 2u8 {
         // Adopt a thenable: thenable.then(resolve, reject)
-        vm.promises[mt.child_pid.to_u64()].locked = false
-        let fns: [u64; 2] = [val_native(NAT_PROMISE_RES_BASE + mt.child_pid), val_native(NAT_PROMISE_REJ_BASE + mt.child_pid)]
+        // It gets functions of its own: those of the promise do nothing any more
+        let p: u32 = vm.alloc_promise()?
+        vm.promises[p.to_u64()].state = PROMISE_INPUT
+        vm.promises[p.to_u64()].reactions.push(PromiseReaction { on_fulfill: VAL_UNDEFINED, on_reject: VAL_UNDEFINED, child_pid: mt.child_pid, is_finally: false })
+        vm.temp_roots.push(val_promise(p))
+        let fns: [u64; 2] = [val_native(NAT_PROMISE_RES_BASE + p), val_native(NAT_PROMISE_REJ_BASE + p)]
         let r: Result<u64, JsError> = try vm.call_val(mt.fn_val, mt.arg_val, fns)
         match r {
             .Ok(_) => {},
-            .Err(JsError.JsThrow { val }) => if !vm.promises[mt.child_pid.to_u64()].locked { vm.promise_reject_val(mt.child_pid, val) },
+            .Err(JsError.JsThrow { val }) => if vm.promises[p.to_u64()].state == PROMISE_INPUT { settle_input(mut vm, p, true, val)? },
             .Err(e) => fail e,
         }
+    } else if mt.kind == JOB_ADOPT {
+        let from: u32 = as_id(mt.arg_val)
+        let st: u8 = vm.promises[from.to_u64()].state
+        if st == PROMISE_PENDING {
+            vm.promise_react(from, PromiseReaction { on_fulfill: VAL_UNDEFINED, on_reject: VAL_UNDEFINED, child_pid: mt.child_pid, is_finally: false })
+        } else {
+            if st == PROMISE_REJECTED { now_handled(mut vm, from) }
+            queue_settle(mut vm, mt.child_pid, st == PROMISE_REJECTED, vm.promises[from.to_u64()].value, mt.is_finally)
+        }
+    } else if mt.kind == JOB_SETTLE {
+        if mt.is_reject { vm.promise_reject_val(mt.child_pid, mt.arg_val) } else { vm.promise_resolve_val(mt.child_pid, mt.arg_val)? }
     } else if mt.kind == 4u8 {
         release_mem(mut vm, JOB_BYTES)
         all_settle(mut vm, mt.cont_id.to_u64(), as_i32_raw(mt.fn_val).to_u64(), mt.is_reject, mt.arg_val)?
@@ -2535,15 +2636,25 @@ priv fn call_promise_method(mut vm: Vm, recv: u64, key_id: u32, arg_base: u64, a
     let pid: u32 = as_id(recv)
     let a0: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
     if key_id != vm.wk.then_fn && (key_id == vm.wk.catch_fn || key_id == vm.wk.finally_fn) && has_then(mut vm, recv)? {
-        // Both call `then`, whatever it is
-        if key_id == vm.wk.finally_fn { fail vm_throw_type_err(mut vm, "'finally' of a promise with its own 'then' is not supported") }
-        let args: [u64; 2] = [VAL_UNDEFINED, a0]
-        return .Some(call_method_of(mut vm, recv, vm.wk.then_fn, args)?)
+        return .Some(catch_or_finally(mut vm, recv, key_id == vm.wk.finally_fn, a0)?)
     }
     if key_id == vm.wk.then_fn { return .Some(vm.promise_then(pid, a0, arg_or_undef(vm, arg_base, argc, 1u64), false)?) }
     if key_id == vm.wk.catch_fn { return .Some(vm.promise_then(pid, VAL_UNDEFINED, a0, false)?) }
     if key_id == vm.wk.finally_fn { return .Some(vm.promise_then(pid, a0, a0, is_fn(a0))?) }
     .None
+}
+
+/// `catch` or `finally` of anything with a `then`, which both call.
+@inline(never)
+priv fn catch_or_finally(mut vm: Vm, recv: u64, is_finally: bool, f: u64) -> u64 fails { JsError } {
+    if !is_finally {
+        let args: [u64; 2] = [VAL_UNDEFINED, f]
+        return call_method_of(mut vm, recv, vm.wk.then_fn, args)?
+    }
+    if !is_object_value(recv) { fail vm_throw_type_err(mut vm, "Promise.prototype.finally called on non-object") }
+    let run: u64 = vm.get_prop(js_helper(mut vm, JS_PROMISES)?, vm.wk.finally_fn)?
+    let args: [u64; 2] = [f, vm.promise_ctor_val]
+    vm.call_val(run, recv, args)?
 }
 
 // ---------------------------------------------------------------------------
@@ -3577,6 +3688,10 @@ priv fn call_method_value(mut vm: Vm, method: u32, this_val: u64, arg_base: u64,
     if owner == "Function" { return call_fn_method(mut vm, name, this_val, arg_base, argc)? }
     let mark: u64 = vm.temp_roots.len()
     defer vm.temp_roots.truncate(mark)
+    if owner == "Promise" && !is_promise(this_val) {
+        if name == "then" { fail vm_throw_type_err(mut vm, "Method Promise.prototype.then called on incompatible receiver ${vm.brief(this_val)}") }
+        return .Some(catch_or_finally(mut vm, this_val, name == "finally", arg_or_undef(vm, arg_base, argc, 0u64))?)
+    }
     let recv: u64 = if owner.is_empty() { this_val } else { typed_receiver(mut vm, owner, name, this_val)? }
     vm.temp_roots.push(recv)
     if owner == "Date" && name == "toJSON" { return .Some(date_to_json(mut vm, recv)?) }
@@ -3630,40 +3745,42 @@ pub fn call_native_ext(mut vm: Vm, nat_id: u32, this_val: u64, arg_base: u64, ar
         let pid: u32 = nat_id - NAT_PROMISE_REJ_BASE
         if pid.to_u64() >= vm.promises.len() || vm.promises[pid.to_u64()].locked { return .Some(VAL_UNDEFINED) }
         let reason: u64 = if argc > 0 { vm.regs[arg_base] } else { VAL_UNDEFINED }
-        vm.promise_reject_val(pid, reason)
+        if vm.promises[pid.to_u64()].state == PROMISE_INPUT { settle_input(mut vm, pid, true, reason)? } else { vm.promise_reject_val(pid, reason) }
         return .Some(VAL_UNDEFINED)
     }
     if nat_id >= NAT_PROMISE_RES_BASE {
         let pid: u32 = nat_id - NAT_PROMISE_RES_BASE
         if pid.to_u64() >= vm.promises.len() || vm.promises[pid.to_u64()].locked { return .Some(VAL_UNDEFINED) }
         let val: u64 = if argc > 0 { vm.regs[arg_base] } else { VAL_UNDEFINED }
-        vm.promise_resolve_val(pid, val)?
+        if vm.promises[pid.to_u64()].state == PROMISE_INPUT { settle_input(mut vm, pid, false, val)? } else { vm.promise_resolve_val(pid, val)? }
         return .Some(VAL_UNDEFINED)
     }
     if nat_id >= NAT_METHOD_BASE { return call_method_value(mut vm, nat_id - NAT_METHOD_BASE, this_val, arg_base, argc)? }
     if nat_id >= NAT_HOST_CUSTOM_BASE { return .Some(start_host_call(mut vm, nat_id - NAT_HOST_CUSTOM_BASE, arg_base, argc)?) }
 
-    if ((nat_id >= NAT_PROMISE_RESOLVE && nat_id <= NAT_PROMISE_RACE) || nat_id == NAT_PROMISE_ANY) && !is_object_value(this_val) { fail vm_throw_type_err(mut vm, "Promise.${ctor_name(vm, val_native(nat_id))} called on non-object") }
+    if ((nat_id >= NAT_PROMISE_RESOLVE && nat_id <= NAT_PROMISE_RACE) || nat_id == NAT_PROMISE_ANY) && !is_object_value(this_val) { fail vm_throw_type_err(mut vm, "${if nat_id == NAT_PROMISE_RESOLVE { "PromiseResolve" } else if nat_id == NAT_PROMISE_REJECT { "PromiseReject" } else { "Promise.${ctor_name(vm, val_native(nat_id))}" }} called on non-object") }
     match nat_id {
         NAT_CTOR_SET => .Some(construct_table(mut vm, TA_SET, arg_or_undef(vm, arg_base, argc, 0u64))?),
         NAT_CTOR_PROMISE => .Some(construct_promise(mut vm, arg_or_undef(vm, arg_base, argc, 0u64))?),
         NAT_PROMISE_RESOLVE => {
             let v: u64 = if argc > 0 { vm.regs[arg_base] } else { VAL_UNDEFINED }
-            if is_promise(v) { return .Some(v) }
+            if this_val != vm.promise_ctor_val { return .Some(with_constructor(mut vm, this_val, "resolve", [v])?) }
+            if is_promise(v) && !is_foreign(mut vm, v)? { return .Some(v) }
             let pid: u32 = vm.alloc_promise()?
             vm.promise_resolve_val(pid, v)?
             .Some(val_promise(pid))
         },
         NAT_PROMISE_REJECT => {
             let r: u64 = if argc > 0 { vm.regs[arg_base] } else { VAL_UNDEFINED }
+            if this_val != vm.promise_ctor_val { return .Some(with_constructor(mut vm, this_val, "reject", [r])?) }
             let pid: u32 = vm.alloc_promise()?
             vm.promise_reject_val(pid, r)
             .Some(val_promise(pid))
         },
-        NAT_PROMISE_ALL => .Some(vm.promise_all_impl(arg_or_undef(vm, arg_base, argc, 0u64), ALL_FULFILLED)?),
-        NAT_PROMISE_ALL_SETTLED => .Some(vm.promise_all_impl(arg_or_undef(vm, arg_base, argc, 0u64), ALL_SETTLED)?),
-        NAT_PROMISE_RACE => .Some(vm.promise_all_impl(arg_or_undef(vm, arg_base, argc, 0u64), ALL_RACE)?),
-        NAT_PROMISE_ANY => .Some(vm.promise_all_impl(arg_or_undef(vm, arg_base, argc, 0u64), ALL_ANY)?),
+        NAT_PROMISE_ALL => .Some(combine_promises(mut vm, this_val, arg_or_undef(vm, arg_base, argc, 0u64), ALL_FULFILLED)?),
+        NAT_PROMISE_ALL_SETTLED => .Some(combine_promises(mut vm, this_val, arg_or_undef(vm, arg_base, argc, 0u64), ALL_SETTLED)?),
+        NAT_PROMISE_RACE => .Some(combine_promises(mut vm, this_val, arg_or_undef(vm, arg_base, argc, 0u64), ALL_RACE)?),
+        NAT_PROMISE_ANY => .Some(combine_promises(mut vm, this_val, arg_or_undef(vm, arg_base, argc, 0u64), ALL_ANY)?),
         NAT_QUEUE_MICROTASK => {
             let f: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
             if !is_fn(f) { fail vm_throw_type_err(mut vm, "The \"callback\" argument must be of type function. Received ${vm.brief(f)}") }
