@@ -175,3 +175,118 @@ uint64_t bjs_jit_entropy(void) {
     }
     return v;
 }
+
+uint64_t bjs_jit_addr_of(uint64_t *p, size_t n) { (void)n; return (uint64_t)(uintptr_t)p; }
+uint64_t bjs_jit_get64(uint64_t a) { return *(uint64_t *)(uintptr_t)a; }
+void bjs_jit_put64(uint64_t a, uint64_t v) { *(uint64_t *)(uintptr_t)a = v; }
+uint64_t bjs_jit_addr_word(uint64_t *p) { return (uint64_t)(uintptr_t)p; }
+uint64_t bjs_jit_addr_bytes(uint8_t *p, size_t n) { (void)n; return (uint64_t)(uintptr_t)p; }
+#include <stdio.h>
+int32_t bjs_jit_trace(void) { return getenv("JIT_TRACE") != NULL; }
+void bjs_jit_say(uint64_t x) { fprintf(stderr, "%lld\n", (long long)x); }
+void bjs_jit_say_text(const uint8_t *p, size_t n) { fwrite(p, 1, n, stderr); }
+
+// ---------------------------------------------------------------------------
+// Machine code that asks the VM for something and then goes on
+//
+// To ask, such code returns to whoever started it; `bjs_jit_more` goes back in where it was. The VM is only
+// ever used by its owner that way. The code keeps what does not fit in registers in memory of its own, not on
+// the stack: to change the stack pointer would cost more than all the rest.
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    uint64_t what;       // 0: the code has ended
+    uint64_t a, b, n;
+    uint64_t args[8];
+    uint64_t answer;
+    uint64_t room;       // the code's own memory; two words in front of what x29 points to are for its end
+    uint64_t spare[2];
+    uint64_t host[20];   // registers of the other side while one of them runs, from byte 128
+    uint64_t own[20];    // from byte 288
+} jit_ask;
+
+#define ASK_ROOM (64u * 1024u)
+
+#if defined(__aarch64__)
+
+#define ASK_SAVE \
+    "stp x19, x20, [x9]\n" \
+    "stp x21, x22, [x9, #16]\n" \
+    "stp x23, x24, [x9, #32]\n" \
+    "stp x25, x26, [x9, #48]\n" \
+    "stp x27, x28, [x9, #64]\n" \
+    "stp x29, x30, [x9, #80]\n" \
+    "stp d8, d9, [x9, #96]\n" \
+    "stp d10, d11, [x9, #112]\n" \
+    "stp d12, d13, [x9, #128]\n" \
+    "stp d14, d15, [x9, #144]\n"
+#define ASK_TAKE \
+    "ldp x19, x20, [x9]\n" \
+    "ldp x21, x22, [x9, #16]\n" \
+    "ldp x23, x24, [x9, #32]\n" \
+    "ldp x25, x26, [x9, #48]\n" \
+    "ldp x27, x28, [x9, #64]\n" \
+    "ldp x29, x30, [x9, #80]\n" \
+    "ldp d8, d9, [x9, #96]\n" \
+    "ldp d10, d11, [x9, #112]\n" \
+    "ldp d12, d13, [x9, #128]\n" \
+    "ldp d14, d15, [x9, #144]\n"
+
+// Go on with the code. The processor pairs calls with returns to predict them: whoever calls this is
+// returned to by the next `bjs_jit_ask`, and the code is entered and left with plain jumps.
+__attribute__((naked, noinline, used)) uint64_t bjs_jit_more(uint64_t area) {
+    __asm__ volatile("add x9, x0, #128\n" ASK_SAVE "add x9, x0, #288\nldr x0, [x0, #96]\n" ASK_TAKE "br x30\n");
+}
+
+// Jumped to with the place to go on at in x30.
+__attribute__((naked, noinline, used)) uint64_t bjs_jit_ask(uint64_t area) {
+    __asm__ volatile("add x9, x0, #288\n" ASK_SAVE "add x9, x0, #128\nldr x0, [x0]\n" ASK_TAKE "ret\n");
+}
+
+// Jumped to at the end of the code.
+__attribute__((naked, noinline, used)) static void ask_end(uint64_t area) {
+    __asm__ volatile("add x9, x0, #128\nmov x0, #0\n" ASK_TAKE "ret\n");
+}
+
+uint64_t bjs_jit_go(uint64_t fn, uint64_t *state, size_t n, uint64_t area) {
+    jit_ask *q = (jit_ask *)(state + area);
+    (void)n;
+    if (fn == 0) return 0;
+    if (q->room == 0) {
+        q->room = (uint64_t)(uintptr_t)malloc(ASK_ROOM);
+        if (q->room == 0) abort();
+    }
+    uint64_t *f = (uint64_t *)(uintptr_t)(((q->room + 15) & ~(uint64_t)15) + 16);
+    f[-2] = (uint64_t)(uintptr_t)q;
+    f[-1] = (uint64_t)(uintptr_t)ask_end;
+    q->own[10] = (uint64_t)(uintptr_t)f;
+    q->own[11] = fn;
+    q->answer = (uint64_t)(uintptr_t)state;
+    return bjs_jit_more((uint64_t)(uintptr_t)q);
+}
+
+#else
+
+uint64_t bjs_jit_go(uint64_t fn, uint64_t *state, size_t n, uint64_t area) { (void)fn; (void)state; (void)n; (void)area; abort(); }
+uint64_t bjs_jit_more(uint64_t area) { (void)area; abort(); }
+uint64_t bjs_jit_ask(uint64_t area) { (void)area; abort(); }
+
+#endif
+
+uint64_t bjs_jit_ask_at(void) { return (uint64_t)(uintptr_t)bjs_jit_ask; }
+
+void bjs_jit_ask_free(uint64_t area) {
+    jit_ask *q = (jit_ask *)(uintptr_t)area;
+    free((void *)(uintptr_t)q->room);
+    q->room = 0;
+}
+
+uint64_t bjs_jit_resume(uint64_t *state, size_t n, uint64_t area) {
+    (void)n;
+    return bjs_jit_more((uint64_t)(uintptr_t)(state + area));
+}
+
+void bjs_jit_run_words(uint64_t fn, uint64_t *state, size_t n) {
+    (void)n;
+    (void)((jit_step_fn)(uintptr_t)fn)(state, NULL, 0, 0, 0.0, 0.0);
+}
