@@ -140,7 +140,7 @@ This is an interpreter, so long-running computation is much slower than in V8. [
 
 The commonly used parts of strict-mode ES5.1 and ES2015–ES2020, including classes, `async`/`await`, destructuring, `Map`, `Set`, and RegExp lookaround and named groups.
 
-The main things not supported are `new.target`, `Proxy`, `Intl`, `WeakRef`, wrapper objects, and classes that extend a built-in such as `Array`. `eval`, `Function`, and `import()` are left out for safety. Using any of these gives an error. Plain calls can nest 10,000 deep, calls through built-in functions less. The [main README](https://github.com/julionav/bloodjs#language-support) has a longer list and the differences from Node.
+The main things not supported are `new.target`, `Proxy`, `Intl`, `WeakRef`, wrapper objects, and classes that extend a built-in such as `Array`. `eval`, `import()`, and making functions from text with `Function` are left out for safety. Using any of these gives an error. Plain calls can nest 10,000 deep, calls through built-in functions less. The [main README](https://github.com/julionav/bloodjs#language-support) has a longer list and the differences from Node.
 
 ## Need native speed?
 

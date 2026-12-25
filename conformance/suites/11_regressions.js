@@ -731,6 +731,19 @@ const SNIPPETS = [
   "const a=[1,2];const r=a.map((x,i,all)=>String([all,5]));return r",
   "const a=[1];a.push(a,2);return String(a)",
   "const o={toString(){return \"t\"}};return [[1,[o]]+1,[[o,[o]],o].join(\"-\")]",
+  "return [typeof Function,Function.name,Function.length,(()=>1).constructor===Function,Math.max.constructor===Function,(class{}) instanceof Function,Map instanceof Function,Object.getPrototypeOf(parseInt)===Function.prototype].join()",
+  "return [async()=>1,function*(){},async function*(){}].map(f=>{const F=f.constructor;return [F.name,F.length,F===Function,f instanceof F,F.prototype===Object.getPrototypeOf(f),Object.getPrototypeOf(F)===Function].join()}).join(\"|\")",
+  "function f(a,b){}const d=JSON.stringify([Object.getOwnPropertyDescriptor(f,\"name\"),Object.getOwnPropertyDescriptor(f,\"length\")]);delete f.name;delete f.length;return [d,f.name===\"\",f.length,\"name\" in f,Object.hasOwn(f,\"name\")].join()",
+  "const f=Math.min;Object.defineProperty(f,\"name\",{value:\"least\"});const a=f.name;delete f.name;return [a,f.name===\"\",Object.getOwnPropertyDescriptor(f,\"name\")].join()",
+  "const T=Object.getPrototypeOf(Uint8Array);const g=k=>Object.getOwnPropertyDescriptor(T.prototype,k).get;const u=new Int16Array(new ArrayBuffer(8),2,2);return [T.name,Object.getPrototypeOf(Float64Array)===T,u instanceof T,g(\"byteLength\").call(u),g(\"byteOffset\").call(u),g(\"length\").call(u),g(\"buffer\").call(u)===u.buffer,g(\"length\").name,g(Symbol.toStringTag).call(u)].join()",
+  "const T=Object.getPrototypeOf(Uint8Array);return [()=>T(),()=>new T(1),()=>T.from([1]),()=>T.prototype.length].map(f=>{try{return f()}catch(e){return e.name+\": \"+e.message}}).join(\"|\")",
+  "Uint8Array.prototype.mine=1;const r=[new Uint8Array(1).mine,new Int8Array(1).mine,\"mine\" in new Uint8Array(1)];delete Uint8Array.prototype.mine;return r.join()",
+  "const size=Object.getOwnPropertyDescriptor(Map.prototype,\"size\").get;return [size.name,size.call(new Map([[1,2]]))].concat([()=>size.call(new Set),()=>size.call({}),()=>Map.prototype.size].map(f=>{try{return f()}catch(e){return e.message}})).join(\"|\")",
+  "const get=k=>Object.getOwnPropertyDescriptor(RegExp.prototype,k).get;return [get(\"source\").call(/a+/g),get(\"flags\").call(/a/gi),get(\"flags\").call({global:1,sticky:1}),get(\"global\").call(/a/),RegExp.prototype.source,RegExp.prototype.global].join()",
+  "return [()=>(()=>1).caller,()=>Math.max.arguments,()=>Array.caller,()=>{(()=>1).caller=1}].map(f=>{try{return f()}catch(e){return e.name}}).join()+(class{static caller=1}).caller",
+  "const is=f=>{try{Reflect.construct(function(){},[],f);return true}catch{return false}};return [Array,Map,Symbol,BigInt,String,Function,class{},Math.max,[].map,()=>1,async function(){},function*(){}].map(is).join()",
+  "delete Number.isInteger;let r;try{r=Number.isInteger(1)}catch(e){r=e.name}return [r,\"isInteger\" in Number,Number.isSafeInteger(1)].join()",
+  "const s=Symbol(\"a\");return [s[Symbol.toPrimitive]()===s,Object.getOwnPropertyDescriptor(Symbol.prototype,\"description\").get.call(s),(class{})[Symbol.hasInstance]({}),Function.prototype.toString===Object.prototype.toString].join()",
 ];
 
 // Programs Node refuses to parse. BloodJS must refuse them too, not run a guess at what was meant.
