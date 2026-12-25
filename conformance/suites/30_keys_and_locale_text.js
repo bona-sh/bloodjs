@@ -159,5 +159,9 @@ export default {
       name: "object_to_locale_string_calls_to_string",
       code: "const f = Object.prototype.toLocaleString;\nclass T { [Symbol.toStringTag] = 'T'; }\nreturn [f.call([1000, 2]), f.call(5000), f.call('s'), typeof f.call({ toString() { return {}; } }), f.call({ toString() { return 5; } }), new T().toLocaleString(), f === Array.prototype.toLocaleString, new Map().toLocaleString(), true.toLocaleString(), Symbol('q').hasOwnProperty('x')];",
     },
+    {
+      name: "json_after_closing_objects_with_the_same_first_keys",
+      code: "const out = [];\nfor (const close of [Object.seal, Object.preventExtensions, Object.freeze]) {\n  close({}); close({ id: 1 }); close({ id: 1, name: 2 });\n  const o = JSON.parse('{\"id\":3,\"name\":4,\"more\":{\"id\":5,\"new' + close.name + '\":6}}');\n  o.x = 1;\n  out.push(o, Object.isExtensible(o), JSON.parse('{\"' + close.name + '\":1}'));\n}\nreturn out;",
+    },
   ],
 };
