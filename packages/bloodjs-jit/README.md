@@ -69,7 +69,7 @@ npx bloodjs-jit --eval-fn fib 28 -e 'function fib(n){return n<=1?n:fib(n-1)+fib(
 
 ## Performance
 
-On 17 numeric kernels, the JIT is **2.8× faster than Node's V8** and **2.2× faster than Bun's JSC** by geomean. It wins 15 of 17 against V8 and 14 of 17 against JSC. That was measured on Linux x86-64, where the same compiler emits AVX instead of NEON code. We haven't measured this version on a Mac yet.
+On 17 numeric kernels, the JIT is **2.7× faster than Node's V8** and **2.4× faster than Bun's JSC** by geomean. It wins 15 of 17 against each. That was measured on Linux x86-64, where the same compiler emits AVX2 instead of NEON code. We haven't measured this version on a Mac yet.
 
 These are the kinds of loops the JIT was built for. [Full tables and scripts](https://github.com/julionav/bloodjs/tree/main/benchmarks).
 

@@ -1,12 +1,15 @@
 # BloodJS benchmarks
 
-Unless a table says otherwise, everything here was measured on a rented Linux x86-64 machine (4 cores of an AMD EPYC 9355P), with `bloodjs` 0.4.0 and `bloodjs-jit` 0.3.0. The tables for the `main` branch are marked: they come from machines of the same kind, on 25 December 2026, with the engine of commit `20010ea`. Every table has a script that reproduces it. Times are in **µs**, lower is faster. A ratio below 1 means BloodJS was slower. A second machine of the same kind gave ratios within 8% on every geomean in tables 1 to 3.
+Everything here was measured on 25 December 2026 with `bloodjs` 0.5.0 and `bloodjs-jit` 0.4.0, on rented Linux x86-64 machines (4 cores of an AMD EPYC). Every table has a script that reproduces it. Times are in **µs**, lower is faster. A ratio below 1 means BloodJS was slower.
+
+The machines are shared, so ratios move with what else runs on them. For table 1, a second run gave 3.14× against QuickJS instead of 3.45×. A run while the machine was busy gave 5.36×, which we don't use.
 
 | Script | What it measures |
 |---|---|
 | `node benchmarks/run_compare.mjs --passes 6` | Tables 1 to 3. Writes [`results.json`](results.json). |
 | `node benchmarks/run_general.mjs` | [Ordinary programs](#ordinary-programs), against QuickJS-NG. |
 | `node benchmarks/run_big_program.mjs` | [A big program](#a-big-program) of many small functions, against QuickJS-NG. |
+| `bloodjs --max-steps 2000000000 benchmarks/game_tick.js`, and the same file in `qjs` | [A whole game tick](#a-whole-game-tick), against QuickJS-NG. |
 | `node benchmarks/run_sandbox.mjs [path/to/quickjs-wasi]` | Sandbox start-up and one host call, against QuickJS-WASI. |
 | `node benchmarks/run_wasm_aot.mjs` | Table 5. |
 | `node benchmarks/run_cold_start.mjs` | Cold start of the native binary. |
@@ -28,59 +31,31 @@ Engines: QuickJS-NG 0.18, Hermes (`-O`, the v0.13.0 release, which reports itsel
 
 | Workload | BloodJS VM | QuickJS-NG | Hermes | vs QuickJS | vs Hermes |
 |---|---:|---:|---:|---:|---:|
-| `step_50` | 8.50 | 12.59 | 10.42 | 1.48× | 1.23× |
-| `step_500` | 95.00 | 130.97 | 108.33 | 1.38× | 1.14× |
-| `step_5000` | 983.33 | 1,399.15 | 1,066.67 | 1.42× | 1.08× |
-| `2000_homing_bullets` | 600.00 | 1,232.39 | 633.33 | 2.05× | 1.06× |
-| `1000_boids_flocking` | 4,583.33 | 7,237.15 | 7,816.67 | 1.58× | 1.71× |
-| `500_enemies_chase` | 100.00 | 192.97 | 121.67 | 1.93× | 1.22× |
-| `5000_particles_pool` | 1,066.67 | 1,572.50 | 1,250.00 | 1.47× | 1.17× |
-| `64_pvp_bots_ai` | 273.33 | 313.03 | 283.33 | 1.15× | 1.04× |
-| `tail_soa_1000` | 93.33 | 138.87 | 85.00 | 1.49× | 0.91× *(slower)* |
-| `ml_matmul_64` | 10,583.33 | 11,846.39 | 8,500.00 | 1.12× | 0.80× *(slower)* |
-| `ml_mlp_softmax_128` | 350.00 | 346.02 | 231.25 | 0.99× *(slower)* | 0.66× *(slower)* |
-| `audio_fm_synth_4096` | 460.94 | 711.77 | 432.29 | 1.54× | 0.94× *(slower)* |
-| `image_sobel_128` | 2,000.00 | 3,263.27 | 2,208.33 | 1.63× | 1.10× |
-| `physics_nbody_128` | 1,500.00 | 2,726.54 | 1,416.67 | 1.82× | 0.94× *(slower)* |
-| `quant_blackscholes_4096` | 958.33 | 2,699.44 | 1,104.17 | 2.82× | 1.15× |
-| `fib_28` | 11,000.00 | 28,226.71 | 19,250.00 | 2.57× | 1.75× |
-| `sieve_10k` | 550.00 | 459.14 | 368.75 | 0.83× *(slower)* | 0.67× *(slower)* |
-| `json_roundtrip_100` | 40.63 | 262.25 | 153.13 | 6.45× | 3.77× |
-| `oop_gc_churn_500` | 100.00 | 164.38 | 150.00 | 1.64× | 1.50× |
-| **Geomean** | | | | **1.66×** | **1.15×** |
-| **Rows won** | | | | 17/19 | 13/19 |
-
-### The `main` branch
-
-The same workloads and script with the engine of the `main` branch, on Linux x86-64, four passes:
-
-| Workload | BloodJS VM | vs QuickJS |
-|---|---:|---:|
-| `step_50` | 3.13 | 2.70× |
-| `step_500` | 29.04 | 2.90× |
-| `step_5000` | 297.80 | 2.85× |
-| `2000_homing_bullets` | 201.80 | 3.68× |
-| `1000_boids_flocking` | 1,677.76 | 2.54× |
-| `500_enemies_chase` | 32.52 | 3.61× |
-| `5000_particles_pool` | 264.53 | 3.77× |
-| `64_pvp_bots_ai` | 66.18 | 2.91× |
-| `tail_soa_1000` | 31.07 | 2.36× |
-| `ml_matmul_64` | 2,390.95 | 2.42× |
-| `ml_mlp_softmax_128` | 82.36 | 2.31× |
-| `audio_fm_synth_4096` | 237.42 | 1.90× |
-| `image_sobel_128` | 589.52 | 3.33× |
-| `physics_nbody_128` | 484.72 | 2.96× |
-| `quant_blackscholes_4096` | 420.08 | 3.40× |
-| `fib_28` | 2,770.60 | 6.06× |
-| `sieve_10k` | 116.98 | 2.20× |
-| `json_roundtrip_100` | 20.76 | 7.02× |
-| `oop_gc_churn_500` | 21.50 | 4.21× |
-| **Geomean** | | **3.14×** |
-| **Rows won** | | 19/19 |
+| `step_50` | 3.38 | 9.42 | 7.73 | 2.79× | 2.29× |
+| `step_500` | 30.98 | 111.63 | 77.78 | 3.60× | 2.51× |
+| `step_5000` | 328.28 | 917.74 | 783.33 | 2.80× | 2.39× |
+| `2000_homing_bullets` | 231.73 | 922.16 | 500.00 | 3.98× | 2.16× |
+| `1000_boids_flocking` | 1,881.51 | 5,588.80 | 5,650.00 | 2.97× | 3.00× |
+| `500_enemies_chase` | 34.75 | 137.65 | 91.67 | 3.96× | 2.64× |
+| `5000_particles_pool` | 282.59 | 1,184.14 | 883.33 | 4.19× | 3.13× |
+| `64_pvp_bots_ai` | 91.70 | 251.72 | 200.00 | 2.75× | 2.18× |
+| `tail_soa_1000` | 36.08 | 95.50 | 67.78 | 2.65× | 1.88× |
+| `ml_matmul_64` | 2,928.73 | 7,676.62 | 7,375.00 | 2.62× | 2.52× |
+| `ml_mlp_softmax_128` | 92.30 | 238.07 | 189.58 | 2.58× | 2.05× |
+| `audio_fm_synth_4096` | 267.31 | 590.80 | 333.33 | 2.21× | 1.25× |
+| `image_sobel_128` | 693.48 | 2,524.71 | 1,527.78 | 3.64× | 2.20× |
+| `physics_nbody_128` | 588.81 | 2,200.68 | 1,078.13 | 3.74× | 1.83× |
+| `quant_blackscholes_4096` | 470.78 | 2,022.47 | 843.75 | 4.30× | 1.79× |
+| `fib_28` | 3,281.15 | 21,186.10 | 18,500.00 | 6.46× | 5.64× |
+| `sieve_10k` | 140.68 | 295.12 | 250.00 | 2.10× | 1.78× |
+| `json_roundtrip_100` | 25.20 | 185.94 | 118.75 | 7.38× | 4.71× |
+| `oop_gc_churn_500` | 24.23 | 114.91 | 132.81 | 4.74× | 5.48× |
+| **Geomean** | | | | **3.45×** | **2.50×** |
+| **Rows won** | | | | 19/19 | 19/19 |
 
 ### Ordinary programs
 
-The workloads above are mostly game and number code, and the engine was tuned on them. [`general.js`](general.js) has 28 small programs of other kinds. With the `main` branch, on Linux x86-64:
+The workloads above are mostly game and number code, and the engine was tuned on them. [`general.js`](general.js) has 28 small programs of other kinds:
 
 | Program | BloodJS VM | QuickJS-NG | vs QuickJS |
 |---|---:|---:|---:|
@@ -123,7 +98,7 @@ Hermes is missing because the release we use cannot run `general.js`. We left ou
 
 ### A big program
 
-The programs above spend their time in a few loops. A large program often has none: it calls many functions of a line or two, which read variables of the function around them, on objects of many different layouts. `run_big_program.mjs` makes one with about 600 functions in 60 modules, each with its own object layout, and measures one frame of it. With the `main` branch, on Linux x86-64:
+The programs above spend their time in a few loops. A large program often has none: it calls many functions of a line or two, which read variables of the function around them, on objects of many different layouts. `run_big_program.mjs` makes one with about 600 functions in 60 modules, each with its own object layout, and measures one frame of it:
 
 | | One frame | vs QuickJS |
 |---|---:|---:|
@@ -132,35 +107,46 @@ The programs above spend their time in a few loops. A large program often has no
 
 A second run gave 1.18×, and a Mac (M4 Max) 1.34×. Here the cost of a call counts most, and the work that made the programs above faster helps little: before it, the ratio was 1.16× on Linux.
 
+### A whole game tick
+
+[`game_tick.js`](game_tick.js) runs a small game for 600 ticks: 150 walkers as class instances with states and targets, shots, a spatial grid of Maps, events, sorting, and text. It allocates as ordinary game scripts do. Medians of seven runs, in milliseconds:
+
+| | Median tick | Slowest 1% |
+|---|---:|---:|
+| BloodJS VM | 0.74 | 1.03 |
+| QuickJS-NG | 1.40 | 1.89 |
+
+Node with its JIT takes 0.12. All three end with the same world.
+
 ## 2. JIT against V8 and JSC with their JITs on
 
 | Workload | BloodJS JIT | JIT compile | Node V8 | Bun JSC | vs V8 | vs Bun |
 |---|---:|---:|---:|---:|---:|---:|
-| `step_50` | 0.48 | 728.33 | 3.05 | 2.42 | 6.35× | 5.04× |
-| `step_500` | 4.55 | 337.37 | 32.54 | 21.33 | 7.15× | 4.69× |
-| `step_5000` | 44.64 | 361.33 | 284.51 | 226.33 | 6.37× | 5.07× |
-| `2000_homing_bullets` | 26.56 | 1,055.71 | 66.42 | 87.46 | 2.50× | 3.29× |
-| `1000_boids_flocking` | 475.21 | 997.51 | 464.54 | 420.27 | 0.98× *(slower)* | 0.88× *(slower)* |
-| `500_enemies_chase` | 5.93 | 1,024.20 | 13.51 | 17.07 | 2.28× | 2.88× |
-| `5000_particles_pool` | 21.26 | 479.48 | 38.25 | 25.49 | 1.80× | 1.20× |
-| `64_pvp_bots_ai` | 7.65 | 622.48 | 11.12 | 7.47 | 1.45× | 0.98× *(slower)* |
-| `tail_soa_1000` | 5.96 | 350.90 | 15.17 | 11.62 | 2.55× | 1.95× |
-| `ml_matmul_64` | 86.87 | 324.50 | 326.11 | 211.20 | 3.75× | 2.43× |
-| `ml_mlp_softmax_128` | 6.50 | 679.93 | 12.69 | 7.97 | 1.95× | 1.23× |
-| `audio_fm_synth_4096` | 48.69 | 381.43 | 141.01 | 135.75 | 2.90× | 2.79× |
-| `image_sobel_128` | 28.25 | 413.11 | 74.93 | 67.39 | 2.65× | 2.39× |
-| `physics_nbody_128` | 39.36 | 657.43 | 66.60 | 59.73 | 1.69× | 1.52× |
-| `quant_blackscholes_4096` | 79.86 | 835.19 | 221.72 | 182.94 | 2.78× | 2.29× |
-| `fib_28` | 148.68 | 41.19 | 2,980.46 | 1,731.48 | 20.05× | 11.65× |
-| `sieve_10k` | 26.48 | 89.65 | 15.12 | 11.22 | 0.57× *(slower)* | 0.42× *(slower)* |
-| **Geomean** | | | | | **2.77×** | **2.22×** |
-| **Rows won** | | | | | 15/17 | 14/17 |
+| `step_50` | 0.38 | 806.93 | 2.76 | 1.79 | 7.26× | 4.71× |
+| `step_500` | 3.62 | 262.35 | 25.62 | 18.03 | 7.08× | 4.98× |
+| `step_5000` | 36.68 | 424.11 | 236.73 | 172.74 | 6.45× | 4.71× |
+| `2000_homing_bullets` | 21.18 | 1,107.02 | 47.14 | 67.45 | 2.23× | 3.18× |
+| `1000_boids_flocking` | 372.30 | 798.75 | 370.79 | 337.42 | 1.00× *(slower)* | 0.91× *(slower)* |
+| `500_enemies_chase` | 4.89 | 1,263.85 | 9.07 | 14.87 | 1.85× | 3.04× |
+| `5000_particles_pool` | 16.02 | 449.45 | 22.46 | 22.28 | 1.40× | 1.39× |
+| `64_pvp_bots_ai` | 5.28 | 609.00 | 9.08 | 6.22 | 1.72× | 1.18× |
+| `tail_soa_1000` | 4.66 | 304.48 | 10.88 | 9.77 | 2.33× | 2.10× |
+| `ml_matmul_64` | 63.50 | 312.19 | 219.87 | 158.59 | 3.46× | 2.50× |
+| `ml_mlp_softmax_128` | 5.37 | 655.69 | 8.06 | 6.14 | 1.50× | 1.14× |
+| `audio_fm_synth_4096` | 39.49 | 283.53 | 102.42 | 109.85 | 2.59× | 2.78× |
+| `image_sobel_128` | 24.11 | 455.65 | 50.12 | 52.44 | 2.08× | 2.18× |
+| `physics_nbody_128` | 30.36 | 456.86 | 51.70 | 49.03 | 1.70× | 1.61× |
+| `quant_blackscholes_4096` | 64.73 | 762.00 | 154.72 | 145.57 | 2.39× | 2.25× |
+| `fib_28` | 73.50 | 51.66 | 2,485.33 | 1,292.70 | 33.81× | 17.59× |
+| `sieve_10k` | 18.71 | 106.70 | 12.72 | 16.12 | 0.68× *(slower)* | 0.86× *(slower)* |
+| **Geomean** | | | | | **2.69×** | **2.41×** |
+| **Rows won** | | | | | 15/17 | 15/17 |
 
 What to know before you quote these:
 
 - **Most of the lead comes from SIMD.** Loops whose iterations don't depend on each other run four at a time, in 64-bit floats. V8 and JSC run one iteration at a time.
 - **These are the kernels the JIT was built for.** It handles numeric loops over typed arrays. `json_roundtrip_100` and `oop_gc_churn_500` are missing because it can't compile them.
-- **`fib_28` measures a shortcut.** For `f(n - 1) + f(n - 2)`, the JIT turns the second recursive call into a loop. Change the function to `f(n - 1) + f(n - 2) + 1` and the lead over Bun drops from about 12× to 1.1×.
+- **`fib_28` measures a shortcut.** For `f(n - 1) + f(n - 2)`, the JIT turns the second recursive call into a loop. Change the function to `f(n - 1) + f(n - 2) + 1` and the lead over Bun, about 18×, is gone: the JIT then takes 1,487 µs and Bun 1,256 µs.
 
 ## 3. `--aot` against V8 and JSC with their JITs on
 
@@ -168,16 +154,16 @@ Like the JIT, `--aot` computes in 64-bit floats and runs independent loops four 
 
 | Workload | BloodJS `--aot` | Node V8 | Bun JSC | vs V8 | vs Bun |
 |---|---:|---:|---:|---:|---:|
-| `step_50` | 0.30 | 3.05 | 2.42 | 10.17× | 8.07× |
-| `step_500` | 2.92 | 32.54 | 21.33 | 11.14× | 7.30× |
-| `step_5000` | 29.07 | 284.51 | 226.33 | 9.79× | 7.79× |
-| `2000_homing_bullets` | 15.20 | 66.42 | 87.46 | 4.37× | 5.75× |
-| `1000_boids_flocking` | 350.79 | 464.54 | 420.27 | 1.32× | 1.20× |
-| `500_enemies_chase` | 9.44 | 13.51 | 17.07 | 1.43× | 1.81× |
-| `5000_particles_pool` | 17.01 | 38.25 | 25.49 | 2.25× | 1.50× |
-| `64_pvp_bots_ai` | 6.61 | 11.12 | 7.47 | 1.68× | 1.13× |
-| `tail_soa_1000` | 4.07 | 15.17 | 11.62 | 3.73× | 2.86× |
-| **Geomean** | | | | **3.70×** | **3.12×** |
+| `step_50` | 0.26 | 2.76 | 1.79 | 10.62× | 6.88× |
+| `step_500` | 2.39 | 25.62 | 18.03 | 10.72× | 7.54× |
+| `step_5000` | 25.18 | 236.73 | 172.74 | 9.40× | 6.86× |
+| `2000_homing_bullets` | 12.08 | 47.14 | 67.45 | 3.90× | 5.58× |
+| `1000_boids_flocking` | 255.69 | 370.79 | 337.42 | 1.45× | 1.32× |
+| `500_enemies_chase` | 7.35 | 9.07 | 14.87 | 1.23× | 2.02× |
+| `5000_particles_pool` | 12.22 | 22.46 | 22.28 | 1.84× | 1.82× |
+| `64_pvp_bots_ai` | 3.97 | 9.08 | 6.22 | 2.29× | 1.57× |
+| `tail_soa_1000` | 3.28 | 10.88 | 9.77 | 3.32× | 2.98× |
+| **Geomean** | | | | **3.61×** | **3.29×** |
 | **Rows won** | | | | 9/9 | 9/9 |
 
 Up to 0.3.0, `--aot` computed in 32-bit floats and could give different results from JavaScript.
@@ -188,28 +174,23 @@ One script, one async host call, a fresh VM each time, on the same thread with t
 
 | | BloodJS (Wasm) | QuickJS-WASI 3.6.2 | Ratio |
 |---|---:|---:|---:|
-| Node 22 | 0.204 ms | 0.671 ms | 3.3× |
-| Bun 1.5 | 0.133 ms | 0.948 ms | 7.1× |
+| Node 22 | 0.203 ms | 0.579 ms | 2.9× |
+| Bun 1.5 | 0.173 ms | 0.543 ms | 3.1× |
 
-Each time is the fastest of five runs. The ratio varies: 3.1× to 4.2× on Node and 4.9× to 7.1× on Bun.
+Each time is the median of five runs. The ratio of a run varies: 2.4× to 3.3× on Node and 2.8× to 4.5× on Bun. On a slower day, seven runs on Node gave 0.32 ms against 0.86 ms.
 
-Starting an empty Worker takes about 35 ms on Node and 10 ms on Bun. If your sandbox starts one per script, that cost outweighs the choice of engine.
+Starting an empty Worker takes about 25 ms on Node and 7 ms on Bun. If your sandbox starts one per script, that cost outweighs the choice of engine.
 
-Native build:
+Native build, against the version before. Medians of five runs:
 
-| | BloodJS |
-|---|---:|
-| `Promise.all` fan-out, inside the VM | 6.8 µs |
-| Suspend → bytes → restore → resume | 50 µs, 5,219 bytes |
-| Cold start, whole process (regex + Promise + JSON) | 2.1 ms (QuickJS-NG: 2.3 ms; an empty process: 1.6 ms) |
-
-The `main` branch has more built-ins to set up and to save than 0.4.0. Medians of seven rounds on another Linux x86-64 machine, which was slower that day, so only compare within a row:
-
-| | BloodJS `main` | BloodJS 0.4.0 | QuickJS |
+| | BloodJS 0.5.0 | BloodJS 0.4.0 | QuickJS-NG |
 |---|---:|---:|---:|
-| Fresh sandbox + one async host call, Node 22 | 0.32 ms | 0.24 ms | 0.86 ms |
-| Cold start, whole process | 2.4 ms | 2.5 ms | 2.7 ms |
-| Suspend → bytes → restore → resume (fastest of each round) | 114 µs, 6,233 bytes | 73 µs, 5,219 bytes | not built in |
+| `Promise.all` fan-out, inside the VM | 11.3 µs | 7.0 µs | not measured |
+| Suspend → bytes → restore → resume | 85 µs, 6,233 bytes | 55 µs, 5,219 bytes | not built in |
+| Cold start, whole process (regex + Promise + JSON) | 1.1 ms | 1.0 ms | 1.4 ms |
+| Fresh Wasm sandbox + one async host call, Node 22 | 0.20 ms | 0.14 ms | 0.58 ms (QuickJS-WASI) |
+
+An empty process takes 0.8 ms of each cold start. Version 0.5.0 is slower than 0.4.0 here because it has more built-ins to set up and to save.
 
 ## 5. `--aot` compiled to Wasm
 
@@ -217,16 +198,16 @@ This compares AOT kernels inside the Wasm module with the same JavaScript run di
 
 | Workload | V8 JIT | Wasm `--aot` | Ratio |
 |---|---:|---:|---:|
-| `step_50` | 3.70 | 0.65 | 5.69× |
-| `step_500` | 35.87 | 5.65 | 6.35× |
-| `step_5000` | 355.54 | 63.15 | 5.63× |
-| `2000_homing_bullets` | 73.05 | 36.85 | 1.98× |
-| `1000_boids_flocking` | 537.17 | 441.66 | 1.22× |
-| `500_enemies_chase` | 15.35 | 12.15 | 1.26× |
-| `5000_particles_pool` | 54.36 | 25.84 | 2.10× |
-| `64_pvp_bots_ai` | 15.51 | 10.17 | 1.53× |
-| `tail_soa_1000` | 16.80 | 8.22 | 2.04× |
-| **Geomean** | | | **2.52×** |
+| `step_50` | 2.63 | 0.65 | 4.03× |
+| `step_500` | 45.16 | 8.03 | 5.63× |
+| `step_5000` | 234.35 | 58.03 | 4.04× |
+| `2000_homing_bullets` | 71.26 | 32.72 | 2.18× |
+| `1000_boids_flocking` | 607.53 | 502.29 | 1.21× |
+| `500_enemies_chase` | 9.51 | 8.42 | 1.13× |
+| `5000_particles_pool` | 37.65 | 18.79 | 2.00× |
+| `64_pvp_bots_ai` | 12.99 | 8.80 | 1.48× |
+| `tail_soa_1000` | 13.77 | 6.78 | 2.03× |
+| **Geomean** | | | **2.28×** |
 | **Rows won** | | | 9/9 |
 
 [`cf-worker/`](../cf-worker/) runs the same comparison inside Cloudflare Workers. We haven't published numbers from there.
@@ -242,4 +223,4 @@ Earlier versions of this page and the v0.2.0 release notes made claims that didn
 - **Psychoscript numbers** were removed, because nothing in this repo reproduces them.
 - **The tables for 0.2.0 and 0.3.0** let each engine time different frames of the games, and some frames cost more than others. The `--aot` rows also started from other positions. Every engine now times the same frames. Those tables came from a Mac, so their numbers can't be compared with these.
 - **"Hermes 0.13"**: the binary in that release reports version 0.12.0, so we name both.
-- **`--aot` "7.2× faster than V8"** (0.3.0) was measured with 32-bit math that could change results. The exact compiler is 3.7× faster on the machine above.
+- **`--aot` "7.2× faster than V8"** (0.3.0) was measured with 32-bit math that could change results. The exact compiler is 3.6× faster on the machine above.

@@ -98,6 +98,23 @@ export default {
 };
 ```
 
+## Give it to an AI agent
+
+Models are good at writing code, so give your agent one tool that runs it. One script can call many of your functions, filter what they return, and hand back only the answer. The rest never reaches the model's context.
+
+```ts
+// `runtime` is a Runtime with the functions the agent may use, as above
+async function runCode({ code }: { code: string }) {
+  const r = await runtime.execute(code);
+  return JSON.stringify(r.ok ? { value: r.value, logs: r.logs } : { error: r.error, logs: r.logs });
+}
+```
+
+- **Errors go back to the model**, which can fix its script: `ReferenceError: fetch is not defined`, `SyntaxError (1:11): unexpected token in expression`.
+- **A script that needs a person's approval** can be saved while it waits: see [Pause and resume](#pause-and-resume).
+- **Tell the model** to write plain JavaScript, not TypeScript, without `import`, `fetch`, or `setTimeout`.
+- **Check the arguments of your functions** as you would for a request from outside, because a script can call them with anything.
+
 ## Evaluate an expression
 
 ```ts
@@ -115,7 +132,7 @@ The script runs synchronously, but `evalSync` returns a promise because the Wasm
 
 ## Performance
 
-A fresh sandbox that makes one async host call takes about **0.20 ms on Node** and 0.13 ms on Bun, on a rented Linux x86-64 machine. The same test with QuickJS-WASI takes 0.67 ms and 0.95 ms.
+A fresh sandbox that makes one async host call takes about **0.20 ms on Node** and 0.17 ms on Bun, on a rented Linux x86-64 machine. The same test with QuickJS-WASI takes 0.58 ms and 0.54 ms.
 
 This is an interpreter, so long-running computation is much slower than in V8. [Full results and scripts](https://github.com/julionav/bloodjs/tree/main/benchmarks).
 
@@ -127,7 +144,7 @@ The main things not supported are `new.target`, `Proxy`, `Intl`, `WeakRef`, wrap
 
 ## Need native speed?
 
-The [GitHub repo](https://github.com/julionav/bloodjs) also has the native CLI, an ahead-of-time SIMD compiler, and an ARM64 JIT for numeric kernels. They are not part of this npm package.
+The [GitHub repo](https://github.com/julionav/bloodjs) also has the native CLI, an ahead-of-time SIMD compiler, and a JIT for numeric kernels. They are not part of this npm package.
 
 ## License
 
