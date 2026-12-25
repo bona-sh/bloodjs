@@ -9,8 +9,7 @@ export const BUILT_INS = {
   Object: "assign getOwnPropertyDescriptor getOwnPropertyDescriptors getOwnPropertyNames getOwnPropertySymbols hasOwn " +
     "is preventExtensions seal create defineProperties defineProperty freeze getPrototypeOf setPrototypeOf " +
     "isExtensible isFrozen isSealed keys entries fromEntries values groupBy",
-  "Object.prototype": "hasOwnProperty isPrototypeOf propertyIsEnumerable toString valueOf toLocaleString " +
-    "__defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__",
+  "Object.prototype": "hasOwnProperty isPrototypeOf propertyIsEnumerable toString valueOf toLocaleString",
   Array: "isArray from of",
   "Array.prototype": "at concat copyWithin fill find findIndex findLast findLastIndex lastIndexOf pop push reverse " +
     "shift unshift slice sort splice includes indexOf join keys entries values forEach filter flat flatMap map every " +
@@ -23,16 +22,16 @@ export const BUILT_INS = {
   "String.prototype": "at charAt charCodeAt codePointAt concat endsWith includes indexOf lastIndexOf localeCompare " +
     "match matchAll normalize padEnd padStart repeat replace replaceAll search slice split substr substring startsWith " +
     "toString trim trimStart trimLeft trimEnd trimRight toLocaleLowerCase toLocaleUpperCase toLowerCase toUpperCase " +
-    "valueOf",
+    "valueOf isWellFormed toWellFormed",
   Symbol: "for keyFor asyncIterator hasInstance isConcatSpreadable iterator match matchAll replace search species " +
     "split toPrimitive toStringTag unscopables",
   "Symbol.prototype": "toString valueOf",
   Date: "now parse UTC",
-  "Date.prototype": "toString toDateString toTimeString toISOString toUTCString toGMTString getDate setDate getDay " +
+  "Date.prototype": "toString toDateString toTimeString toISOString toUTCString getDate setDate getDay " +
     "getFullYear setFullYear getHours setHours getMilliseconds setMilliseconds getMinutes setMinutes getMonth setMonth " +
     "getSeconds setSeconds getTime setTime getTimezoneOffset getUTCDate setUTCDate getUTCDay getUTCFullYear " +
     "setUTCFullYear getUTCHours setUTCHours getUTCMilliseconds setUTCMilliseconds getUTCMinutes setUTCMinutes " +
-    "getUTCMonth setUTCMonth getUTCSeconds setUTCSeconds valueOf getYear setYear toJSON toLocaleString toLocaleDateString " +
+    "getUTCMonth setUTCMonth getUTCSeconds setUTCSeconds valueOf toJSON toLocaleString toLocaleDateString " +
     "toLocaleTimeString",
   Promise: "all allSettled any race resolve reject",
   "Promise.prototype": "then catch finally",

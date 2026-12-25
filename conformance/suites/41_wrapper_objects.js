@@ -80,7 +80,7 @@ export default {
       const churn = () => { const a = []; for (let i = 0; i < 40; i++) a.push('x' + i, { i }); }, L = (x) => { const s = S(x); s.toString = () => { churn(); return x + '!'; }; return s; };
       const list = [L('a'), L('b'), 'a!', L('c')]; list[0].toString = () => { list.length = 0; churn(); return 'a!'; }; const o = { 'a!': 1, 'b!': 2, 'c!': 3 };
       return [JSON.stringify(o, [L('a'), L('b'), 'a!']), JSON.stringify(o, list), JSON.stringify({ a: { b: 1 } }, null, L('-')), JSON.stringify([L('v'), { x: L('w') }], (k, v) => { churn(); return v; }), JSON.stringify(Object.assign(5, { get a() { churn(); return 'A' + 1; } }, { get b() { churn(); return ['b' + 2]; } })),
-        [L('a'), L('b')].join(L('+')), 'a!b!'.replace(L('a'), L('z')), 'a!b!'.split(L('a')), 'a'.anchor(L('n')), 'abcabc'.indexOf({ toString() { return 'b' + 'c'; } }, { valueOf() { churn(); return 2; } }), structuredClone([L('q'), O('c' + 1)]).join()];`),
+        [L('a'), L('b')].join(L('+')), 'a!b!'.replace(L('a'), L('z')), 'a!b!'.split(L('a')), 'a'.concat(L('n')), 'abcabc'.indexOf({ toString() { return 'b' + 'c'; } }, { valueOf() { churn(); return 2; } }), structuredClone([L('q'), O('c' + 1)]).join()];`),
     W("structured_clone", `
       const s = S('ab'); s.x = 1; const twice = { a: s, b: s, n: N(-0), t: B(true), g: O(5n) }, c = structuredClone(twice);
       return [typeof c.a, c.a === c.b, c.a === s, c.a + '', c.a.x, c.a.length, Object.is(c.n.valueOf(), -0), c.t.valueOf(), typeof c.g.valueOf(), c.n instanceof Number, kind(() => structuredClone(O(Symbol('q')))) !== undefined, structuredClone(S('q')) === structuredClone(S('q'))];`),
@@ -97,9 +97,6 @@ export default {
     W("reflection", `
       return [Reflect.construct(Number, ['5']) + 1, typeof Reflect.construct(String, ['a']), Reflect.construct(String, ['abc']).length, Reflect.getPrototypeOf(N(1)) === Number.prototype, Reflect.has(S('a'), 0), Reflect.get(S('ab'), 1), Reflect.get(S('ab'), 'length'), Reflect.ownKeys(S('ab')), Reflect.isExtensible(S('a')), Reflect.construct(Object, [1]) + 1];`),
     T("well_formed", `return ['ab'.isWellFormed(), 'a\\u{1F600}'.toWellFormed(), ''.isWellFormed(), String.prototype.isWellFormed.call(12), String.prototype.toWellFormed.call(12), String.prototype.isWellFormed.length];`),
-    T("html_methods", `
-      const names = ['anchor', 'big', 'blink', 'bold', 'fixed', 'fontcolor', 'fontsize', 'italics', 'link', 'small', 'strike', 'sub', 'sup'], p = String.prototype;
-      return names.map((n) => { const out = ['a<b'[n]('x"y"'), 'q'[n](), p[n].call(12), p[n].length, p[n].name]; try { p[n].call(null); } catch (e) { out.push(e.message); } return out; });`),
     W("order_of_conversions", `
       const text = { toString() { throw new Error('text'); } }, place = { valueOf() { throw new Error('place'); } };
       return ['indexOf', 'lastIndexOf', 'includes', 'startsWith', 'endsWith'].flatMap((m) => [err(() => 'abc'[m](text, place)), err(() => 'abc'[m]('a', place)), 'abcabc'[m]({ toString() { return 'bc'; } }, { valueOf() { return 2; } })]).concat([err(() => 'a'.includes(/a/, place))]);`),

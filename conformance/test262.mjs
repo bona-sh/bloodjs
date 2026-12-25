@@ -91,7 +91,7 @@ const LEFT_OUT = new Set(`Temporal ShadowRealm decorators explicit-resource-mana
   Array.fromAsync await-dictionary promise-try promise-with-resolvers Error.isError error-stack-accessor
   joint-iteration iterator-sequencing iterator-chunking iterator-includes Iterator.prototype.join upsert Math.sumPrecise
   json-parse-with-source regexp-modifiers regexp-v-flag regexp-duplicate-named-groups RegExp.escape legacy-regexp
-  String.prototype.isWellFormed String.prototype.toWellFormed nonextensible-applies-to-private symbols-as-weakmap-keys
+  __getter__ __setter__ nonextensible-applies-to-private symbols-as-weakmap-keys
   Symbol.species Symbol.match Symbol.matchAll Symbol.replace Symbol.search Symbol.split Symbol.isConcatSpreadable`.split(/\s+/));
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), "bloodjs-test262-"));
