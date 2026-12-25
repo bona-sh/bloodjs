@@ -139,7 +139,7 @@ Measured on 24 December 2026 with the `main` branch and QuickJS-NG 0.18, on the 
 | Fresh Wasm sandbox + one async host call, on Node | **0.22 ms** | 0.58 ms (QuickJS-WASI 3.6.2) |
 | Pause → save → restore → resume | **0.06 ms**, 6 KB | Not built in |
 | Memory of a small script, whole process (macOS arm64) | 1.6 MB | **1.3 MB** |
-| Native command, stripped | 4.2 MB | **1.7 MB** |
+| Native command, stripped | 4.4 MB | **1.7 MB** |
 | Wasm module | 3.5 MB | **0.6 MB** (QuickJS-WASI 3.6.2) |
 
 Start-up times are medians of seven rounds, and BloodJS was ahead in each. An empty process takes 1.2 ms of each cold start. Version 0.4.0 of BloodJS makes a Wasm sandbox in 0.15 ms: it has fewer built-ins to set up.
