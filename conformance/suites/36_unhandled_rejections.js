@@ -3,6 +3,7 @@
 const X = (name, code) => ({ name, mode: "exit_code", code: `${code}\nundefined;` });
 
 const SEEN = {
+  one_after_many_that_are_handled: "const ps = []; for (let i = 0; i < 150; i++) ps.push(Promise.reject(i)); for (let i = 0; i < 149; i++) ps[i].catch(() => {});",
   a_rejected_promise: "console.log('before'); Promise.reject(new RangeError('x')); console.log('after'); Promise.resolve().then(() => console.log('job'));",
   a_rejection_with_undefined: "Promise.reject();",
   a_handler_for_success_only: "const p = Promise.reject(1); p.then(() => {});",

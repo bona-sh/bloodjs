@@ -257,7 +257,7 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **JIT against the VM:** the same programs, and modules that call the `Math` functions on hard inputs, must give the same results bit for bit.
 - **Deep code:** the longest and deepest programs of 83 kinds that BloodJS accepts must run on a native stack of 512 KB, so nested code can't crash the host.
 - **Endless loops:** 18 programs that never finish must hang when compiled too, because an optimizer that drops such a loop returns a result JavaScript never gives.
-- **Conformance against Node:** [`conformance/`](conformance/) runs 2,904 snippets in BloodJS and Node and compares the results. BloodJS passes **2,879 (99.1%)**. The 25 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
+- **Conformance against Node:** [`conformance/`](conformance/) runs 2,938 snippets in BloodJS and Node and compares the results. BloodJS passes **2,913 (99.1%)**. The 25 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
 
 These run in the Blood test suite, the conformance runner, and the scripts in [`conformance/aot/`](conformance/README.md). The CI workflows are set up for Linux x64, Linux arm64, and macOS arm64, but haven't completed a run yet. The results here come from running the same steps by hand on macOS arm64 and Linux x64.
 
@@ -289,7 +289,7 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - `lastIndex` of a RegExp is a whole number: `re.lastIndex = -1` reads back as `0`.
 - The state of a RegExp match counts towards the memory limit, about 300 bytes for each repeat of a group (`(?:a|b)*`). Repeating a single character or class (`[ab]*`) takes none. Groups can nest up to 255 deep.
 - `JSON.parse` throws a `RangeError` for data nested more than 500 deep, and so does making a prototype chain longer than 1,000 objects.
-- Every kind of object takes properties of your own, also functions, arrays, Maps, typed arrays, and promises. Where a built-in function would have to use such a property and can't, it throws a `TypeError`: `finally` of a promise with its own `then`, resolving with a promise whose own `then` is not a function, and string methods given a RegExp with its own `exec` or `flags`.
+- Every kind of object takes properties of your own, also functions, arrays, Maps, typed arrays, and promises. Where a built-in function would have to use such a property and can't, it throws a `TypeError`: `finally` of a promise with its own `then`, resolving with a promise whose own `then` is not a function, and string methods given a RegExp with its own `exec`, `flags`, or flag such as `global`.
 - `localeCompare` and the `toLocale…` methods follow the rules of English. A locale with other rules throws an error: `es` for sorting, `tr` for upper case, `de` for numbers.
 - `Symbol.match`, `matchAll`, `replace`, `search`, `split`, `isConcatSpreadable`, and `species` exist, but built-in functions don't look for them on your objects.
 - A `BigInt` can have at most 2^20 bits. Going over throws a `RangeError`.
@@ -298,12 +298,15 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - Deeply nested code is refused with an error too, because the compiler uses the host's stack: about 110 parentheses, calls, or arrays inside each other, 140 `try`, 100 `if` or `while`, 60 `for` loops, functions, or classes, and 40 to 50 function or class expressions. `--aot` takes about 110 parentheses, but 45 `? :`, 28 `for` loops, and 27 function calls.
 - Built-in methods can't be replaced (`Array.prototype.map = …`), and neither can `Math`, those of its functions that compile to instructions (such as `Math.sin`), `NaN`, and `Infinity`: that throws a `TypeError`. Their property descriptors say so too.
 - You can add properties to the prototypes of `Object`, `Array`, `String`, `Number`, `BigInt`, `Map`, `Set`, `RegExp`, `ArrayBuffer`, `Iterator`, the error types, and the typed arrays, which all share one. All values see them, and `for…in` lists them. Accessors are refused there. The other built-in prototypes, such as those of `Boolean`, `Symbol`, `Date`, `Promise`, `WeakMap`, and functions, throw a `TypeError`.
-- The prototype of an array, function, `Map`, or other built-in value can't be changed, with `__proto__` or `Object.setPrototypeOf`, and such a value can't be the prototype of an object: both throw a `TypeError`. Built-in prototypes can: `Object.create(Array.prototype)` inherits `map` and the rest.
+- Arrays, strings, and typed arrays don't see a number that is a name on `Object.prototype` (`Object.prototype[3] = 'x'`, then `[1, 2][3]`), and a read-only property there doesn't stop an object from getting its own by assignment.
+- The prototype of a function can only be another function: `Child.__proto__ = Parent` works. That of a class that extends another, an array, a `Map`, or another built-in value can't be changed, with `__proto__` or `Object.setPrototypeOf`, and such a value can't be the prototype of an object: all throw a `TypeError`. Built-in prototypes can: `Object.create(Array.prototype)` inherits `map` and the rest.
+- A method that a getter returns is read after the arguments of its call when the getter comes from `Object.defineProperty` and not from a class or object literal. That shows only if both do something visible.
+- Error messages show at most the first 1,000 bytes of a value.
 - Array methods that change the array (such as `push`), and `concat`, `with`, `toSorted`, `toReversed`, and `toSpliced`, only work on real arrays. On an array-like object they throw a `TypeError`.
 - `arguments` is a real array: `Array.isArray(arguments)` is `true`.
 - Functions keep no source text: `String(fn)` gives `function name() { [native code] }`. `delete fn.name` throws.
 - `next` of one kind of built-in iterator also accepts an iterator of another kind.
-- `structuredClone` throws a plain `Error` for what it can't copy, such as a function.
+- `structuredClone` throws a plain `Error` for what it can't copy, such as a function or a symbol.
 - Promise callbacks can run in a slightly different order when a promise resolves to another promise.
 
 ## Limits
