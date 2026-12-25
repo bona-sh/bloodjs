@@ -1,8 +1,9 @@
-// node conformance/vm_fuzz.mjs [--bin PATH] [--base PATH] [--seed N] [--count N] [--kind loops|arrays|callbacks|calls|regex|text]
+// node conformance/vm_fuzz.mjs [--bin PATH] [--base PATH] [--seed N] [--count N] [--kind loops|arrays|callbacks|calls|generators|ints|objects|regex|text] [--gc-stress]
 //
 // Random programs for the interpreter's fast paths (num_loop, call_fast, cb_fast, the regular expression engine).
 // Each runs three times: normally, with `--no-fast-paths`, and in Node. The results must be the same, and the
-// first two must also take the same steps and hold the same memory. `--base` compares with an older build too.
+// first two must also take the same steps and hold the same memory. `--base` compares with an older build too,
+// `--gc-stress` with a run that collects garbage all the time.
 import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
@@ -353,6 +354,98 @@ const f0 = f;
 for (const x of [${deep.join(', ')}]) { f = f0; for (let i = 0; i < ${r.of(1, 3, 40)}; i++) { try { const v = f(x); if (i === 0) console.log(S(v)); } catch (err) { if (i === 0) console.log(err.name); } } }`;
 }
 
+/** Generators that delegate, throw and clean up, and loops over them that stop early, nest, or step the same one by hand. */
+function generators(r) {
+  const n = r.int(2, 7), out = [], num = () => r.of('1', '2', '-3', '0', '0.5', '7', '"s"');
+  let depth = 0, names = 0;
+  const some = (i) => (i > 0 && r.p(0.75) ? `g${r.int(0, i - 1)}(${r.of('a', '2', 'a - 1', '3')})` : r.of('[1, 2, 3]', '"hé漢"', '[]', 'new Set([4, 5])', 'own(3)', 'wrap(2)', 'shared', 'new Map([[1, 2]])', `new G(${r.int(0, 3)})`, 'obj.items(2)'));
+  const val = () => r.of('a', 'x', num(), 'a + x', 'x * 2', 'tick', '[a, x]');
+  // `gen`: which generator the statement is in, or -1 for an ordinary function
+  const stmt = (gen, loop) => {
+    const x = r.next(), inner = (l) => { depth++; const b = block(gen, l); depth--; return b; };
+    if (depth > 2 || x < 0.3) {
+      if (gen >= 0) return r.of(`yield ${val()};`, `yield ${val()};`, `x = yield ${val()};`, `x = (yield ${val()}) ?? 1;`, `log.push(yield a);`);
+      return `log.push(${val()});`;
+    }
+    if (x < 0.42) return gen >= 0 ? r.of(`x = yield* ${some(gen)};`, `yield* ${some(gen)};`, `log.push(yield* ${some(gen)});`) : `log.push([...${some(gen >= 0 ? gen : n)}].length);`;
+    if (x < 0.56) {
+      const v = `v${names++}`, label = r.p(0.2) ? `L${names++}: ` : '', it = r.p(0.12) ? 'held' : some(gen >= 0 ? gen : n);
+      return `${label}for (${r.of('const', 'let', 'var')} ${r.p(0.12) ? `[${v}, ${v}w = 1]` : v} of ${it}) { x = ${r.of(v, `${v} ?? 0`, 'x + 1')}; ${inner([...loop, label.slice(0, -2)])} }`;
+    }
+    if (x < 0.64) return `for (let i = 0; i < ${r.int(1, 4)}; i++) { ${inner([...loop, ''])} }`;
+    if (x < 0.74) return `try { ${inner(loop)} } ${r.of(`catch (e) { log.push(e.name); ${inner(loop)} }`, `finally { log.push('f'); ${r.p(0.4) ? inner(loop) : ''} }`, `catch { x = 1; } finally { log.push(x); }`)}`;
+    if (x < 0.8) return `if (${r.of('x > 1', 'tick % 3 === 0', 'a < 2', 'x === 0')}) { ${inner(loop)} }`;
+    if (x < 0.86 && loop.length) { const l = r.of(...loop); return `if (${r.of('x > 1', 'tick % 4 === 1', 'true', 'a === 2')}) ${r.of('break', 'continue')}${l ? ` ${l}` : ''};`; }
+    if (x < 0.9) return `if (tick % 5 === 2) throw new RangeError('r');`;
+    if (x < 0.94) return `if (${r.of('x === 2', 'tick % 6 === 1')}) return ${val()};`;
+    return r.of('x = held.next(x).value;', `x = held.${r.of('return', 'throw')}(new TypeError('h')).value;`, `[x] = ${some(gen >= 0 ? gen : n)};`, `x = plain(a);`, `x = [1, 2].map((q) => { let s = 0; for (const z of ${some(gen >= 0 ? gen : n)}) { s += 1; if (s > 3) break; } return s + q; })[1];`, 'null.x;');
+  };
+  const block = (gen, loop) => r.list(r.int(1, depth > 1 ? 2 : 3), () => stmt(gen, loop)).join(' ');
+  for (let i = 0; i < n; i++) {
+    const many = r.p(0.05) ? `let ${r.list(r.of(60, 230), (j) => `r${j} = a`).join(', ')};` : '';
+    out.push(`function* g${i}(a) { let x = 0; if (++tick > 3000) return 0; ${many} ${block(i, [])}${r.p(0.3) ? ` return ${val()};` : ''} }`);
+  }
+  out.push(`function deep(a) { let x = 0; if (++tick > 3000) return 0; ${block(-1, [])} return x; }
+function plain(a) { if (level > 4) return 0; level++; try { return deep(a); } finally { level--; } }`);
+  const upset = r.p(0.85) ? '' : r.of(`g0.prototype.next = function () { return { done: tick++ > 3, value: 9 }; };`, `g0.prototype[Symbol.iterator] = function () { return [7, 8][Symbol.iterator](); };`, `if (k === 1) { const P = Object.getPrototypeOf(Object.getPrototypeOf(g0(1))), was = P.next; P.next = function (v) { tick += 10; return was.call(this, v); }; }`, `g0.prototype = null;`, `g0.prototype.return = function () { log.push('ret'); return {}; };`);
+  const uses = r.list(r.int(1, 4), () => {
+    const it = `g${r.int(0, n - 1)}(${r.int(0, 3)})`, stop = r.p(0.8) ? `if (++c > ${r.of(2, 5, 20)}) ${r.of('break', 'break', `throw new Error('b')`)};` : 'if (++c > 300) break;';
+    return r.of(
+      `for (const v of ${it}) { ${stop} log.push(v); }`, `for (const v of ${it}) { ${stop} for (const w of ${some(n)}) { log.push(v, w); if (c > 9) break; } }`, `const h = held = ${it}; for (const v of h) { ${stop} log.push(v, h.next(c)); }`,
+      `const h = ${it}; for (const v of h) { ${stop} } for (const v of h) log.push('again', v);`, `const h = ${it}; log.push(h.next(), h.next(5), h.${r.of('return(3)', `throw(new Error('t'))`, 'next(1)')}, h.next());`, `const [p, q, ...z] = ${it}; log.push(p, q, z.length);`, `log.push(plain(${r.int(0, 3)}));`, `log.push(Array.from(${it}, (v) => v).length);`,
+    );
+  });
+  return `let tick = 0, level = 0, held = [][Symbol.iterator](); const log = [];
+const own = (n) => { let i = 0; const it = { next(v) { return { done: ++i > n, value: i }; }, ${r.p(0.7) ? `return(v) { log.push('own'); return {}; },` : ''} [Symbol.iterator]() { return this; } }; return it; };
+const wrap = (n) => ({ *[Symbol.iterator]() { try { for (let i = 0; i < n; i++) yield i; } finally { log.push('w'); } } });
+class G { constructor(n) { this.n = n; } *[Symbol.iterator]() { for (let i = 0; i < this.n; i++) yield this; } toJSON() { return this.n; } }
+const obj = { k: 3, *items(n) { while (n-- > 0) yield this.k + n; } }, shared = [6, 7];
+${out.join('\n')}
+function run(k) { log.length = 0; let c = 0; held = g0(2); ${upset} ${uses.map((u) => `try { c = 0; ${u} } catch (e) { log.push(e.name); }`).join('\n  ')}\n  return S(log.slice(0, 200)) + log.length; }
+for (let k = 0; k < ${r.of(1, 2, 4)}; k++) console.log(run(k), tick);`;
+}
+
+/** Objects with names made while running, and changes that make what was remembered about a property wrong. */
+function objects(r) {
+  const num = () => r.of('1', '2', '-3', '0', '0.5', '7', 'i', 'i * 2', '"s"', '{ a: i }', '[i]', 'undefined');
+  const wide = r.p(0.3) ? r.of(40, 200, 1500) : 9;
+  const name = () => r.of('a', 'b', 'c', 'k1', 'k2', 'k3', 'length', 'toString', 'constructor', 'x1');
+  const key = () => r.of(`'k' + (i % ${wide})`, `'k' + (i % 4)`, `'k' + (i % 4)`, `NAMES[i % NAMES.length]`, 'String(i % 5)', 'i % 5', `'abc'[i % 3]`, `'xk1yk2'.slice(1 + 3 * (i % 2), 3 + 3 * (i % 2))`, `'${name()}'`, `(i % 3) / 2`, `'-' + (i % 2)`, `SYM[i % 2]`, '`k${i & 3}`', `'0' + (i % 3)`, `'a long name that is not kept in a table ' + (i % 3)`);
+  const O = () => r.of('o', 'o', 'p', 'q', 'c', 'D[i % D.length]', 'D[i & 1]'), A = () => r.of('A', 'A', 'B', 'F', 'M[i % M.length]', 'M[1]', 'T'), ix = () => r.of('i', 'i % 5', 'i + 1', 'i - 1', 'i & 3', 'j', 'j + 1', 'j - 2', 'i / 2', '-1', `'1'`, '1.5', `${r.of('A', 'B')}.length`, `${r.of('A', 'B')}.length - 1`);
+  const guard = (x) => r.p(0.6) ? `try { ${x} } catch (e) { h(e.name); }` : `if (i % 7 !== 3) { try { ${x} } catch (e) { h(e.name); } }`;
+  const change = () => { const o = r.of('o', 'p', 'q', 'c', 'D[0]'), n = `'${name()}'`; return r.of(
+    `delete ${o}[${key()}];`, `delete ${o}.${r.of('a', 'b', 'k1', 'k2')};`, `Object.defineProperty(${o}, ${n}, { get() { return ${num()} ?? 1; }, configurable: true });`, `Object.defineProperty(${o}, ${n}, { value: 5, writable: false, configurable: true });`,
+    `Object.defineProperty(${o}, ${n}, { get() { return this.a; }, set(v) { this.b = v; }, configurable: true, enumerable: true });`, `Object.freeze(${r.of(o, 'A', 'B', 'M[1]')});`, `Object.seal(${r.of(o, 'B')});`, `Object.preventExtensions(${r.of(o, 'B')});`, `Object.setPrototypeOf(${r.of('o', 'q', 'D[0]')}, ${r.of('p', '{ k1: 8, k2: 9 }', 'null', 'C.prototype')});`,
+    `C.prototype.${name()} = 4;`, `C.prototype.k1 = 4;`, `delete C.prototype.k1;`, `o = { ...o };`, `o = {};`, `A.length = ${r.int(0, 6)};`, `B.push(i);`, `A = A.slice();`, `D.push({ b: 1, a: i });`, `Object.assign(o, { k1: 1, z: i });`); };
+  const op = () => { const x = r.next();
+    if (x < 0.16) return `h(${O()}[${key()}]);`;
+    if (x < 0.32) return `${O()}[${key()}] = ${num()};`;
+    if (x < 0.4) return `const w = ${O()}, y = ${key()}; w[y] = typeof w[y] === 'number' ? w[y] + 1 : 1;`;
+    if (x < 0.48) return `h(${O()}.${name()});`;
+    if (x < 0.55) return `${O()}.${name()} = ${num()};`;
+    if (x < 0.64) return `h(${A()}[${ix()}]);`;
+    if (x < 0.73) return `${A()}[${r.of(ix(), 'i % 6')}] = ${r.of(num(), num(), 'true', 'NaN', '300', '-1.5')};`;
+    if (x < 0.8) return `h(M[${ix()}][${ix()}]);`;
+    if (x < 0.87) return `h(${r.of('D', 'D', 'M', 'A')}[${ix()}].${name()});`;
+    if (x < 0.92) return `h(${key()} in ${O()});`;
+    if (x < 0.95) return `h(Object.keys(${O()}).length); for (const z in ${O()}) h(z);`;
+    return `let z = ${r.of('M', 'D')}; z = z[${r.of('i & 1', '1', 'j')}]; h(z);`; };
+  const lines = r.list(r.int(2, 7), () => guard(op()));
+  for (let j = r.int(0, 3); j > 0; j--) lines.splice(r.int(0, lines.length), 0, `if (i === ${r.int(1, 30)}) { ${guard(change())} }`);
+  const make = `o = { a: 1, b: 2, k1: 3 }, p = { k2: 1, c: 'c' }, q = Object.create(p), c = new C(2), A = [1, 2, 3, 4], B = [${r.list(r.int(0, 6), num).join(', ').replaceAll(/\bi\b/g, '1')}], F = Object.freeze([1, { a: 2 }]), M = [[1, 2, 3], [4, 5], 'str', { 0: 7, length: 9 }], D = [{ a: 1, b: 2 }, { b: 1, a: 2 }, { k1: 5 }, c], T = new ${r.of('Uint8Array', 'Float32Array', 'Float64Array', 'Int32Array')}(6)`;
+  return `const NAMES = ['a', 'b', 'k1', 'k2', 'zz', '__p', 'length'], SYM = [Symbol('s'), Symbol.iterator];
+class C { constructor(a) { this.a = a; } get b() { return this.a + 1; } set b(v) { this.a = v; } k2() { return 1; } #u = 3; get c() { return this.#u; } set c(v) { this.#u = v; } }
+let sum = 0; const seen = []; const h = (v) => { const s = typeof v === 'function' ? 'fn' : typeof v === 'symbol' ? 'sym' : typeof v === 'object' && v !== null ? (Array.isArray(v) ? 'A' + v.length : 'O' + Object.keys(v).length) : S(v); for (let i = 0; i < s.length; i++) sum = (sum * 31 + s.charCodeAt(i)) | 0; if (seen.length < 60) seen.push(s); };
+function run(n) {
+  let ${make};
+  for (let i = 0, j = 0; i < n; i++, j = (j + 3) % 4) {
+    ${lines.join('\n    ')}
+  }
+  h(Object.keys(o).join()); h(Object.keys(p).join()); h(A.length); h(all(T)); h(B.length); for (const v of A) h(v); for (const v of D) h(Object.keys(v).join());
+}
+${r.p(0.3) ? 'globalThis.a = 1;\n' : ''}for (const n of [${r.of('5, 40', '40', '3, 3, 60', String(wide * 2 + 7))}]) { run(n); console.log(sum, seen.join(' ')); seen.length = 0; }`;
+}
+
 /** Regular expressions over ASCII text: matches, groups, positions, replacements. */
 function regex(r) {
   const atom = (d) => r.of('a', 'b', 'c', '1', ' ', 'ab', '.', '\\d', '\\w', '\\s', '\\D', '\\W', '[a-c]', '[^a]', '[0-9b]', '[^\\d ]', '\\b', '\\.', 'A', ...(d < 2 ? [`(${alt(d + 1)})`, `(?:${alt(d + 1)})`, `(${alt(d + 1)})`, `(?=${alt(d + 1)})`, `(?!${alt(d + 1)})`, `(?<n${d}${r.int(0, 99999)}>${alt(d + 1)})`] : []));
@@ -418,9 +511,67 @@ for (let k = 0; k < 3; k++) { ${gen ? `const it = run(param); let x = it.next(),
 console.log(cut(kept), cut(last), cut(box && box.v), cut(Object.keys(o)), cut([...m.keys()]), param);`;
 }
 
-const KINDS = { loops: (r) => new Loops(r).program(), arrays, callbacks, calls, regex, text };
+/** Loops of integer arithmetic: hashes, generators of random numbers, positions in a grid. Their variables turn out to hold
+ *  larger numbers, fractions or other things on some calls, or half way. */
+function ints(r) {
+  const src = [], big = () => r.of('31', '33', '65599', '16807', '1103515245', '1664525', '-7', '2654435761', '5', '0', '4294967295', '69069');
+  const add = () => r.of('12345', '1013904223', '1', '-1', '0', '7', '2147483647', '-2147483648');
+  const mask = () => r.of('255', '65535', '0x7fffffff', '-1', '1023', '-256');
+  const FN = r.int(2, 4);
+  for (let f = 0; f < FN; f++) {
+    const vars = ['h', 's', 't', 'u'], v = () => r.of(...vars), w = () => r.of('W', 'H', 'n', 'x', 'y');
+    let id = 0;
+    const lv = [];
+    const at = () => (lv.length ? r.of(...lv, ...lv, v()) : v());
+    const e = (d = 0) => {
+      const x = r.next();
+      if (d > 3 || x < 0.2) return r.of(at, at, v, w, () => String(r.int(-9, 40)))();
+      if (x < 0.36) return `(${e(d + 1)} * ${r.of(big, big, w, v, at)()} + ${r.of(at, add, v, () => e(d + 1))()})`;
+      if (x < 0.42) return `(${r.of(add, at)()} - ${e(d + 1)} * ${r.of(at, big, v)()})`;
+      if (x < 0.52) return `(${e(d + 1)} ${r.of('+', '-', '+', '*')} ${e(d + 1)})`;
+      if (x < 0.62) return `((${at()} + ${at()} + ${w()}) % ${r.of(w, w, () => r.of('7', '1000003', '2147483647', '-5', '4294967291'))()})`;
+      if (x < 0.8) return `(${e(d + 1)} ${r.of('|', '|', '&', '^', '^', '<<', '>>', '>>>')} ${r.of(() => '0', () => '0', () => r.of('1', '5', '7', '13', '16', '31', '32'), mask, () => e(d + 1))()})`;
+      if (x < 0.87) return `(${v()} ${r.of('^', '|', '+')} (${v()} ${r.of('<<', '>>>', '>>')} ${r.of('13', '17', '5', '1')}))`;
+      if (x < 0.95) return `A[${r.of(() => `${at()} * W + ${at()}`, () => `((${at()} + ${at()} + H) % H) * W + (${at()} + ${at()} + W) % W`, () => `${e(d + 1)} & 63`, at)()}]`;
+      return r.of(() => `(-(${e(d + 1)}))`, () => `(~${e(d + 1)})`, () => `(${e(d + 1)} / 2)`, () => `Math.floor(${e(d + 1)} / 3)`)();
+    };
+    const st = (d) => {
+      const x = r.next();
+      if (x < 0.3) return `${v()} = ${e()} ${r.of('| 0', '| 0', '>>> 0', '& ' + mask(), '>> 1', '^ ' + v(), '')};`;
+      if (x < 0.45) return `${v()} ${r.of('+=', '^=', '-=', '|=', '*=', '&=')} ${e(1)};`;
+      if (x < 0.55) return `{ const k = ${e(1)}; ${v()} = ${r.of('k', '(k * 31 + ' + at() + ')', '(k ^ k >>> 15)', '(k + k)')} | 0; ${r.p(0.3) ? `${v()} = k;` : ''} }`;
+      if (x < 0.63) return `A[${r.of(() => `${e(2)} & 63`, () => `${at()} * W + ${at()}`, at)()}] = ${e(1)};`;
+      if (x < 0.75) return `if (${e(2)} ${r.of('<', '===', '>', '!==')} ${e(2)}) ${st(d + 1)}`;
+      if (x < 0.8) return `if (${at()} || ${v()}) ${st(d + 1)}`;
+      if (d < 3) return loop(d + 1);
+      return `${v()}++;`;
+    };
+    const loop = (d) => {
+      const i = `i${id++}`, from = r.of('0', '0', '-1', '1'), to = d > 1 ? r.of('1', '3', '9', 'W') : r.of('n', '40', '90', 'W * H'), sum = r.p(0.2);
+      lv.push(i);
+      const b = r.list(r.int(1, 3), () => st(d)).join(' ');
+      lv.pop();
+      return `for (${r.of('var', 'let')} ${i} = ${from}; ${i} ${r.of('<', '<=')} ${to}; ${i}${r.of('++', '++', '++', ' += 2')}) { ${b}${sum ? ` ${v()} += ${i};` : ''} }`;
+    };
+    let body = r.list(r.int(1, 3), () => loop(1)).join('\n  ');
+    if (r.p(0.2)) body = `try { ${body}\n  if (t & 1) none.p; } catch (e) { h = h + s; }`;
+    const tail = r.of('', '', 'const z = () => 1; h += z();', 'const z = () => s; h += z();');
+    src.push(`function f${f}(n, W, H, x, y, h, s) {\n  var t = ${r.of('0', '1', 'x', '0.5')}, u = ${r.of('0', 'y', 'n')};\n  ${body}\n  ${tail} return S(h) + ' ' + S(s) + ' ' + S(t) + ' ' + S(u); }`);
+  }
+  const num = () => r.of('0', '1', '3', '-2', '17', '2147483646', '-2147483648', '2.5', '4294967295', '6 / 2', '-0', '1e9', 'NaN', '"7"', 'undefined', '9007199254740993', '1e300');
+  const small = () => r.of('0', '1', '3', '-2', '17', '5', '9', '6 / 2');
+  const elem = r.of('i', 'i * 7919 & 1023', 'i % 5 === 4 ? i / 2 : i', 'i * 2654435761 >>> 0', 'i < 40 ? i : 0.5', 'i === 30 ? "3" : i', '(i * 2654435761) | 0');
+  src.unshift(`const A = ${r.of('[]', '[]', 'new Int32Array(64)', 'new Uint32Array(64)', 'new Float64Array(64)', 'new Uint8Array(64)')}; for (let i = 0; i < 64; i++) A[i] = ${elem};`);
+  for (let c = 0; c < 7; c++) {
+    const g = c < 3 ? small : num;
+    src.push(`console.log(f${r.int(0, FN - 1)}(${r.of('30', '70', '12', '31.5')}, ${r.of('8', '8', '7', '6.5', '16 / 2', '0')}, ${r.of('8', '4', '3', '8.5')}, ${g()}, ${g()}, ${g()}, ${g()}));`);
+  }
+  return SHOW + src.join('\n') + '\nconsole.log(all(A));';
+}
+
+const KINDS = { loops: (r) => new Loops(r).program(), arrays, callbacks, calls, generators, ints, objects, regex, text };
 export function generate(seed, kind) {
-  const names = ['loops', 'loops', 'text', 'arrays', 'loops', 'calls', 'callbacks', 'regex'];
+  const names = ['loops', 'generators', 'text', 'arrays', 'ints', 'loops', 'calls', 'callbacks', 'regex', 'objects'];
   const k = kind ?? names[seed % names.length];
   return `// ${k} ${seed}\n${SHOW}try {\n${KINDS[k](new Rng(seed))}\n} catch (e) { console.log('throws', e.name); }\n`;
 }
@@ -462,7 +613,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const one = async (i) => {
     const src = generate(i, kind), file = join(dir, `seed${i}.js`), truth = nodeOutput(src);
     writeFileSync(file, src);
-    const [fast, slow, old] = await Promise.all([run(bin, ['--stats', file]), run(bin, ['--stats', '--no-fast-paths', file]), base ? run(base, [file]) : null]);
+    const [fast, slow, old, gc] = await Promise.all([run(bin, ['--stats', file]), run(bin, ['--stats', '--no-fast-paths', file]), base ? run(base, [file]) : null, process.argv.includes('--gc-stress') ? run(bin, ['--gc-stress', file]) : null]);
     const say = [];
     if (fast.bad !== slow.bad) say.push(`fast: ${fast.bad || 'ok'}, plain: ${slow.bad || 'ok'}`);
     if (fast.out !== slow.out) say.push('the fast paths change the result');
@@ -471,6 +622,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const slack = src.startsWith('// calls') ? 512 : 0;
     if (Math.abs(fast.memory - slow.memory) > slack && !fast.bad && !slow.bad) say.push(`memory ${fast.memory}, plain ${slow.memory}`);
     if (old && old.out !== slow.out) say.push('differs from --base');
+    if (gc && !fast.bad && (gc.bad || gc.out !== fast.out)) say.push(`collecting garbage all the time changes the result ${gc.bad}`);
     if (say.length === 0 && !fast.bad && truth !== null && fast.out !== truth) {
       if (old) elsewhere++;   // an older difference to Node: not the fast paths
       else say.push('differs from Node');
