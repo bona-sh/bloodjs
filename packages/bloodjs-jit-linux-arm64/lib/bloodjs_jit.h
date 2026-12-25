@@ -39,6 +39,7 @@ extern double bjs_jit_m_exp(double x);
 extern double bjs_jit_m_expm1(double x);
 extern double bjs_jit_m_fmod(double a, double b);
 extern double bjs_jit_m_hypot(double a, double b);
+extern double bjs_jit_m_hypot3(double a, double b, double c);
 extern double bjs_jit_m_hypot8(double a, double b, double c, double d, double e, double f, double g, double h);
 extern double bjs_jit_m_ln(double x);
 extern double bjs_jit_m_log10(double x);
