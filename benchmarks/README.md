@@ -4,6 +4,8 @@ Everything here was measured on 25 December 2026 with `bloodjs` 0.5.0 and `blood
 
 The machines are shared, so ratios move with what else runs on them. For table 1, a second run gave 3.14× against QuickJS instead of 3.45×. A run while the machine was busy gave 5.36×, which we don't use.
 
+The [Benchmarks workflow](../.github/workflows/bench.yml) runs on GitHub's own shared machines, and their speed changes from run to run. Its numbers are not comparable with the ones here or with earlier ones; only the engines within one of its runs can be compared.
+
 | Script | What it measures |
 |---|---|
 | `node benchmarks/run_compare.mjs --passes 6` | Tables 1 to 3. Writes [`results.json`](results.json). |

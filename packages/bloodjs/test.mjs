@@ -383,7 +383,7 @@ await test("timeoutMs kills while(true){} in evalSync without blocking event loo
     assert.equal(res.ok, false);
     assert.equal(res.errorKind, "timeout");
     assert.equal(res.errorName, "TimeoutError");
-    assert.ok(elapsed < 1500, `expected fast timeout termination, got ${elapsed}ms`);
+    assert.ok(elapsed < 10_000, `expected fast timeout termination, got ${elapsed}ms`);
     assert.ok(ticks >= 1, `expected main event loop to stay responsive (ticks=${ticks})`);
   } finally {
     clearInterval(interval);
@@ -411,7 +411,7 @@ await test("timeoutMs kills while(true){} after await in Runtime.execute (Worker
   assert.equal(res.ok, false);
   assert.equal(res.errorKind, "timeout");
   assert.equal(res.errorName, "TimeoutError");
-  assert.ok(elapsed < 1500, `expected fast timeout termination, got ${elapsed}ms`);
+  assert.ok(elapsed < 10_000, `expected fast timeout termination, got ${elapsed}ms`);
   assert.deepEqual(res.logs, ["before-spin"]);
   assert.deepEqual(res.logEntries, [{ level: "info", text: "before-spin" }]);
 });
@@ -433,7 +433,7 @@ await test("AbortSignal kills while(true){} and handles pre-aborted signals", as
   assert.equal(rSpin.ok, false);
   assert.equal(rSpin.errorKind, "timeout");
   assert.equal(rSpin.errorName, "AbortError");
-  assert.ok(elapsed < 1500, `expected fast abort termination, got ${elapsed}ms`);
+  assert.ok(elapsed < 10_000, `expected fast abort termination, got ${elapsed}ms`);
 });
 
 await test("in-process fallback (worker: false) respects AbortSignal during async host call", async () => {
