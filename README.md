@@ -138,7 +138,7 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **AOT against the VM and Node:** 355 fixed programs and thousands of random ones must give the same results bit for bit, natively and as Wasm. Another 179 programs must be refused by the compiler.
 - **JIT against the VM:** the same programs, and modules that call the `Math` functions on hard inputs, must give the same results bit for bit.
 - **Endless loops:** 18 programs that never finish must hang when compiled too, because an optimizer that drops such a loop returns a result JavaScript never gives.
-- **Conformance against Node:** [`conformance/`](conformance/) runs 2,712 snippets in BloodJS and Node and compares the results. BloodJS passes **2,685 (99.0%)**. The 27 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
+- **Conformance against Node:** [`conformance/`](conformance/) runs 2,715 snippets in BloodJS and Node and compares the results. BloodJS passes **2,688 (99.0%)**. The 27 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
 
 These run in the Blood test suite, the conformance runner, and the scripts in [`conformance/aot/`](conformance/README.md). The CI workflows are set up for Linux x64, Linux arm64, and macOS arm64, but haven't completed a run yet. The results here come from running the same steps by hand on macOS arm64 and Linux x64.
 
