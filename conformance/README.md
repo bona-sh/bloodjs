@@ -90,7 +90,7 @@ Measured on 25 December 2026 with BloodJS 0.5.0 and QuickJS-NG 0.18, on macOS ar
 | `37_captures_and_dates.js` | Closures that capture names from every kind of scope, and `Date` methods | 9 |
 | `38_library_and_own_properties.js` | Newer built-ins on objects with properties of their own, and after a script replaced built-in names | 12 |
 | `39_prototypes_and_thenables.js` | Functions that inherit from functions, built-in values and promises with a `then` of their own, conversions with own `join`, `toISOString`, `source`, additions to `Object.prototype`, enumerable globals, `structuredClone` of errors and views | 33 |
-| `40_wrapper_objects.js` | `new String(x)`, `Object(x)` and the like with every operator, property function and built-in, `isWellFormed`, the old HTML methods of strings | 39 |
+| `41_wrapper_objects.js` | `new String(x)`, `Object(x)` and the like with every operator, property function and built-in, `isWellFormed`, the old HTML methods of strings | 39 |
 
 `vm_fuzz.mjs` runs random programs for the interpreter's fast paths: compiled loops, direct calls, inlined callbacks and the regular expression engine. Each runs normally, with `--no-fast-paths`, and in Node. The results must be the same, and the first two must also take the same steps, need the same `--max-steps`, and hold the same memory (`--stats` prints both numbers).
 

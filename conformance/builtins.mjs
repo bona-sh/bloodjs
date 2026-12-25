@@ -4,12 +4,13 @@ export const BUILT_INS = {
   globalThis: "Object Array Number parseFloat parseInt Infinity NaN undefined Boolean String Symbol Date Promise " +
     "RegExp Error AggregateError EvalError RangeError ReferenceError SyntaxError TypeError URIError globalThis JSON " +
     "Math ArrayBuffer Uint8Array Int8Array Uint16Array Int16Array Uint32Array Int32Array Float32Array Float64Array " +
-    "Uint8ClampedArray DataView Map BigInt Set Iterator WeakMap WeakSet Reflect decodeURI decodeURIComponent encodeURI " +
+    "Uint8ClampedArray BigInt64Array BigUint64Array DataView Map BigInt Set Iterator WeakMap WeakSet Reflect decodeURI decodeURIComponent encodeURI " +
     "encodeURIComponent escape unescape isFinite isNaN console structuredClone queueMicrotask atob btoa",
   Object: "assign getOwnPropertyDescriptor getOwnPropertyDescriptors getOwnPropertyNames getOwnPropertySymbols hasOwn " +
     "is preventExtensions seal create defineProperties defineProperty freeze getPrototypeOf setPrototypeOf " +
     "isExtensible isFrozen isSealed keys entries fromEntries values groupBy",
-  "Object.prototype": "hasOwnProperty isPrototypeOf propertyIsEnumerable toString valueOf toLocaleString",
+  "Object.prototype": "hasOwnProperty isPrototypeOf propertyIsEnumerable toString valueOf toLocaleString " +
+    "__defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__",
   Array: "isArray from of",
   "Array.prototype": "at concat copyWithin fill find findIndex findLast findLastIndex lastIndexOf pop push reverse " +
     "shift unshift slice sort splice includes indexOf join keys entries values forEach filter flat flatMap map every " +
@@ -31,7 +32,7 @@ export const BUILT_INS = {
     "getFullYear setFullYear getHours setHours getMilliseconds setMilliseconds getMinutes setMinutes getMonth setMonth " +
     "getSeconds setSeconds getTime setTime getTimezoneOffset getUTCDate setUTCDate getUTCDay getUTCFullYear " +
     "setUTCFullYear getUTCHours setUTCHours getUTCMilliseconds setUTCMilliseconds getUTCMinutes setUTCMinutes " +
-    "getUTCMonth setUTCMonth getUTCSeconds setUTCSeconds valueOf getYear toJSON toLocaleString toLocaleDateString " +
+    "getUTCMonth setUTCMonth getUTCSeconds setUTCSeconds valueOf getYear setYear toJSON toLocaleString toLocaleDateString " +
     "toLocaleTimeString",
   Promise: "all allSettled any race resolve reject",
   "Promise.prototype": "then catch finally",
@@ -59,8 +60,10 @@ export const BUILT_INS = {
   Float32Array: "BYTES_PER_ELEMENT",
   Float64Array: "BYTES_PER_ELEMENT from of",
   Uint8ClampedArray: "BYTES_PER_ELEMENT",
+  BigInt64Array: "BYTES_PER_ELEMENT",
+  BigUint64Array: "BYTES_PER_ELEMENT",
   "DataView.prototype": "getInt8 setInt8 getUint8 setUint8 getInt16 setInt16 getUint16 setUint16 getInt32 setInt32 " +
-    "getUint32 setUint32 getFloat32 setFloat32 getFloat64 setFloat64",
+    "getUint32 setUint32 getFloat32 setFloat32 getFloat64 setFloat64 getBigInt64 setBigInt64 getBigUint64 setBigUint64",
   Map: "groupBy",
   "Map.prototype": "get set has delete clear entries forEach keys values",
   BigInt: "asUintN asIntN",

@@ -19,7 +19,7 @@ const HOT = {
 const PAIRS = "[N(3), 2], [3, N(2)], [N(3), N(2)], [S('3'), 2], [3, S('2')], [S('3'), S('2')], [B(true), 2], [B(false), B(true)], [O(3n), 2n], [O(3n), 2], [O(Symbol.iterator), 1], [N(NaN), N(0)], [N(-0), 1], [S(''), S('')], [S('q'), 1]";
 
 export default {
-  id: "40_wrapper_objects",
+  id: "41_wrapper_objects",
   title: "Wrapper Objects",
   spec: "ECMA-262 §7.1.1, §7.1.18, §10.4.3, §20.3, §20.4, §21.1, §21.2, §22.1, §B.2.2",
   tests: [
