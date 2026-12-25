@@ -4947,11 +4947,13 @@ pub fn compile_module(name: str, src: str) -> ModuleBytecode fails { JsError } {
     compile_module_with_key(name, src, key)?
 }
 
-/// Compile JavaScript / ESM source code and return the parsed AST too, so AOT/JIT avoid parsing twice.
-pub fn compile_module_and_ast(name: str, src: str) -> (ModuleBytecode, Ast) fails { JsError } {
-    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes(b"BloodJS-CompKey1")
+/// Parse JavaScript / ESM source and run the lightweight JS early-error AST validator
+/// (scoping/redeclaration, break/continue/labels, await/yield, super/arguments, assignment targets,
+/// imports/exports, nesting depth) without compiling VM bytecode.
+pub fn parse_and_validate_early_errors(src: str) -> Ast fails { JsError } {
     let ast: Ast = parse(src)?
-    compile_ast_with_ast(name, move ast, key, false, NO_COMPILE_LIMITS)?
+    validate_early_errors(ast)?
+    ast
 }
 
 /// Compile JavaScript / ESM source code with an explicit per-VM SipHash key (HashDoS-safe).
@@ -5083,6 +5085,562 @@ priv fn compile_ast_with_ast(name: str, move ast: Ast, sip_key: std.crypto.SipKe
         obj_templates: c.obj_templates,
     }
     (out, c.ast)
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight JS early-error AST validator (for AOT / kernel JIT / fn JIT)
+// ---------------------------------------------------------------------------
+
+priv struct EeLoop {
+    labels: Vec<str>
+    is_switch: bool
+    is_block: bool
+}
+
+priv struct EeFn {
+    is_async: bool
+    is_gen: bool
+    in_params: bool
+    sup_home: bool
+    sup_ctor: bool
+    forbid_arguments: bool
+    loops: Vec<EeLoop>
+    pending_labels: Vec<str>
+}
+
+priv struct EarlyValidator {
+    sip_key: std.crypto.SipKey
+    any_var: bool
+    stack_used: u64
+    fns: Vec<EeFn>
+}
+
+priv fn EarlyValidator.enter(mut v: EarlyValidator, bytes: u64) -> u64 fails { JsError } {
+    let below: u64 = v.stack_used
+    v.stack_used += bytes
+    if v.stack_used > MAX_SOURCE_STACK { fail js_compile_err("maximum compilation nesting depth exceeded") }
+    below
+}
+
+priv fn EarlyValidator.cur(v: EarlyValidator) -> u64 { v.fns.len() - 1u64 }
+
+priv fn EarlyValidator.push_loop(mut v: EarlyValidator, is_switch: bool, is_block: bool) {
+    let fi: u64 = v.cur()
+    let labels: Vec<str> = std.mem.take(mut v.fns[fi].pending_labels)
+    v.fns[fi].loops.push(EeLoop { labels, is_switch, is_block })
+}
+
+priv fn EarlyValidator.pop_loop(mut v: EarlyValidator) {
+    let fi: u64 = v.cur()
+    let _ = v.fns[fi].loops.try_pop()
+}
+
+priv fn EarlyValidator.has_label(v: EarlyValidator, label: str, is_continue: bool) -> bool {
+    let fi: u64 = v.cur()
+    let li: u64 = v.fns[fi].loops.len()
+    while li > 0u64 {
+        li -= 1u64
+        let l: view EeLoop = v.fns[fi].loops[li]
+        if is_continue && (l.is_switch || l.is_block) { continue }
+        if if label.is_empty() { !l.is_block } else { l.labels.contains(label) } { return true }
+    }
+    false
+}
+
+priv fn ee_refuse_var_clash(ast: Ast, v: EarlyValidator, lexical: [str], stmts: [u32]) fails { JsError } {
+    if !v.any_var || lexical.is_empty() { return }
+    let vars: Vec<str> = []
+    for sid in stmts { collect_var_names(ast, sid, mut vars) }
+    if vars.is_empty() { return }
+    if lexical.len() <= 12u64 && vars.len() <= 12u64 {
+        for n in lexical {
+            if vars.contains(n) { fail js_compile_err("Identifier '$n' has already been declared") }
+        }
+        return
+    }
+    let names: std.SecureMap<str, bool> = std.SecureMap.with_key(v.sip_key)
+    for n in vars { names.insert(n.clone(), true) }
+    for n in lexical { if names.contains(n) { fail js_compile_err("Identifier '$n' has already been declared") } }
+}
+
+priv fn ee_check_scope(ast: Ast, v: EarlyValidator, stmts: [u32]) fails { JsError } {
+    let lex: Vec<str> = []
+    let fns: Vec<str> = []
+    for sid in stmts {
+        match ast.stmts[sid.to_u64()] {
+            .VarDecl { kind, items, .. } if kind != .Var => {
+                for it in items { lex.push(it.name.clone()) }
+            },
+            .ClassDecl { name, .. } => lex.push(name.clone()),
+            .FuncDecl { name, .. } => fns.push(name.clone()),
+            _ => {},
+        }
+    }
+    if lex.is_empty() { return }
+    if lex.len() <= 12u64 {
+        for i in 0u64..lex.len() {
+            for j in (i + 1u64)..lex.len() {
+                if lex[i] == lex[j] { fail js_compile_err("Identifier '${lex[j]}' has already been declared") }
+            }
+        }
+        for f in fns {
+            if lex.contains(f) { fail js_compile_err("Identifier '$f' has already been declared") }
+        }
+    } else {
+        let seen: std.SecureMap<str, bool> = std.SecureMap.with_key(v.sip_key)
+        for n in lex {
+            if seen.contains(n) { fail js_compile_err("Identifier '$n' has already been declared") }
+            seen.insert(n.clone(), true)
+        }
+        for f in fns {
+            if seen.contains(f) { fail js_compile_err("Identifier '$f' has already been declared") }
+        }
+    }
+    ee_refuse_var_clash(ast, v, lex.view_of(), stmts)?
+}
+
+priv fn ee_check_await(v: EarlyValidator) fails { JsError } {
+    let fi: u64 = v.cur()
+    if !v.fns[fi].is_async && fi > 0u64 { fail js_compile_err("await is only valid in async functions and at the top level") }
+    if v.fns[fi].is_gen && v.fns[fi].in_params { fail js_compile_err("await is not allowed in the parameters of an async generator") }
+}
+
+priv fn str_slice_has(xs: [str], target: str) -> bool {
+    for x in xs { if x == target { return true } }
+    false
+}
+
+priv fn ee_refuse_param_redecl(ast: Ast, params: [str], preamble: [u32], body: u32) fails { JsError } {
+    if body == NO_NODE { return }
+    let .Block { stmts } = ast.stmts[body.to_u64()] else { return }
+    let bound: Vec<str> = []
+    for s in preamble { for n in lexical_names(ast, s) { bound.push(n.clone()) } }
+    for sid in stmts {
+        for n in lexical_names(ast, sid) {
+            if str_slice_has(params, n) || bound.contains(n) { fail js_compile_err("Identifier '$n' has already been declared") }
+        }
+    }
+}
+
+@inline(never)
+priv fn ee_func(ast: Ast, mut v: EarlyValidator, params: [str], body: u32, is_async: bool, is_gen: bool, is_arrow: bool, fn_sup_home: bool, fn_sup_ctor: bool, fn_forbid_args: bool) fails { JsError } {
+    let below: u64 = v.enter(500u64)?
+    defer v.stack_used = below
+    if v.fns.len() >= MAX_FN_NEST_DEPTH {
+        fail js_compile_err("maximum function nesting depth exceeded")
+    }
+    let outer: u64 = v.cur()
+    let sup_home: bool = if is_arrow { v.fns[outer].sup_home } else { fn_sup_home }
+    let sup_ctor: bool = if is_arrow { v.fns[outer].sup_ctor } else { fn_sup_ctor }
+    let forbid_arguments: bool = if is_arrow { v.fns[outer].forbid_arguments } else { fn_forbid_args }
+    v.fns.push(EeFn {
+        is_async,
+        is_gen,
+        in_params: false,
+        sup_home,
+        sup_ctor,
+        forbid_arguments,
+        loops: [],
+        pending_labels: [],
+    })
+    defer { let _ = v.fns.try_pop() }
+    let fi: u64 = v.cur()
+    let own_body: u32 = body
+    let preamble: Vec<u32> = []
+    if body != NO_NODE && ast.param_stmts.lookup(body) is .Some(n) && ast.stmts[body.to_u64()] is .Block { stmts } {
+        for i in 0u64..n.to_u64() { preamble.push(stmts[i]) }
+        own_body = stmts[n.to_u64()]
+    }
+    if !preamble.is_empty() {
+        v.fns[fi].in_params = true
+        ee_check_scope(ast, v, preamble.view_of())?
+        for ps in preamble { ee_stmt(ast, mut v, ps)? }
+        v.fns[fi].in_params = false
+    }
+    ee_refuse_param_redecl(ast, params, preamble.view_of(), own_body)?
+    if own_body != NO_NODE { ee_stmt(ast, mut v, own_body)? }
+}
+
+@inline(never)
+priv fn ee_method_val(ast: Ast, mut v: EarlyValidator, val: u32, sup_home: bool) fails { JsError } {
+    if val == NO_NODE { return }
+    if is_method_fn(ast, val) && ast.exprs[val.to_u64()] is .FuncExpr { params, body, is_async, is_gen, is_arrow_expr, .. } {
+        ee_func(ast, mut v, params.view_of(), body, is_async, is_gen, is_arrow_expr, sup_home, false, false)?
+    } else {
+        ee_expr(ast, mut v, val)?
+    }
+}
+
+@inline(never)
+priv fn ee_expr(ast: Ast, mut v: EarlyValidator, root: u32) fails { JsError } {
+    if root == NO_NODE { return }
+    let below: u64 = v.enter(400u64)?
+    defer v.stack_used = below
+    let work: Vec<u32> = [root]
+    while work.try_pop() is .Some(eid) {
+        if eid == NO_NODE { continue }
+        match ast.exprs[eid.to_u64()] {
+            .Num { .. } | .Int { .. } | .BigInt { .. } | .Str { .. } | .Bool { .. } | .Null | .Undefined | .This | .Regex { .. } | .Held { .. } => {},
+            .Ident { name } => {
+                if name == "arguments" && v.fns[v.cur()].forbid_arguments {
+                    fail js_compile_err("'arguments' is not allowed in class field initializer or static initialization block")
+                }
+            },
+            .Unary { op, arg } => {
+                match op {
+                    .Await => ee_check_await(v)?,
+                    .Yield | .YieldStar => {
+                        let fi: u64 = v.cur()
+                        if !v.fns[fi].is_gen { fail js_compile_err("yield is only valid in generator functions") }
+                        if v.fns[fi].in_params { fail js_compile_err("Yield expression not allowed in formal parameter") }
+                    },
+                    _ => {},
+                }
+                work.push(arg)
+            },
+            .Update { arg, .. } => {
+                match ast.exprs[arg.to_u64()] {
+                    .Ident { .. } | .Member { .. } | .Index { .. } => {},
+                    _ => fail js_compile_err("invalid update target"),
+                }
+                work.push(arg)
+            },
+            .Assign { left, right, .. } => {
+                match ast.exprs[left.to_u64()] {
+                    .Ident { .. } | .Member { .. } | .Index { .. } => {},
+                    _ => fail js_compile_err("invalid assignment target"),
+                }
+                work.push(right)
+                work.push(left)
+            },
+            .Binary { left, right, .. } | .Comma { left, right } => {
+                work.push(right)
+                work.push(left)
+            },
+            .Cond { cond, cons, alt } => {
+                work.push(alt)
+                work.push(cons)
+                work.push(cond)
+            },
+            .Member { obj, .. } => {
+                if ast.exprs[obj.to_u64()] is .Ident { name } && name == "super" {
+                    if !v.fns[v.cur()].sup_home { fail js_compile_err("'super' keyword unexpected here") }
+                } else {
+                    work.push(obj)
+                }
+            },
+            .Index { obj, idx, .. } => {
+                work.push(idx)
+                if ast.exprs[obj.to_u64()] is .Ident { name } && name == "super" {
+                    if !v.fns[v.cur()].sup_home { fail js_compile_err("'super' keyword unexpected here") }
+                } else {
+                    work.push(obj)
+                }
+            },
+            .Call { callee, args } => {
+                let i: u64 = args.len()
+                while i > 0u64 { i -= 1u64; work.push(args[i]) }
+                if ast.exprs[callee.to_u64()] is .Ident { name } && name == "super" {
+                    if !v.fns[v.cur()].sup_ctor { fail js_compile_err("'super' keyword unexpected here") }
+                } else {
+                    work.push(callee)
+                }
+            },
+            .OptCall { callee, args } | .NewExpr { callee, args } => {
+                let i: u64 = args.len()
+                while i > 0u64 { i -= 1u64; work.push(args[i]) }
+                work.push(callee)
+            },
+            .ArrayLit { elems } | .Template { exprs: elems, .. } => {
+                let i: u64 = elems.len()
+                while i > 0u64 { i -= 1u64; work.push(elems[i]) }
+            },
+            .Spread { arg } | .IterList { arg, .. } => work.push(arg),
+            .ComputedProp { key, val } => {
+                work.push(val)
+                work.push(key)
+            },
+            .ObjectLit { props } => {
+                for p in props {
+                    let pv: u32 = p.val
+                    if ast.exprs[pv.to_u64()] is .ComputedProp { key, val } {
+                        ee_expr(ast, mut v, key)?
+                        ee_method_val(ast, mut v, val, true)?
+                    } else if is_method_fn(ast, pv) {
+                        ee_method_val(ast, mut v, pv, true)?
+                    } else {
+                        work.push(pv)
+                    }
+                }
+            },
+            .FuncExpr { params, body, is_arrow_expr, is_async, is_gen, .. } => {
+                ee_func(ast, mut v, params.view_of(), body, is_async, is_gen, is_arrow_expr, false, false, false)?
+            },
+            .StmtExpr { body, result } => {
+                ee_stmt(ast, mut v, body)?
+                work.push(result)
+            },
+        }
+    }
+}
+
+@inline(never)
+priv fn ee_block(ast: Ast, mut v: EarlyValidator, stmt_id: u32) fails { JsError } {
+    let below: u64 = v.enter(2_000u64)?
+    defer v.stack_used = below
+    let .Block { stmts } = ast.stmts[stmt_id.to_u64()] else { return }
+    ee_check_scope(ast, v, stmts.view_of())?
+    for s in stmts { ee_stmt(ast, mut v, s)? }
+}
+
+@inline(never)
+priv fn ee_for(ast: Ast, mut v: EarlyValidator, stmt_id: u32) fails { JsError } {
+    let below: u64 = v.enter(1_650u64)?
+    defer v.stack_used = below
+    let .For { init_stmt, cond, update, body } = ast.stmts[stmt_id.to_u64()] else { return }
+    if init_stmt != NO_NODE {
+        let lex: Vec<str> = lexical_names(ast, init_stmt)
+        ee_refuse_var_clash(ast, v, lex.view_of(), [body])?
+        ee_check_scope(ast, v, [init_stmt])?
+        ee_stmt(ast, mut v, init_stmt)?
+    }
+    v.push_loop(false, false)
+    ee_stmt(ast, mut v, body)?
+    ee_expr(ast, mut v, update)?
+    ee_expr(ast, mut v, cond)?
+    v.pop_loop()
+}
+
+@inline(never)
+priv fn ee_for_of(ast: Ast, mut v: EarlyValidator, stmt_id: u32) fails { JsError } {
+    let below: u64 = v.enter(1_550u64)?
+    defer v.stack_used = below
+    let .ForOf { kind, name, iter, body, is_await } = ast.stmts[stmt_id.to_u64()] else { return }
+    if kind != .Var { ee_refuse_var_clash(ast, v, [name.clone()], [body])? }
+    ee_expr(ast, mut v, iter)?
+    if is_await { ee_check_await(v)? }
+    v.push_loop(false, false)
+    ee_stmt(ast, mut v, body)?
+    v.pop_loop()
+}
+
+@inline(never)
+priv fn ee_switch(ast: Ast, mut v: EarlyValidator, stmt_id: u32) fails { JsError } {
+    let below: u64 = v.enter(1_500u64)?
+    defer v.stack_used = below
+    let .Switch { disc, cases } = ast.stmts[stmt_id.to_u64()] else { return }
+    ee_expr(ast, mut v, disc)?
+    let all: Vec<u32> = []
+    for cs in cases { for st in cs.body { all.push(st) } }
+    ee_check_scope(ast, v, all.view_of())?
+    v.push_loop(true, false)
+    for cs in cases { ee_expr(ast, mut v, cs.cond)? }
+    for st in all { ee_stmt(ast, mut v, st)? }
+    v.pop_loop()
+}
+
+@inline(never)
+priv fn ee_class(ast: Ast, mut v: EarlyValidator, stmt_id: u32) fails { JsError } {
+    let below: u64 = v.enter(1_500u64)?
+    defer v.stack_used = below
+    let .ClassDecl { super_name, ctor, methods, statics, fields, static_init, .. } = ast.stmts[stmt_id.to_u64()] else { return }
+    let derived: bool = !super_name.is_empty()
+    if ctor != NO_NODE {
+        if ast.exprs[ctor.to_u64()] is .FuncExpr { params, body, is_async, is_gen, is_arrow_expr, .. } {
+            ee_func(ast, mut v, params.view_of(), body, is_async, is_gen, is_arrow_expr, true, derived, false)?
+        } else {
+            ee_expr(ast, mut v, ctor)?
+        }
+    }
+    for m in methods {
+        if ast.exprs[m.val.to_u64()] is .ComputedProp { key, val } {
+            ee_expr(ast, mut v, key)?
+            ee_method_val(ast, mut v, val, true)?
+        } else {
+            ee_method_val(ast, mut v, m.val, true)?
+        }
+    }
+    for s in statics {
+        if ast.exprs[s.val.to_u64()] is .ComputedProp { key, val } {
+            ee_expr(ast, mut v, key)?
+            ee_method_val(ast, mut v, val, true)?
+        } else {
+            ee_method_val(ast, mut v, s.val, true)?
+        }
+    }
+    if !fields.is_empty() {
+        if v.fns.len() >= MAX_FN_NEST_DEPTH { fail js_compile_err("maximum function nesting depth exceeded") }
+        v.fns.push(EeFn { is_async: false, is_gen: false, in_params: false, sup_home: true, sup_ctor: false, forbid_arguments: true, loops: [], pending_labels: [] })
+        ee_check_scope(ast, v, fields.view_of())?
+        for fs in fields { ee_stmt(ast, mut v, fs)? }
+        let _ = v.fns.try_pop()
+    }
+    if !static_init.is_empty() {
+        if v.fns.len() >= MAX_FN_NEST_DEPTH { fail js_compile_err("maximum function nesting depth exceeded") }
+        v.fns.push(EeFn { is_async: false, is_gen: false, in_params: false, sup_home: true, sup_ctor: false, forbid_arguments: true, loops: [], pending_labels: [] })
+        ee_check_scope(ast, v, static_init.view_of())?
+        for ss in static_init { ee_stmt(ast, mut v, ss)? }
+        let _ = v.fns.try_pop()
+    }
+}
+
+@inline(never)
+priv fn ee_stmt(ast: Ast, mut v: EarlyValidator, stmt_id: u32) fails { JsError } {
+    if stmt_id == NO_NODE { return }
+    let below: u64 = v.enter(800u64)?
+    defer v.stack_used = below
+    match ast.stmts[stmt_id.to_u64()] {
+        .Empty | .ExportList { .. } => {},
+        .ExprStmt { expr } | .ExportDefault { expr } => ee_expr(ast, mut v, expr)?,
+        .Return { arg } | .Throw { arg } => ee_expr(ast, mut v, arg)?,
+        .Block { .. } => ee_block(ast, mut v, stmt_id)?,
+        .VarDecl { items, .. } => {
+            for it in items { if it.init != NO_NODE { ee_expr(ast, mut v, it.init)? } }
+        },
+        .FuncDecl { params, body, is_async, is_gen, .. } => {
+            ee_func(ast, mut v, params.view_of(), body, is_async, is_gen, false, false, false, false)?
+        },
+        .If { .. } => {
+            let cur: u32 = stmt_id
+            while cur != NO_NODE {
+                let .If { cond, cons, alt } = ast.stmts[cur.to_u64()] else {
+                    ee_stmt(ast, mut v, cur)?
+                    break
+                }
+                ee_expr(ast, mut v, cond)?
+                ee_stmt(ast, mut v, cons)?
+                cur = alt
+            }
+        },
+        .While { cond, body } | .DoWhile { body, cond } => {
+            v.push_loop(false, false)
+            ee_stmt(ast, mut v, body)?
+            ee_expr(ast, mut v, cond)?
+            v.pop_loop()
+        },
+        .For { .. } => ee_for(ast, mut v, stmt_id)?,
+        .ForOf { .. } => ee_for_of(ast, mut v, stmt_id)?,
+        .Break => {
+            if !v.has_label("", false) { fail js_compile_err("break outside loop or switch") }
+        },
+        .Continue => {
+            if !v.has_label("", true) { fail js_compile_err("continue outside loop") }
+        },
+        .Jump { label, is_break } => {
+            if is_break {
+                if !v.has_label(label, false) { fail js_compile_err("Undefined label '${label}'") }
+            } else if !v.has_label(label, true) {
+                fail js_compile_err("'${label}' does not label an enclosing loop")
+            }
+        },
+        .Labeled { label, body } => {
+            let fi: u64 = v.cur()
+            if v.fns[fi].pending_labels.contains(label) || v.has_label(label, false) {
+                fail js_compile_err("Label '${label}' has already been declared")
+            }
+            v.fns[fi].pending_labels.push(label.clone())
+            let takes_label: bool = ast.stmts[body.to_u64()] is .While { .. } | .DoWhile { .. } | .For { .. } | .ForOf { .. } | .Switch { .. } | .Labeled { .. }
+            if takes_label {
+                ee_stmt(ast, mut v, body)?
+            } else {
+                v.push_loop(false, true)
+                ee_stmt(ast, mut v, body)?
+                v.pop_loop()
+            }
+        },
+        .Switch { .. } => ee_switch(ast, mut v, stmt_id)?,
+        .Try { body, catch_body, finally_body, .. } => {
+            ee_stmt(ast, mut v, body)?
+            ee_stmt(ast, mut v, catch_body)?
+            ee_stmt(ast, mut v, finally_body)?
+        },
+        .ClassDecl { .. } => ee_class(ast, mut v, stmt_id)?,
+    }
+}
+
+/// Validate post-parse JavaScript early errors on `ast` without generating VM bytecode.
+priv fn validate_early_errors(ast: Ast) fails { JsError } {
+    let any_var: bool = for s in ast.stmts {
+        if s is .VarDecl { kind: .Var, .. } | .ForOf { kind: .Var, .. } { break true }
+    } else { false }
+    let v: EarlyValidator = EarlyValidator {
+        sip_key: std.crypto.SipKey.from_bytes(b"BloodJS-EarlyV01"),
+        any_var,
+        stack_used: 0u64,
+        fns: [EeFn {
+            is_async: false,
+            is_gen: false,
+            in_params: false,
+            sup_home: false,
+            sup_ctor: false,
+            forbid_arguments: false,
+            loops: [],
+            pending_labels: [],
+        }],
+    }
+    ee_check_scope(ast, v, ast.root_stmts.view_of())?
+    let export_locals: Vec<str> = []
+    for sid in ast.root_stmts {
+        if ast.stmts[sid.to_u64()] is .ExportList { bindings } {
+            for b in bindings { export_locals.push(b.0.clone()) }
+        }
+        ee_stmt(ast, mut v, sid)?
+    }
+    if !export_locals.is_empty() {
+        let bound: std.SecureMap<str, bool> = std.SecureMap.with_key(v.sip_key)
+        for sid in ast.root_stmts {
+            match ast.stmts[sid.to_u64()] {
+                .FuncDecl { name, .. } | .ClassDecl { name, .. } => bound.insert(name.clone(), true),
+                .VarDecl { items, .. } => { for it in items { bound.insert(it.name.clone(), true) } },
+                _ => {},
+            }
+            if v.any_var {
+                let vars: Vec<str> = []
+                collect_var_names(ast, sid, mut vars)
+                for vn in vars { bound.insert(vn.clone(), true) }
+            }
+        }
+        for name in export_locals {
+            if !bound.contains(name) { fail js_compile_err("Export '${name}' is not defined in module") }
+        }
+    }
+}
+
+test "validate_early_errors matches bytecode compiler on edge cases" {
+    let bad: Vec<str> = [
+        "let a = 1; let a = 2;",
+        "let a = 1; var a = 2;",
+        "function f(a) { let a = 1; }",
+        "switch (1) { case 1: let x = 1; break; case 2: let x = 2; }",
+        "switch (1) { case 1: continue; }",
+        "break;",
+        "l: l: while (false) {}",
+        "l: { continue l; }",
+        "function f() { await 1; }",
+        "function f() { yield 1; }",
+        "function* g(x = yield 1) {}",
+        "function f() { super.x; }",
+        "class A { constructor() { super(); } }",
+        "class A { x = arguments; }",
+        "class A { static { const f = () => arguments; } }",
+        "export { missing };",
+        "import { x } from './m.js';",
+        "for (let i = 0; i < 1; i++) { var i = 2; }",
+    ]
+    for src in bad {
+        assert (try parse_and_validate_early_errors(src)).is_err()
+    }
+    let ok: Vec<str> = [
+        "function f(a) { { let a = 1; return a; } }",
+        "const o = { m() { return super.x; } };",
+        "class B extends A { constructor() { const f = () => super(); f(); } }",
+        "class C { x = function() { return arguments[0]; }; }",
+        "async function f() { for await (const x of y) { continue; } }",
+        "if (true) { var ex = 1; } export { ex };",
+    ]
+    for src in ok {
+        assert (try parse_and_validate_early_errors(src)).is_ok()
+    }
 }
 
 test "compile zomi transform loop and serialize bjsb" {
