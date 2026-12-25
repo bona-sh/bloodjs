@@ -625,7 +625,7 @@ await test("runaway recursion and deep code never break the engine for the next 
     `let a = []; for (let i = 0; i < 3000; i++) a = [a]; String(a)`,
     `JSON.parse("[1,[1]]", function (k, v) { if (k === "0" && Array.isArray(this[1])) this[1] = this; return v; })`,
     `${"new ".repeat(3000)}Map`,
-    `let a = 1; ${"a+".repeat(3000)}a`,
+    `let a = 1; ${"(a+".repeat(3000)}a${")".repeat(3000)}`,
     `${"(() => ".repeat(300)}1${")".repeat(300)}`,
     deep(500),
   ];
@@ -638,7 +638,8 @@ await test("runaway recursion and deep code never break the engine for the next 
   assert.equal((await evalSync(`const f = () => new Promise(f); f() instanceof Promise`)).value, true);
   assert.deepEqual((await evalSync(`const f = () => { try { [1].map(f); } catch {} }; f(); [1, 2].sort(f)`)).value, [1, 2]);
   assert.equal((await evalSync(deep(100))).value, 1);
-  assert.equal((await evalSync(`let a = 1; ${"a + ".repeat(200)}a`)).value, 201);
+  // A long row of operators does not nest
+  assert.equal((await evalSync(`let a = 1; ${"a + ".repeat(3000)}a`)).value, 3001);
   assert.equal(paused.step([{ promiseId: paused.pendingCalls[0].promiseId, ok: true }]).value, 7);
 });
 
