@@ -1,4 +1,6 @@
 // `undefined`, `NaN` and `Infinity` as names, what the global object inherits, and the library functions as values.
+import { MISSING_BUILT_INS } from "../builtins.mjs";
+
 const T = (name, code) => ({ name, strict: true, code });
 const S = (name, code) => ({ name, code });
 const A = (name, code) => ({ name, strict: true, async: true, code });
@@ -29,6 +31,7 @@ export default {
     T("own_globals_come_first", `${TRY} const out = [t(() => { valueOf = 1; })]; globalThis.valueOf = 7; out.push(valueOf, globalThis.valueOf, Object.hasOwn(globalThis, 'valueOf')); valueOf = 8; out.push(valueOf); delete globalThis.valueOf; out.push(typeof valueOf, valueOf === Object.prototype.valueOf); return out;`),
     T("destructuring_the_global_object", `const { hasOwnProperty: h, valueOf: v, Math: m, nope = 4 } = globalThis; return [typeof h, typeof v, m === Math, nope];`),
 
+    T("built_ins_that_every_host_has", `return ${MISSING_BUILT_INS};`),
     T("library_functions_as_values", `const all = [[Array.prototype, 'toSorted toReversed toSpliced with'], [Set.prototype, 'union intersection difference symmetricDifference isSubsetOf isSupersetOf isDisjointFrom'], [Object, 'groupBy'], [Map, 'groupBy']];
       return all.map(([o, names]) => names.split(' ').map(n => { const f = o[n], d = Object.getOwnPropertyDescriptor(o, n); return [n, typeof f, f.name, f.length, f === o[n], n in o, d.writable, d.configurable, 'prototype' in f]; })).concat(['toSorted', 'toReversed', 'with'].map(n => { const f = Uint8Array.prototype[n]; return [f.name, f.length, f === Float32Array.prototype[n], n in new Uint8Array(1)]; }));`),
     T("library_functions_by_computed_names", `const n = 'to' + 'Sorted'; const a = [3, 1, 2]; const f = a[n]; return [a[n](), f.call([2, 1]), f.apply([5, 4], []), f.bind([9, 8])(), a, Object.keys(a), n in a, 'wi' + 'th' in new Uint8Array(1), Reflect.get(a, n) === f];`),

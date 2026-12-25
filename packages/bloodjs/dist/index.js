@@ -168,6 +168,18 @@ function readU32LE(buf, off) {
   return (buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)) >>> 0;
 }
 
+// What a script logged, and the errors of the promises that it rejected and nobody handled.
+const noOutput = () => ({ logs: [], logEntries: [], unhandledRejections: [] });
+
+function joinOutput(a, b) {
+  return Object.fromEntries(Object.keys(a).map((k) => [k, a[k].length > 0 ? a[k].concat(b[k]) : b[k]]));
+}
+
+/** `output` as part of a result, which has `unhandledRejections` only if there are any. */
+function outputFields({ logs, logEntries, unhandledRejections }) {
+  return { logs, logEntries, ...(unhandledRejections.length > 0 ? { unhandledRejections } : {}) };
+}
+
 function normalizeLogEntries(parsed) {
   if (!Array.isArray(parsed)) return { logs: [], logEntries: [] };
   const logs = [];
@@ -269,8 +281,7 @@ function failedPacket(errorKind, errorName, errorMessage, error = errorMessage) 
   return {
     status: 3,
     payload: JSON.stringify({ errorKind, errorName, errorMessage, error }),
-    logs: [],
-    logEntries: [],
+    output: noOutput(),
     snapshot: new Uint8Array(0),
   };
 }
@@ -290,20 +301,19 @@ function decodePacket(bytes) {
   pos += 4;
   const payload = decoder.decode(bytes.subarray(pos, pos + payloadLen));
   pos += payloadLen;
-  const logsLen = readU32LE(bytes, pos);
+  const outputLen = readU32LE(bytes, pos);
   pos += 4;
-  const logsRaw = decoder.decode(bytes.subarray(pos, pos + logsLen));
-  pos += logsLen;
+  const outputRaw = decoder.decode(bytes.subarray(pos, pos + outputLen));
+  pos += outputLen;
   const snapLen = readU32LE(bytes, pos);
   pos += 4;
   const snapshot = snapLen > 0 ? bytes.slice(pos, pos + snapLen) : new Uint8Array(0);
-  let logs = [];
-  let logEntries = [];
+  let output = noOutput();
   try {
-    const parsedLogs = JSON.parse(logsRaw);
-    ({ logs, logEntries } = normalizeLogEntries(parsedLogs));
+    const parsed = JSON.parse(outputRaw);
+    output = { ...normalizeLogEntries(parsed.logs), unhandledRejections: parsed.unhandled ?? [] };
   } catch {}
-  return { status, payload, logs, logEntries, snapshot };
+  return { status, payload, output, snapshot };
 }
 
 function callWithGrowingOutBuf(exp, invoke, initialCap = 131072) {
@@ -428,7 +438,7 @@ function randomSeed() {
   return (words[0] & 0x1fffff) * 0x100000000 + words[1];
 }
 
-function makeAbortResult(signal, logs = [], logEntries = []) {
+function makeAbortResult(signal) {
   const reason = signal?.reason;
   const described = describeError(reason);
   const errorName = reason instanceof Error && reason.name ? described.errorName : "AbortError";
@@ -439,12 +449,12 @@ function makeAbortResult(signal, logs = [], logEntries = []) {
     errorName,
     errorMessage,
     error: `${errorName}: ${errorMessage}`,
-    logs,
-    logEntries,
+    logs: [],
+    logEntries: [],
   };
 }
 
-function makeTimeoutResult(timeoutMs, logs = [], logEntries = []) {
+function makeTimeoutResult(timeoutMs) {
   const errorMessage = `Execution timed out after ${timeoutMs}ms`;
   return {
     ok: false,
@@ -452,15 +462,15 @@ function makeTimeoutResult(timeoutMs, logs = [], logEntries = []) {
     errorName: "TimeoutError",
     errorMessage,
     error: `TimeoutError: ${errorMessage}`,
-    logs,
-    logEntries,
+    logs: [],
+    logEntries: [],
   };
 }
 
 // What the engine charges the script for a log line, besides its text.
 const LOG_LINE_BYTES = 64;
 
-function makeLogLimitResult(limit, logs, logEntries) {
+function makeLogLimitResult(limit) {
   const errorMessage = `MemoryLimitExceeded: the script logged more than ${limit} bytes`;
   return {
     ok: false,
@@ -468,12 +478,12 @@ function makeLogLimitResult(limit, logs, logEntries) {
     errorName: "MemoryLimitError",
     errorMessage,
     error: errorMessage,
-    logs,
-    logEntries,
+    logs: [],
+    logEntries: [],
   };
 }
 
-function makeStalledResult(logs = [], logEntries = []) {
+function makeStalledResult() {
   const errorMessage = "Script stalled awaiting unresolved promise with no pending host calls";
   return {
     ok: false,
@@ -481,8 +491,8 @@ function makeStalledResult(logs = [], logEntries = []) {
     errorName: "StalledError",
     errorMessage,
     error: `StalledError: ${errorMessage}`,
-    logs,
-    logEntries,
+    logs: [],
+    logEntries: [],
   };
 }
 
@@ -636,8 +646,7 @@ function packetToEvalResult(pkt) {
     const res = {
       ok: true,
       value: decoded.value,
-      logs: pkt.logs,
-      logEntries: pkt.logEntries,
+      ...outputFields(pkt.output),
     };
     if (decoded.exited) res.exited = true;
     return res;
@@ -649,13 +658,12 @@ function packetToEvalResult(pkt) {
     errorKind: err.errorKind,
     errorName: err.errorName,
     errorMessage: err.errorMessage,
-    logs: pkt.logs,
-    logEntries: pkt.logEntries,
+    ...outputFields(pkt.output),
   };
 }
 
 /**
- * Evaluate synchronous confined JS inside BloodJS Wasm and return `{ ok, value | error, logs, logEntries }`.
+ * Evaluate synchronous confined JS inside BloodJS Wasm and return `{ ok, value | error, logs, logEntries, unhandledRejections }`.
  * Supports `determinism: { nowMs, seed }`, `globals`, `exit`, `timeoutMs`, `signal`, and optional Worker-backed execution.
  */
 export async function evalSync(code, options = {}) {
@@ -729,14 +737,12 @@ export class Sandbox {
     this._errorKind = state.errorKind;
     this._errorName = state.errorName;
     this._errorMessage = state.errorMessage;
-    this._logs = state.logs;
-    this._logEntries = state.logEntries;
+    this._output = state.output;
     this._snapshot = state.snapshot;
   }
 
-  static _fromPacket(engine, pkt, prevLogs = [], prevLogEntries = []) {
-    const logs = prevLogs.length > 0 ? prevLogs.concat(pkt.logs) : pkt.logs;
-    const logEntries = prevLogEntries.length > 0 ? prevLogEntries.concat(pkt.logEntries) : pkt.logEntries;
+  static _fromPacket(engine, pkt, before = noOutput()) {
+    const output = joinOutput(before, pkt.output);
     if (pkt.status === 0) {
       let rawCalls = [];
       try {
@@ -752,8 +758,7 @@ export class Sandbox {
         errorKind: undefined,
         errorName: undefined,
         errorMessage: undefined,
-        logs,
-        logEntries,
+        output,
         snapshot: pkt.snapshot,
       });
     }
@@ -769,8 +774,7 @@ export class Sandbox {
         errorKind: undefined,
         errorName: undefined,
         errorMessage: undefined,
-        logs,
-        logEntries,
+        output,
         snapshot: new Uint8Array(0),
       });
     }
@@ -785,8 +789,7 @@ export class Sandbox {
       errorKind: err.errorKind,
       errorName: err.errorName,
       errorMessage: err.errorMessage,
-      logs,
-      logEntries,
+      output,
       snapshot: new Uint8Array(0),
     });
   }
@@ -815,8 +818,7 @@ export class Sandbox {
       errorKind: undefined,
       errorName: undefined,
       errorMessage: undefined,
-      logs: [],
-      logEntries: [],
+      output: noOutput(),
       snapshot: snap,
     });
   }
@@ -830,8 +832,9 @@ export class Sandbox {
   get errorKind() { return this._errorKind; }
   get errorName() { return this._errorName; }
   get errorMessage() { return this._errorMessage; }
-  get logs() { return this._logs; }
-  get logEntries() { return this._logEntries; }
+  get logs() { return this._output.logs; }
+  get logEntries() { return this._output.logEntries; }
+  get unhandledRejections() { return this._output.unhandledRejections; }
   get pendingCalls() { return this._pendingCalls; }
   get syncCalls() { return this._syncCalls; }
 
@@ -852,7 +855,7 @@ export class Sandbox {
     }
     const answers = (Array.isArray(resolutions) ? resolutions : []).map(encodeResolution);
     const pkt = stepPacket(this._engine, this._snapshot, joinResolutions(answers));
-    return Sandbox._fromPacket(this._engine, pkt, this._logs, this._logEntries);
+    return Sandbox._fromPacket(this._engine, pkt, this._output);
   }
 }
 
@@ -883,7 +886,7 @@ async function ignoreRejection(result) {
  * High-level confined JS runtime that automatically dispatches concurrent `Promise.all`
  * batches of async host calls, invokes synchronous `syncFns` in exact order, enforces
  * wall-clock `timeoutMs` / `AbortSignal` (non-blocking via Worker thread in Node/Bun),
- * and returns `{ ok, value | error, errorKind, errorName, errorMessage, logs, logEntries }`.
+ * and returns `{ ok, value | error, errorKind, errorName, errorMessage, logs, logEntries, unhandledRejections }`.
  */
 export class Runtime {
   constructor(options = {}) {
@@ -999,8 +1002,7 @@ export class Runtime {
       const out = {
         ok: true,
         value: sb.value,
-        logs: sb.logs,
-        logEntries: sb.logEntries,
+        ...outputFields(sb._output),
       };
       if (sb.exited) out.exited = true;
       return out;
@@ -1012,8 +1014,7 @@ export class Runtime {
       errorName: sb.errorName,
       errorMessage: sb.errorMessage,
       ...failure,
-      logs: sb.logs,
-      logEntries: sb.logEntries,
+      ...outputFields(sb._output),
     };
   }
 
@@ -1066,8 +1067,7 @@ export class Runtime {
    * be promises.
    */
   async _drive(host, { deadlineAt, timeoutMs, signal, maxLogBytes }, packet, step) {
-    let logs = [];
-    let logEntries = [];
+    let output = noOutput();
     let logBytes = 0;
     let running = 0;
     let answers = []; // of the calls that finished since the last step, first to finish first
@@ -1080,23 +1080,23 @@ export class Runtime {
 
     for (;;) {
       const pkt = await packet;
-      if (pkt.__aborted) return { ...pkt.__aborted, logs, logEntries };
-      const sb = Sandbox._fromPacket(null, pkt, logs, logEntries);
-      ({ logs, logEntries } = sb);
+      if (pkt.__aborted) return { ...pkt.__aborted, ...outputFields(output) };
+      const sb = Sandbox._fromPacket(null, pkt, output);
+      output = sb._output;
       if (sb.done) return this._finish(sb, host);
       // Logs stay with the host, where the memory limit of the script does not see them
-      for (const line of pkt.logs) logBytes += line.length + LOG_LINE_BYTES;
-      if (logBytes > maxLogBytes) return makeLogLimitResult(maxLogBytes, logs, logEntries);
+      for (const text of [...pkt.output.logs, ...pkt.output.unhandledRejections.map((e) => e.error)]) logBytes += text.length + LOG_LINE_BYTES;
+      if (logBytes > maxLogBytes) return { ...makeLogLimitResult(maxLogBytes), ...outputFields(output) };
 
       for (const call of sb.pendingCalls) {
         running++;
         answerCall(call, host.fns).then(onAnswer);
       }
-      if (running === 0 && answers.length === 0) return makeStalledResult(logs, logEntries);
+      if (running === 0 && answers.length === 0) return { ...makeStalledResult(), ...outputFields(output) };
 
       const answered = answers.length > 0 ? Promise.resolve() : new Promise((resolve) => { wake = resolve; });
       const stopped = await waitUntil(answered, { deadlineAt, timeoutMs, signal });
-      if (stopped) return { ...stopped, logs, logEntries };
+      if (stopped) return { ...stopped, ...outputFields(output) };
       const ready = answers;
       answers = [];
       packet = step(sb._snapshot, joinResolutions(ready));
