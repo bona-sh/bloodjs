@@ -245,7 +245,7 @@ Start-up times are medians of five runs, and they depend on the machine: on a sl
 | **Written in** | Blood | C |
 | **Embed from** | [Blood](#embed-it-in-a-blood-program), JavaScript, and Wasm | C, and other languages through bindings |
 | **Maturity** | New, and few programs use it yet | In use since 2019 |
-| **[test262](conformance/README.md#test262)**, the official JavaScript tests | 73.3%, or 91.2% without the features it doesn't have | 86.8%, or 99.2% of the same tests |
+| **[test262](conformance/README.md#test262)**, the official JavaScript tests | 76.3%, or 94.9% without the features it doesn't have | 86.8%, or 99.2% of the same tests |
 
 ## Embed it in a Blood program
 
@@ -348,8 +348,8 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **JIT against the VM:** the same programs, and modules that call the `Math` functions on hard inputs, must give the same results bit for bit.
 - **Deep code:** the longest and deepest programs of 83 kinds that BloodJS accepts must run on a native stack of 512 KB, so nested code can't crash the host.
 - **Endless loops:** 18 programs that never finish must hang when compiled too, because an optimizer that drops such a loop returns a result JavaScript never gives.
-- **Conformance against Node:** [`conformance/`](conformance/) runs 3,084 snippets in BloodJS and Node and compares the results. BloodJS passes **3,063 (99.3%)**. The 21 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, so it can miss what we didn't think of.
-- **The official tests:** [test262](conformance/README.md#test262) has tens of thousands of small programs that check every detail of the JavaScript standard. BloodJS passes **73.3%** of those for the language and its built-ins, and **91.2%** without the features listed below as missing. None of the 50,572 programs crashed or timed out (0 crashes, 0 timeouts).
+- **Conformance against Node:** [`conformance/`](conformance/) runs 3,084 snippets in BloodJS and Node and compares the results. BloodJS passes **3,064 (99.4%)**. The 20 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, so it can miss what we didn't think of.
+- **The official tests:** [test262](conformance/README.md#test262) has tens of thousands of small programs that check every detail of the JavaScript standard. BloodJS passes **76.3%** of those for the language and its built-ins, and **94.9%** without the features listed below as missing. None of the 50,572 programs crashed or timed out (0 crashes, 0 timeouts).
 
 These run automatically in GitHub Actions CI across Linux x64, Linux arm64, and macOS arm64.
 

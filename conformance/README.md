@@ -2,7 +2,7 @@
 
 Runs JavaScript snippets in BloodJS and in **Node.js**, and compares the results. Node is the reference.
 
-**Current result: 3,063 of 3,084 pass (99.3%).** The 21 known failures are recorded in [`baseline.json`](baseline.json), and CI fails if a new one appears. Some are features BloodJS doesn't have, such as `eval` and classes that extend `Array` or `Map`. The rest are deliberate differences, such as strings that cannot hold half an emoji ([full list](../README.md#language-support)).
+**Current result: 3,064 of 3,084 pass (99.4%).** The 20 known failures are recorded in [`baseline.json`](baseline.json), and CI fails if a new one appears. Some are features BloodJS doesn't have, such as `eval` and classes that extend `Array` or `Map`. The rest are deliberate differences, such as strings that cannot hold half an emoji ([full list](../README.md#language-support)).
 
 This suite was written for BloodJS, and passing it doesn't make an engine ECMA-262 compliant. For the official tests, see [test262](#test262).
 
@@ -32,10 +32,10 @@ Measured on 25 December 2026 with BloodJS and QuickJS-NG 0.18, on Linux x86-64:
 
 | | BloodJS | QuickJS-NG |
 |---|---:|---:|
-| `language` | 19,904 of 21,622 (92.1%) | 21,118 (97.7%) |
-| `built-ins` | 13,375 of 23,796 (56.2%) | 18,305 (76.9%) |
-| **Both** | **33,279 of 45,418 (73.3%)** | **39,423 (86.8%)** |
-| Both, without tests that need a feature BloodJS doesn't have | 32,446 of 35,582 (91.2%) | 35,335 (99.2%) |
+| `language` | 19,979 of 21,622 (92.4%) | 21,118 (97.7%) |
+| `built-ins` | 14,682 of 23,796 (61.7%) | 18,305 (76.9%) |
+| **Both** | **34,661 of 45,418 (76.3%)** | **39,423 (86.8%)** |
+| Both, without tests that need a feature BloodJS doesn't have | 33,776 of 35,582 (94.9%) | 35,335 (99.2%) |
 | `annexB`, old browser features | 79 of 284 | 230 |
 | `staging`, tests not yet sorted in | 630 of 1,317 | 1,143 |
 | `intl402`, for `Intl` | 24 of 3,436 | 23 |
