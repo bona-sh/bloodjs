@@ -5,6 +5,23 @@ namespace bloodjs
 pub const MAX_SOURCE_STACK: u64 = 400_000u64
 pub const MAX_FN_NEST_DEPTH: u64 = 64u64
 
+/// What compiling a script may use.
+@derive(Copy)
+pub struct CompileLimits {
+    pub deadline_ns: u64   // see `Vm.deadline_ns`; 0: none
+    pub deadline_ms: u64
+    pub memory: u64        // for the finished code; 0: any
+    priv calls: u64
+}
+
+pub const NO_COMPILE_LIMITS: CompileLimits = CompileLimits { deadline_ns: 0u64, deadline_ms: 0u64, memory: 0u64, calls: 0u64 }
+
+/// Called for each thing that nests: look at the clock now and then.
+pub fn CompileLimits.check_clock(mut l: CompileLimits) fails { JsError } {
+    l.calls += 1u64
+    if l.deadline_ns > 0u64 && l.calls % 256u64 == 0u64 && std.perf.now_ns() > l.deadline_ns { fail JsError.TimeoutExceeded { limit_ms: l.deadline_ms } }
+}
+
 priv struct LocalVar {
     name: str
     reg: u8
@@ -19,10 +36,12 @@ priv struct LocalVar {
     // `reg` then holds the scope array, and `is_cell` is true.
     scope: u32
     slot: u8
+    outer: u32   // place of the binding in the same function that this one hides, or NO_LOCAL
     tdz: u8   // whether a closure can run before the declaration does: TDZ_SAFE, TDZ_UNTIL_DECLARED or TDZ_ALWAYS
 }
 
 priv const NO_SCOPE: u32 = 0xFFFF_FFFFu32
+priv const NO_LOCAL: u32 = 0xFFFF_FFFFu32
 /// A scope that declares more names than this keeps them in scope arrays: registers are a byte, and so are
 /// the captured variables of a closure.
 priv const MAX_REG_NAMES: u64 = 100u64
@@ -51,16 +70,22 @@ priv struct LoopCtx {
     labels: Vec<str>
 }
 
-/// A `finally` block that every exit from the current position must run, or an iterator it must close.
-@derive(Copy, Eq)
+/// A `finally` block that every exit from the current position must run, or an iterator it must close. The code for
+/// that is there once, so an exit says in two registers what it is, and that code goes on to where the exit leads.
 priv struct FinallyCtx {
-    stmt: u32          // NO_NODE: close what register `iter_reg` reads from
-    iter_reg: u8
-    is_await: bool     // that is the iterator of a `for await`
-    try_depth: u32     // handlers still active once this try statement is left
-    locals_len: u64    // bindings visible to the `finally` block itself
-    loops_len: u64
+    iter_reg: u8       // NO_REG: a `finally` block
+    is_await: bool     // the iterator is that of a `for await`
+    try_depth: u32     // handlers still active once this statement is left
+    exit_reg: u8       // the first of these registers
+    jumps: Vec<u64>    // to the code
+    exits: Vec<u32>    // what these jumps stand for
 }
+
+/// An exit from a statement, as it is in the second of the two registers. The first holds what is thrown or returned.
+priv const EXIT_NONE: u32 = 0u32      // on to the next statement
+priv const EXIT_THROW: u32 = 1u32
+priv const EXIT_RETURN: u32 = 2u32
+priv const EXIT_LOOPS: u32 = 3u32     // `break` out of loop i: EXIT_LOOPS + 2i, `continue` with it: one more
 
 priv struct FuncComp {
     name: str
@@ -75,11 +100,14 @@ priv struct FuncComp {
     consts: Vec<u64>
     const_map: std.SecureMap<u64, u32>
     locals: Vec<LocalVar>
+    innermost: std.SecureMap<str, u32>  // the last of `locals` with each name, or NO_LOCAL
     upvals: Vec<UpvalDesc>
     captured_params: Vec<u8>
     captured_names: std.SecureMap<str, bool>
     loops: Vec<LoopCtx>
     finally_stack: Vec<FinallyCtx>
+    exit_reg: u8         // first of two registers for the exits of `try` statements, NO_REG: none yet. Those nested in
+                         // each other share them: an exit has left all of them when a block runs, and that gets its own
     pending_labels: Vec<str>   // labels in front of the statement about to be compiled
     nullish_calls: Vec<(u64, u8, u32)> // jumps taken when a receiver is nullish: jump, receiver register, method name
     callees: Vec<u64>          // OP_CALLEE for each call
@@ -125,6 +153,8 @@ priv struct Compiler {
     funcs: Vec<FuncComp>
     is_top_level: bool
     stack_used: u64         // see MAX_SOURCE_STACK
+    limits: CompileLimits
+    code_done: u64          // instructions of the functions in `protos`
     sup: SuperCtx
     fn_sup: SuperCtx        // `sup` of the next non-arrow function compiled
     class_ctor: bool        // the next function compiled is a class constructor
@@ -143,6 +173,7 @@ priv struct Compiler {
 /// frames of an optimised build on the kind of processor where they are largest, which is x86-64 with AVX-512, and
 /// `conformance/deep.mjs` tells when they have grown. The result is what the caller sets `stack_used` back to at its end.
 priv fn Compiler.enter(mut c: Compiler, bytes: u64) -> u64 fails { JsError } {
+    c.limits.check_clock()?
     let below: u64 = c.stack_used
     c.stack_used += bytes
     if c.stack_used > MAX_SOURCE_STACK { fail js_compile_err("maximum compilation nesting depth exceeded") }
@@ -163,11 +194,13 @@ priv fn FuncComp.new(name: str, param_count: u8, sip_key: std.crypto.SipKey) -> 
         consts: Vec.with_capacity(16),
         const_map: std.SecureMap.with_key(sip_key),
         locals: Vec.with_capacity(16),
+        innermost: std.SecureMap.with_key(sip_key),
         upvals: [],
         captured_params: [],
         captured_names: std.SecureMap.with_key(sip_key),
         loops: [],
         finally_stack: [],
+        exit_reg: NO_REG,
         pending_labels: [],
         nullish_calls: [],
         callees: [],
@@ -176,6 +209,20 @@ priv fn FuncComp.new(name: str, param_count: u8, sip_key: std.crypto.SipKey) -> 
         is_gen: false,
         gen_reg: NO_REG,
         this_guarded: false,
+    }
+}
+
+priv fn FuncComp.add(mut f: FuncComp, move v: LocalVar) {
+    v.outer = f.innermost.get_cloned(v.name) ?? NO_LOCAL
+    f.innermost.insert(v.name.clone(), f.locals.len().to_u32())
+    f.locals.push(move v)
+}
+
+/// Place of the innermost binding of `name` in the function.
+priv fn FuncComp.find(f: FuncComp, name: str) -> Option<u64> {
+    match f.innermost.get_cloned(name) {
+        .Some(i) if i != NO_LOCAL => .Some(i.to_u64()),
+        _ => .None,
     }
 }
 
@@ -281,7 +328,7 @@ priv fn Compiler.add_local(mut c: Compiler, name: str, reg: u8, is_const: bool, 
     let fi: u64 = c.cur_idx()
     let is_cell: bool = c.funcs[fi].captured_names.contains(name)
     let d: u32 = c.funcs[fi].depth
-    c.funcs[fi].locals.push(LocalVar {
+    c.funcs[fi].add(LocalVar {
         name: name.clone(),
         reg,
         depth: d,
@@ -290,7 +337,7 @@ priv fn Compiler.add_local(mut c: Compiler, name: str, reg: u8, is_const: bool, 
         const_val,
         pending: false,
         scope: NO_SCOPE,
-        slot: 0u8,
+        slot: 0u8, outer: NO_LOCAL,
         tdz: TDZ_SAFE,
     })
     is_cell
@@ -301,45 +348,28 @@ priv fn find_const_val(c: Compiler, name: str) -> Option<u64> {
     let fi: u64 = c.funcs.len()
     while fi > 0 {
         fi -= 1
-        let locals_len: u64 = c.funcs[fi].locals.len()
-        let i: u64 = locals_len
-        while i > 0 {
-            i -= 1
-            if c.funcs[fi].locals[i].name == name {
-                let same_fn: bool = fi + 1u64 == c.funcs.len()
-                if c.funcs[fi].locals[i].pending && same_fn && !c.fold_pending { return .None }
-                // The value must not be visible to code that can run before the declaration
-                if c.funcs[fi].locals[i].tdz == TDZ_ALWAYS || (c.funcs[fi].locals[i].tdz != TDZ_SAFE && !same_fn) { return .None }
-                return c.funcs[fi].locals[i].const_val
-            }
-        }
+        let .Some(i) = c.funcs[fi].find(name) else { continue }
+        let lv: view LocalVar = c.funcs[fi].locals[i]
+        let same_fn: bool = fi + 1u64 == c.funcs.len()
+        if lv.pending && same_fn && !c.fold_pending { return .None }
+        // The value must not be visible to code that can run before the declaration
+        if lv.tdz == TDZ_ALWAYS || (lv.tdz != TDZ_SAFE && !same_fn) { return .None }
+        return lv.const_val
     }
     .None
 }
 
-/// Lookup local in `func_idx` (returns index into locals, or -1).
+/// Register of the innermost binding of `name` in function `func_idx`, whether it is a cell and whether a constant.
 priv fn find_local_in(c: Compiler, func_idx: u64, name: str) -> Option<(u8, bool, bool)> {
-    let locals_len: u64 = c.funcs[func_idx].locals.len()
-    let i: u64 = locals_len
-    while i > 0 {
-        i -= 1
-        if c.funcs[func_idx].locals[i].name == name {
-            let lv: view LocalVar = c.funcs[func_idx].locals[i]
-            return .Some((lv.reg, lv.is_cell, lv.is_const))
-        }
-    }
-    .None
+    let .Some(i) = c.funcs[func_idx].find(name) else { return .None }
+    let lv: view LocalVar = c.funcs[func_idx].locals[i]
+    .Some((lv.reg, lv.is_cell, lv.is_const))
 }
 
 /// True when `name` is a `let`/`const`/`class` of the current function whose declaration comes later.
 priv fn is_pending_local(c: Compiler, name: str) -> bool {
     let fi: u64 = c.cur_idx()
-    let i: u64 = c.funcs[fi].locals.len()
-    while i > 0 {
-        i -= 1
-        if c.funcs[fi].locals[i].name == name { return c.funcs[fi].locals[i].pending }
-    }
-    false
+    if c.funcs[fi].find(name) is .Some(i) { c.funcs[fi].locals[i].pending } else { false }
 }
 
 /// True when `name` resolves to a `const` of an enclosing function.
@@ -357,11 +387,7 @@ priv fn upval_may_be_uninit(c: Compiler, name: str) -> bool {
     let fi: u64 = c.cur_idx()
     while fi > 0u64 {
         fi -= 1u64
-        let i: u64 = c.funcs[fi].locals.len()
-        while i > 0u64 {
-            i -= 1u64
-            if c.funcs[fi].locals[i].name == name { return c.funcs[fi].locals[i].tdz != TDZ_SAFE }
-        }
+        if c.funcs[fi].find(name) is .Some(i) { return c.funcs[fi].locals[i].tdz != TDZ_SAFE }
     }
     false
 }
@@ -369,12 +395,7 @@ priv fn upval_may_be_uninit(c: Compiler, name: str) -> bool {
 /// True when `name` is a binding of the current function that a `switch` may have skipped.
 priv fn local_may_be_uninit(c: Compiler, name: str) -> bool {
     let fi: u64 = c.cur_idx()
-    let i: u64 = c.funcs[fi].locals.len()
-    while i > 0u64 {
-        i -= 1u64
-        if c.funcs[fi].locals[i].name == name { return c.funcs[fi].locals[i].tdz == TDZ_ALWAYS }
-    }
-    false
+    if c.funcs[fi].find(name) is .Some(i) { c.funcs[fi].locals[i].tdz == TDZ_ALWAYS } else { false }
 }
 
 priv fn add_upval_to(mut c: Compiler, func_idx: u64, is_local: bool, idx: u8) -> u8 fails { JsError } {
@@ -408,14 +429,10 @@ priv fn find_slot(c: Compiler, name: str) -> Option<SlotRef> {
     let fi: u64 = c.funcs.len()
     while fi > 0u64 {
         fi -= 1u64
-        let i: u64 = c.funcs[fi].locals.len()
-        while i > 0u64 {
-            i -= 1u64
-            if c.funcs[fi].locals[i].name == name {
-                let lv: view LocalVar = c.funcs[fi].locals[i]
-                if lv.scope == NO_SCOPE { return .None }
-                return .Some(SlotRef { func_idx: fi, scope: lv.scope, slot: lv.slot, reg: lv.reg, tdz: lv.tdz })
-            }
+        if c.funcs[fi].find(name) is .Some(i) {
+            let lv: view LocalVar = c.funcs[fi].locals[i]
+            if lv.scope == NO_SCOPE { return .None }
+            return .Some(SlotRef { func_idx: fi, scope: lv.scope, slot: lv.slot, reg: lv.reg, tdz: lv.tdz })
         }
     }
     .None
@@ -445,7 +462,7 @@ priv fn open_scope_arrays(mut c: Compiler, count: u64) -> (u32, u8) fails { JsEr
         let _ = c.emit(enc_op(OP_NEW_SCOPE, reg, 0u8, 0u8, n.to_u32()))
         let _ = c.emit(enc_op(OP_NEW_CELL, reg + 1u8, reg, 0u8, 0u32))
         let depth: u32 = c.funcs[fi].depth
-        c.funcs[fi].locals.push(LocalVar { name: scope_name(c.next_scope), reg: reg + 1u8, depth, is_cell: true, is_const: true, const_val: .None, pending: false, scope: NO_SCOPE, slot: 0u8, tdz: TDZ_SAFE })
+        c.funcs[fi].add(LocalVar { name: scope_name(c.next_scope), reg: reg + 1u8, depth, is_cell: true, is_const: true, const_val: .None, pending: false, scope: NO_SCOPE, slot: 0u8, outer: NO_LOCAL, tdz: TDZ_SAFE })
         c.next_scope += 1u32
         left -= n
     }
@@ -457,7 +474,7 @@ priv fn add_slot_local(mut c: Compiler, name: str, arrays: (u32, u8), n: u64, is
     let fi: u64 = c.cur_idx()
     let k: u64 = n / SCOPE_SLOTS
     let depth: u32 = c.funcs[fi].depth
-    c.funcs[fi].locals.push(LocalVar {
+    c.funcs[fi].add(LocalVar {
         name: name.clone(),
         reg: (arrays.1.to_u64() + 2u64 * k).to_u8(),
         depth,
@@ -466,7 +483,7 @@ priv fn add_slot_local(mut c: Compiler, name: str, arrays: (u32, u8), n: u64, is
         const_val,
         pending,
         scope: arrays.0 + k.to_u32(),
-        slot: (n % SCOPE_SLOTS).to_u8(),
+        slot: (n % SCOPE_SLOTS).to_u8(), outer: NO_LOCAL,
         tdz,
     })
 }
@@ -955,6 +972,7 @@ priv fn end_scope(mut c: Compiler) {
         let last: u64 = c.funcs[fi].locals.len() - 1
         if c.funcs[fi].locals[last].depth == d {
             let r: u8 = c.funcs[fi].locals[last].reg
+            c.funcs[fi].innermost.insert(c.funcs[fi].locals[last].name.clone(), c.funcs[fi].locals[last].outer)
             c.funcs[fi].locals.truncate(last)
             if r < c.funcs[fi].next_reg {
                 c.funcs[fi].next_reg = r
@@ -1279,18 +1297,12 @@ priv fn predeclare(mut c: Compiler, stmts: [u32], eager: bool) fails { JsError }
             } else if eager {
                 let _ = c.emit(enc_op(OP_LOAD_PRIM, reg, 0u8, 0u8, 0u32))
             }
-            c.funcs[fi].locals.push(LocalVar { name, reg, depth, is_cell, is_const, const_val, pending: true, scope: NO_SCOPE, slot: 0u8, tdz })
+            c.funcs[fi].add(LocalVar { name, reg, depth, is_cell, is_const, const_val, pending: true, scope: NO_SCOPE, slot: 0u8, outer: NO_LOCAL, tdz })
         }
     }
     for f in fns {
         if lexical.contains(f.0) { fail js_compile_err("Identifier '${f.0}' has already been declared") }
-        let known: bool = false
-        let i: u64 = c.funcs[fi].locals.len()
-        while i > 0u64 && c.funcs[fi].locals[i - 1u64].depth == depth && !known {
-            i -= 1u64
-            known = c.funcs[fi].locals[i].name == f.0
-        }
-        if known { continue }
+        if c.funcs[fi].find(f.0) is .Some(i) && c.funcs[fi].locals[i].depth == depth { continue }
         if spill {
             add_slot_local(mut c, f.0, arrays, used, false, .None, false, TDZ_SAFE)
             used += 1u64
@@ -1325,10 +1337,10 @@ priv fn compile_func_decl(mut c: Compiler, stmt_id: u32) fails { JsError } {
 /// (a declaration used directly as a loop or branch body).
 priv fn take_pending(mut c: Compiler, name: str, is_const: bool) -> u64 fails { JsError } {
     let fi: u64 = c.cur_idx()
-    let i: u64 = c.funcs[fi].locals.len()
-    while i > 0u64 {
-        i -= 1u64
-        if c.funcs[fi].locals[i].name == name && c.funcs[fi].locals[i].pending { return i }
+    let at: u32 = c.funcs[fi].innermost.get_cloned(name) ?? NO_LOCAL
+    while at != NO_LOCAL {
+        if c.funcs[fi].locals[at.to_u64()].pending { return at.to_u64() }
+        at = c.funcs[fi].locals[at.to_u64()].outer
     }
     let is_cell: bool = c.funcs[fi].captured_names.contains(name)
     let reg: u8 = c.alloc_reg()?
@@ -1336,7 +1348,7 @@ priv fn take_pending(mut c: Compiler, name: str, is_const: bool) -> u64 fails { 
         let _ = c.emit(enc_op(OP_LOAD_PRIM, reg, 4u8, 0u8, 0u32))
         let _ = c.emit(enc_op(OP_NEW_CELL, reg, reg, 0u8, 0u32))
     }
-    c.funcs[fi].locals.push(LocalVar { name: name.clone(), reg, depth: c.funcs[fi].depth, is_cell, is_const, const_val: .None, pending: true, scope: NO_SCOPE, slot: 0u8, tdz: TDZ_SAFE })
+    c.funcs[fi].add(LocalVar { name: name.clone(), reg, depth: c.funcs[fi].depth, is_cell, is_const, const_val: .None, pending: true, scope: NO_SCOPE, slot: 0u8, outer: NO_LOCAL, tdz: TDZ_SAFE })
     c.funcs[fi].locals.len() - 1u64
 }
 
@@ -1362,51 +1374,151 @@ priv fn compile_assign_ident(mut c: Compiler, name: str, rhs: u32) -> u8 fails {
     tmp
 }
 
-/// Leave try statements on the way out of a loop or function: drop handlers and run every `finally`
-/// above `finally_to`, innermost first, each seeing only the bindings of its own position.
-priv fn emit_unwind(mut c: Compiler, finally_to: u64, try_to: u32) fails { JsError } {
-    let below: u64 = c.enter(1_150u64)?
-    defer c.stack_used = below
+/// See to it that `exit_reg` is there, and return what to set it back to.
+priv fn Compiler.open_exits(mut c: Compiler) -> u8 fails { JsError } {
     let fi: u64 = c.cur_idx()
-    let saved_try: u32 = c.funcs[fi].try_depth
-    let saved_fin: Vec<FinallyCtx> = std.mem.take(mut c.funcs[fi].finally_stack)
-    let k: u64 = saved_fin.len()
-    while k > finally_to {
-        k -= 1u64
-        let target: u32 = saved_fin[k].try_depth
-        while c.funcs[fi].try_depth > target {
-            let _ = c.emit(enc_op(OP_TRY_POP, 0u8, 0u8, 0u8, 0u32))
-            c.funcs[fi].try_depth -= 1u32
-        }
-        if saved_fin[k].stmt == NO_NODE {
-            if saved_fin[k].is_await { emit_async_close(mut c, saved_fin[k].iter_reg)? } else { let _ = c.emit(enc_op(OP_ITER_CLOSE, saved_fin[k].iter_reg, 0u8, 0u8, 0u32)) }
+    let outer: u8 = c.funcs[fi].exit_reg
+    if outer == NO_REG { c.funcs[fi].exit_reg = c.alloc_regs(2u64)? }
+    outer
+}
+
+/// Exits from here on run a `finally` block (`iter_reg` is NO_REG) or close an iterator.
+priv fn Compiler.push_finally(mut c: Compiler, iter_reg: u8, is_await: bool, exit_reg: u8) {
+    let fi: u64 = c.cur_idx()
+    c.funcs[fi].finally_stack.push(FinallyCtx { iter_reg, is_await, try_depth: c.funcs[fi].try_depth, exit_reg, jumps: [], exits: [] })
+}
+
+priv fn Compiler.pop_finally(mut c: Compiler) -> FinallyCtx fails { JsError } {
+    c.funcs[c.cur_idx()].finally_stack.try_pop() ?? fail js_compile_err("statement stack underflow")
+}
+
+/// Drop the handlers above `to`, in code that goes on somewhere else.
+priv fn emit_try_pop(mut c: Compiler, to: u32) {
+    let depth: u32 = c.funcs[c.cur_idx()].try_depth
+    if depth > to { let _ = c.emit(enc_op(OP_TRY_POP, 0u8, 0u8, 0u8, depth - to - 1u32)) }
+}
+
+/// How many entries of `finally_stack` stay when `exit` is taken, and how many handlers.
+priv fn exit_leaves(c: Compiler, exit: u32) -> (u64, u32) {
+    if exit < EXIT_LOOPS { return (0u64, 0u32) }
+    let l: view LoopCtx = c.funcs[c.cur_idx()].loops[((exit - EXIT_LOOPS) / 2u32).to_u64()]
+    let goes_on: bool = (exit - EXIT_LOOPS) % 2u32 == 1u32
+    (l.finally_len + (if goes_on && l.closes_iter { 1u64 } else { 0u64 }), l.try_depth)
+}
+
+/// Must `exit` go through code that other exits share? To close one iterator in place is as short.
+priv fn exit_is_shared(c: Compiler, exit: u32) -> bool {
+    let fin: view Vec<FinallyCtx> = c.funcs[c.cur_idx()].finally_stack
+    let (kept, _): (u64, u32) = exit_leaves(c, exit)
+    fin.len() > kept && (fin.len() > kept + 1u64 || fin[kept].is_await || fin[kept].iter_reg == NO_REG)
+}
+
+/// Take `exit`; `val` holds the value that EXIT_RETURN returns.
+priv fn emit_exit(mut c: Compiler, exit: u32, val: u8) fails { JsError } {
+    let fi: u64 = c.cur_idx()
+    if exit_is_shared(c, exit) {
+        let to: u8 = c.funcs[fi].finally_stack[c.funcs[fi].finally_stack.len() - 1u64].exit_reg
+        if exit == EXIT_RETURN { let _ = c.emit(enc_op(OP_MOVE, to, val, 0u8, 0u32)) }
+        let _ = c.emit(enc_op(OP_LOAD_INT, to + 1u8, 0u8, 0u8, exit))
+        return emit_shared_exits(mut c, [exit])
+    }
+    let (kept, handlers): (u64, u32) = exit_leaves(c, exit)
+    let depth: u32 = c.funcs[fi].try_depth
+    if c.funcs[fi].finally_stack.len() > kept {
+        let (iter_reg, to): (u8, u32) = (c.funcs[fi].finally_stack[kept].iter_reg, c.funcs[fi].finally_stack[kept].try_depth)
+        emit_try_pop(mut c, to)
+        c.funcs[fi].try_depth = to
+        let _ = c.emit(enc_op(OP_ITER_CLOSE, iter_reg, 0u8, 0u8, 0u32))
+    }
+    if exit == EXIT_RETURN {
+        emit_return(mut c, val)?
+    } else {
+        emit_try_pop(mut c, handlers)
+        let li: u64 = ((exit - EXIT_LOOPS) / 2u32).to_u64()
+        let goes_on: bool = (exit - EXIT_LOOPS) % 2u32 == 1u32
+        let known: bool = goes_on && !c.funcs[fi].loops[li].patch_continue
+        let j: u64 = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, if known { c.funcs[fi].loops[li].continue_target } else { 0u32 }))
+        if !goes_on { c.funcs[fi].loops[li].break_jumps.push(j) } else if !known { c.funcs[fi].loops[li].continue_jumps.push(j) }
+    }
+    c.funcs[fi].try_depth = depth
+}
+
+/// Jump to the code that the innermost entry of `finally_stack` stands for; its registers say which of `exits` it is.
+priv fn emit_shared_exits(mut c: Compiler, exits: [u32]) {
+    let fi: u64 = c.cur_idx()
+    let last: u64 = c.funcs[fi].finally_stack.len() - 1u64
+    emit_try_pop(mut c, c.funcs[fi].finally_stack[last].try_depth)
+    let j: u64 = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, 0u32))
+    c.funcs[fi].finally_stack[last].jumps.push(j)
+    for e in exits {
+        if !c.funcs[fi].finally_stack[last].exits.contains(e) { c.funcs[fi].finally_stack[last].exits.push(e) }
+    }
+}
+
+/// Behind the code of `done`: go on with the exit that led there. Each exit is looked for in one place only, however
+/// many statements it leaves.
+priv fn emit_exit_choice(mut c: Compiler, done: FinallyCtx) fails { JsError } {
+    let kind: u8 = done.exit_reg + 1u8
+    let far: Vec<u32> = []
+    for e in done.exits {
+        if exit_is_shared(c, e) {
+            far.push(e)
             continue
         }
-        for i in 0u64..k { c.funcs[fi].finally_stack.push(saved_fin[i]) }
-        // Hide bindings and loops that belong to the inside of the try statement
-        let hidden_locals: Vec<LocalVar> = []
-        while c.funcs[fi].locals.len() > saved_fin[k].locals_len {
-            hidden_locals.push(c.funcs[fi].locals.pop() catch { std.NotFound { .. } => fail js_compile_err("scope stack underflow") })
-        }
-        let hidden_loops: Vec<LoopCtx> = []
-        while c.funcs[fi].loops.len() > saved_fin[k].loops_len {
-            hidden_loops.push(c.funcs[fi].loops.pop() catch { std.NotFound { .. } => fail js_compile_err("loop stack underflow") })
-        }
-        compile_block(mut c, saved_fin[k].stmt)?
-        while hidden_locals.len() > 0u64 {
-            c.funcs[fi].locals.push(hidden_locals.pop() catch { std.NotFound { .. } => fail js_compile_err("scope stack underflow") })
-        }
-        while hidden_loops.len() > 0u64 {
-            c.funcs[fi].loops.push(hidden_loops.pop() catch { std.NotFound { .. } => fail js_compile_err("loop stack underflow") })
-        }
-        c.funcs[fi].finally_stack.clear()
+        let j_next: u64 = emit_exit_test(mut c, OP_JMP_SNE, kind, e)?
+        emit_exit(mut c, e, done.exit_reg)?
+        c.patch_imm(j_next, c.cur_pc())
     }
-    while c.funcs[fi].try_depth > try_to {
-        let _ = c.emit(enc_op(OP_TRY_POP, 0u8, 0u8, 0u8, 0u32))
-        c.funcs[fi].try_depth -= 1u32
+    if far.is_empty() { return }
+    let j_thrown: Option<u64> = if done.iter_reg == NO_REG { .Some(emit_exit_test(mut c, OP_JMP_SEQ, kind, EXIT_THROW)?) } else { .None }
+    let fi: u64 = c.cur_idx()
+    let to: u8 = c.funcs[fi].finally_stack[c.funcs[fi].finally_stack.len() - 1u64].exit_reg
+    if to != done.exit_reg {
+        let _ = c.emit(enc_op(OP_MOVE, to, done.exit_reg, 0u8, 0u32))
+        let _ = c.emit(enc_op(OP_MOVE, to + 1u8, kind, 0u8, 0u32))
     }
-    c.funcs[fi].try_depth = saved_try
-    c.funcs[fi].finally_stack = move saved_fin
+    emit_shared_exits(mut c, far)
+    if j_thrown is .Some(j) { c.patch_imm(j, c.cur_pc()) }
+}
+
+priv fn emit_exit_test(mut c: Compiler, op: u8, kind: u8, exit: u32) -> u64 fails { JsError } {
+    let t: u8 = c.alloc_reg()?
+    let _ = c.emit(enc_op(OP_LOAD_INT, t, 0u8, 0u8, exit))
+    c.set_top(t)
+    c.emit(enc_op(op, kind, t, 0u8, 0u32))
+}
+
+/// Return R[val] from the function; everything that has to run before has run.
+priv fn emit_return(mut c: Compiler, val: u8) fails { JsError } {
+    let guarded: bool = c.funcs[c.cur_idx()].this_guarded
+    let j_this: u64 = 0u64
+    if guarded {
+        let undef: u8 = c.alloc_reg()?
+        let _ = c.emit(enc_op(OP_LOAD_PRIM, undef, 0u8, 0u8, 0u32))
+        j_this = c.emit(enc_op(OP_JMP_SEQ, val, undef, 0u8, 0u32))
+        c.set_top(undef)
+    }
+    let _ = c.emit(enc_op(OP_RET, val, 0u8, 0u8, 0u32))
+    if guarded {
+        c.patch_imm(j_this, c.cur_pc())
+        emit_return_this(mut c)?
+    }
+}
+
+/// Close the iterator of `done` for the exits that leave it, and go on with them.
+priv fn emit_shared_close(mut c: Compiler, done: FinallyCtx) fails { JsError } {
+    if done.jumps.is_empty() { return }
+    for j in done.jumps { c.patch_imm(j, c.cur_pc()) }
+    if done.is_await { emit_async_close(mut c, done.iter_reg)? } else { let _ = c.emit(enc_op(OP_ITER_CLOSE, done.iter_reg, 0u8, 0u8, 0u32)) }
+    emit_exit_choice(mut c, done)?
+}
+
+/// The same in the middle of other code, which does not run into it.
+priv fn emit_close_aside(mut c: Compiler, done: FinallyCtx) fails { JsError } {
+    if done.jumps.is_empty() { return }
+    let j_over: u64 = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, 0u32))
+    emit_shared_close(mut c, done)?
+    c.patch_imm(j_over, c.cur_pc())
 }
 
 priv fn Compiler.push_loop(mut c: Compiler, continue_target: Option<u32>, is_switch: bool) {
@@ -1471,7 +1583,7 @@ priv fn add_hidden_cell(mut c: Compiler, name: str, prim: u8) -> u8 fails { JsEr
     let reg: u8 = c.alloc_reg()?
     let _ = c.emit(enc_op(OP_LOAD_PRIM, reg, prim, 0u8, 0u32))
     let _ = c.emit(enc_op(OP_NEW_CELL, reg, reg, 0u8, 0u32))
-    c.funcs[fi].locals.push(LocalVar { name: name.clone(), reg, depth: c.funcs[fi].depth, is_cell: true, is_const: true, const_val: .None, pending: false, scope: NO_SCOPE, slot: 0u8, tdz: TDZ_SAFE })
+    c.funcs[fi].add(LocalVar { name: name.clone(), reg, depth: c.funcs[fi].depth, is_cell: true, is_const: true, const_val: .None, pending: false, scope: NO_SCOPE, slot: 0u8, outer: NO_LOCAL, tdz: TDZ_SAFE })
     reg
 }
 
@@ -2013,6 +2125,8 @@ priv fn open_body(mut c: Compiler, params: Vec<str>, body: u32) -> u32 fails { J
         let g: u8 = c.alloc_reg()?
         let _ = c.emit(enc_op(OP_GEN_START, g, 0u8, if c.funcs[fi].is_async { 1u8 } else { 0u8 }, 0u32))
         c.funcs[fi].gen_reg = g
+        // `yield` is an exit, and the iterator of a pattern has none of its own registers
+        let _ = c.open_exits()?
     }
     declare_vars(mut c, var_names)?
     if !c.funcs[fi].is_async && !c.funcs[fi].is_gen && fi > 0u64 { cache_const_upvals(mut c, body)? }
@@ -2106,6 +2220,8 @@ priv fn cache_const_upvals(mut c: Compiler, body: u32) fails { JsError } {
 /// Put the function just compiled in its place in the function table.
 @inline(never)
 priv fn finish_proto(mut c: Compiler, proto_id: u32) fails { JsError } {
+    check_code_memory(c)?
+    c.code_done += c.cur_pc().to_u64()
     let finished: FuncComp = c.funcs.pop() catch {
         std.NotFound { .. } => fail js_compile_err("compiler function stack underflow")
     }
@@ -2210,7 +2326,7 @@ priv fn compile_chain(mut c: Compiler, expr_id: u32, dst: u8) fails { JsError } 
         held.push((id, c.ast.add_expr(move whole)))
     }
     compile_node(mut c, expr_id, dst)?
-    // The code of a `finally` block is compiled more than once
+    // `try_const_num` looks at the source again
     for h in held {
         let whole: Expr = std.mem.replace(mut c.ast.exprs[h.1.to_u64()], .Undefined)
         let _ = std.mem.replace(mut c.ast.exprs[h.0.to_u64()], move whole)
@@ -2308,9 +2424,12 @@ priv fn compile_simple(mut c: Compiler, expr_id: u32, dst: u8) fails { JsError }
             let r: u8 = compile_expr_any(mut c, arg)?
             let fi: u64 = c.cur_idx()
             // `return()` on a generator that yields inside a pattern closes what the pattern reads from
-            if mode == ITER_OPEN && c.funcs[fi].is_gen { c.funcs[fi].finally_stack.push(FinallyCtx { stmt: NO_NODE, iter_reg: dst, is_await: false, try_depth: c.funcs[fi].try_depth, locals_len: 0u64, loops_len: 0u64 }) }
-            if mode == ITER_END && c.funcs[fi].is_gen { c.funcs[fi].finally_stack.truncate(c.funcs[fi].finally_stack.len() - 1u64) }
+            if mode == ITER_OPEN && c.funcs[fi].is_gen { c.push_finally(dst, false, c.funcs[fi].exit_reg) }
             let _ = c.emit(if mode == ITER_END { enc_op(OP_ITER_CLOSE, r, 0u8, 0u8, count) } else { enc_op(OP_ITER_LIST, dst, r, mode.to_u8(), count) })
+            if mode == ITER_END && c.funcs[fi].is_gen {
+                let done: FinallyCtx = c.pop_finally()?
+                emit_close_aside(mut c, done)?
+            }
         },
         .Unary { op, arg } => {
             match op {
@@ -3753,18 +3872,24 @@ priv fn compile_loop_source(mut c: Compiler, name: str, body: u32, iter: u32, ds
             let _ = c.emit(enc_op(OP_LOAD_PRIM, reg, 4u8, 0u8, 0u32))
             let _ = c.emit(enc_op(OP_NEW_CELL, reg, reg, 0u8, 0u32))
         }
-        c.funcs[fi].locals.push(LocalVar { name: n.clone(), reg, depth: c.funcs[fi].depth, is_cell, is_const: true, const_val: .None, pending: true, scope: NO_SCOPE, slot: 0u8, tdz: TDZ_ALWAYS })
+        c.funcs[fi].add(LocalVar { name: n.clone(), reg, depth: c.funcs[fi].depth, is_cell, is_const: true, const_val: .None, pending: true, scope: NO_SCOPE, slot: 0u8, outer: NO_LOCAL, tdz: TDZ_ALWAYS })
     }
     compile_expr_into(mut c, iter, dst)?
     end_scope(mut c)
+}
+
+/// Refuse early what the VM would have no memory for once it is compiled.
+priv fn check_code_memory(c: Compiler) fails { JsError } {
+    let bytes: u64 = (c.code_done + c.cur_pc().to_u64()) * 8u64 + c.protos.len() * PROTO_BYTES
+    if c.limits.memory > 0u64 && bytes > c.limits.memory { fail JsError.MemoryLimitExceeded { limit: c.limits.memory, requested: bytes } }
 }
 
 priv fn compile_stmt(mut c: Compiler, stmt_id: u32) fails { JsError } {
     if stmt_id == NO_NODE { return }
     let below: u64 = c.enter(900u64)?
     defer c.stack_used = below
-    // Each exit from a try statement repeats its `finally` block, so nesting can multiply code size
     if c.cur_pc().to_u64() > MAX_BJSB_CODE_LEN { fail js_compile_err("function is too large") }
+    check_code_memory(c)?
     match c.ast.stmts[stmt_id.to_u64()] {
         .Empty => {},
         .ExprStmt { expr } => compile_effect(mut c, expr)?,
@@ -3892,20 +4017,8 @@ priv fn compile_return(mut c: Compiler, arg: u32) fails { JsError } {
     defer c.stack_used = below
     let saved_top: u8 = c.top()
     let fi: u64 = c.cur_idx()
-    if c.funcs[fi].this_guarded {
-        let rv: u8 = c.alloc_reg()?
-        let undef: u8 = c.alloc_reg()?
-        if arg != NO_NODE { compile_expr_into(mut c, arg, rv)? }
-        emit_unwind(mut c, 0u64, 0u32)?
-        if arg != NO_NODE {
-            let _ = c.emit(enc_op(OP_LOAD_PRIM, undef, 0u8, 0u8, 0u32))
-            let j_this: u64 = c.emit(enc_op(OP_JMP_SEQ, rv, undef, 0u8, 0u32))
-            let _ = c.emit(enc_op(OP_RET, rv, 0u8, 0u8, 0u32))
-            c.patch_imm(j_this, c.cur_pc())
-        }
-        emit_return_this(mut c)?
-    } else if !c.funcs[fi].finally_stack.is_empty() {
-        // Evaluate into a fresh register: the finally blocks may reassign a returned variable
+    if c.funcs[fi].this_guarded || !c.funcs[fi].finally_stack.is_empty() {
+        // Into a register of its own: what runs before the function returns may assign to a returned variable
         let rv: u8 = c.alloc_reg()?
         if arg == NO_NODE {
             let _ = c.emit(enc_op(OP_LOAD_PRIM, rv, 0u8, 0u8, 0u32))
@@ -3913,8 +4026,7 @@ priv fn compile_return(mut c: Compiler, arg: u32) fails { JsError } {
             compile_expr_into(mut c, arg, rv)?
             emit_return_await(mut c, rv)?
         }
-        emit_unwind(mut c, 0u64, 0u32)?
-        let _ = c.emit(enc_op(OP_RET, rv, 0u8, 0u8, 0u32))
+        emit_exit(mut c, EXIT_RETURN, rv)?
     } else if arg == NO_NODE {
         let _ = c.emit(enc_op(OP_RET_UNDEF, 0u8, 0u8, 0u8, 0u32))
     } else {
@@ -4117,9 +4229,11 @@ priv fn compile_for_of(mut c: Compiler, stmt_id: u32) fails { JsError } {
     let .ForOf { kind, name, iter, body, .. } = c.ast.stmts[stmt_id.to_u64()] else { return }
     let vname: str = name.clone()
     let is_const: bool = kind == .Const
-    begin_scope(mut c)
-    // OP_FOR_OF_STEP expects source, list and index in consecutive registers
     let keys_of: Option<u32> = if c.ast.exprs[iter.to_u64()] is .Unary { op: .EnumKeys, arg } { .Some(arg) } else { .None }
+    let fi: u64 = c.cur_idx()
+    begin_scope(mut c)
+    let saved_top: u8 = c.top()
+    // OP_FOR_OF_STEP expects source, list and index in consecutive registers
     let obj_reg: u8 = if keys_of.is_some() { c.alloc_reg()? } else { NO_REG }
     let src_reg: u8 = c.alloc_reg()?
     let from_reg: u8 = if keys_of.is_some() { obj_reg } else { src_reg }
@@ -4152,23 +4266,27 @@ priv fn compile_for_of(mut c: Compiler, stmt_id: u32) fails { JsError } {
         // ES2015: `for (const/let x of ...)` gets a fresh lexical cell per iteration
         let _ = c.emit(enc_op(OP_NEW_CELL, elem_reg, elem_reg, 0u8, 0u32))
     }
-    let fi: u64 = c.cur_idx()
     c.push_loop(.None, false)
     // `for`-`in` goes over an array of names
     let closes_iter: bool = keys_of.is_none()
     if closes_iter {
         let li: u64 = c.funcs[fi].loops.len() - 1u64
         c.funcs[fi].loops[li].closes_iter = true
-        c.funcs[fi].finally_stack.push(FinallyCtx { stmt: NO_NODE, iter_reg: list_reg, is_await: false, try_depth: c.funcs[fi].try_depth, locals_len: 0u64, loops_len: 0u64 })
+        // An exit has no more use for the index and the element
+        c.push_finally(list_reg, false, idx_reg)
     }
     compile_stmt(mut c, body)?
-    if closes_iter { c.funcs[fi].finally_stack.truncate(c.funcs[fi].finally_stack.len() - 1u64) }
     let step_pc: u32 = c.cur_pc()
     c.patch_imm(j_step, step_pc)
     if keys_of.is_some() { c.patch_imm(j_gone, step_pc) }
     let _ = c.emit(enc_op(OP_FOR_OF_STEP, src_reg, 0u8, 0u8, body_start))
+    if closes_iter {
+        let done: FinallyCtx = c.pop_finally()?
+        emit_close_aside(mut c, done)?
+    }
     c.pop_loop(step_pc)
     end_scope(mut c)
+    c.set_top(saved_top)
 }
 
 @inline(never)
@@ -4266,28 +4384,33 @@ priv fn compile_try(mut c: Compiler, stmt_id: u32) fails { JsError } {
     if last == NO_NODE {
         compile_catch(mut c, tried, cname, caught)?
     } else {
-        // `finally` runs behind the rest and once more, with the error thrown again, for what the rest throws
-        let err: u8 = c.alloc_reg()?
-        let push_pc: u64 = c.emit(enc_op(OP_TRY_PUSH, err, 0u8, 0u8, 0u32))
         let fi: u64 = c.cur_idx()
-        c.funcs[fi].finally_stack.push(FinallyCtx {
-            stmt: last,
-            iter_reg: 0u8,
-            is_await: false,
-            try_depth: c.funcs[fi].try_depth,
-            locals_len: c.funcs[fi].locals.len(),
-            loops_len: c.funcs[fi].loops.len(),
-        })
+        let outer_exits: u8 = c.open_exits()?
+        let val: u8 = c.funcs[fi].exit_reg
+        let kind: u8 = val + 1u8
+        let push_pc: u64 = c.emit(enc_op(OP_TRY_PUSH, val, 0u8, 0u8, 0u32))
+        c.push_finally(NO_REG, false, val)
         c.funcs[fi].try_depth += 1u32
         if caught == NO_NODE { compile_block(mut c, tried)? } else { compile_catch(mut c, tried, cname, caught)? }
-        c.funcs[fi].finally_stack.truncate(c.funcs[fi].finally_stack.len() - 1u64)
         c.funcs[fi].try_depth -= 1u32
+        let done: FinallyCtx = c.pop_finally()?
         let _ = c.emit(enc_op(OP_TRY_POP, 0u8, 0u8, 0u8, 0u32))
-        compile_block(mut c, last)?
-        let j_after: u64 = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, 0u32))
+        let _ = c.emit(enc_op(OP_LOAD_INT, kind, 0u8, 0u8, EXIT_NONE))
+        let j_block: u64 = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, 0u32))
         c.patch_imm(push_pc, c.cur_pc())
+        let _ = c.emit(enc_op(OP_LOAD_INT, kind, 0u8, 0u8, EXIT_THROW))
+        c.patch_imm(j_block, c.cur_pc())
+        for j in done.jumps { c.patch_imm(j, c.cur_pc()) }
+
+        c.funcs[fi].exit_reg = NO_REG
+        // See `open_body`
+        if c.funcs[fi].is_gen { let _ = c.open_exits()? }
         compile_block(mut c, last)?
-        let _ = c.emit(enc_op(OP_THROW, err, 0u8, 0u8, 0u32))
+        c.funcs[fi].exit_reg = outer_exits
+        // EXIT_NONE is 0
+        let j_after: u64 = c.emit(enc_op(OP_JMP_FALSE, kind, 0u8, 0u8, 0u32))
+        emit_exit_choice(mut c, done)?
+        let _ = c.emit(enc_op(OP_THROW, val, 0u8, 0u8, 0u32))
         c.patch_imm(j_after, c.cur_pc())
     }
     c.set_top(saved_top)
@@ -4322,6 +4445,7 @@ priv fn compile_for_await(mut c: Compiler, stmt_id: u32) fails { JsError } {
     let (vkind, vname, viter, vbody) = (kind, name.clone(), iter, body)
     let fi: u64 = c.cur_idx()
     begin_scope(mut c)
+    let saved_top: u8 = c.top()
     let rec: u8 = c.alloc_reg()?
     if vkind == .Var {
         compile_expr_into(mut c, viter, rec)?
@@ -4341,7 +4465,7 @@ priv fn compile_for_await(mut c: Compiler, stmt_id: u32) fails { JsError } {
     c.push_loop(.Some(step_pc), false)
     let li: u64 = c.funcs[fi].loops.len() - 1u64
     c.funcs[fi].loops[li].closes_iter = true
-    c.funcs[fi].finally_stack.push(FinallyCtx { stmt: NO_NODE, iter_reg: rec, is_await: true, try_depth: c.funcs[fi].try_depth, locals_len: 0u64, loops_len: 0u64 })
+    c.push_finally(rec, true, err)
     let j_try: u64 = c.emit(enc_op(OP_TRY_PUSH, err, 0u8, 0u8, 0u32))
     c.funcs[fi].try_depth += 1u32
     if is_cell { let _ = c.emit(enc_op(OP_NEW_CELL, elem, res, 0u8, 0u32)) } else { let _ = c.emit(enc_op(OP_MOVE, elem, res, 0u8, 0u32)) }
@@ -4350,7 +4474,7 @@ priv fn compile_for_await(mut c: Compiler, stmt_id: u32) fails { JsError } {
     let _ = c.emit(enc_op(OP_TRY_POP, 0u8, 0u8, 0u8, 0u32))
     let _ = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, step_pc))
     c.funcs[fi].try_depth -= 1u32
-    c.funcs[fi].finally_stack.truncate(c.funcs[fi].finally_stack.len() - 1u64)
+    let done: FinallyCtx = c.pop_finally()?
 
     c.patch_imm(j_try, c.cur_pc())
     let j_quit: u64 = c.emit(enc_op(OP_ITER_STEP, res, rec, STEP_QUIT.to_u8(), 0u32))
@@ -4360,11 +4484,13 @@ priv fn compile_for_await(mut c: Compiler, stmt_id: u32) fails { JsError } {
     c.patch_imm(j_quit, c.cur_pc())
     c.patch_imm(j_failed, c.cur_pc())
     let _ = c.emit(enc_op(OP_THROW, err, 0u8, 0u8, 0u32))
+    emit_shared_close(mut c, done)?
 
     let exit_pc: u32 = c.cur_pc()
     c.patch_imm(j_exit, exit_pc)
     c.pop_loop(exit_pc)
     end_scope(mut c)
+    c.set_top(saved_top)
 }
 
 /// Close the iterator of a `for await` that is left early.
@@ -4412,8 +4538,7 @@ priv fn compile_yield(mut c: Compiler, star: bool, arg: u32, dst: u8) fails { Js
         emit_await(mut c, r, r)?
     }
     let at: u64 = c.emit(enc_op(OP_YIELD, r, c.funcs[fi].gen_reg, (if star { YIELD_STAR } else { YIELD_VALUE }).to_u8(), 0u32))
-    emit_unwind(mut c, 0u64, 0u32)?
-    let _ = c.emit(enc_op(OP_RET, r, 0u8, 0u8, 0u32))
+    emit_exit(mut c, EXIT_RETURN, r)?
     c.patch_imm(at, c.cur_pc())
     if dst != r { let _ = c.emit(enc_op(OP_MOVE, dst, r, 0u8, 0u32)) }
     c.set_top(r)
@@ -4434,29 +4559,17 @@ priv fn label_target(c: Compiler, label: str, is_continue: bool) -> Option<u64> 
 }
 
 priv fn compile_break(mut c: Compiler, label: str) fails { JsError } {
-    let fi: u64 = c.cur_idx()
     let .Some(li) = label_target(c, label, false) else {
         fail js_compile_err(if label.is_empty() { "break outside loop or switch" } else { "Undefined label '${label}'" })
     }
-    emit_unwind(mut c, c.funcs[fi].loops[li].finally_len, c.funcs[fi].loops[li].try_depth)?
-    let j: u64 = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, 0u32))
-    c.funcs[fi].loops[li].break_jumps.push(j)
+    emit_exit(mut c, EXIT_LOOPS + 2u32 * li.to_u32(), NO_REG)?
 }
 
 priv fn compile_continue(mut c: Compiler, label: str) fails { JsError } {
-    let fi: u64 = c.cur_idx()
     let .Some(li) = label_target(c, label, true) else {
         fail js_compile_err(if label.is_empty() { "continue outside loop" } else { "'${label}' does not label an enclosing loop" })
     }
-    let kept: u64 = c.funcs[fi].loops[li].finally_len + (if c.funcs[fi].loops[li].closes_iter { 1u64 } else { 0u64 })
-    emit_unwind(mut c, kept, c.funcs[fi].loops[li].try_depth)?
-    if c.funcs[fi].loops[li].patch_continue {
-        let j: u64 = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, 0u32))
-        c.funcs[fi].loops[li].continue_jumps.push(j)
-    } else {
-        let target: u32 = c.funcs[fi].loops[li].continue_target
-        let _ = c.emit(enc_op(OP_JMP, 0u8, 0u8, 0u8, target))
-    }
+    emit_exit(mut c, EXIT_LOOPS + 2u32 * li.to_u32() + 1u32, NO_REG)?
 }
 
 /// `export { a, b as c }`, run after the rest of the module.
@@ -4761,16 +4874,17 @@ pub fn compile_module(name: str, src: str) -> ModuleBytecode fails { JsError } {
 
 /// Compile JavaScript / ESM source code with an explicit per-VM SipHash key (HashDoS-safe).
 pub fn compile_module_with_key(name: str, src: str, sip_key: std.crypto.SipKey) -> ModuleBytecode fails { JsError } {
-    compile_module_opts(name, src, sip_key, false)?
+    compile_source(name, src, sip_key, false, NO_COMPILE_LIMITS)?
 }
 
 /// Compile a top-level async script (supports top-level `await` & `return`, e.g. `codemode`).
 pub fn compile_script_async_with_key(name: str, src: str, sip_key: std.crypto.SipKey) -> ModuleBytecode fails { JsError } {
-    compile_module_opts(name, src, sip_key, true)?
+    compile_source(name, src, sip_key, true, NO_COMPILE_LIMITS)?
 }
 
-priv fn compile_module_opts(name: str, src: str, sip_key: std.crypto.SipKey, top_async: bool) -> ModuleBytecode fails { JsError } {
-    let ast: Ast = parse(src)?
+/// `top_async`: a script with `await` and `return` at the top level.
+pub fn compile_source(name: str, src: str, sip_key: std.crypto.SipKey, top_async: bool, limits: CompileLimits) -> ModuleBytecode fails { JsError } {
+    let ast: Ast = parse_within(src, limits)?
     let root_stmts: Vec<u32> = ast.root_stmts.clone()
 
     let main_fc: FuncComp = FuncComp.new("<module>", 0u8, sip_key)
@@ -4818,6 +4932,8 @@ priv fn compile_module_opts(name: str, src: str, sip_key: std.crypto.SipKey, top
         funcs: [main_fc],
         is_top_level: true,
         stack_used: 0u64,
+        limits,
+        code_done: 0u64,
         sup: NO_SUPER,
         fn_sup: NO_SUPER,
         class_ctor: false,
