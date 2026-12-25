@@ -343,8 +343,12 @@ export function nodeOutput(src) {
   return out.join('\n').trimEnd();
 }
 
+const LIMIT = 20_000;
 const run = (bin, args) => new Promise((done) => {
-  execFile(bin, args, { timeout: 20_000, maxBuffer: 1 << 26 }, (err, out, stderr) => {
+  const start = Date.now();
+  execFile(bin, args, { timeout: LIMIT, maxBuffer: 1 << 26 }, (err, out, stderr) => {
+    // When this process itself stood still past the limit, Node throws a finished program's output away without an error
+    if (!err && Date.now() - start >= LIMIT) return done(run(bin, args));
     const stats = /^steps (\d+) memory (\d+)$/m.exec(stderr);
     done({ out: out.trimEnd(), steps: Number(stats?.[1]), memory: Number(stats?.[2]), bad: err ? `${err.signal ?? ''} ${stderr.trim().slice(0, 300)}`.trim() || 'failed' : '' });
   });
