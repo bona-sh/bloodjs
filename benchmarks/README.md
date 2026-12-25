@@ -5,6 +5,7 @@ Everything here was measured on a rented Linux x86-64 machine (4 cores of an AMD
 | Script | What it measures |
 |---|---|
 | `node benchmarks/run_compare.mjs --passes 6` | Tables 1 to 3. Writes [`results.json`](results.json). |
+| `node benchmarks/run_general.mjs` | [Ordinary programs](#ordinary-programs), against QuickJS-NG. |
 | `node benchmarks/run_sandbox.mjs [path/to/quickjs-wasi]` | Sandbox start-up and one host call, against QuickJS-WASI. |
 | `node benchmarks/run_wasm_aot.mjs` | Table 5. |
 | `node benchmarks/run_cold_start.mjs` | Cold start of the native binary. |
@@ -47,6 +48,45 @@ Engines: QuickJS-NG 0.18, Hermes (`-O`, the v0.13.0 release, which reports itsel
 | `oop_gc_churn_500` | 100.00 | 164.38 | 150.00 | 1.64× | 1.50× |
 | **Geomean** | | | | **1.66×** | **1.15×** |
 | **Rows won** | | | | 17/19 | 13/19 |
+
+### Ordinary programs
+
+The workloads above are mostly game and number code, and the engine was tuned on them. [`general.js`](general.js) has 28 small programs of other kinds that it was not tuned on. Measured on 25 December 2026 with the `main` branch (`403e7eb`), on a machine of the same kind. Two more runs gave geomeans of 1.06× and 1.10×.
+
+| Program | BloodJS VM | QuickJS-NG | vs QuickJS |
+|---|---:|---:|---:|
+| `binary_trees` | 1231 | 1762 | 1.43× |
+| `nqueens` | 113 | 211 | 1.87× |
+| `mandelbrot` | 1822 | 2757 | 1.51× |
+| `spectral_norm` | 1305 | 1345 | 1.03× |
+| `fannkuch` | 1385 | 1705 | 1.23× |
+| `levenshtein` | 2167 | 1378 | 0.64× *(slower)* |
+| `word_count_map` | 1096 | 1471 | 1.34× |
+| `object_dictionary` | 1585 | 1057 | 0.67× *(slower)* |
+| `classes_and_methods` | 1278 | 1123 | 0.88× *(slower)* |
+| `closures_compose` | 1543 | 1431 | 0.93× *(slower)* |
+| `sort_records` | 1063 | 1196 | 1.12× |
+| `quicksort_ints` | 2005 | 2372 | 1.18× |
+| `tokenizer` | 234 | 327 | 1.40× |
+| `expression_parser` | 955 | 906 | 0.95× *(slower)* |
+| `string_build` | 2675 | 1013 | 0.38× *(slower)* |
+| `regex_scan` | 320 | 75 | 0.23× *(slower)* |
+| `generators` | 917 | 497 | 0.54× *(slower)* |
+| `destructure_spread` | 375 | 1985 | 5.30× |
+| `functional_chain` | 480 | 602 | 1.25× |
+| `crc32` | 410 | 492 | 1.20× |
+| `game_of_life` | 2255 | 2506 | 1.11× |
+| `heap_queue` | 1794 | 1849 | 1.03× |
+| `tak` | 280 | 224 | 0.80× *(slower)* |
+| `collatz` | 2179 | 1587 | 0.73× *(slower)* |
+| `matmul_nested_arrays` | 395 | 384 | 0.97× *(slower)* |
+| `exceptions` | 140 | 426 | 3.04× |
+| `linked_list` | 366 | 934 | 2.55× |
+| `vm_interpreter` | 981 | 944 | 0.96× *(slower)* |
+| **Geomean** | | | **1.08×** |
+| **Rows won** | | | 16/28 |
+
+Hermes is missing because the release we use cannot run `general.js`. We left out a 29th program, which fills and searches a `Set`, because QuickJS-NG was about 50× slower on it, which would have raised the geomean by itself.
 
 ## 2. JIT against V8 and JSC with their JITs on
 

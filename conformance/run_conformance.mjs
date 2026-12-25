@@ -32,6 +32,9 @@ const MARKER = "__CONF_JSON__";
 // CLI argument parsing
 // ---------------------------------------------------------------------------
 
+// Node only says what is right: on a busy machine it may take its time
+const NODE_TIMEOUT_MS = 60_000;
+
 function parseArgs(argv) {
   const opts = {
     bin: process.env.BLOODJS_BIN || path.join(REPO_ROOT, "bloodjs"),
@@ -421,7 +424,7 @@ async function runIsolatedTest(test, tmpDir, suiteId, opts, nodeStats, bloodStat
   if (test.mode === "syntax_error") {
     // Both Node (.mjs / standard script parse) and BloodJS must reject this file with a syntax/compile error.
     nodeStats.invocations++;
-    const nRes = await execProcess(process.execPath, ["--check", filePath], opts.timeoutMs);
+    const nRes = await execProcess(process.execPath, ["--check", filePath], Math.max(opts.timeoutMs, NODE_TIMEOUT_MS));
     nodeStats.elapsedMs += nRes.elapsedMs;
     const nodeRejected = nRes.status !== 0 && !nRes.timedOut;
 
@@ -473,7 +476,7 @@ async function runIsolatedTest(test, tmpDir, suiteId, opts, nodeStats, bloodStat
   if (test.mode === "bloodjs_limit") {
     // Node only checks the source is syntactically valid JS (we don't run infinite loops on Node).
     nodeStats.invocations++;
-    const nRes = await execProcess(process.execPath, ["--check", filePath], opts.timeoutMs);
+    const nRes = await execProcess(process.execPath, ["--check", filePath], Math.max(opts.timeoutMs, NODE_TIMEOUT_MS));
     nodeStats.elapsedMs += nRes.elapsedMs;
     if (nRes.status !== 0 || nRes.timedOut) {
       return {

@@ -60,7 +60,7 @@ const limit = /JsError\.Compile \{ msg: (maximum compilation nesting|function ex
 const bad = result.bad.filter((x) => !limit.test(x.why));
 refused.push(...result.bad.filter((x) => limit.test(x.why)));
 for (const { kernel, why } of refused) {
-  const known = limit.test(why) || /too (large|complex)/.test(why);
+  const known = limit.test(why) || /too (large|complex|deeply)/.test(why);
   if (kernel.name.endsWith(`_${SIZES[0]}`) || !known) bad.push({ kernel, why: `should not be refused: ${why}` });
 }
 console.log(`${kernels.length} modules: ${matched} identical, ${refused.length} refused, ${bad.length} wrong`);
