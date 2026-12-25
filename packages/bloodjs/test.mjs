@@ -700,7 +700,7 @@ await test("large arrays survive a host call", async () => {
 });
 
 await test("the same built-ins as every other host of the engine", async () => {
-  // conformance/suites/33_names_globals.js checks the same list with the command line
+  // conformance/suites/35_names_globals.js checks the same list with the command line
   const library = `[[3, 1, 2].toSorted().join(""), [...new Set([1]).union(new Set([2]))].join(""), Object.keys(Object.groupBy([1, 2], (v) => "k" + v)).join(""),
     structuredClone({ a: [new Map([[1, 2]])] }).a[0].get(1), Uint8Array.from([2, 1]).toSorted().join(""), [1, 2].values().map((v) => v * 2).toArray().join(""), typeof hasOwnProperty, ((undefined) => undefined)(5)]`;
   const want = [[], ["123", "12", "k1k2", 2, "12", "24", "function", 5]];
