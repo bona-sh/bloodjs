@@ -17,7 +17,7 @@ Every engine runs the same file, [`zomi_workloads.js`](zomi_workloads.js), uncha
 
 After 60 frames, each run reports a score and a checksum of its state. The BloodJS VM, QuickJS-NG, Hermes, JSC, Node, and Bun agree **exactly** on all 19 workloads, and the script fails if an interpreter stops agreeing.
 
-`--aot` gives the same results as Node, bit for bit. [`conformance/aot/`](../conformance/aot/) checks that on 426 fixed programs and on random ones, and table 5's script checks it on these kernels.
+`--aot` gives the same results as Node, bit for bit. [`conformance/aot/`](../conformance/aot/) checks that on 589 fixed programs and on random ones, and table 5's script checks it on these kernels.
 
 The JIT's kernel mode (`runKernel`) does **not** match exactly. It computes in 32-bit floats where JavaScript uses 64-bit, and the difference grows in chaotic simulations. After 60 frames, 14 of 17 JIT rows differ from Node: by 2.7% for `1000_boids_flocking`, 0.4% for `5000_particles_pool`, and less than 0.002% for the rest.
 

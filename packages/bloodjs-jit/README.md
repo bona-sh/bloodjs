@@ -64,6 +64,7 @@ npx bloodjs-jit --eval-fn fib 28 -e 'function fib(n){return n<=1?n:fib(n-1)+fib(
 ## Numeric results
 
 - **Functions and kernels give the BloodJS VM's result bit for bit.** They compute in 64-bit floats, as JavaScript does. Code for which the JIT can't guarantee that runs in the VM.
+- **Known exception:** `Math.hypot` and `Math.pow` (also `**`) can still differ from the VM's in the last digits.
 - **`Math.sin` and similar functions** can differ from Node's in the last digit, because BloodJS has its own implementation of them.
 - **Up to 0.3.0**, kernels computed in 32-bit floats, so their results could differ from JavaScript.
 

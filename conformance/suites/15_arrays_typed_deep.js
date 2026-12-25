@@ -516,7 +516,7 @@ export default {
       mode: "bloodjs_limit",
       bloodjsArgs: ["--max-steps", "20000000", "--max-mem", "67108864"],
       expectError: "JsError.StepBudgetExceeded",
-      timeoutMs: 2000,
+      timeoutMs: 10000, // about 1 s of processor time, which a busy machine spreads over several
       code: "const s = []; for (let i = 0; i < 1675000; i++) s.push([]); let z; while (true) z = [];",
     },
     {

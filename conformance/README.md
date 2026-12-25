@@ -2,7 +2,7 @@
 
 Runs JavaScript snippets in BloodJS and in **Node.js**, and compares the results. Node is the reference.
 
-**Current result: 2,646 of 2,673 pass (99.0%).** The 27 known failures are recorded in [`baseline.json`](baseline.json), and CI fails if a new one appears. Some are features BloodJS doesn't have, such as `eval`, wrapper objects, and classes that extend `Array` or `Map`. The rest are deliberate differences, such as strings that cannot hold half an emoji ([full list](../README.md#language-support)).
+**Current result: 2,685 of 2,712 pass (99.0%).** The 27 known failures are recorded in [`baseline.json`](baseline.json), and CI fails if a new one appears. Some are features BloodJS doesn't have, such as `eval`, wrapper objects, and classes that extend `Array` or `Map`. The rest are deliberate differences, such as strings that cannot hold half an emoji ([full list](../README.md#language-support)).
 
 This suite was written for BloodJS. It isn't the official [test262](https://github.com/tc39/test262), and passing it doesn't make an engine ECMA-262 compliant.
 
@@ -18,7 +18,7 @@ BloodJS targets:
 
 Intentionally out of scope for the confined sandbox: `eval`, `new Function`, dynamic `import()`, `Proxy`, `WeakRef`, and host I/O APIs. The suite still tests a few of these, so they show up as failures.
 
-## Suite layout (29 files, 2,673 tests)
+## Suite layout (30 files, 2,712 tests)
 
 | Suite | Spec Coverage | Tests |
 |---|---|---:|
@@ -63,7 +63,7 @@ Intentionally out of scope for the confined sandbox: `eval`, `new Function`, dyn
 2. **V8 Oracle Ground Truth**: Every test runs on **Node.js (V8)** first. Any unexpected throw or failure on Node is treated as a fatal **oracle error** (exit code `2`), ensuring the test suite itself is always spec-valid.
 3. **Automatic Binary-Split Isolation**: If BloodJS fails to parse, compile, or execute a batched suite (e.g., due to unsupported syntax or an uncaught fatal VM error), the runner automatically binary-splits the batch (`O(k log N)`) to isolate the exact failing test(s) without losing coverage on the remaining tests in the suite.
 4. **Process-Isolated Tests**: Syntax-error tests (`mode: "syntax_error"`) verify that both `node --check` (ESM mode) and BloodJS reject invalid syntax, before running any of it. Sandbox confinement tests (`mode: "bloodjs_limit"`) verify that BloodJS enforces `--max-steps`, `--max-mem`, stack-depth, and ReDoS bounds cleanly without hanging or crashing.
-5. **Concurrent Execution**: Suites execute in parallel across CPU cores, completing all 2,673 tests in a few seconds.
+5. **Concurrent Execution**: Suites execute in parallel across CPU cores, completing all 2,712 tests in a few seconds.
 
 ## Running Locally
 

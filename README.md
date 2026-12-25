@@ -81,6 +81,8 @@ BloodJS was first built to script a game engine. It has three ways to run code:
 
 **`Math.sin` and similar functions can differ from Node's in the last digit.** BloodJS has its own implementation of them. The VM, `--aot`, and the JIT all give the same result.
 
+**Known exception:** `Math.hypot` in the JIT and in vectorised `--aot` loops, and `Math.pow` (also `**`) in the JIT, can still differ from the VM in the last digits.
+
 **Use only trusted code with AOT and the JIT.** Array accesses are bounds-checked, but compiled code has no step or memory limit, so an endless loop won't stop.
 
 ## Benchmarks
@@ -124,7 +126,7 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **Mutation testing:** a deliberately broken sandbox mutant must be caught, or the suite fails.
 - **AOT against the VM and Node:** 589 fixed programs and thousands of random ones must give the same results bit for bit, or be refused by the compiler.
 - **JIT against the VM:** the same programs, and modules that call the `Math` functions on hard inputs, must give the same results bit for bit.
-- **Conformance against Node:** [`conformance/`](conformance/) runs 2,673 snippets in BloodJS and Node and compares the results. BloodJS passes **2,646 (99.0%)**. The 27 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
+- **Conformance against Node:** [`conformance/`](conformance/) runs 2,712 snippets in BloodJS and Node and compares the results. BloodJS passes **2,685 (99.0%)**. The 27 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
 
 These run in the Blood test suite and the conformance runner. The CI workflows are set up for Linux x64, Linux arm64, and macOS arm64, but haven't completed a run yet. The published results come from running the same steps by hand on macOS arm64 and Linux arm64. Linux x64 is untested for this release.
 
@@ -136,7 +138,7 @@ BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020*
 
 - **Syntax:** `new.target`, `import`, and classes that extend a built-in other than the error types and `Iterator`
 - **Globals:** `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `BigInt64Array`, `SharedArrayBuffer`, `Atomics`, `setTimeout`, and wrapper objects such as `new Number(1)`
-- **Methods:** `Promise.withResolvers`, `Promise.try`, `Array.fromAsync`, `isWellFormed`, `Error.captureStackTrace`, and `toLocaleString` of arrays
+- **Methods:** `Promise.withResolvers`, `Promise.try`, `Array.fromAsync`, `isWellFormed`, and `Error.captureStackTrace`
 - **RegExp:** the `v` flag, and setting your own properties on a RegExp
 - **Left out for safety:** `eval`, `Function`, `import()`
 
