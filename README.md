@@ -99,9 +99,9 @@ AOT and the JIT both run loops whose iterations don't depend on each other four 
 
 ## Benchmarks
 
-Measured on a rented Linux x86-64 machine (4 cores of an AMD EPYC 9355P) with `bloodjs` 0.4.0 and `bloodjs-jit` 0.3.0, using 19 small workloads written for this project. We haven't measured these versions on a Mac yet. The `main` branch differs: its VM is faster, and a sandbox takes a little longer to start ([compared with QuickJS](#compared-with-quickjs)). [`benchmarks/`](benchmarks/) has every row, the scripts to reproduce them, and corrections to numbers we published earlier.
+Measured on a rented Linux x86-64 machine (4 cores of an AMD EPYC 9355P) with `bloodjs` 0.4.0 and `bloodjs-jit` 0.3.0, using 19 small workloads written for this project, mostly game and number code. We haven't measured these versions on a Mac yet. The `main` branch differs: its VM is faster, and a sandbox takes a little longer to start ([compared with QuickJS](#compared-with-quickjs)). [`benchmarks/`](benchmarks/) has every row, the scripts to reproduce them, and corrections to numbers we published earlier.
 
-**VM against other interpreters.** All engines run the same file and produce identical results:
+**VM against other interpreters.** All engines run the same file and produce identical results. On [ordinary programs](#compared-with-quickjs), the VM is about as fast as QuickJS:
 
 | | Geomean | Rows won |
 |---|---:|---:|
@@ -134,13 +134,16 @@ Measured on 24 December 2026 with the `main` branch and QuickJS-NG 0.18, on the 
 
 | | BloodJS | QuickJS-NG |
 |---|---:|---:|
-| Speed on 19 workloads, no JIT | **1.9× faster** (19/19 won) | 1× |
+| Speed on 19 game and number workloads, no JIT | **1.9× faster** (19/19 won) | 1× |
+| Speed on 28 ordinary programs, no JIT | **1.1× faster** (16/28 won) | 1× |
 | Cold start, whole process | **2.0 ms** | 2.1 ms |
 | Fresh Wasm sandbox + one async host call, on Node | **0.22 ms** | 0.58 ms (QuickJS-WASI 3.6.2) |
 | Pause → save → restore → resume | **0.06 ms**, 6 KB | Not built in |
 | Memory of a small script, whole process (macOS arm64) | 1.6 MB | **1.3 MB** |
 | Native command, stripped | 4.2 MB | **1.7 MB** |
 | Wasm module | 3.5 MB | **0.6 MB** (QuickJS-WASI 3.6.2) |
+
+The two speed rows differ because the engine was tuned on the first set. The [ordinary programs](benchmarks/README.md#ordinary-programs) are parsers, sorting, maps, classes and strings. BloodJS wins clearly on destructuring, exceptions and linked lists (2.5–5×), and loses clearly on regular expressions, building strings, and generators (about 2–4× slower).
 
 Start-up times are medians of seven rounds, and BloodJS was ahead in each. An empty process takes 1.2 ms of each cold start. Version 0.4.0 of BloodJS makes a Wasm sandbox in 0.15 ms: it has fewer built-ins to set up.
 
