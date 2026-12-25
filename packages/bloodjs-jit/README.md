@@ -4,9 +4,9 @@
 
 # bloodjs-jit
 
-**Native ARM64 + NEON JIT compiler for [BloodJS](https://github.com/julionav/bloodjs).**
+**Native JIT compiler for [BloodJS](https://github.com/julionav/bloodjs).**
 
-Emits ARM64 machine code directly from JavaScript in about a millisecond or less, with no LLVM, Clang, or `node-gyp`. Loops whose iterations don't depend on each other run four at a time in NEON registers. JavaScript it can't compile exactly runs in the BloodJS VM instead, and the result says which one ran (`usedJit`).
+Emits ARM64 or x86-64 machine code directly from JavaScript in about a millisecond or less, with no LLVM, Clang, or `node-gyp`. Loops whose iterations don't depend on each other run four at a time, with NEON or AVX2. JavaScript it can't compile exactly runs in the BloodJS VM instead, and the result says which one ran (`usedJit`).
 
 > **Only run code you trust.** Compiled code has no step or memory limit. For untrusted scripts, use [`bloodjs`](https://www.npmjs.com/package/bloodjs).
 
@@ -14,7 +14,7 @@ Emits ARM64 machine code directly from JavaScript in about a millisecond or less
 - **Native CLI on Node:** invokes the bundled native `bloodjs-jit` binary with zero build step
 - **C-ABI header included:** `resolveNativePaths()` exposes `dylibPath` and `headerPath` (`bloodjs_jit.h`) for C/Rust/Zig embedders
 
-> Currently ships prebuilt binaries for **macOS Apple Silicon (`darwin-arm64`)**. For universal Wasm (Linux, Windows, Cloudflare Workers, browsers), install [`bloodjs`](https://www.npmjs.com/package/bloodjs).
+> Currently ships prebuilt binaries for **macOS Apple Silicon (`darwin-arm64`)**. On Linux x86-64, [download](https://github.com/julionav/bloodjs/releases) the JIT or build it from source. For universal Wasm (Linux, Windows, Cloudflare Workers, browsers), install [`bloodjs`](https://www.npmjs.com/package/bloodjs).
 
 ```sh
 npm install bloodjs-jit

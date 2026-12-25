@@ -4,7 +4,7 @@
 
 # BloodJS
 
-**A JavaScript runtime you can confine, pause, and resume, with an optional AOT compiler and ARM64 JIT for numeric kernels.**
+**A JavaScript runtime you can confine, pause, and resume, with an optional AOT compiler and a JIT (ARM64 and x86-64) for numeric kernels.**
 
 BloodJS runs untrusted JavaScript with no ambient access: no filesystem, network, process, or timers. Scripts can only call the functions you hand them. A script waiting on one of those calls can be saved to a small file and resumed later, in another process or on another machine.
 
@@ -12,7 +12,7 @@ The core is written entirely in [Blood](https://github.com/anomalyco/blood), wit
 
 ```sh
 npm install bloodjs       # Confined VM + snapshots (universal Wasm)
-npm install bloodjs-jit   # Optional ARM64 + NEON JIT (macOS arm64 only for now)
+npm install bloodjs-jit   # Optional JIT (the npm package is macOS arm64 only for now)
 ```
 
 > **This page describes the `main` branch, which is ahead of npm.** `bloodjs` 0.4.0 doesn't have generators, symbols, iterators, private class members, `BigInt`, and more: see [its own README](https://github.com/julionav/bloodjs/blob/v0.4.0/README.md#language-support).
@@ -75,7 +75,7 @@ BloodJS was first built to script a game engine. It has three ways to run code:
 |---|---|---|
 | **VM** *(default)* | Untrusted scripts, AI agents, plugins, general JS | Register VM with step and memory limits, `async`/`await`, and snapshots. It generates no machine code, so it also works where that's forbidden. |
 | **AOT** (`--aot`) | Shipping your own numeric kernels, including on iOS and Wasm | Turns a numeric JS module into Blood source, which you compile into your app with the Blood toolchain. Nothing is compiled at run time. |
-| **JIT** (`bloodjs-jit`) | Hot reload of your own numeric kernels on ARM64 | Emits machine code in about 0.04 to 1 ms per kernel, with no compiler installed. Code it can't compile runs in the VM instead, and the result tells you which one ran. |
+| **JIT** (`bloodjs-jit`) | Hot reload of your own numeric kernels on ARM64 (NEON) and x86-64 (AVX2) | Emits machine code in about 0.04 to 1 ms per kernel, with no compiler installed. Code it can't compile runs in the VM instead, and the result tells you which one ran. |
 
 `--aot` is part of the native `bloodjs` command, which you [download](https://github.com/julionav/bloodjs/releases) or [build from source](#build-from-source). It isn't in the npm packages.
 
