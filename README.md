@@ -15,7 +15,7 @@ npm install bloodjs       # Confined VM + snapshots (universal Wasm)
 npm install bloodjs-jit   # Optional JIT (the npm package is macOS arm64 only for now)
 ```
 
-> **This page describes the `main` branch, which is ahead of npm.** `bloodjs` 0.4.0 doesn't have generators, symbols, iterators, private class members, `BigInt`, and more: see [its own README](https://github.com/julionav/bloodjs/blob/v0.4.0/README.md#language-support).
+> **This page describes the `main` branch, which is ahead of npm.** `bloodjs` 0.4.0 doesn't have generators, symbols, iterators, private class members, `BigInt`, the list of unhandled rejections, and more: see [its own README](https://github.com/julionav/bloodjs/blob/v0.4.0/README.md#language-support).
 
 ## Quick start
 
@@ -44,6 +44,8 @@ const result = await runtime.execute(`
 ```
 
 Host calls inside `Promise.all` run concurrently. Infinite loops and runaway allocations come back as `{ ok: false, error }`.
+
+If a script leaves a rejected promise that nobody handles, such as an error in `fetch(…).then(…)`, the result has its error in `unhandledRejections`. It does not change `ok`.
 
 ### Pause here, resume anywhere
 
@@ -140,7 +142,7 @@ Measured on 24 December 2026 with the `main` branch and QuickJS-NG 0.18, on the 
 | Pause → save → restore → resume | **0.06 ms**, 6 KB | Not built in |
 | Memory of a small script, whole process (macOS arm64) | 1.6 MB | **1.3 MB** |
 | Native command, stripped | 4.4 MB | **1.7 MB** |
-| Wasm module | 3.5 MB | **0.6 MB** (QuickJS-WASI 3.6.2) |
+| Wasm module | 3.6 MB | **0.6 MB** (QuickJS-WASI 3.6.2) |
 
 Start-up times are medians of seven rounds, and BloodJS was ahead in each. An empty process takes 1.2 ms of each cold start. Version 0.4.0 of BloodJS makes a Wasm sandbox in 0.15 ms: it has fewer built-ins to set up.
 
@@ -227,8 +229,20 @@ let score: f64 = game.hud_score()   // 10
 **Promise jobs** run at these points:
 
 - `load_module` runs the jobs that the module queued. If the module or one of its jobs fails, none of them is left.
-- `game.step` runs all jobs after the systems, with a step budget of their own. It fails with the first error of a system or of a `queueMicrotask` callback. A rejected promise that nobody handles is no error.
+- `game.step` runs all jobs after the systems, with a step budget of their own. It fails with the first error of a system or of a `queueMicrotask` callback. A rejected promise that nobody handles is no error: the list below has it.
 - `eval_sync` and `start_async` of a `SandboxHost` run only the jobs of their own script. Those that waited before, such as after `resolve_call_json`, run at the next `pump`. If `pump` reaches a limit, it drops all jobs that are left.
+
+**Find errors that nobody handles.** After the jobs have run, ask the engine of any host for the promises that were rejected and still have no handler:
+
+```blood
+for e in host.vm.take_unhandled_rejections() { std.sys.Stdio.eprintln(e.formatted) }   // "TypeError: …"
+```
+
+- Each promise is reported once, and at most 100 between two calls. The list is saved with a snapshot.
+- While jobs still wait, the list is empty, because one of them may handle the error.
+- The error that ends an async script is not in it: `pump` returns that one. A script that fails leaves nothing in the list.
+
+**Reload for as long as you like.** What only an old script used is freed: its code, names, literals, and object layouts. Layouts that objects share take at most a quarter of the memory limit.
 
 ## Tested like a sandbox should be
 
@@ -239,17 +253,19 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **Contracts:** `requires`/`ensures` clauses guard the NaN-boxed value representation, so a number can't be mistaken for an object handle.
 - **Allocation budgets:** `@budget(max_heap_allocs: 0)` traps on any heap allocation in steady-state hot paths.
 - **Mutation testing:** a deliberately broken sandbox mutant must be caught, or the suite fails.
-- **AOT against the VM and Node:** 355 fixed programs and thousands of random ones must give the same results bit for bit, natively and as Wasm. Another 179 programs must be refused by the compiler.
+- **AOT against the VM and Node:** 356 fixed programs and thousands of random ones must give the same results bit for bit, natively and as Wasm. Another 179 programs must be refused by the compiler.
 - **JIT against the VM:** the same programs, and modules that call the `Math` functions on hard inputs, must give the same results bit for bit.
 - **Deep code:** the longest and deepest programs of 83 kinds that BloodJS accepts must run on a native stack of 512 KB, so nested code can't crash the host.
 - **Endless loops:** 18 programs that never finish must hang when compiled too, because an optimizer that drops such a loop returns a result JavaScript never gives.
-- **Conformance against Node:** [`conformance/`](conformance/) runs 2,776 snippets in BloodJS and Node and compares the results. BloodJS passes **2,749 (99.0%)**. The 27 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
+- **Conformance against Node:** [`conformance/`](conformance/) runs 2,839 snippets in BloodJS and Node and compares the results. BloodJS passes **2,813 (99.1%)**. The 26 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
 
 These run in the Blood test suite, the conformance runner, and the scripts in [`conformance/aot/`](conformance/README.md). The CI workflows are set up for Linux x64, Linux arm64, and macOS arm64, but haven't completed a run yet. The results here come from running the same steps by hand on macOS arm64 and Linux x64.
 
 ## Language support
 
 BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020**: classes, closures, destructuring, spread, template literals, `async`/`await`, `Promise.{all,race,allSettled,any}`, optional chaining, `??`, labels, private class members, generators, async generators, `for await`, tagged templates, `Symbol`, property descriptors, `BigInt`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Reflect`, `JSON`, `Date`, and typed arrays (`Float32Array`, `Float64Array`, `Int32Array`, `Uint32Array`, `Int16Array`, `Uint16Array`, `Uint8Array`, `Int8Array`, `Uint8ClampedArray`), which can share an `ArrayBuffer`. An entry of a `WeakMap` or `WeakSet` goes away, and its memory is free again, once its key is no longer used. Iterator helpers such as `map` and `take` work too. RegExp has lookahead, lookbehind, named groups, backreferences, `\p{…}`, and the `d` flag, and matching counts towards the step limit, so a bad pattern can't hang the host.
+
+Some newer functions work too: `toSorted`, `toReversed`, `toSpliced`, and `with` of arrays, the `Set` methods such as `union`, `Object.groupBy`, `Map.groupBy`, and `structuredClone`. Every host has the same built-ins: the command, an engine in your program, and the npm package. The code behind some of them loads when a script first uses it, and counts towards the memory limit from then on. To load it ahead of time, call `host.vm.install_library()`.
 
 **Not supported.** Using one of these gives an error:
 
@@ -278,8 +294,8 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - `Symbol.match`, `matchAll`, `replace`, `search`, `split`, `isConcatSpreadable`, and `species` exist, but built-in functions don't look for them on your objects.
 - A `BigInt` can have at most 2^20 bits. Going over throws a `RangeError`.
 - Letters outside ASCII in identifiers work for Latin, Greek, Cyrillic, Armenian, Hebrew, Arabic, Chinese, Japanese, and Korean. Other scripts and `\u` escapes in identifiers are refused.
-- Very large functions are refused with an error. The limits are about 240 local variables or call arguments, and ten `finally` blocks nested in each other. Chains of operators, calls, members, `? :`, and `else if` can have any length.
-- Deeply nested code is refused with an error too, because the compiler uses the host's stack: about 110 parentheses, calls, or arrays inside each other, 100 `if` or `while`, 60 `for` loops, functions, or classes, and 40 to 50 function or class expressions. `--aot` takes about 110 parentheses, but 45 `? :`, 28 `for` loops, and 27 function calls.
+- Very large functions are refused with an error. The limits are about 240 local variables or call arguments. Chains of operators, calls, members, `? :`, and `else if` can have any length.
+- Deeply nested code is refused with an error too, because the compiler uses the host's stack: about 110 parentheses, calls, or arrays inside each other, 140 `try`, 100 `if` or `while`, 60 `for` loops, functions, or classes, and 40 to 50 function or class expressions. `--aot` takes about 110 parentheses, but 45 `? :`, 28 `for` loops, and 27 function calls.
 - Built-in methods can't be replaced (`Array.prototype.map = …`), and neither can `Math`, those of its functions that compile to instructions (such as `Math.sin`), `NaN`, and `Infinity`: that throws a `TypeError`. Their property descriptors say so too.
 - You can add properties to the prototypes of `Object`, `Array`, `String`, `Number`, `BigInt`, `Map`, `Set`, `RegExp`, `ArrayBuffer`, `Iterator`, the error types, and the typed arrays, which all share one. All values see them, and `for…in` lists them. Accessors are refused there. The other built-in prototypes, such as those of `Boolean`, `Symbol`, `Date`, `Promise`, `WeakMap`, and functions, throw a `TypeError`.
 - An array, function, `Map`, or other built-in value can't be the prototype of an object: that throws a `TypeError`. Built-in prototypes can: `Object.create(Array.prototype)` inherits `map` and the rest.
@@ -293,7 +309,8 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 ## Limits
 
 - **`maxSteps`** counts jumps back, calls, and exceptions, one step for about 128 simple instructions without any of these, and built-in work (string, array, JSON, BigInt, and RegExp operations, and walks along prototype chains) roughly by how much data it touches. It bounds the work, not the time. A script written to be slow can run for more than ten seconds within the default 10 million steps, so set `timeoutMs` too when you need a time limit.
-- **`maxMemoryBytes`** limits the script's own data. The Wasm memory behind it can grow to 3–4 times that.
+- **`maxMemoryBytes`** limits the script's own data and its compiled code. The Wasm memory behind it can grow to 3–4 times that.
+- **Limit the length of untrusted source yourself.** The memory limit doesn't count the syntax tree that exists while a script is compiled. Compiling does stop at the deadline of the host (`deadline_ms`).
 - **`timeoutMs`** runs the script in a Worker. On Bun, your call returns on time, but Bun can't stop Wasm that's already running, so the Worker keeps going until it reaches `maxSteps`. Always keep `maxSteps` finite. On Node, a time limit can take effect a second or more late in the first runs after start-up on a busy machine, while V8 is still optimising the engine's Wasm.
 
 ## Build from source
@@ -310,6 +327,8 @@ blood build bloodjs.main --opt 3 --lto thin -o ./bloodjs
 ./bloodjs --async -e 'return await Promise.all([1, 2])'
 ./bloodjs --max-steps 1000 -e 'while (true) {}'   # StepBudgetExceeded
 ```
+
+As in Node, a script that leaves a rejected promise nobody handles prints the error and exits with code 1.
 
 Build the Wasm module for the npm package. The linker script gives it the 8 MB stack that deeply nested programs need:
 

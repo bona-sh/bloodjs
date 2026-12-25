@@ -43,6 +43,8 @@ const result = await runtime.execute(`
 // { ok: true, value: { name: "Ada", total: 42 }, logs: [] }
 ```
 
+If the script leaves rejected promises that nobody handles, the result also has their errors in `unhandledRejections` (at most 100 for each step). This does not change `ok`.
+
 Script errors and exceeded limits return `{ ok: false, error, logs }`. Arguments and results cross the boundary as JSON, so a `Date` arrives as an ISO string and a `Map` or `Set` as `{}`. A result that can't be turned into JSON, such as a circular object, is an error. When a host function returns such a value, or one nested more than 126 levels deep, its promise rejects inside the script.
 
 Host calls run at the same time, and the script goes on as soon as one of them finishes. `execute()` resolves when the script returns. Calls the script did not wait for are still made, but `execute()` does not wait for them, ignores how they end, and does not run script code that waits for them. The exception is an error thrown by a function in `syncFns`: if it was among the last calls and the script does not handle it, the run fails with that error.
@@ -51,7 +53,7 @@ Host calls run at the same time, and the script goes on as soon as one of them f
 
 - **`maxSteps`** counts jumps back, calls, and exceptions, one step for about 128 simple instructions without any of these, and built-in work (string, array, JSON, BigInt, and RegExp operations) roughly by how much data it touches. It bounds the work, not the time.
 - **`timeoutMs`** sets a time limit by running the script in a Worker. A script written to be slow can run for more than ten seconds within the default 10 million steps, so set this when time matters. On Bun, your call returns on time, but the Worker keeps running until it reaches `maxSteps`, so keep `maxSteps` finite.
-- **`maxMemoryBytes`** limits the script's own data, and the text it logs in one `execute()`. The Wasm memory behind it can grow to 3–4 times that. About 300,000 short keys with numbers fit in one object at the default 32 MB. Use a `Map` for large dictionaries that you delete from: it is much faster there.
+- **`maxMemoryBytes`** limits the script's own data and its compiled code, and the text it logs in one `execute()`. It does not count the syntax tree that exists while a script is compiled, so limit the length of untrusted source. The Wasm memory behind it can grow to 3–4 times that. About 300,000 short keys with numbers fit in one object at the default 32 MB. Use a `Map` for large dictionaries that you delete from: it is much faster there.
 
 Options passed to `execute()` replace those of the `Runtime`. One set to `undefined` or `null` keeps the `Runtime`'s value; `timeoutMs: 0` means no time limit.
 
