@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/julionav/bloodjs/main/assets/banner.png" alt="BloodJS — ARM64 + NEON JIT" width="100%" />
+  <img src="https://raw.githubusercontent.com/bona-sh/bloodjs/main/assets/banner.png" alt="BloodJS — ARM64 + NEON JIT" width="100%" />
 </p>
 
 # bloodjs-jit
 
-**Native JIT compiler for [BloodJS](https://github.com/julionav/bloodjs).**
+**Native JIT compiler for [BloodJS](https://github.com/bona-sh/bloodjs).**
 
 Emits ARM64 or x86-64 machine code directly from JavaScript in about a millisecond or less, with no LLVM, Clang, or `node-gyp`. Loops whose iterations don't depend on each other run four at a time, with NEON or AVX2. JavaScript it can't compile exactly runs in the BloodJS VM instead, and the result says which one ran (`usedJit`).
 
@@ -14,7 +14,7 @@ Emits ARM64 or x86-64 machine code directly from JavaScript in about a milliseco
 - **Native CLI on Node:** invokes the bundled native `bloodjs-jit` binary with zero build step
 - **C-ABI header included:** `resolveNativePaths()` exposes `dylibPath` and `headerPath` (`bloodjs_jit.h`) for C/Rust/Zig embedders
 
-> Currently ships prebuilt binaries for **macOS Apple Silicon (`darwin-arm64`)**. On Linux x86-64, [download](https://github.com/julionav/bloodjs/releases) the JIT or build it from source. For universal Wasm (Linux, Windows, Cloudflare Workers, browsers), install [`bloodjs`](https://www.npmjs.com/package/bloodjs).
+> Currently ships prebuilt binaries for **macOS Apple Silicon (`darwin-arm64`)**. On Linux x86-64, [download](https://github.com/bona-sh/bloodjs/releases) the JIT or build it from source. For universal Wasm (Linux, Windows, Cloudflare Workers, browsers), install [`bloodjs`](https://www.npmjs.com/package/bloodjs).
 
 ```sh
 npm install bloodjs-jit
@@ -71,7 +71,7 @@ npx bloodjs-jit --eval-fn fib 28 -e 'function fib(n){return n<=1?n:fib(n-1)+fib(
 
 On 17 numeric kernels, the JIT is **2.7× faster than Node's V8** and **2.4× faster than Bun's JSC** by geomean. It wins 15 of 17 against each. That was measured on Linux x86-64, where the same compiler emits AVX2 instead of NEON code. We haven't measured this version on a Mac yet.
 
-These are the kinds of loops the JIT was built for. [Full tables and scripts](https://github.com/julionav/bloodjs/tree/main/benchmarks).
+These are the kinds of loops the JIT was built for. [Full tables and scripts](https://github.com/bona-sh/bloodjs/tree/main/benchmarks).
 
 ## License
 
