@@ -1,4 +1,4 @@
-// node conformance/vm_fuzz.mjs [--bin PATH] [--base PATH] [--seed N] [--count N] [--kind loops|arrays|calls|regex]
+// node conformance/vm_fuzz.mjs [--bin PATH] [--base PATH] [--seed N] [--count N] [--kind loops|arrays|calls|regex|text]
 //
 // Random programs for the interpreter's fast paths (num_loop, call_fast, cb_fast, the regular expression engine).
 // Each runs three times: normally, with `--no-fast-paths`, and in Node. The results must be the same, and the
@@ -277,9 +277,53 @@ for (const s of [${r.list(4, text).join(', ')}]) {
 }`;
 }
 
-const KINDS = { loops: (r) => new Loops(r).program(), arrays, calls, regex };
+/** Text put together piece by piece, while other places keep what it was before (own_text.blood). */
+function text(r) {
+  const vars = ['s', 't', 'u'].slice(0, r.int(1, 3)), shared = r.p(0.3) ? 'c' : null, gen = r.p(0.25);
+  const all = shared ? [...vars, shared] : vars, any = () => r.of(...all, 'p');
+  let depth = 0, n = 0;
+  const lit = () => r.of("''", "'a'", "'7'", "'é'", "'漢'", "'word '", "','", "'x'.repeat(130)", "'0'", "'-'", "' '", '`q`', "'length'");
+  const idx = () => r.of('0', '1', '-1', '2', 'i', 'i + 1', '3', 'NaN', '1.0', '99');
+  const part = () => { const v = any(); return r.of(lit(), lit(), 'i', 'i', '1.5', 'null', 'true', v, v, `${v}[${idx()}]`, `${v}.charAt(${idx()})`, `${v}.at(${idx()})`, `${v}.slice(${idx()}, ${idx()})`, `${v}.substring(${idx()})`,
+    `${v}.length`, `${v}.charCodeAt(${idx()})`, `\`\${${v}}${r.of('', '-', 'k')}\${${r.of('i', any(), 'kept.length')}}\``, `String.fromCharCode(97 + i)`, `f(${v})`, `g(${v})`, `(${v} || ${any()})`, `(i % 2 ? ${v} : ${any()})`, 'plain(kept[i % 5])', '{ toString() { return plain(kept[0]) + "T"; } }', '10n'); };
+  const keep = () => { const v = r.of(...all); return r.of(`kept.push(${v});`, `kept.push(${v});`, `o.a = ${v};`, `o[${v}] = i;`, `m.set(${v}, i);`, `if (kept.length > 4) kept[i % 4] = ${v};`, `last = ${v};`, `f(${v});`, `box = { v: ${v} };`, `kept.push([${v}, ${v}]);`,
+    `kept.push(${v}, +${v});`, `for (const ch of ${v}) if (ch === 'a') { kept.push(ch); break; }`, `kept.push(${v}.split('a', 3).join('.'));`, `kept.push(() => ${v});`, gen ? `kept.push(yield ${v});` : `kept.push(typeof ${v});`); };
+  const small = (v) => `if (${v}.length > ${r.of('300', '3000', '1500')}) ${v} = ${r.of("''", "'r'", `${v}.slice(-3)`, `'' + i`)};`;
+  const line = () => {
+    const v = r.of(...all), w = any();
+    switch (r.int(0, depth > 2 ? 11 : 16)) {
+      case 0: case 1: case 2: case 3: case 4: case 5: return `${v} += ${part()}; ${small(v)}`;
+      case 6: return `${v} = ${v} + ${part()} + ${part()}; ${small(v)}`;
+      case 7: case 8: return keep();
+      case 9: return r.of(`${v} = ${w};`, `${v} = ${lit()};`, `${v} = ${part()} + '';`, `[${v}, last] = [String(last), ${v}];`);
+      case 10: return r.of(`if (${v} === ${w}) kept.push(i);`, `if (${v} < ${w}) ${v} += '<';`, `if (${v}.length > 5) ${v} += ${part()}; ${small(v)}`, `if (${v}) last = 'some';`, `switch (${v}) { case 'a': kept.push(1); break; case ${w}: ${v} += '='; }`);
+      case 11: return `${v} += ${v}; ${small(v)}`;
+      case 12: case 13: { const k = `i${++n}`; return `for (let ${k} = 0; ${k} < ${r.int(1, 7)}; ${k}++) { ${body()} ${r.p(0.2) ? `if (${k} === 2) ${r.of('break', 'continue')};` : ''} }`; }
+      case 14: return `if (i % ${r.int(2, 3)} === 0) { ${body()} } else { ${body()} }`;
+      case 15: return `try { ${body()} if (i % 3 === 1) throw ${r.of(v, `${v} + '!'`, 'i')}; ${body()} } catch (x) { const e = x instanceof Error ? x.name : x; ${r.of(`kept.push(e);`, `${v} += e;`, `${v} = String(e);`, 'last = e;')} ${small(v)} ${body()} }${r.p(0.4) ? ` finally { ${body()} }` : ''}`;
+      default: return `{ const old = ${v}; ${body()} kept.push(old); }`;
+    }
+  };
+  const body = () => { depth++; const b = r.list(r.int(1, 4), line).join(' '); depth--; return b; };
+  const start = () => r.of("''", "''", "'a'", "'1'", "'1,'", 'p', "'12'.repeat(511)", "'ab'.repeat(511)", "' '.repeat(1020)", '0', 'undefined');
+  return `const kept = [], o = {}, m = new Map(); let last = '', box = null;
+const plain = (v) => typeof v === 'object' || typeof v === 'function' ? 'ob' : v;
+const cut = (x) => { const v = typeof x === 'function' ? x() : x; return Array.isArray(v) ? v.map(cut).join('/') : S(typeof v === 'string' && v.length > 90 ? v.length + v.slice(0, 40) + v.slice(-40) : v); };
+function f(x) { ${r.of('return x;', "x += '.'; last = x; return x;", 'last = x; return x.length;', "return x + '';")} }
+function g(x) { let y = ''; for (let i = 0; i < 3; i++) { y += x.slice(0, 2); y += i; } return y; }
+function${gen ? '*' : ''} run(p) {
+  ${vars.map((v) => `let ${v} = ${start()};`).join(' ')} ${shared ? `let c = 'c'; const grow = () => { c += 'g'; return c; };` : ''}
+  for (let i = 0; i < ${r.int(2, 24)}; i++) { ${body()} ${r.p(0.4) ? keep() : ''} ${shared && r.p(0.5) ? 'kept.push(grow());' : ''} if (kept.length > 60) kept.length = 5; }
+  return [${all.join(', ')}, p, ${vars.map((v) => `+${v}`).join(', ')}];
+}
+const param = 'par' + kept.length;
+for (let k = 0; k < 3; k++) { ${gen ? `const it = run(param); let x = it.next(), c = 0; while (!x.done && c++ < 200) x = it.next(c % 2 ? x.value : 'in'); console.log(cut(x.value));` : 'console.log(cut(run(k === 2 ? String(plain(kept[0])) : param)));'} }
+console.log(cut(kept), cut(last), cut(box && box.v), cut(Object.keys(o)), cut([...m.keys()]), param);`;
+}
+
+const KINDS = { loops: (r) => new Loops(r).program(), arrays, calls, regex, text };
 export function generate(seed, kind) {
-  const names = ['loops', 'loops', 'loops', 'arrays', 'loops', 'calls', 'loops', 'regex'];
+  const names = ['loops', 'loops', 'text', 'arrays', 'loops', 'calls', 'loops', 'regex'];
   const k = kind ?? names[seed % names.length];
   return `// ${k} ${seed}\n${SHOW}try {\n${KINDS[k](new Rng(seed))}\n} catch (e) { console.log('throws', e.name); }\n`;
 }
@@ -332,7 +376,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     }
     if (say.length === 0 && !fast.bad && fast.steps > 1 && i % 8 === 0) {
       const passes = async (n, ...more) => !(await run(bin, ['--max-steps', String(n), ...more, file])).bad;
-      let low = 0, high = 2 * fast.steps + 64;   // the smallest limit that is enough without the fast paths
+      let low = 0, high = 2 * fast.steps + 1024;   // the smallest limit that is enough without the fast paths
       while (high - low > 1) { const mid = (low + high) >> 1; if (await passes(mid, '--no-fast-paths')) high = mid; else low = mid; }
       if (!(await passes(high)) || (await passes(high - 1))) say.push(`needs another --max-steps than ${high}`);
     }
