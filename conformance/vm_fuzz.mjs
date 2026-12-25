@@ -88,10 +88,28 @@ class Loops {
     if (x < 0.94) return `!(${this.fe(2)} ${o} ${this.fe(2)})`;
     return `(${this.iv()} ${o} ${this.iv()} ${r.of('&&', '||')} ${this.fv()} ${o} ${this.fl()})`;
   }
+  /** Assignments that may throw: the variable keeps what it had, and a catch block can tell. */
+  trap() {
+    const r = this.r, v = r.of(...this.ints, ...this.flts), w = r.of(...this.ints);
+    return r.of(`${v} = ${this.fv()} * W[${this.ix()}];`, `${w} = ${this.ie(2)}; ${v} += ${r.of(...this.fa, ...this.ia)}[${w}]; ${w} = ${this.iv()} - W[${this.ix()}];`, `${v} = ${this.iv()} + W[${w} & 15];`);
+  }
+  /** The loops of a function inside try, with something that throws right after them. */
+  guarded(body) {
+    const r = this.r, v = r.of(...this.ints, ...this.flts), all = '[a, b, c, x, y, z].map(S).join()';
+    const last = r.of('', `${v} = boom();`, `${v} = none.p;`, `${v} = W[3] * 1.5;`, `${v} = -W[5] + 1;`, `${v} = missing;`, `${v} = boom(), a++;`);
+    const once = `try { ${body}\n  ${last} } `;
+    return r.of(
+      () => `${once}catch (e) { console.log('caught', ${all}); ${r.of('', 'return S(' + v + ');')} }`,
+      () => `${once}finally { console.log('finally', ${all}); ${r.of('', '', 'return S(' + v + ');')} }`,
+      () => `for (let t = 0; t < 2; t++) { ${once}catch { console.log('again', ${all}); ${v} = t; } }`,
+      () => `try { ${once}finally { ${v}++; } } catch { console.log('outer', ${all}); }`,
+    )();
+  }
   body(n, d, inLoop) { return this.r.list(n, () => this.st(d, inLoop)).join(' '); }
   st(d, inLoop) {
     const r = this.r, x = r.next();
     if (x < 0.17) return `${r.of(...this.ints)} ${r.of('=', '=', '+=', '-=', '^=', '|=', '*=', '&=')} ${this.ie()};`;
+    if (this.traps && x > 0.3 && x < 0.34) return this.trap();
     if (x < 0.34) return `${this.fv()} ${r.of('=', '+=', '-=', '*=', '+=')} ${this.fe()};`;
     if (x < 0.46) return `${r.of(...this.fa)}[${this.ix()}] ${r.of('=', '=', '+=', '*=', '-=')} ${this.fe(1)};`;
     if (x < 0.56) return `${r.of(...this.ia)}[${this.ix()}] ${r.of('=', '=', '+=', '-=', '|=')} ${r.of(this.ie(1), this.il(), this.fe(2))};`;
@@ -162,12 +180,18 @@ class Loops {
     for (let i = 0; i < ni; i++) this.ia.push(make(`I${i}`, false));
     this.ints = r.p(0.4) ? ['a', 'b', 'c'] : ['a', 'b'];
     this.flts = r.p(0.5) ? ['x', 'y', 'z'] : ['x', 'y'];
-    const body = r.list(r.int(1, 3), () => this.loop(1)).join('\n  ');
+    this.traps = r.p(0.3);
+    let body = r.list(r.int(1, 3), () => this.loop(1)).join('\n  ');
+    if (this.traps) {
+      body = this.guarded(body);
+      const bad = r.of('1n', '{ valueOf() { throw new RangeError("no number"); } }', '1n');
+      src.push(`const W = []; for (let i = 0; i < 40; i++) W[i] = i === ${r.of(3, 5, 9, 17, 39, 99)} ? ${bad} : ${r.of('1', 'i', '0.5')}; const none = null, boom = () => { throw new Error('boom'); };`);
+    }
     src.push(`${r.of('const', 'let')} N = ${r.of('7', '12', '16', '7.5')};`);
     src.push(`function f(${[...params, 'n', 'm', 'step', 'x', 'y'].join(', ')}) {
   let a = ${r.of('0', '1', '-5', '7')}, b = ${r.of('0', '3', '100', '2147483640')}, c = 1, z = 0.5;
   ${body}
-  return [a, b, c, x, y, z, names[a & 3], [1, 2, 3][b & 1]].map(S).join(' ');
+  return [a, b, c, x, y, z, names[a & 3], [1, 2, 3][b & 1], a + '|', x + '|', z + '|'].map(S).join(' ');
 }
 const names = ['A', 'B', 'C', 'D'];`);
     const odd = r.p(0.15);
