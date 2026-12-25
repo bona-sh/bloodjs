@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/julionav/bloodjs/main/assets/banner.png" alt="BloodJS — Confined, Resumable JavaScript (VM · AOT · JIT · Wasm)" width="100%" />
+  <img src="https://raw.githubusercontent.com/bona-sh/bloodjs/main/assets/banner.png" alt="BloodJS — Confined, Resumable JavaScript (VM · AOT · JIT · Wasm)" width="100%" />
 </p>
 
 # bloodjs
@@ -134,17 +134,17 @@ The script runs synchronously, but `evalSync` returns a promise because the Wasm
 
 A fresh sandbox that makes one async host call takes about **0.20 ms on Node** and 0.17 ms on Bun, on a rented Linux x86-64 machine. The same test with QuickJS-WASI takes 0.58 ms and 0.54 ms.
 
-This is an interpreter, so long-running computation is much slower than in V8. [Full results and scripts](https://github.com/julionav/bloodjs/tree/main/benchmarks).
+This is an interpreter, so long-running computation is much slower than in V8. [Full results and scripts](https://github.com/bona-sh/bloodjs/tree/main/benchmarks).
 
 ## Language support
 
 The commonly used parts of strict-mode ES5.1 and ES2015–ES2020, including classes, `async`/`await`, destructuring, `Map`, `Set`, and RegExp lookaround and named groups.
 
-The main things not supported are `new.target`, `Proxy`, `Intl`, `WeakRef`, and classes that extend a built-in such as `Array`. `eval`, `import()`, and making functions from text with `Function` are left out for safety. Using any of these gives an error. Plain calls can nest 10,000 deep, calls through built-in functions less. The [main README](https://github.com/julionav/bloodjs#language-support) has a longer list and the differences from Node.
+The main things not supported are `new.target`, `Proxy`, `Intl`, `WeakRef`, and classes that extend a built-in such as `Array`. `eval`, `import()`, and making functions from text with `Function` are left out for safety. Using any of these gives an error. Plain calls can nest 10,000 deep, calls through built-in functions less. The [main README](https://github.com/bona-sh/bloodjs#language-support) has a longer list and the differences from Node.
 
 ## Need native speed?
 
-The [GitHub repo](https://github.com/julionav/bloodjs) also has the native CLI, an ahead-of-time SIMD compiler, and a JIT for numeric kernels. They are not part of this npm package.
+The [GitHub repo](https://github.com/bona-sh/bloodjs) also has the native CLI, an ahead-of-time SIMD compiler, and a JIT for numeric kernels. They are not part of this npm package.
 
 ## License
 

@@ -172,7 +172,7 @@ BloodJS has three ways to run code:
 | **AOT** (`--aot`) | Shipping your own numeric kernels, including on iOS and Wasm | Turns a numeric JS module into Blood source, which you compile into your app with the Blood toolchain. Nothing is compiled at run time. |
 | **JIT** (`bloodjs-jit`) | Hot reload of your own numeric kernels on ARM64 (NEON) and x86-64 (AVX2) | Emits machine code in about 0.04 to 1 ms per kernel, with no compiler installed. Code it can't compile runs in the VM instead, and the result tells you which one ran. |
 
-`--aot` is part of the native `bloodjs` command, which you [download](https://github.com/julionav/bloodjs/releases) or [build from source](#build-from-source). It isn't in the npm packages.
+`--aot` is part of the native `bloodjs` command, which you [download](https://github.com/bona-sh/bloodjs/releases) or [build from source](#build-from-source). It isn't in the npm packages.
 
 AOT and the JIT both run loops whose iterations don't depend on each other four at a time, in 64-bit floats.
 
@@ -185,8 +185,8 @@ AOT and the JIT both run loops whose iterations don't depend on each other four 
 | Platform | npm package | Tested |
 |---|---|---|
 | macOS arm64 | `bloodjs-jit` | Yes |
-| Linux arm64 | None yet, [download](https://github.com/julionav/bloodjs/releases) or build from source | In an emulator only |
-| Linux x86-64 with AVX2, BMI2, and FMA | None yet, [download](https://github.com/julionav/bloodjs/releases) or build from source | Yes |
+| Linux arm64 | None yet, [download](https://github.com/bona-sh/bloodjs/releases) or build from source | In an emulator only |
+| Linux x86-64 with AVX2, BMI2, and FMA | None yet, [download](https://github.com/bona-sh/bloodjs/releases) or build from source | Yes |
 
 **`Math.sin` and similar functions can differ from Node's in the last digit.** BloodJS has its own implementation of them. The VM, `--aot`, and the JIT all give the same result.
 
@@ -252,7 +252,7 @@ Start-up times are medians of five runs, and they depend on the machine: on a sl
 Add the package. `Clock` and `Random` are for the engine, the other three for its command-line program, which comes with it:
 
 ```sh
-blood pkg add github:julionav/bloodjs@v0.5.0 --caps Clock,Env,Fs,Random,Stdio
+blood pkg add github:bona-sh/bloodjs@v0.5.0 --caps Clock,Env,Fs,Random,Stdio
 ```
 
 Then give a script the functions it may call, and answer the calls:
