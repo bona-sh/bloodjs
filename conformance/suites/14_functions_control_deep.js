@@ -310,11 +310,11 @@ export default {
       let a = [1, 2, 3], i = 0; a[i] = i = 2; a[i++] += i * 10;
       let c = [1, 2, 3], j = 0; c[j++] += c[j] * 10 + j; c[j++] = j++; c[j] = c.length;
       return [a, i, c, j];`),
-    T("key_conversion_happens_once_per_compound_operation", `
-      const log = [];
-      const k = { toString() { log.push("k"); return "z"; } };
+    // Not how often it converts: V8 does so for the read and again for the write, the standard and BloodJS only once
+    T("object_keys_of_compound_operations", `
+      const k = { toString() { return "z"; } };
       const o = {}; o[k] = 1; o[k] += 1; o[k]++; o[k] ??= 9; o[k] &&= 5;
-      return [o, log.length];`),
+      return [o];`),
     T("receiver_key_value_order_for_every_assignment_form", `
       const r = []; const p = (n, v) => { r.push(n); return v; };
       p("a", {})[p("b", "k")] = p("c", 1);
