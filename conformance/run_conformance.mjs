@@ -412,7 +412,7 @@ async function runBatchEngine(engine, tests, isAsync, tmpDir, suiteId, opts, sta
 }
 
 // ---------------------------------------------------------------------------
-// Isolated test execution (syntax errors & sandbox confinement limits)
+// Isolated test execution (syntax errors, sandbox confinement limits & exit codes)
 // ---------------------------------------------------------------------------
 
 async function runIsolatedTest(test, tmpDir, suiteId, opts, nodeStats, bloodStats) {
@@ -566,6 +566,27 @@ async function runIsolatedTest(test, tmpDir, suiteId, opts, nodeStats, bloodStat
       pass: false,
       category: "SANDBOX_LIMIT_MISMATCH",
       detail: `Expected [${expectedPatterns.join(" | ")}], got exit=${bRes.status} (${firstLine(bRes.stderr || bRes.stdout)})`,
+    };
+  }
+
+  if (test.mode === "exit_code") {
+    // A whole program: both must print the same and end with the same exit code.
+    const [nRes, bRes] = await Promise.all([execProcess(process.execPath, [filePath], opts.timeoutMs), execProcess(opts.bin, [...(opts.gcStress ? ["--gc-stress"] : []), filePath], opts.timeoutMs)]);
+    nodeStats.invocations++;
+    bloodStats.invocations++;
+    nodeStats.elapsedMs += nRes.elapsedMs;
+    bloodStats.elapsedMs += bRes.elapsedMs;
+    const [want, got] = [nRes, bRes].map((r) => JSON.stringify([r.timedOut ? "timed out" : r.signal || r.status, r.stdout]));
+    const oracleError = nRes.timedOut || nRes.status > 1;
+    const pass = !oracleError && want === got;
+    return {
+      suiteId,
+      name: test.name,
+      mode: test.mode,
+      knownSkip: Boolean(test.knownSkip),
+      oracleError,
+      pass,
+      ...(pass ? {} : { category: oracleError ? "ORACLE_ERROR" : "EXIT_CODE", detail: `expected ${want}, got ${got} (${firstLine(bRes.stderr)})` }),
     };
   }
 
@@ -748,7 +769,7 @@ async function runSuite(suite, tmpDir, opts, nodeStats, bloodStats) {
   const isolated = [];
 
   for (const t of suite.tests) {
-    if (t.isolated || t.mode === "syntax_error" || t.mode === "bloodjs_limit") {
+    if (t.isolated || t.mode) {
       isolated.push(t);
     } else if (t.async) {
       asyncBatch.push(t);

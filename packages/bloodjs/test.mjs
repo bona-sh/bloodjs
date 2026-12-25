@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { evalSync, Sandbox, Runtime, createRuntime } from "./dist/index.js";
+import { MISSING_BUILT_INS } from "../../conformance/builtins.mjs";
 
 const runtimeName = typeof Bun !== "undefined" ? `Bun ${Bun.version}` : `Node ${process.version}`;
 let passed = 0;
@@ -696,6 +697,65 @@ await test("large arrays survive a host call", async () => {
   const rt = Runtime.make({ globals: { f: async (x) => x } });
   const r = await rt.execute(`const a = []; for (let i = 0; i < 700000; i++) a.push(i); await f(1); return [a.length, a[699999]];`);
   assert.deepEqual(r.value, [700000, 699999], r.error);
+});
+
+await test("the same built-ins as every other host of the engine", async () => {
+  // conformance/suites/35_names_globals.js checks the same list with the command line
+  const library = `[[3, 1, 2].toSorted().join(""), [...new Set([1]).union(new Set([2]))].join(""), Object.keys(Object.groupBy([1, 2], (v) => "k" + v)).join(""),
+    structuredClone({ a: [new Map([[1, 2]])] }).a[0].get(1), Uint8Array.from([2, 1]).toSorted().join(""), [1, 2].values().map((v) => v * 2).toArray().join(""), typeof hasOwnProperty, ((undefined) => undefined)(5)]`;
+  const want = [[], ["123", "12", "k1k2", 2, "12", "24", "function", 5]];
+  const code = `[${MISSING_BUILT_INS}, ${library}]`;
+  for (const options of [{}, { worker: true }]) {
+    const r = await evalSync(code, options);
+    assert.deepEqual(r.value, want, r.error);
+    const e = await Runtime.make(options).execute(`await null; return ${code};`);
+    assert.deepEqual(e.value, want, e.error);
+  }
+  const asserted = await evalSync(`console.assert(1 < 2, "no"); console.assert(false, "why", 2);`);
+  assert.deepEqual(asserted.logEntries, [{ level: "error", text: "Assertion failed: why 2" }], asserted.error);
+  // Also when a snapshot lies between the start and the first use
+  const sb = await Sandbox.start(`await wait(); return ${code};`, { asyncFns: [["wait", 1]] });
+  const back = await Sandbox.fromBytes(sb.toBytes());
+  assert.deepEqual(back.step([{ promiseId: sb.pendingCalls[0].promiseId, ok: true }]).value, want);
+});
+
+await test("rejected promises that nobody handles are listed", async () => {
+  const script = `Promise.reject(new RangeError("a")); Promise.reject(2).catch(() => {}); (async () => { await 0; null.x; })();`;
+  const errors = [
+    { errorKind: "runtime", errorName: "RangeError", errorMessage: "a", error: "RangeError: a" },
+    { errorKind: "runtime", errorName: "TypeError", errorMessage: "Cannot read properties of null (reading 'x')", error: "TypeError: Cannot read properties of null (reading 'x')" },
+  ];
+  for (const options of [{}, { worker: true }]) {
+    const r = await evalSync(`${script} 7`, options);
+    assert.deepEqual([r.ok, r.value, r.unhandledRejections], [true, 7, errors]);
+    const e = await Runtime.make(options).execute(`${script} await null; await null; return 7;`);
+    assert.deepEqual([e.ok, e.value, e.unhandledRejections], [true, 7, errors]);
+  }
+  // Results without any do not have the field, also when the script itself ends with a rejection
+  assert.equal("unhandledRejections" in (await evalSync("1")), false);
+  const own = await Runtime.make().execute(`throw new Error("own");`);
+  assert.deepEqual([own.ok, own.error, "unhandledRejections" in own], [false, "Error: own", false]);
+
+  // The case that went unseen: a callback of a host call fails
+  const fetching = { globals: { fetch: async () => ({ status: 200 }), later: async () => 1 } };
+  const f = await Runtime.make(fetching).execute(`fetch("/a").then((r) => r.body.length); await later(); await later(); return "done";`);
+  assert.equal(f.value, "done");
+  assert.deepEqual(f.unhandledRejections.map((e) => e.errorName), ["TypeError"]);
+
+  // A sandbox collects them step by step, and a snapshot does not report them again
+  let sb = await Sandbox.start(`Promise.reject("one"); globalThis.p = Promise.reject("two"); await wait(); p.catch(() => {}); Promise.reject("three"); await wait(); return 1;`, { asyncFns: [["wait", 1]] });
+  const texts = (s) => s.unhandledRejections.map((e) => e.error);
+  assert.deepEqual(texts(sb), ["one", "two"]);
+  const back = await Sandbox.fromBytes(sb.toBytes());
+  assert.deepEqual(texts(back.step([{ promiseId: sb.pendingCalls[0].promiseId, ok: true }])), ["three"]);
+  sb = sb.step([{ promiseId: sb.pendingCalls[0].promiseId, ok: true }]);
+  sb = sb.step([{ promiseId: sb.pendingCalls[0].promiseId, ok: true }]);
+  assert.deepEqual([sb.value, texts(sb)], [1, ["one", "two", "three"]]);
+
+  // Their number is limited for each step, and their text by the memory limit
+  assert.equal((await evalSync(`for (let i = 0; i < 5000; i++) Promise.reject(i); 1`)).unhandledRejections.length, 100);
+  const flood = await Runtime.make({ globals: { tick: async () => 1 }, maxMemoryBytes: 1 << 20 }).execute(`const s = "x".repeat(200_000); for (;;) { Promise.reject(s); await tick(); }`);
+  assert.deepEqual([flood.ok, flood.errorKind], [false, "memory"]);
 });
 
 console.log(`\n${runtimeName}: ${passed} passed, ${failed} failed`);
