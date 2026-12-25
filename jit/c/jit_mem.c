@@ -21,8 +21,9 @@
 #include <cpuid.h>
 #endif
 
-#if defined(__APPLE__)
 #include <pthread.h>
+#include <stdatomic.h>
+#if defined(__APPLE__)
 #include <libkern/OSCacheControl.h>
 #endif
 
@@ -284,4 +285,122 @@ uint64_t bjs_jit_resume(uint64_t *state, size_t n, uint64_t area) {
 void bjs_jit_run_words(uint64_t fn, uint64_t *state, size_t n) {
     (void)n;
     (void)((jit_step_fn)(uintptr_t)fn)(state, NULL, 0, 0, 0.0, 0.0);
+}
+
+void bjs_jit_job_done(uint64_t job, const uint32_t *code, size_t n);
+
+// The thread that does the second half of compiling, see back.blood. There is one for all drivers; it is started by the
+// first job and sleeps when there is none.
+typedef struct jit_job {
+    struct jit_job *next;
+    uint64_t *words;
+    size_t n;
+    uint32_t *code;
+    size_t len;
+    atomic_int state;   // 0 not done yet, 1 done, 2 it could not be compiled
+    atomic_int gone;    // nobody wants it any more
+    int alone;          // there is no thread for it
+} jit_job;
+
+static pthread_mutex_t jobs_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t jobs_more = PTHREAD_COND_INITIALIZER;
+static jit_job *jobs_first, *jobs_last;
+static int jobs_thread;   // 0 not started, 1 runs, 2 cannot be started
+
+// The one in back.blood takes its place wherever the JIT for hot functions is in the program.
+__attribute__((weak)) void bjs_jit_back_end(uint64_t job) { bjs_jit_job_done(job, NULL, 0); }
+
+static void job_free(jit_job *j) {
+    free(j->words);
+    free(j->code);
+    free(j);
+}
+
+static void *jobs_run(void *none) {
+    (void)none;
+#if defined(__APPLE__)
+    pthread_setname_np("bloodjs jit");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+    for (;;) {
+        pthread_mutex_lock(&jobs_lock);
+        while (jobs_first == NULL) pthread_cond_wait(&jobs_more, &jobs_lock);
+        jit_job *j = jobs_first;
+        jobs_first = j->next;
+        if (jobs_first == NULL) jobs_last = NULL;
+        pthread_mutex_unlock(&jobs_lock);
+        if (!atomic_load(&j->gone)) bjs_jit_back_end((uint64_t)(uintptr_t)j);
+        pthread_mutex_lock(&jobs_lock);
+        int gone = atomic_load(&j->gone);
+        if (!gone) atomic_store(&j->state, j->len > 0 ? 1 : 2);
+        pthread_mutex_unlock(&jobs_lock);
+        if (gone) job_free(j);
+    }
+    return NULL;
+}
+
+// 0 when there is no memory.
+uint64_t bjs_jit_job_new(const uint64_t *words, size_t n) {
+    jit_job *j = calloc(1, sizeof *j);
+    if (j == NULL) return 0;
+    j->words = malloc(n * 8 + 8);
+    if (j->words == NULL) { free(j); return 0; }
+    memcpy(j->words, words, n * 8);
+    j->n = n;
+    pthread_mutex_lock(&jobs_lock);
+    if (jobs_thread == 0) {
+        pthread_attr_t how;
+        pthread_t t;
+        pthread_attr_init(&how);
+        pthread_attr_setstacksize(&how, 8 << 20);
+        pthread_attr_setdetachstate(&how, PTHREAD_CREATE_DETACHED);
+        jobs_thread = pthread_create(&t, &how, jobs_run, NULL) == 0 ? 1 : 2;
+        pthread_attr_destroy(&how);
+    }
+    j->alone = jobs_thread != 1;
+    if (!j->alone) {
+        if (jobs_last != NULL) jobs_last->next = j; else jobs_first = j;
+        jobs_last = j;
+        pthread_cond_signal(&jobs_more);
+    }
+    pthread_mutex_unlock(&jobs_lock);
+    return (uint64_t)(uintptr_t)j;
+}
+
+// Does whoever made the job have to do it?
+int32_t bjs_jit_job_alone(uint64_t job) { return ((jit_job *)(uintptr_t)job)->alone; }
+
+uint64_t bjs_jit_job_size(uint64_t job) { return ((jit_job *)(uintptr_t)job)->n; }
+
+void bjs_jit_job_read(uint64_t job, uint64_t *to, size_t n) {
+    jit_job *j = (jit_job *)(uintptr_t)job;
+    memcpy(to, j->words, (n < j->n ? n : j->n) * 8);
+}
+
+void bjs_jit_job_done(uint64_t job, const uint32_t *code, size_t n) {
+    jit_job *j = (jit_job *)(uintptr_t)job;
+    if (n > 0 && (j->code = malloc(n * 4)) != NULL) {
+        memcpy(j->code, code, n * 4);
+        j->len = n;
+    }
+    if (j->alone) atomic_store(&j->state, j->len > 0 ? 1 : 2);
+}
+
+int32_t bjs_jit_job_state(uint64_t job) { return atomic_load(&((jit_job *)(uintptr_t)job)->state); }
+
+uint64_t bjs_jit_job_bytes(uint64_t job) { return ((jit_job *)(uintptr_t)job)->len * 4; }
+
+int32_t bjs_jit_job_code(uint64_t job, uint64_t to, uint64_t size) {
+    jit_job *j = (jit_job *)(uintptr_t)job;
+    return bjs_jit_write_code(to, (const uint8_t *)j->code, j->len * 4, size);
+}
+
+// The job is not needed any more, done or not.
+void bjs_jit_job_drop(uint64_t job) {
+    jit_job *j = (jit_job *)(uintptr_t)job;
+    pthread_mutex_lock(&jobs_lock);
+    int done = atomic_load(&j->state) != 0;
+    if (!done) atomic_store(&j->gone, 1);
+    pthread_mutex_unlock(&jobs_lock);
+    if (done) job_free(j);
 }
