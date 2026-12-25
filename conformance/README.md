@@ -2,7 +2,7 @@
 
 Runs JavaScript snippets in BloodJS and in **Node.js**, and compares the results. Node is the reference.
 
-**Current result: 2,688 of 2,715 pass (99.0%).** The 27 known failures are recorded in [`baseline.json`](baseline.json), and CI fails if a new one appears. Some are features BloodJS doesn't have, such as `eval`, wrapper objects, and classes that extend `Array` or `Map`. The rest are deliberate differences, such as strings that cannot hold half an emoji ([full list](../README.md#language-support)).
+**Current result: 2,749 of 2,776 pass (99.0%).** The 27 known failures are recorded in [`baseline.json`](baseline.json), and CI fails if a new one appears. Some are features BloodJS doesn't have, such as `eval`, wrapper objects, and classes that extend `Array` or `Map`. The rest are deliberate differences, such as strings that cannot hold half an emoji ([full list](../README.md#language-support)).
 
 This suite was written for BloodJS. It isn't the official [test262](https://github.com/tc39/test262), and passing it doesn't make an engine ECMA-262 compliant.
 
@@ -18,7 +18,7 @@ BloodJS targets:
 
 Intentionally out of scope for the confined sandbox: `eval`, `new Function`, dynamic `import()`, `Proxy`, `WeakRef`, and host I/O APIs. The suite still tests a few of these, so they show up as failures.
 
-## Suite layout (30 files, 2,715 tests)
+## Suite layout (31 files, 2,776 tests)
 
 | Suite | Spec Coverage | Tests |
 |---|---|---:|
@@ -49,13 +49,16 @@ Intentionally out of scope for the confined sandbox: `eval`, `new Function`, dyn
 | `25_combinations.js` | The features above used together | 22 |
 | `26_differences.js` | Ordinary programs whose result once differed from JavaScript: `delete` with `?.`, `Reflect.set`, `for..in`, `super()`, early errors, built-in prototypes and their receivers | 384 |
 | `27_weak_bigint_chains.js` | `WeakMap` and `WeakSet`, text and comparison of long `BigInt`s, long prototype chains | 14 |
-| `28_long_code_wide_objects.js` | Long functions, objects and classes with many properties, texts as numbers | 17 |
+| `28_long_code_wide_objects.js` | Long functions, objects and classes with many properties, texts as numbers, the variables of each pass of a `for` loop | 53 |
 | `29_private_members_builtins.js` | Private members and who has them, objects that inherit from built-in prototypes, `Set` methods, `Array.from`, names that go during `for..in` | 25 |
 | `30_keys_and_locale_text.js` | Property keys that look like names the engine uses itself, `toLocaleString` of arrays and other values | 40 |
+| `31_definitions_and_deep_code.js` | Objects whose properties `Object.defineProperty` makes, `Object.prototype` methods on objects without a prototype, long chains and nested code | 25 |
 
 `vm_fuzz.mjs` runs random programs for the interpreter's fast paths: compiled loops, direct calls, inlined callbacks and the regular expression engine. Each runs normally, with `--no-fast-paths`, and in Node. The results must be the same, and the first two must also take the same steps, need the same `--max-steps`, and hold the same memory (`--stats` prints both numbers).
 
 [`aot/`](aot/) holds the checks for `--aot`: `corpus.mjs` runs 534 fixed programs: 355 must give the results of the VM and Node bit for bit, and 179 must be refused by the compiler. `fuzz.mjs` runs random programs, where either is fine. With `--wasm`, both also build the programs as Wasm and compare that. `zeros.mjs` checks which of 0 and -0 a program picks, for every comparison of numbers from every kind of source: LLVM gets some of those wrong if it is allowed to. `endless.mjs` runs 18 programs that never finish, and checks that they hang when compiled too, with `--aot` or the JIT. `large.mjs` checks that a function too large for Blood is refused, and that smaller ones build. `reduce.mjs` shrinks a failing program. Half of the random programs are compiled with `--aot-wide`, and the `simd_*` programs a second time: it turns every loop that may be one into a vector loop, whether that is faster or not.
+
+[`deep.mjs`](deep.mjs) searches the longest and deepest program of each kind (calls, parentheses, loops, patterns and so on) that BloodJS accepts, runs it on a native stack of 512 KB, and fails if it crashes or if the limit went down. With `--jit PATH` it does that for the JIT.
 
 `jit.mjs` runs the same programs through the JIT, plus the modules of `math.mjs`, which call the `Math` functions on hard inputs. Each must give the VM's results bit for bit.
 
@@ -65,7 +68,7 @@ Intentionally out of scope for the confined sandbox: `eval`, `new Function`, dyn
 2. **V8 Oracle Ground Truth**: Every test runs on **Node.js (V8)** first. Any unexpected throw or failure on Node is treated as a fatal **oracle error** (exit code `2`), ensuring the test suite itself is always spec-valid.
 3. **Automatic Binary-Split Isolation**: If BloodJS fails to parse, compile, or execute a batched suite (e.g., due to unsupported syntax or an uncaught fatal VM error), the runner automatically binary-splits the batch (`O(k log N)`) to isolate the exact failing test(s) without losing coverage on the remaining tests in the suite.
 4. **Process-Isolated Tests**: Syntax-error tests (`mode: "syntax_error"`) verify that both `node --check` (ESM mode) and BloodJS reject invalid syntax, before running any of it. Sandbox confinement tests (`mode: "bloodjs_limit"`) verify that BloodJS enforces `--max-steps`, `--max-mem`, stack-depth, and ReDoS bounds cleanly without hanging or crashing.
-5. **Concurrent Execution**: Suites execute in parallel across CPU cores, completing all 2,715 tests in a few seconds.
+5. **Concurrent Execution**: Suites execute in parallel across CPU cores, completing all 2,776 tests in a few seconds.
 
 ## Running Locally
 

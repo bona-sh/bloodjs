@@ -539,15 +539,14 @@ await test("saving and restoring twice gives the same bytes, and toBytes returns
 await test("a snapshot in another format version is refused", async () => {
   const sb = await Sandbox.start("return await host.f(1)", { namespaces: { host: [["f", 1]] } });
   const bytes = sb.toBytes();
-  assert.equal(bytes[4], 7);
+  assert.equal(bytes[4], 8);
   const [call] = sb.pendingCalls;
-  const finish = async () => (await Sandbox.fromBytes(bytes)).step([{ promiseId: call.promiseId, ok: true, value: 1 }]);
-  bytes[4] = 6; // can still be read
-  assert.equal((await finish()).value, 1);
-  bytes[4] = 3; // what 0.3.0 wrote
-  const done = await finish();
-  assert.equal(done.ok, false);
-  assert.match(done.error, /unsupported snapshot version 3/);
+  for (const old of [3, 5]) { // what 0.3.0 and 0.4.0 wrote
+    bytes[4] = old;
+    const done = (await Sandbox.fromBytes(bytes)).step([{ promiseId: call.promiseId, ok: true, value: 1 }]);
+    assert.equal(done.ok, false);
+    assert.match(done.error, new RegExp(`unsupported snapshot version ${old}`));
+  }
 });
 
 await test("fromBytes takes Uint8Array, ArrayBuffer, Buffer and a view into a larger buffer", async () => {

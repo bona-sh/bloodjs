@@ -140,7 +140,7 @@ Measured on 24 December 2026 with the `main` branch and QuickJS-NG 0.18, on the 
 | Fresh Wasm sandbox + one async host call, on Node | **0.22 ms** | 0.58 ms (QuickJS-WASI 3.6.2) |
 | Pause → save → restore → resume | **0.06 ms**, 6 KB | Not built in |
 | Memory of a small script, whole process (macOS arm64) | 1.6 MB | **1.3 MB** |
-| Native command, stripped | 4.2 MB | **1.7 MB** |
+| Native command, stripped | 4.4 MB | **1.7 MB** |
 | Wasm module | 3.5 MB | **0.6 MB** (QuickJS-WASI 3.6.2) |
 
 The two speed rows differ because the engine was tuned on the first set. The [ordinary programs](benchmarks/README.md#ordinary-programs) are parsers, sorting, maps, classes and strings. BloodJS wins clearly on destructuring, exceptions and linked lists (2.5–5×), and loses clearly on regular expressions, building strings, and generators (about 2–4× slower).
@@ -227,6 +227,12 @@ game.step(1.0 / 60.0)?
 let score: f64 = game.hud_score()   // 10
 ```
 
+**Promise jobs** run at these points:
+
+- `load_module` runs the jobs that the module queued. If the module or one of its jobs fails, none of them is left.
+- `game.step` runs all jobs after the systems, with a step budget of their own. It fails with the first error of a system or of a `queueMicrotask` callback. A rejected promise that nobody handles is no error.
+- `eval_sync` and `start_async` of a `SandboxHost` run only the jobs of their own script. Those that waited before, such as after `resolve_call_json`, run at the next `pump`. If `pump` reaches a limit, it drops all jobs that are left.
+
 ## Tested like a sandbox should be
 
 BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing:
@@ -238,8 +244,9 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **Mutation testing:** a deliberately broken sandbox mutant must be caught, or the suite fails.
 - **AOT against the VM and Node:** 355 fixed programs and thousands of random ones must give the same results bit for bit, natively and as Wasm. Another 179 programs must be refused by the compiler.
 - **JIT against the VM:** the same programs, and modules that call the `Math` functions on hard inputs, must give the same results bit for bit.
+- **Deep code:** the longest and deepest programs of 83 kinds that BloodJS accepts must run on a native stack of 512 KB, so nested code can't crash the host.
 - **Endless loops:** 18 programs that never finish must hang when compiled too, because an optimizer that drops such a loop returns a result JavaScript never gives.
-- **Conformance against Node:** [`conformance/`](conformance/) runs 2,715 snippets in BloodJS and Node and compares the results. BloodJS passes **2,688 (99.0%)**. The 27 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
+- **Conformance against Node:** [`conformance/`](conformance/) runs 2,776 snippets in BloodJS and Node and compares the results. BloodJS passes **2,749 (99.0%)**. The 27 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
 
 These run in the Blood test suite, the conformance runner, and the scripts in [`conformance/aot/`](conformance/README.md). The CI workflows are set up for Linux x64, Linux arm64, and macOS arm64, but haven't completed a run yet. The results here come from running the same steps by hand on macOS arm64 and Linux x64.
 
@@ -264,7 +271,7 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - Splitting an emoji by index (`"😀"[0]`) doesn't give the same half-character. Half of a surrogate pair on its own (`"\ud83d"`) is stored as U+FFFD, so two halves can't be joined back.
 - Arrays never have holes: `delete arr[i]`, `new Array(3)`, `[1, , 3]`, and raising `length` all leave `undefined`, which `forEach` and the like then visit.
 - Plain calls can nest 10,000 deep. Calls that go through a built-in function, such as a callback of `map`, a getter, or `toString`, use the host's stack and nest far less: from about 20 deep on a small thread. Going over throws a `RangeError`, which a script can catch.
-- Objects used as large dictionaries are slow and use a lot of memory. One object with more than about 4,000 different keys runs out of memory at the default 32 MB. Use `Map`, or raise the limit. This applies to large JSON objects too.
+- Deleting keys from an object with many of them is slow, because the keys keep their order: with 20,000 keys, a delete takes about 100 times as long as in a `Map`. After a delete, finding keys in an object with 500 to 4,000 of them is slower too. Without deletes, objects are as fast as a `Map`, and about 300,000 short keys with numbers fit in the default 32 MB.
 - Without the `u` flag, a RegExp still treats an emoji as one character: `.` matches all of it, and `[\uD800-\uDFFF]` matches nothing.
 - `lastIndex` of a RegExp is a whole number: `re.lastIndex = -1` reads back as `0`.
 - The state of a RegExp match counts towards the memory limit, about 300 bytes for each repeat of a group (`(?:a|b)*`). Repeating a single character or class (`[ab]*`) takes none. Groups can nest up to 255 deep.
@@ -274,7 +281,8 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - `Symbol.match`, `matchAll`, `replace`, `search`, `split`, `isConcatSpreadable`, and `species` exist, but built-in functions don't look for them on your objects.
 - A `BigInt` can have at most 2^20 bits. Going over throws a `RangeError`.
 - Letters outside ASCII in identifiers work for Latin, Greek, Cyrillic, Armenian, Hebrew, Arabic, Chinese, Japanese, and Korean. Other scripts and `\u` escapes in identifiers are refused.
-- Very large functions are refused with an error. The limits are about 240 local variables, call arguments, `else if` branches, or operands in one expression, 120 chained method calls or `? :`, 40 to 60 nested parentheses, and ten `finally` blocks nested in each other.
+- Very large functions are refused with an error. The limits are about 240 local variables or call arguments, and ten `finally` blocks nested in each other. Chains of operators, calls, members, `? :`, and `else if` can have any length.
+- Deeply nested code is refused with an error too, because the compiler uses the host's stack: about 110 parentheses, calls, or arrays inside each other, 100 `if` or `while`, 60 `for` loops, functions, or classes, and 40 to 50 function or class expressions. `--aot` takes about 110 parentheses, but 45 `? :`, 28 `for` loops, and 27 function calls.
 - Built-in methods can't be replaced (`Array.prototype.map = …`), and neither can `Math`, those of its functions that compile to instructions (such as `Math.sin`), `NaN`, and `Infinity`: that throws a `TypeError`. Their property descriptors say so too.
 - You can add properties to the prototypes of `Object`, `Array`, `String`, `Number`, `BigInt`, `Map`, `Set`, `RegExp`, `ArrayBuffer`, `Iterator`, the error types, and the typed arrays, which all share one. All values see them, and `for…in` lists them. Accessors are refused there. The other built-in prototypes, such as those of `Boolean`, `Symbol`, `Date`, `Promise`, `WeakMap`, and functions, throw a `TypeError`.
 - An array, function, `Map`, or other built-in value can't be the prototype of an object: that throws a `TypeError`. Built-in prototypes can: `Object.create(Array.prototype)` inherits `map` and the rest.
