@@ -2,7 +2,7 @@
 
 Runs JavaScript snippets in BloodJS and in **Node.js**, and compares the results. Node is the reference.
 
-**Current result: 2,913 of 2,938 pass (99.1%).** The 25 known failures are recorded in [`baseline.json`](baseline.json), and CI fails if a new one appears. Some are features BloodJS doesn't have, such as `eval` and classes that extend `Array` or `Map`. The rest are deliberate differences, such as strings that cannot hold half an emoji ([full list](../README.md#language-support)).
+**Current result: 3,063 of 3,084 pass (99.3%).** The 21 known failures are recorded in [`baseline.json`](baseline.json), and CI fails if a new one appears. Some are features BloodJS doesn't have, such as `eval` and classes that extend `Array` or `Map`. The rest are deliberate differences, such as strings that cannot hold half an emoji ([full list](../README.md#language-support)).
 
 This suite was written for BloodJS, and passing it doesn't make an engine ECMA-262 compliant. For the official tests, see [test262](#test262).
 
@@ -28,22 +28,21 @@ node conformance/test262.mjs --filter built-ins/Array --json failures.json
 node conformance/test262.mjs --engine qjs    # the same tests in QuickJS-NG
 ```
 
-Measured on 25 December 2026 with BloodJS 0.5.0 and QuickJS-NG 0.18, on macOS arm64:
+Measured on 25 December 2026 with BloodJS and QuickJS-NG 0.18, on Linux x86-64:
 
 | | BloodJS | QuickJS-NG |
 |---|---:|---:|
-| `language` | 16,869 of 21,622 (78.0%) | 21,118 (97.7%) |
-| `built-ins` | 9,268 of 23,796 (38.9%) | 18,305 (76.9%) |
-| **Both** | **26,137 of 45,418 (57.5%)** | **39,423 (86.8%)** |
-| Both, without tests that need a feature BloodJS doesn't have | 25,358 of 35,610 (71.2%) | 35,335 (99.2%) |
-| `annexB`, old browser features | 74 of 284 | 230 |
-| `staging`, tests not yet sorted in | 576 of 1,317 | 1,143 |
-| `intl402`, for `Intl` | 10 of 3,436 | 23 |
+| `language` | 19,904 of 21,622 (92.1%) | 21,118 (97.7%) |
+| `built-ins` | 13,375 of 23,796 (56.2%) | 18,305 (76.9%) |
+| **Both** | **33,279 of 45,418 (73.3%)** | **39,423 (86.8%)** |
+| Both, without tests that need a feature BloodJS doesn't have | 32,446 of 35,582 (91.2%) | 35,335 (99.2%) |
+| `annexB`, old browser features | 79 of 284 | 230 |
+| `staging`, tests not yet sorted in | 630 of 1,317 | 1,143 |
+| `intl402`, for `Intl` | 24 of 3,436 | 23 |
 
 - **Counted:** each test runs once, in strict mode, because BloodJS has no other. That leaves out 2,692 tests of sloppy mode, and 847 of modules.
-- **Absent features** are the ones in `LEFT_OUT` in the script, such as `Temporal`, `Proxy`, `SharedArrayBuffer`, and `import()`. Tests that need `eval` or `Function` have no label, so they count as failures in every row.
-- **One gap can fail many tests.** BloodJS leaves out the global `Function` for safety, but the suite's own helpers use it. That alone stops 3,455 of the 10,252 failures in the fourth row before they test anything.
-- **No program crashed BloodJS.** 17 of them loop forever in BloodJS, though not in other engines, until its time limit stops them. They are failures too.
+- **Absent features** are the ones in `LEFT_OUT` in the script, such as `Temporal`, `Proxy`, `SharedArrayBuffer`, and `import()`. Tests that need `eval` or dynamic `new Function("code")` have no label, so they count as failures in every row.
+- **No program crashed or timed out BloodJS** (0 crashes, 0 timeouts across all 50,572 tests).
 
 [`test262.json`](test262.json) records how many tests pass in each folder. `--check` fails if one gets worse, and `--update` writes the file again.
 

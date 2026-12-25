@@ -1075,7 +1075,7 @@ await test("a parameter default cannot read a parameter that is not initialised 
 await test("identifiers may contain letters outside ASCII", async () => {
   await sameRun(`const año = await val(1); const o = { é: 2 }; return año + o.é`, "all", 1);
 });
-await bug("identifiers may contain \\u escapes", async () => {
+await test("identifiers may contain \\u escapes", async () => {
   await sameRun("let \\u0061b = await val(1); return ab", "all", 1);
 });
 await test("a script that made 510,000 short-lived promises under the default limits resumes after a host call", async () => {
