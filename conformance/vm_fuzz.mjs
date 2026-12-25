@@ -157,6 +157,9 @@ class Loops {
       () => `{ let j = ${this.iv()} & 7, g = 0; while (j !== 3 && g < 20) { g++; ${f} += ${A}[j]; j = ${r.of(...this.ia)}[j] & 7; } }`,
       () => `${h} ${A}[${v}] = ${B}[${a}] * ${g} + ${C}[${b}];`,
       () => `${h} { const t = ${A}[${a}] * ${B}[${b}] * ${g}; ${f} += t; }`,
+      () => { const w = r.of(...this.ints), t = `${r.of(...this.ia)}[${r.of(w, v, `(${w} ^ ${v})`, `(${w} + ${v})`)} & ${r.of('7', '15', '31', '-1')}]`; return `${h} ${w} = ${t} ${r.of('^', '|', '&', '>>>', '<<', '>>')} ${r.of(`(${w} >>> 8)`, w, v, t)};`; },
+      () => { const w = r.of(...this.ints), q = r.of(...this.ia), i = `${r.of(w, v)} & ${r.of('7', '15')}`; return `${h} { const t = ${q}[${i}]; ${w} ${r.of('^=', '|=', '+=')} ${r.of('t & 255', '~t', 't | 0', 't', 't >>> 3')}; ${q}[${v} & 7] = ${r.of('t', 't ^ 5', w)}; }`; },
+      () => { const w = r.of(...this.ints), u = r.of(...this.ints), t = `${r.of(...this.ia)}[(${v} ^ ${u}) & ${r.of('7', '15')}]`; return r.p(0.5) ? `${h} { ${u} ^= ${w}; ${w} = ${t}; }` : `${h} { ${w} = ${t}; if (${w} & ${r.of('4', '1073741824')}) ${r.of('break', u + '++')}; }`; },
       () => `${h} if (${A}[${v}]) {}`,
       () => `${h} ${r.of(...this.ints)} = (${v} + ${r.int(1, 9)}) * ${r.of('1000000000', '-9', '65536')};`,
     )();
@@ -167,9 +170,10 @@ class Loops {
     this.ia = [];
     const make = (name, float) => {
       const T = float ? r.of('Float32Array', 'Float32Array', 'Float32Array', 'Float64Array', 'Array') : r.of('Int32Array', 'Int32Array', 'Uint8Array', 'Uint8Array', 'Int16Array', 'Uint16Array', 'Uint32Array', 'Int8Array', 'Uint8ClampedArray', 'Array', 'Array');
-      const e = float ? r.of('i * 0.5', 'i', '(i * 7) % 11 - 3.5', '1', '0') : r.of('i', '(i * 7) % 11', 'i % 3', '0', 'i % 5 - 2', '(i * 40503) & 65535', '(i * 2654435761) | 0');
+      const e = float ? r.of('i * 0.5', 'i', '(i * 7) % 11 - 3.5', '1', '0') : r.of('i', '(i * 7) % 11', 'i % 3', '0', 'i % 5 - 2', '(i * 40503) & 65535', '(i * 2654435761) | 0', '(i * 2654435761) >>> 0', '(i * 2654435761) >>> 0', '(i - 9) * 1e10', '2 ** (i * 3) - 1', '(i - 9) * 0.75', '-i / 1');
       const odd = T === 'Array' ? r.of(e, e, e, `i % 6 === 5 ? ${r.of('undefined', '"4"', 'null', 'true', '"x"')} : ${e}`) : e;
       src.push(`const ${name} = ${T === 'Array' ? '[]' : r.p(0.06) && /32Array$/.test(T) ? `new ${T}(new ArrayBuffer(${len * 4}))` : `new ${T}(${len})`}; for (let i = 0; i < ${len}; i++) ${T === 'Array' && r.p(0.1) ? 'if (i % 9) ' : ''}${name}[i] = ${odd};`);
+      if (T === 'Array' && r.p(0.08)) src.push(`Object.freeze(${name});`);
       names.push(name);
       if (r.p(0.45)) return name;
       params.push(`p${name}`);
