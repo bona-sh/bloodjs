@@ -1,7 +1,6 @@
 namespace bloodjs_jit
 
-// Drop-in HMR-ready GameHost with instant ARM64 + NEON JIT compilation (< 0.3 ms per reload)
-// and automatic transparent fallback to the pure-Blood BloodJS VM interpreter.
+// A GameHost that compiles modules to machine code where that is exact, and otherwise interprets them.
 
 pub struct JitGameHost {
     pub vm_host: bloodjs.GameHost
@@ -16,7 +15,69 @@ pub struct JitGameHost {
     pub last_hud_score: f64
     pub last_compile_us: f64
     pub hmr_generation: u64
+    pub wide: bool           // for tests, see `compile_jit_kernel`
+    world: World             // what modules found in the interpreter at the start
     pub fallback_reason: str // why the last loaded module runs in the VM; empty when it was JIT compiled
+}
+
+/// The keys of an object and what they hold.
+struct Holder {
+    oid: u32
+    kind: u8
+    proto: u32
+    keys: Vec<u32>
+    level: u8
+    slots: Vec<u64>
+}
+
+/// What a module can change for the modules after it, besides how arrays iterate. Compiled code relies on the original.
+struct World {
+    globals: std.SecureMap<u32, u64>
+    holders: Vec<Holder>  // the objects among the globals, like Math
+    ctx: Holder
+    hud: Holder
+}
+
+priv fn holder(vm: bloodjs.Vm, oid: u32) -> Holder {
+    let i: u64 = oid.to_u64()
+    let s: u64 = vm.objects[i].shape_id.to_u64()
+    Holder {
+        oid,
+        kind: vm.objects[i].kind,
+        proto: vm.objects[i].proto,
+        keys: vm.shapes[s].keys.clone(),
+        level: vm.shapes[s].level,
+        slots: vm.objects[i].slots.clone(),
+    }
+}
+
+/// Whether the object still has the same keys, and the same values from slot `from` on.
+priv fn Holder.same(h: Holder, vm: bloodjs.Vm, from: u64) -> bool {
+    let i: u64 = h.oid.to_u64()
+    if i >= vm.objects.len() || !vm.objects[i].alive { return false }
+    let s: u64 = vm.objects[i].shape_id.to_u64()
+    if vm.objects[i].kind != h.kind || vm.objects[i].proto != h.proto || vm.shapes[s].level != h.level { return false }
+    if vm.shapes[s].keys.len() != h.keys.len() || vm.objects[i].slots.len() != h.slots.len() { return false }
+    for k in 0u64..h.keys.len() { if vm.shapes[s].keys[k] != h.keys[k] { return false } }
+    for k in from..h.slots.len() { if vm.objects[i].slots[k] != h.slots[k] { return false } }
+    true
+}
+
+priv fn world_of(host: bloodjs.GameHost) -> World {
+    let holders: Vec<Holder> = []
+    for v in host.vm.globals.values() { if bloodjs.is_obj(v) { holders.push(holder(host.vm, bloodjs.as_id(v))) } }
+    World { globals: host.vm.globals.clone(), holders, ctx: holder(host.vm, host.ctx_oid), hud: holder(host.vm, host.hud_oid) }
+}
+
+/// Whether modules find what they found at the start, but for the transforms, the clock and the score.
+priv fn World.same(w: World, host: bloodjs.GameHost) -> bool {
+    if host.vm.globals.len() != w.globals.len() || host.vm.microtasks.len() > 0u64 { return false }
+    if !bloodjs.arrays_iterate_plainly(host.vm) { return false }
+    for k in w.globals.keys() { if host.vm.globals.get_cloned(k) != w.globals.get_cloned(k) { return false } }
+    for h in w.holders { if !h.same(host.vm, 0u64) { return false } }
+    // Each step sets `dt`, `time` and `tick`; compiled code cannot see `hud.status`
+    if !w.ctx.same(host.vm, host.slot_tick + 1u64) || !w.hud.same(host.vm, w.hud.slots.len()) { return false }
+    bloodjs.is_number(host.vm.objects[host.hud_oid.to_u64()].slots[host.slot_hud_score])
 }
 
 priv fn compile_error_text(r: Result<JitKernel, bloodjs.JsError>) -> str {
@@ -25,6 +86,7 @@ priv fn compile_error_text(r: Result<JitKernel, bloodjs.JsError>) -> str {
         .Err(e) => match e {
             .Compile { msg } => msg.clone(),
             .Syntax { msg, .. } => msg.clone(),
+            .Runtime { msg } => msg.clone(),
             _ => "JIT kernel: compilation failed",
         },
     }
@@ -37,6 +99,7 @@ pub fn JitGameHost.new(entity_count: u64) -> JitGameHost needs { JitMem } {
     if tbuf != 0u64 && tlen > 0u64 {
         JitMem.buf_copy_f32_in(tbuf, vm_host.vm.f32_arrays[0].view_of())
     }
+    let world: World = world_of(vm_host)
     JitGameHost {
         vm_host,
         entity_count,
@@ -50,7 +113,9 @@ pub fn JitGameHost.new(entity_count: u64) -> JitGameHost needs { JitMem } {
         last_hud_score: 0.0,
         last_compile_us: 0.0,
         hmr_generation: 0u64,
+        world,
         fallback_reason: "",
+        wide: false,
     }
 }
 
@@ -105,57 +170,55 @@ pub fn JitGameHost.release(mut h: JitGameHost) needs { JitMem } {
     }
 }
 
-/// Load a JS game module, JIT-compiling directly to ARM64 + NEON if supported,
-/// or falling back transparently to the pure-Blood VM interpreter.
+/// Load a JS game module: compiled to machine code when that gives exactly what the interpreter gives, and
+/// interpreted otherwise. Returns whether it is compiled. If the module is not valid, this fails and
+/// the module loaded before keeps running.
 pub fn JitGameHost.load_module(mut h: JitGameHost, name: str, src: str) -> bool needs { JitMem } fails { bloodjs.JsError } {
-    if std.mem.replace(mut h.kernel, .None) is .Some(old_k) {
-        old_k.release()
+    let r_jit: Result<JitKernel, bloodjs.JsError> = try {
+        // Also while compiled code runs: a module that failed to load may have changed something first
+        if !h.world.same(h.vm_host) { fail bloodjs.js_runtime_err("JIT: an earlier module changed ctx, ctx.hud or a global variable") }
+        if h.kernel is .Some(k) {
+            if k.undef_score && h.last_hud_score.is_nan() { fail bloodjs.js_runtime_err("JIT: the module before left ctx.hud.score undefined") }
+        } else { h.last_hud_score = h.vm_host.hud_score() }
+        compile_jit_kernel(src, .Some(h.transforms_len), h.last_hud_score, h.wide)?
     }
-    h.jit_active = false
-    let r_jit: Result<JitKernel, bloodjs.JsError> = try compile_jit_kernel(src)
-    h.fallback_reason = compile_error_text(r_jit)
-    if r_jit is .Ok(k) {
-        h.last_compile_us = k.compile_us
-        h.kernel = .Some(move k)
-        h.jit_active = true
-        h.hmr_generation += 1u64
-        return true
-    }
-    // Transparent fallback to hardened BloodJS VM interpreter!
-    let _ = h.vm_host.load_module(name, src)?
-    h.hmr_generation += 1u64
-    false
-}
-
-/// Hot-reload a JS game module in < 0.3 ms while preserving `transforms_buf` ECS state!
-pub fn JitGameHost.hot_reload_module(mut h: JitGameHost, name: str, src: str) -> bool needs { JitMem } fails { bloodjs.JsError } {
-    let was_jit: bool = h.jit_active
-    let r_jit: Result<JitKernel, bloodjs.JsError> = try compile_jit_kernel(src)
-    h.fallback_reason = compile_error_text(r_jit)
+    let reason: str = compile_error_text(r_jit)
     if r_jit is .Ok(new_k) {
-        if !was_jit && h.transforms_buf != 0u64 && h.transforms_len > 0u64 {
-            JitMem.buf_copy_f32_in(h.transforms_buf, h.vm_host.vm.f32_arrays[0].view_of())
-        }
-        if std.mem.replace(mut h.kernel, .None) is .Some(old_k) {
-            old_k.release()
-        }
+        if !h.jit_active { h.sync_transforms_from_vm() }
+        if std.mem.replace(mut h.kernel, .None) is .Some(old_k) { old_k.release() }
         h.last_compile_us = new_k.compile_us
         h.kernel = .Some(move new_k)
         h.jit_active = true
-        h.hmr_generation += 1u64
-        return true
+    } else {
+        if h.jit_active { h.sync_to_vm() }
+        let _ = h.vm_host.load_module(name, src)?
+        if std.mem.replace(mut h.kernel, .None) is .Some(old_k) { old_k.release() }
+        h.jit_active = false
     }
-    // Fallback to VM HMR, syncing transforms back from JIT buffer first
-    if was_jit {
-        h.sync_transforms_to_vm()
-    }
-    if std.mem.replace(mut h.kernel, .None) is .Some(old_k) {
-        old_k.release()
-    }
-    h.jit_active = false
-    let _ = h.vm_host.hot_reload_module(name, src)?
+    h.fallback_reason = reason
     h.hmr_generation += 1u64
-    false
+    h.jit_active
+}
+
+/// Replace the module while the game runs. The transforms, the clock and the score stay as they are.
+pub fn JitGameHost.hot_reload_module(mut h: JitGameHost, name: str, src: str) -> bool needs { JitMem } fails { bloodjs.JsError } {
+    h.load_module(name, src)?
+}
+
+priv fn JitGameHost.sync_transforms_from_vm(mut h: JitGameHost) needs { JitMem } {
+    if h.transforms_buf != 0u64 && h.transforms_len > 0u64 {
+        JitMem.buf_copy_f32_in(h.transforms_buf, h.vm_host.vm.f32_arrays[0].view_of())
+    }
+}
+
+/// Hand everything a module can see over to the interpreter.
+priv fn JitGameHost.sync_to_vm(mut h: JitGameHost) needs { JitMem } {
+    h.sync_transforms_to_vm()
+    h.vm_host.time = h.time
+    h.vm_host.tick = h.tick
+    let hud: u64 = h.vm_host.hud_oid.to_u64()
+    let undef: bool = if h.kernel is .Some(k) { k.undef_score && h.last_hud_score.is_nan() } else { false }
+    h.vm_host.vm.objects[hud].slots[h.vm_host.slot_hud_score] = if undef { bloodjs.VAL_UNDEFINED } else { bloodjs.val_f64(h.last_hud_score) }
 }
 
 pub struct KernelRun {
@@ -166,34 +229,23 @@ pub struct KernelRun {
     pub total_us: f64
 }
 
-/// Load `src` into a fresh host and step it `frames` times. If compiled code meets a value it cannot
-/// represent (an integer past 2^53, an integer array read out of range), the whole run is repeated in the VM.
+/// Load `src` into a fresh host and step it `frames` times.
 pub fn run_kernel_module(src: str, entities: u64, frames: u64, dt: f64) -> KernelRun needs { JitMem } fails { bloodjs.JsError } {
+    if entities > bloodjs.MAX_HOST_ENTITIES { fail bloodjs.js_runtime_err("more than ${bloodjs.MAX_HOST_ENTITIES} entities") }
     let n: u64 = if entities == 0u64 { 1u64 } else { entities }
     let fcount: u64 = if frames == 0u64 { 1u64 } else { frames }
     let step_dt: f64 = if dt.is_finite() { dt } else { 1.0 / 60.0 }
     let h: JitGameHost = JitGameHost.new(n)
     defer h.release()
     let used_jit: bool = h.load_module("kernel.js", src)?
-    let compile_us: f64 = h.last_compile_us
     let t0: u64 = std.perf.now_ns()
     let sc: f64 = 0.0
-    let run: Result<(), bloodjs.JsError> = try { for _ in 0u64..fcount { sc = h.step(step_dt)? } }
-    if run is .Err(e) {
-        if !used_jit { fail e }
-        let vm: bloodjs.GameHost = bloodjs.GameHost.new(n)
-        let _ = vm.load_module("kernel.js", src)?
-        t0 = std.perf.now_ns()
-        for _ in 0u64..fcount { vm.step(step_dt)? }
-        let total_us: f64 = (std.perf.now_ns() - t0).to_f64() / 1000.0
-        return KernelRun { score: vm.hud_score(), used_jit: false, fallback_reason: runtime_error_text(e), compile_us, total_us }
-    }
+    for _ in 0u64..fcount { sc = h.step(step_dt)? }
     let total_us: f64 = (std.perf.now_ns() - t0).to_f64() / 1000.0
-    KernelRun { score: sc, used_jit, fallback_reason: h.fallback_reason.clone(), compile_us, total_us }
+    KernelRun { score: sc, used_jit, fallback_reason: h.fallback_reason.clone(), compile_us: h.last_compile_us, total_us }
 }
 
-priv fn runtime_error_text(e: bloodjs.JsError) -> str { "${e}" }
-
+@overflow(wrap)
 pub fn JitGameHost.step(mut h: JitGameHost, dt: f64) -> f64 needs { JitMem } fails { bloodjs.JsError } {
     h.time += dt
     h.tick += 1i32

@@ -4,9 +4,8 @@
 //   node benchmarks/run_compare.mjs [--passes 3] [--bloodjs ./bloodjs] [--jit ./bloodjs-jit]
 //
 // Engines take turns; each row keeps its fastest pass, which filters out other load on the machine.
-// Exits 1 if any engine's score or checksum differs from Node's. The JIT's kernels compute in single precision,
-// so theirs are reported as relative differences instead. `--aot` rows time the kernels in aot_kernels.blood,
-// whose results are checked by conformance/aot/ and benchmarks/run_wasm_aot.mjs.
+// Exits 1 if any engine's score or checksum differs from Node's. `--aot` rows time the kernels in
+// aot_kernels.blood, whose results are checked by conformance/aot/ and benchmarks/run_wasm_aot.mjs.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
@@ -112,7 +111,7 @@ for (const [id, rows] of Object.entries(states)) {
     if (d > 0 || Number.isNaN(d)) diffs[name] = d;
   }
   results.parity[id] = Object.keys(diffs).length ? diffs : "identical to Node";
-  if (id !== "bloodjs_jit" && Object.keys(diffs).length) failed = true;
+  if (Object.keys(diffs).length) failed = true;
 }
 
 const geomean = (id, base) => {

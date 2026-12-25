@@ -52,7 +52,9 @@ Intentionally out of scope for the confined sandbox: `eval`, `new Function`, dyn
 | `28_long_code_wide_objects.js` | Long functions, objects and classes with many properties, texts as numbers | 15 |
 | `29_private_members_builtins.js` | Private members and who has them, objects that inherit from built-in prototypes, `Set` methods, `Array.from`, names that go during `for..in` | 25 |
 
-[`aot/`](aot/) holds the checks for `--aot`: `corpus.mjs` runs 426 fixed programs and `fuzz.mjs` runs random ones. Each must give the results of the VM and Node bit for bit, or be refused by the compiler. `reduce.mjs` shrinks a failing program.
+[`aot/`](aot/) holds the checks for `--aot`: `corpus.mjs` runs 589 fixed programs and `fuzz.mjs` runs random ones. Each must give the results of the VM and Node bit for bit, or be refused by the compiler. With `--wasm`, both also build the programs as Wasm and compare that. `zeros.mjs` checks which of 0 and -0 a program picks, for every comparison of numbers from every kind of source: LLVM gets some of those wrong if it is allowed to. `large.mjs` checks that a function too large for Blood is refused, and that smaller ones build. `reduce.mjs` shrinks a failing program. Half of the random programs are compiled with `--aot-wide`, and the `simd_*` programs a second time: it turns every loop that may be one into a vector loop, whether that is faster or not.
+
+`jit.mjs` runs the same programs through the JIT, plus the modules of `math.mjs`, which call the `Math` functions on hard inputs. Each must give the VM's results bit for bit.
 
 ## How Differential Verification Works
 

@@ -1,7 +1,8 @@
-// node conformance/aot/fuzz.mjs [--seed N] [--count N] [--show SEED]
+// node conformance/aot/fuzz.mjs [--seed N] [--count N] [--opt N] [--wasm] [--show SEED]
 //
 // Random modules, compiled by `bloodjs --aot` and compared bit for bit with the interpreter and Node.
-// A module may be refused; it may not give a different answer.
+// A module may be refused; it may not give a different answer. For every other seed the compiler turns all loops
+// into vector loops that may be one, not only those that it expects to gain from it.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,8 +21,8 @@ if (show !== null) {
 const seed = arg('seed', 1);
 const count = arg('count', 200);
 const dir = process.env.AOT_FUZZ_DIR ?? join(tmpdir(), `bloodjs-aot-fuzz-${process.pid}`);
-const kernels = Array.from({ length: count }, (_, i) => ({ name: `k${seed + i}`, ...generate(seed + i) }));
-const res = await check(kernels, { bin: findBin(), dir, opt: String(arg('opt', 1)) });
+const kernels = Array.from({ length: count }, (_, i) => ({ name: `k${seed + i}`, ...generate(seed + i), wide: (seed + i) % 2 === 1 }));
+const res = await check(kernels, { bin: findBin(), dir, opt: String(arg('opt', 1)), wasm: process.argv.includes('--wasm') });
 
 const why = new Map();
 for (const x of res.refused) {

@@ -1,0 +1,467 @@
+namespace bloodjs_jit
+
+// Register allocation.
+//
+// The live range of every value is computed exactly, holes included. A phi and its arguments are one
+// value from then on where they are never alive at once. Values are given registers in order of how
+// often they are used per instruction they live for, so what an inner loop needs comes first. A value that finds no free register lives in the stack frame, and a constant is made again
+// at each use.
+
+/// x14-x17 and v28-v31 are kept free: they hold spilled operands and parts of longer sequences.
+const INT_REGS: [u32; 24] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 19u32, 20u32, 21u32, 22u32, 23u32, 24u32, 25u32, 26u32, 27u32, 28u32]
+const FP_REGS: [u32; 28] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 16u32, 17u32, 18u32, 19u32, 20u32, 21u32, 22u32, 23u32, 24u32, 25u32, 26u32, 27u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32]
+const INT_FREE: u64 = 14u64 // how many of them a call may change
+const FP_FREE: u64 = 20u64
+
+/// The same for x86-64, where a call may change every vector register: r10, r11, xmm14 and xmm15 are
+/// free, and rsp is the stack pointer.
+const X_INT_REGS: [u32; 13] = [0u32, 1u32, 2u32, 6u32, 7u32, 8u32, 9u32, 3u32, 5u32, 12u32, 13u32, 14u32, 15u32]
+const X_INT_FREE: u64 = 7u64
+const X_FP_REGS: u64 = 14u64 // xmm0 to xmm13
+
+@derive(Copy)
+pub struct Rng {
+    from: u32
+    to: u32
+}
+
+pub struct Alloc {
+    pub reg: Vec<u32>     // register of a value, or NONE
+    pub slot: Vec<u32>    // frame slot of a value, or NONE
+    pub slots: u32
+    pub order: Vec<u32>   // blocks in the order they are laid out
+    pub used: Vec<bool>   // integer registers 0-31, then vector registers
+}
+
+/// Whether an instruction can hold this operand itself, so that it needs no register.
+pub fn contained(f: Ir, x: Ins, k: u32) -> bool {
+    if k != 1u32 { return false }
+    let y: Ins = f.at(x.b)
+    if f.x64 && y.op == .ConstI && fits_i32(y.imm) && x.ty != .V {
+        match x.op {
+            .Add | .Sub | .Mul | .And | .Or | .Xor | .SetI | .SelI => return true,
+            _ => {},
+        }
+    }
+    match x.op {
+        .Add | .Sub => y.op == .ConstI && fits_add(y.imm),
+        .Lsl | .Asr | .Lsr => y.op == .ConstI,
+        .And => y.op == .ConstI && is_mask(y.imm),
+        .SetI | .SelI => y.op == .ConstI && fits_add(y.imm),
+        .SetF | .SelF => y.op == .ConstF && y.imm == 0i64,
+        _ => false,
+    }
+}
+
+priv fn term_contained(f: Ir, b: Blk) -> bool {
+    let y: Ins = f.at(b.b)
+    if b.t == .BrI { y.op == .ConstI && (fits_add(y.imm) || (f.x64 && fits_i32(y.imm))) } else { y.op == .ConstF && y.imm == 0i64 }
+}
+
+/// An immediate of `add`/`sub`/`cmp`, also when negated.
+pub fn fits_add(x: i64) -> bool {
+    if x < -16777215i64 || x > 16777215i64 { return false }
+    let m: i64 = x.abs()
+    m < 4096i64 || (m & 4095i64) == 0i64
+}
+
+/// A run of ones from bit 0, which `and` takes as an immediate.
+pub fn is_mask(x: i64) -> bool { x > 0i64 && x < std.i64.MAX && (x & (x + 1i64)) == 0i64 }
+
+/// Call `op` on every value an instruction reads from a register.
+priv fn operands(f: Ir, v: u32, mut out: Vec<u32>) {
+    out.clear()
+    let x: Ins = f.at(v)
+    if x.op == .Call {
+        for a in f.args[x.c.to_u64()] { out.push(a) }
+        return
+    }
+    if x.a != NONE { out.push(x.a) }
+    if x.b != NONE && !contained(f, x, 1u32) { out.push(x.b) }
+    if x.c != NONE { out.push(x.c) }
+    if x.d != NONE { out.push(x.d) }
+}
+
+priv fn is_fp(t: Ty) -> bool { t == .F || t == .S || t == .V }
+
+priv fn overlaps(xs: Vec<Rng>, ys: Vec<Rng>) -> bool {
+    if xs.is_empty() || ys.is_empty() { return false }
+    // First range of xs that ends after ys begins
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if xs[mid].to <= ys[0].from { lo = mid + 1u64 } else { hi = mid }
+    }
+    let i: u64 = lo
+    let j: u64 = 0u64
+    while i < xs.len() && j < ys.len() {
+        if xs[i].to <= ys[j].from {
+            i += 1u64
+        } else if ys[j].to <= xs[i].from {
+            j += 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn insert_ranges(mut xs: Vec<Rng>, ys: Vec<Rng>) {
+    if xs.is_empty() || xs[xs.len() - 1u64].to <= ys[0].from {
+        for y in ys { xs.push(y) }
+        return
+    }
+    let out: Vec<Rng> = Vec.with_capacity(xs.len() + ys.len())
+    let i: u64 = 0u64
+    for y in ys {
+        while i < xs.len() && xs[i].from < y.from {
+            out.push(xs[i])
+            i += 1u64
+        }
+        out.push(y)
+    }
+    while i < xs.len() {
+        out.push(xs[i])
+        i += 1u64
+    }
+    xs = out
+}
+
+priv fn crosses(calls: Vec<u32>, rs: Vec<Rng>) -> bool {
+    for r in rs {
+        let lo: u64 = 0u64
+        let hi: u64 = calls.len()
+        while lo < hi {
+            let mid: u64 = (lo + hi) / 2u64
+            if calls[mid] < r.from { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo < calls.len() && r.to > calls[lo] + 1u32 { return true }
+    }
+    false
+}
+
+priv fn freq(depth: u32) -> f32 {
+    match depth {
+        0u32 => 1.0f32,
+        1u32 => 10.0f32,
+        2u32 => 100.0f32,
+        3u32 => 1000.0f32,
+        _ => 10000.0f32,
+    }
+}
+
+/// Fails if some value does not reach one of its uses: that would be a mistake in an earlier stage.
+pub fn allocate(f: Ir) -> Alloc fails { bloodjs.JsError } {
+    let nb: u64 = f.blks.len()
+    let nv: u64 = f.ins.len()
+    // Blocks that can be reached, in source order
+    let reach: Vec<bool> = Vec.with_capacity(nb)
+    for _ in 0u64..nb { reach.push(false) }
+    let work: Vec<u32> = [0u32]
+    while work.len() > 0u64 {
+        let b: u64 = (work.pop() ?? 0u32).to_u64()
+        if reach[b] { continue }
+        reach[b] = true
+        if f.blks[b].s1 != NONE { work.push(f.blks[b].s1) }
+        if f.blks[b].s2 != NONE { work.push(f.blks[b].s2) }
+    }
+    let order: Vec<u32> = []
+    for b in 0u64..nb { if reach[b] { order.push(b.to_u32()) } }
+
+    // Positions: two per instruction, operands are read at the first and the result is written at the second
+    let begin: Vec<u32> = Vec.with_capacity(nb)
+    let end: Vec<u32> = Vec.with_capacity(nb)
+    for _ in 0u64..nb {
+        begin.push(0u32)
+        end.push(0u32)
+    }
+    let at: Vec<u32> = Vec.with_capacity(nv)
+    for _ in 0u64..nv { at.push(0u32) }
+    let calls: Vec<u32> = []
+    let cnt: Vec<u32> = Vec.with_capacity(nv + 1u64)
+    for _ in 0u64..nv + 1u64 { cnt.push(0u32) }
+    let pos: u32 = 0u32
+    let ops: Vec<u32> = []
+    let weight: Vec<f32> = Vec.with_capacity(nv)
+    for _ in 0u64..nv { weight.push(0.0f32) }
+    for b in order {
+        let bi: u64 = b.to_u64()
+        let w: f32 = freq(f.blks[bi].depth)
+        begin[bi] = pos
+        for p in f.blks[bi].phis {
+            at[p.to_u64()] = pos
+            weight[p.to_u64()] += w
+        }
+        pos += 2u32
+        for i in f.blks[bi].ins {
+            at[i.to_u64()] = pos
+            if f.at(i).op == .Call { calls.push(pos) }
+            weight[i.to_u64()] += w
+            operands(f, i, mut ops)
+            for o in ops {
+                cnt[o.to_u64()] += 1u32
+                weight[o.to_u64()] += w
+            }
+            pos += 2u32
+        }
+        if f.blks[bi].a != NONE {
+            cnt[f.blks[bi].a.to_u64()] += 1u32
+            weight[f.blks[bi].a.to_u64()] += w
+        }
+        if f.blks[bi].b != NONE && !term_contained(f, f.blks[bi]) {
+            cnt[f.blks[bi].b.to_u64()] += 1u32
+            weight[f.blks[bi].b.to_u64()] += w
+        }
+        pos += 2u32
+        end[bi] = pos
+    }
+    // Uses of each value, one after another: (block, position); an argument of a phi is used at the
+    // very end of the block it comes from
+    let sum: u32 = 0u32
+    for b in order {
+        for p in f.blks[b.to_u64()].phis { for a in f.args[f.at(p).c.to_u64()] { cnt[a.to_u64()] += 1u32 } }
+    }
+    let start: Vec<u32> = Vec.with_capacity(nv + 1u64)
+    for i in 0u64..nv + 1u64 {
+        start.push(sum)
+        sum += cnt[i]
+    }
+    let fillp: Vec<u32> = start.clone()
+    let uses: Vec<(u32, u32)> = Vec.with_capacity(sum.to_u64())
+    for _ in 0u32..sum { uses.push((0u32, 0u32)) }
+    for b in order {
+        let bi: u64 = b.to_u64()
+        for p in f.blks[bi].phis {
+            let ai: u64 = f.at(p).c.to_u64()
+            for k in 0u64..f.args[ai].len() {
+                let a: u64 = f.args[ai][k].to_u64()
+                let from: u32 = f.blks[bi].preds[k]
+                uses[fillp[a].to_u64()] = (from, end[from.to_u64()])
+                fillp[a] += 1u32
+                weight[a] += freq(f.blks[from.to_u64()].depth)
+            }
+        }
+        for i in f.blks[bi].ins {
+            operands(f, i, mut ops)
+            for o in ops {
+                uses[fillp[o.to_u64()].to_u64()] = (b, at[i.to_u64()] + 1u32)
+                fillp[o.to_u64()] += 1u32
+            }
+        }
+        if f.blks[bi].a != NONE {
+            let o: u64 = f.blks[bi].a.to_u64()
+            uses[fillp[o].to_u64()] = (b, end[bi] - 1u32)
+            fillp[o] += 1u32
+        }
+        if f.blks[bi].b != NONE && !term_contained(f, f.blks[bi]) {
+            let o: u64 = f.blks[bi].b.to_u64()
+            uses[fillp[o].to_u64()] = (b, end[bi] - 1u32)
+            fillp[o] += 1u32
+        }
+    }
+
+    // Live ranges
+    let seen_in: Vec<u32> = Vec.with_capacity(nb)
+    let touched: Vec<u32> = Vec.with_capacity(nb)
+    let upto: Vec<u32> = Vec.with_capacity(nb)
+    for _ in 0u64..nb {
+        seen_in.push(NONE)
+        touched.push(NONE)
+        upto.push(0u32)
+    }
+    let ranges: Vec<Vec<Rng>> = Vec.with_capacity(nv)
+    for _ in 0u64..nv { ranges.push([]) }
+    let vals: Vec<u32> = []
+    let list: Vec<u32> = []
+    for b in order {
+        let bi: u64 = b.to_u64()
+        let np: u64 = f.blks[bi].phis.len()
+        for k in 0u64..np + f.blks[bi].ins.len() {
+            let v: u32 = if k < np { f.blks[bi].phis[k] } else { f.blks[bi].ins[k - np] }
+            let x: Ins = f.at(v)
+            if x.ty == .No { continue }
+            let u0: u64 = start[v.to_u64()].to_u64()
+            let u1: u64 = start[v.to_u64() + 1u64].to_u64()
+            if u0 == u1 { continue }
+            list.clear()
+            work.clear()
+            for u in u0..u1 {
+                let (ub, up) = uses[u]
+                let i: u64 = ub.to_u64()
+                if touched[i] != v {
+                    touched[i] = v
+                    upto[i] = 0u32
+                    list.push(ub)
+                }
+                if up > upto[i] { upto[i] = up }
+                if ub == b && k >= np && up <= at[v.to_u64()] + 1u32 { fail bloodjs.js_compile_err("JIT: a value is used before it is computed") }
+                // A phi's own argument, used at the end of its block, may be the phi itself
+                if ub != b && seen_in[i] != v {
+                    seen_in[i] = v
+                    for p in f.blks[i].preds { work.push(p) }
+                }
+            }
+            while work.len() > 0u64 {
+                let p: u32 = work.pop() ?? 0u32
+                let i: u64 = p.to_u64()
+                if !reach[i] { continue }
+                if touched[i] != v {
+                    touched[i] = v
+                    list.push(p)
+                }
+                upto[i] = end[i]
+                if p != b && seen_in[i] != v {
+                    seen_in[i] = v
+                    for q in f.blks[i].preds { work.push(q) }
+                }
+            }
+            if seen_in[0] == v { fail bloodjs.js_compile_err("JIT: a value does not reach its use") }
+            list.sort()
+            let rs: Vec<Rng> = []
+            for lb in list {
+                let i: u64 = lb.to_u64()
+                let from: u32 = if lb == b { if k < np { begin[i] } else { at[v.to_u64()] + 1u32 } } else { begin[i] }
+                let n: u64 = rs.len()
+                if n > 0u64 && rs[n - 1u64].to == from { rs[n - 1u64].to = upto[i] } else { rs.push(Rng { from, to: upto[i] }) }
+            }
+            ranges[v.to_u64()] = rs
+            vals.push(v)
+        }
+    }
+
+    // A phi and its arguments share a place where they are never alive at once, inner loops first
+    let web: Vec<u32> = Vec.with_capacity(nv)
+    for v in 0u64..nv { web.push(v.to_u32()) }
+    let joint: Vec<Vec<Rng>> = ranges.clone()
+    let phis: Vec<(u32, u32)> = []
+    for b in order { for p in f.blks[b.to_u64()].phis { if !ranges[p.to_u64()].is_empty() { phis.push((f.blks[b.to_u64()].depth, p)) } } }
+    phis.sort_by({ a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } })
+    for ph in phis {
+        for a in f.args[f.at(ph.1).c.to_u64()] {
+            let x: u64 = find_val(mut web, ph.1).to_u64()
+            let y: u64 = find_val(mut web, a).to_u64()
+            if x == y || is_const(f, a) || joint[y].is_empty() || overlaps(joint[x], joint[y]) || overlaps(joint[y], joint[x]) { continue }
+            web[y] = x.to_u32()
+            let more: Vec<Rng> = std.mem.take(mut joint[y])
+            insert_ranges(mut joint[x], more)
+            weight[x] += weight[y]
+        }
+    }
+    let members: Vec<Vec<u32>> = Vec.with_capacity(nv)
+    for _ in 0u64..nv { members.push([]) }
+    for v in vals { members[find_val(mut web, v).to_u64()].push(v) }
+
+    // Values that would like the same register all the same
+    let mate: Vec<Vec<u32>> = Vec.with_capacity(nv)
+    for _ in 0u64..nv { mate.push([]) }
+    for ph in phis {
+        for a in f.args[f.at(ph.1).c.to_u64()] {
+            if a == ph.1 || is_const(f, a) { continue }
+            mate[find_val(mut web, ph.1).to_u64()].push(a)
+            mate[find_val(mut web, a).to_u64()].push(ph.1)
+        }
+    }
+    let queue: Vec<(f32, u32)> = Vec.with_capacity(vals.len())
+    for v in vals {
+        if members[v.to_u64()].is_empty() { continue }
+        let size: u32 = 1u32
+        for r in joint[v.to_u64()] { size += r.to - r.from }
+        let w: f32 = weight[v.to_u64()] / size.to_f32()
+        // Constants are cheap to make again, and x86-64 can use a number from memory
+        if is_const(f, v) { w = w * (if f.x64 && f.at(v).ty != .I { 0.000001f32 } else { 0.5f32 }) }
+        queue.push((w, v))
+    }
+    queue.sort_by({ a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } })
+
+    let reg: Vec<u32> = Vec.with_capacity(nv)
+    let slot: Vec<u32> = Vec.with_capacity(nv)
+    for _ in 0u64..nv {
+        reg.push(NONE)
+        slot.push(NONE)
+    }
+    let bank: Bank = Bank { busy: [], used: [], calls, x64: f.x64 }
+    for _ in 0u64..64u64 {
+        bank.busy.push([])
+        bank.used.push(false)
+    }
+    let slots: u32 = 0u32
+    for q in queue {
+        let v: u64 = q.1.to_u64()
+        let ty: Ty = f.at(q.1).ty
+        let best: u32 = bank.take(ty, joint[v], mate[v], reg)
+        if best != NONE {
+            for m in members[v] { reg[m.to_u64()] = best }
+            continue
+        }
+        if is_const(f, q.1) { continue }
+        // One place in the frame for all of them, but each may still find a register
+        let shared: u32 = NONE
+        for m in members[v] {
+            let r: u32 = if members[v].len() == 1u64 { NONE } else { bank.take(ty, ranges[m.to_u64()], mate[v], reg) }
+            if r != NONE {
+                reg[m.to_u64()] = r
+                continue
+            }
+            if shared == NONE {
+                shared = slots
+                slots += 1u32
+            }
+            slot[m.to_u64()] = shared
+        }
+    }
+    let used: Vec<bool> = std.mem.take(mut bank.used)
+    Alloc { reg, slot, slots, order, used }
+}
+
+pub fn is_const(f: Ir, v: u32) -> bool {
+    match f.at(v).op {
+        .ConstI | .ConstF | .ConstV => true,
+        .Narrow => f.x64 && f.at(f.at(v).a).op == .ConstF,
+        _ => false,
+    }
+}
+
+/// What each register holds so far.
+pub struct Bank {
+    busy: Vec<Vec<Rng>>
+    used: Vec<bool>
+    calls: Vec<u32>
+    x64: bool
+}
+
+/// Reserve a register that is free over these ranges, preferably that of one of the mates.
+priv fn Bank.take(mut b: Bank, ty: Ty, rs: Vec<Rng>, mates: Vec<u32>, reg: Vec<u32>) -> u32 {
+    let fp: bool = is_fp(ty)
+    let across: bool = crosses(b.calls, rs)
+    // A call keeps only the low half of v8-v15
+    if across && ty == .V { return NONE }
+    let best: u32 = for m in mates {
+        let r: u32 = reg[m.to_u64()]
+        if r != NONE && !(across && !callee_saved(r, fp, b.x64)) && !overlaps(b.busy[bank_at(r, fp)], rs) { break r }
+    } else {
+        NONE
+    }
+    if best == NONE {
+        let n: u64 = if b.x64 { if fp { X_FP_REGS } else { X_INT_REGS.len() } } else if fp { FP_REGS.len() } else { INT_REGS.len() }
+        let from: u64 = if !across { 0u64 } else if b.x64 { if fp { X_FP_REGS } else { X_INT_FREE } } else if fp { FP_FREE } else { INT_FREE }
+        best = for i in from..n {
+            let r: u32 = if b.x64 { if fp { i.to_u32() } else { X_INT_REGS[i] } } else if fp { FP_REGS[i] } else { INT_REGS[i] }
+            if !overlaps(b.busy[bank_at(r, fp)], rs) { break r }
+        } else {
+            NONE
+        }
+    }
+    if best != NONE {
+        b.used[bank_at(best, fp)] = true
+        insert_ranges(mut b.busy[bank_at(best, fp)], rs)
+    }
+    best
+}
+
+priv fn bank_at(r: u32, fp: bool) -> u64 { r.to_u64() + (if fp { 32u64 } else { 0u64 }) }
+
+priv fn callee_saved(r: u32, fp: bool, x64: bool) -> bool {
+    if x64 { return !fp && (r == 3u32 || r == 5u32 || r >= 12u32) }
+    if fp { r >= 8u32 && r < 16u32 } else { r >= 19u32 }
+}

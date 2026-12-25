@@ -84,12 +84,15 @@ async function checkFn(src, name, args, engine) {
   }
 }
 
-/** `tol` is relative; 0 asks for the exact JavaScript number (used when every value fits a 32-bit float). */
-async function checkKernel(code, opts = {}, tol = 0, engine = "jit") {
+/**
+ * The score must be the exact JavaScript number. `libm` marks kernels that use functions like Math.sin, for
+ * which JavaScriptCore gives other last digits than V8 (and BloodJS).
+ */
+async function checkKernel(code, opts = {}, libm = false, engine = "jit") {
   const want = refKernel(code, opts);
   const got = await runKernel(code, opts);
   assert.equal(got.ok, true, got.error);
-  const same = Object.is(got.score, want) || (tol > 0 && Number.isFinite(want) && Math.abs(got.score - want) <= tol * Math.max(1, Math.abs(want)));
+  const same = Object.is(got.score, want) || (onBun && libm && Math.abs(got.score - want) <= 1e-12 * Math.max(1, Math.abs(want)));
   assert.ok(same, `expected ${show(want)}, got ${show(got.score)} (usedJit ${got.usedJit}, ${got.fallbackReason ?? ""})\n${code}`);
   if (engine) assert.equal(got.usedJit, engine === "jit", `expected it to run in the ${engine}: ${got.fallbackReason ?? ""}\n${code}`);
 }
@@ -222,11 +225,18 @@ await test("api: arguments are converted and checked the same way on both backen
   const src = kernel("ctx.hud.score = ctx.transforms.length + ctx.tick * 1000 + ctx.dt;");
   assert.equal((await runKernel(src, { entities: "2", frames: "3", dt: "0.5" })).score, 3024.5);
   assert.ok(Object.is((await runKernel(kernel("ctx.hud.score = ctx.dt;"), { dt: -0 })).score, -0));
-  for (const o of [{ entities: -1 }, { entities: 2.5 }, { frames: NaN }, { frames: 2 ** 32 }, { entities: Symbol() }, { dt: Symbol() }]) {
+  for (const o of [{ entities: -1 }, { entities: 2.5 }, { entities: 1_000_001 }, { frames: NaN }, { frames: 2 ** 32 }, { entities: Symbol() }, { dt: Symbol() }]) {
     const r = await runKernel(src, o);
     assert.deepEqual([r.ok, typeof r.error], [false, "string"]);
   }
   assert.equal((await compileAndRunFn(ID, "f", Symbol())).ok, false);
+});
+
+await test("api: results of several megabytes", async () => {
+  const r = await compileAndRunFn('function f(n) { return "x".repeat(n); }', "f", 3_000_000);
+  assert.equal(r.ok && r.value.length, 3_000_000, r.error);
+  const e = await evalNative('"x".repeat(3000000)');
+  assert.equal(e.ok && e.value.length, 3_000_000, e.error);
 });
 
 await test("api: programs that JavaScript rejects are errors", async () => {
@@ -378,15 +388,18 @@ const FN_CASES = [
   ["a boolean result is not a number", "vm", "function f(n) { return n > 3; }", [1, 5]],
   ["&& and || return an operand", "vm", "function f(n) { return (n && 5) + (n || 7); }", [0, 2]],
   ["try, catch and finally", "vm", "function f(n) { let log = ''; try { try { if (n) throw new RangeError('r' + n); log += 'a'; } finally { log += 'b'; } } catch (e) { log += e.name + e.message; } return log; }", [0, 1]],
+  // Names that mean something else than they seem to
+  ["a var declared in a branch that doesn't run", null, "function f(n) { if (n > 5) var y = 2; return y; }", [1, 9]],
+  ["a var declared in a loop that doesn't run", null, "function f(n) { for (let i = 0; i < n; i++) { var y = i; } return y; }", [0, 3]],
+  ["let and var with the same name", null, "function f(n) { { var b = 1; } let b = 2; return b; }", [0]],
+  ["a parameter named like an array type", null, "function f(Uint8Array) { const a = new Uint8Array(3); return a.length; }", [0]],
   ["switch with fallthrough", "vm", "function f(n) { let s = 0; switch (n) { case 1: s += 1; case 2: s += 2; break; default: s += 100; case 3: s += 3; } return s; }", [1, 2, 3, 4]],
 ];
 
 for (const [name, engine, src, args] of FN_CASES) await test(`fn: ${name}`, () => checkFn(src, "f", args, engine));
 
 // ---------------------------------------------------------------------------------------------------------
-// Kernels: [name, module-level code, body of run(ctx), { entities, frames, dt, tol, engine }]
-// Without `tol`, every intermediate value fits a 32-bit float, so the score must match exactly.
-// Loops of 16 or more iterations with a constant bound are turned into NEON code.
+// Kernels: [name, module-level code, body of run(ctx), { entities, frames, dt, libm, engine }]
 // ---------------------------------------------------------------------------------------------------------
 
 const F = (n, len = 40) => `const ${n} = new Float32Array(${len});`;
@@ -420,7 +433,7 @@ const KERNEL_CASES = [
   ["a NaN test written x !== x", F("A"), "let s = 0; for (let i = 0; i < 40; i++) { const q = (i - 20) / (i % 4); if (q !== q) s += 1; if (q === q) s += 100; A[i] = q; }\nctx.hud.score = s;"],
   ["reads outside a float array are NaN in arithmetic", F("A", 8), "A[0] = 5; A[99] = 7; A[8] = 7;\nctx.hud.score = A[8] + 1;"],
   ["negative and huge indices", F("A", 8), "A[7] = 5; let k = -1; let s = 0; if (A[k] >= 0 || A[k] < 0) s += 1; k = 1000000000; if (A[k] >= 0 || A[k] < 0) s += 2; A[k] = 3; A[-1 - k] = 4; for (let i = 0; i < 8; i++) s += A[i];\nctx.hud.score = s * 10 + A.length;"],
-  ["reads outside an integer array go to the VM", "const I = new Int32Array(8);", "let k = 8; ctx.hud.score = I[k] + 1;", { engine: "vm" }],
+  ["reads outside an integer array are undefined", "const I = new Int32Array(8);", "let k = 8; ctx.hud.score = I[k] + 1;"],
   ["x || fallback for zero, NaN and numbers", F("A", 4), "A[1] = 2.5; A[2] = A[0] / A[0];\nctx.hud.score = (A[0] || 10) + (A[1] || 100) + (A[2] || 1000) + (A[50] || 10000);"],
   ["min and max with NaN, infinities and both zeros", F("A", 4), "const n = A[0] / A[0]; const inf = 1 / A[0]; let s = 0; if (Math.min(n, 1) !== 1) s += 1; if (!(Math.max(1, n) >= 1)) s += 2; if (Math.min(inf, 3) === 3) s += 4; if (Math.max(-inf, 3) === 3) s += 8; if (1 / Math.max(-A[0], A[0]) > 0) s += 16; if (1 / Math.min(A[0], -A[0]) < 0) s += 32;\nctx.hud.score = s;"],
   ["min and max with NaN in lanes", F("A") + F("B"), "for (let i = 0; i < 40; i++) A[i] = i % 5 === 0 ? B[i] / B[i] : i - 20;\nlet s = 0; for (let i = 0; i < 40; i++) { const m = Math.min(Math.max(A[i], -5), 6); if (m >= -5 && m <= 6) s += m; else s += 1000; }\nctx.hud.score = s;"],
@@ -433,9 +446,9 @@ const KERNEL_CASES = [
   ["atan2 picks the right quadrant, signed zeros included", F("A", 8), "const z = A[0] * 1.5; const m = -z; ctx.hud.score = (Math.atan2(z, 1) === 0 ? 1 : 0) + (Math.atan2(z, m) > 3 ? 2 : 0) + (Math.atan2(m, m) < -3 ? 4 : 0) + (Math.atan2(1, z) > 1.5 ? 8 : 0) + (Math.atan2(-1, m) < -1.5 ? 16 : 0) + (Math.atan2(-1, -1) < -2.3 ? 32 : 0) + (Math.atan2(m, 1) === 0 ? 64 : 0);"],
   // Integers
   ["32-bit hashing with shifts and masks", "", "let h = 2166136261 | 0; for (let i = 0; i < 100; i++) { h ^= i * 31; h = (h << 5) - h | 0; h ^= h >>> 7; }\nctx.hud.score = (h >>> 0) % 65521;"],
-  ["integer locals leave the int32 range", "", "let a = 2147483647; a += 1; ctx.hud.score = a % 1000 + (a > 0 ? 0.5 : 0);", { engine: "vm" }],
-  ["a product past 2^53 is rounded like JavaScript", "", "let s = 123456789; for (let i = 0; i < 6; i++) s = (s * 1103515245 + 12345) % 2147483648;\nctx.hud.score = s % 65521;", { engine: "vm" }],
-  ["module integers wrap only where JavaScript wraps", "let g = 2147483600;", "for (let i = 0; i < 20; i++) g += 3; ctx.hud.score = g % 65521;", { frames: 3, engine: "vm" }],
+  ["integer locals leave the int32 range", "", "let a = 2147483647; a += 1; ctx.hud.score = a % 1000 + (a > 0 ? 0.5 : 0);"],
+  ["a product past 2^53 is rounded like JavaScript", "", "let s = 123456789; for (let i = 0; i < 6; i++) s = (s * 1103515245 + 12345) % 2147483648;\nctx.hud.score = s % 65521;"],
+  ["module integers wrap only where JavaScript wraps", "let g = 2147483600;", "for (let i = 0; i < 20; i++) g += 3; ctx.hud.score = g % 65521;", { frames: 3 }],
   ["remainder by zero", "let z = 0;", "const r = 5 % z; ctx.hud.score = r !== r ? 1 : 2;", { engine: null }],
   ["typed array stores wrap and truncate", "const U = new Uint8Array(4); const H = new Uint16Array(4); const W = new Uint32Array(4); const I = new Int32Array(4);", "U[0] = 300; U[1] = -1.5; U[2] = 1.9; U[3] = 5; U[3] -= 10; H[0] = 65537; H[1] = -2; W[0] = -1; W[1] = 7; W[1] -= 8; I[0] = 4294967295; I[1] = 2147483647; I[1] += 1;\nctx.hud.score = (U[0] + U[1] * 3 + U[2] * 5 + U[3] * 7 + H[0] * 11 + H[1] * 13 + W[0] % 1000 * 17 + W[1] % 997 * 19 + I[0] * 23 + (I[1] === -2147483648 ? 0.5 : 0)) % 65521;"],
   ["NaN and negative floats stored into integer arrays", "const I = new Int32Array(4); const U = new Uint8Array(4); let z = 0.0;", "I[0] = z / z; I[1] = -7.9; I[2] = 3000000000.0; U[0] = z / z; U[1] = -7.9;\nctx.hud.score = I[0] * 1000 + I[1] * 100 + (I[2] === -1294967296 ? 10 : 0) + U[0] + U[1];"],
@@ -449,25 +462,25 @@ const KERNEL_CASES = [
   ["return leaves the frame early", "let n = 0;", "n += 1; if (n % 3 === 2) return; for (let i = 0; i < 20; i++) { if (i === n) { ctx.hud.score += 100; return; } } ctx.hud.score += 1;", { frames: 25 }],
   ["dt, time and tick", "", "ctx.hud.score = ctx.time * 100 + ctx.dt * 10 + ctx.tick;", { frames: 6, dt: 0.25 }],
   ["the ctx parameter can have another name", "", "", { code: "export const systems = [{ run: function (world) { const t = world.transforms; t[3] = world.dt; world.hud.score = t[3] + t.length; } }];", entities: 3, dt: 0.5 }],
-  ["two systems share one ctx", "", "", { code: "let k = 1;\nexport const systems = [{ run(ctx) { k *= 2; ctx.hud.score = k; } }, { run(c) { c.hud.score += 0.5; } }];", frames: 3, engine: "vm" }],
+  ["two systems share one ctx", "", "", { code: "let k = 1;\nexport const systems = [{ run(ctx) { k *= 2; ctx.hud.score = k; } }, { run(c) { c.hud.score += 0.5; } }];", frames: 3 }],
   ["closures, strings and objects run in the VM", "", "const parts = ['a', 'b'].map((s, i) => s.repeat(i + 1)); const o = { len: parts.join('').length }; ctx.hud.score = o.len + [3, 1, 2].sort()[2];", { engine: "vm" }],
   // Transforms: 12 floats per entity
-  ["the initial transforms", "", "const t = ctx.transforms; let s = 0; for (let i = 0; i < 30; i++) { const b = i * 12; s += t[b] * (i + 1) + t[b + 1] * 2 + t[b + 6] + t[b + 7] * 3 + t[b + 8] * 5 + t[b + 3] + t[b + 11]; }\nctx.hud.score = s;", { entities: 30, tol: 1e-6 }],
+  ["the initial transforms", "", "const t = ctx.transforms; let s = 0; for (let i = 0; i < 30; i++) { const b = i * 12; s += t[b] * (i + 1) + t[b + 1] * 2 + t[b + 6] + t[b + 7] * 3 + t[b + 8] * 5 + t[b + 3] + t[b + 11]; }\nctx.hud.score = s;", { entities: 30, libm: true }],
   ["a small world computes in doubles", "let e = 0.1;", "const t = ctx.transforms; let s = 0.1; for (let i = 0; i < 9; i++) { const b = i * 12; t[b + 2] = i / 3; s = s * 1.1 + t[b + 2] / 7; }\nctx.hud.score = s + e + ctx.dt;", { entities: 9, frames: 4, dt: 1 / 60 }],
   ["integrate and bounce 150 entities", "", "const t = ctx.transforms; for (let i = 0; i < 150; i++) { const b = i * 12; if (ctx.tick === 1) { t[b] = i % 16; t[b + 1] = i % 5; t[b + 9] = i % 7 - 3; t[b + 10] = 2; } t[b] += t[b + 9] * ctx.dt; t[b + 1] += t[b + 10] * ctx.dt; if (t[b] < 0) { t[b] = 0; t[b + 9] = -t[b + 9]; } else if (t[b] > 15) { t[b] = 15; t[b + 9] = -t[b + 9]; } t[b + 6] = t[b]; t[b + 7] = t[b]; t[b + 8] = t[b]; }\nlet h = 0.5; for (let i = 0; i < t.length; i++) h = (h * 3 + t[i]) % 1021;\nctx.hud.score = h;", { entities: 150, frames: 5, dt: 0.25 }],
   ["more loop iterations than entities", "", "const t = ctx.transforms; let s = 0; for (let i = 0; i < 128; i++) { const b = i * 12; t[b + 2] = i; if (t[b + 2] === i) s += 1; }\nctx.hud.score = s * 1000 + t[t.length - 10];", { entities: 100 }],
   ["entities reached through an index table", "const L = new Uint8Array(120);", "const t = ctx.transforms; for (let i = 0; i < 120; i++) { L[i] = i * 7 % 128; } for (let i = 0; i < 128; i++) { const b = i * 12; t[b + 4] = i; }\nlet s = 0; for (let i = 0; i < 120; i++) { const o = (3 + L[i]) * 12; if (t[o + 4] >= 0) s += t[o + 4]; else s += 5000; }\nctx.hud.score = s;", { entities: 128 }],
   ["two entity ranges in one loop", "", "const t = ctx.transforms; for (let i = 0; i < 60; i++) { const a = i * 12; const b = (60 + i) * 12; t[a + 2] = i; t[b + 2] = t[a + 2] * 2; }\nfor (let i = 0; i < 60; i++) { const a = i * 12; const b = (60 + i) * 12; t[a] = t[b + 2] - t[a + 2]; }\nlet s = 0; for (let i = 0; i < 120; i++) { const b = i * 12; s += t[b + 2] + (i < 60 ? t[b] : 0); }\nctx.hud.score = s;", { entities: 120 }],
-  // Approximate kernels
-  ["sin, cos, exp, log, atan2 and hypot in lanes", F("A"), "let s = 0; for (let i = 0; i < 40; i++) { const x = i * 0.21 - 4; s += Math.sin(x) + Math.cos(x) * 2 + Math.exp(-x * 0.3) + Math.log(x + 5) + Math.atan2(x, 1.5 - x) + Math.hypot(x, 2); }\nctx.hud.score = s;", { tol: 2e-6 }],
-  ["the same functions outside a loop", "let x = -2.75;", "x += 0.5; ctx.hud.score += Math.sin(x) + Math.cos(x) * 2 + Math.exp(-x * 0.3) + Math.log(x + 5) + Math.atan2(x, 1.5 - x) + Math.hypot(x, 2);", { frames: 10, tol: 2e-6 }],
-  ["several divisions by a local that changes and is shadowed", "", "let s = 0; for (let i = 0; i < 40; i++) { let d = i + 1; s += 1 / d + 7 / d; if (i % 3 === 0) { s += 2 / d; d += 2; } else { d = d * 0.5; } s += 3 / d; { const d = i + 9; s += 5 / d; } s -= 0.25 / d; }\nctx.hud.score = s;", { tol: 2e-6 }],
+  // Math functions, whose results are rarely round numbers
+  ["sin, cos, exp, log, atan2 and hypot in lanes", F("A"), "let s = 0; for (let i = 0; i < 40; i++) { const x = i * 0.21 - 4; s += Math.sin(x) + Math.cos(x) * 2 + Math.exp(-x * 0.3) + Math.log(x + 5) + Math.atan2(x, 1.5 - x) + Math.hypot(x, 2); }\nctx.hud.score = s;", { libm: true }],
+  ["the same functions outside a loop", "let x = -2.75;", "x += 0.5; ctx.hud.score += Math.sin(x) + Math.cos(x) * 2 + Math.exp(-x * 0.3) + Math.log(x + 5) + Math.atan2(x, 1.5 - x) + Math.hypot(x, 2);", { frames: 10, libm: true }],
+  ["several divisions by a local that changes and is shadowed", "", "let s = 0; for (let i = 0; i < 40; i++) { let d = i + 1; s += 1 / d + 7 / d; if (i % 3 === 0) { s += 2 / d; d += 2; } else { d = d * 0.5; } s += 3 / d; { const d = i + 9; s += 5 / d; } s -= 0.25 / d; }\nctx.hud.score = s;", { libm: true }],
   ["matrix product", F("A", 256) + F("B", 256) + F("C", 256), "for (let i = 0; i < 256; i++) { A[i] = i % 7 - 3; B[i] = i % 5 - 2; } for (let i = 0; i < 16; i++) { const r = i * 16; for (let k = 0; k < 16; k++) { const a = A[r + k]; const q = k * 16; for (let j = 0; j < 16; j++) C[r + j] += a * B[q + j]; } }\nlet h = 0.5; for (let i = 0; i < 256; i++) h = (h * 3 + C[i]) % 1021;\nctx.hud.score = h;", { frames: 2 }],
-  ["springs under gravity", F("P") + F("V"), "for (let i = 0; i < 40; i++) { if (ctx.tick === 1) P[i] = i * 0.1; const f = (2 - P[i]) * 12 - V[i] * 0.8 - 9.81; V[i] += f * ctx.dt; P[i] += V[i] * ctx.dt; if (P[i] < 0) { P[i] = -P[i] * 0.5; V[i] = Math.abs(V[i]) * 0.5; } }\nlet s = 0; for (let i = 0; i < 40; i++) s += P[i] * (i + 1);\nctx.hud.score = s;", { frames: 40, dt: 1 / 60, tol: 2e-5 }],
+  ["springs under gravity", F("P") + F("V"), "for (let i = 0; i < 40; i++) { if (ctx.tick === 1) P[i] = i * 0.1; const f = (2 - P[i]) * 12 - V[i] * 0.8 - 9.81; V[i] += f * ctx.dt; P[i] += V[i] * ctx.dt; if (P[i] < 0) { P[i] = -P[i] * 0.5; V[i] = Math.abs(V[i]) * 0.5; } }\nlet s = 0; for (let i = 0; i < 40; i++) s += P[i] * (i + 1);\nctx.hud.score = s;", { frames: 40, dt: 1 / 60, libm: true }],
 ];
 
-for (const [name, top, body, { code, tol = 0, engine = "jit", ...opts } = {}] of KERNEL_CASES) {
-  await test(`kernel: ${name}`, () => checkKernel(code ?? kernel(body, top), opts, tol, engine));
+for (const [name, top, body, { code, libm = false, engine = "jit", ...opts } = {}] of KERNEL_CASES) {
+  await test(`kernel: ${name}`, () => checkKernel(code ?? kernel(body, top), opts, libm, engine));
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -541,7 +554,7 @@ function randomFn(seed) {
   };
 }
 
-/** A kernel on multiples of 1/256 that stay below 2^15, so 32-bit floats give the JavaScript result. */
+/** A kernel of loops over three arrays. */
 function randomKernel(seed) {
   const r = rng(seed);
   let id = 0;
@@ -551,11 +564,11 @@ function randomKernel(seed) {
     if (d === 0 || r.chance(0.25)) return r.chance(0.5) ? r.pick(c.vars) : r.chance(0.6) ? r.pick(arrays) + at(c.i, "base") : r.pick(["0.5", "2", "-1", "0.25", "3", "0"]);
     const [a, b] = [expr(c, d - 1), expr(c, d - 1)];
     return r.pick([
-      () => `ck(${a} ${r.pick(["+", "-", "*"])} ${b})`,
-      () => `ck(${a} ${r.pick(["+", "-"])} ${b})`,
-      () => `ck(${a} / ${r.pick(["2", "4", "0.5"])})`,
+      () => `(${a} ${r.pick(["+", "-", "*"])} ${b})`,
+      () => `(${a} ${r.pick(["+", "-"])} ${b})`,
+      () => `(${a} / ${r.pick(["2", "4", "0.5"])})`,
       () => `Math.${r.pick(["min", "max"])}(${a}, ${b})`,
-      () => `ck(Math.${r.pick(["floor", "ceil", "abs", "round"])}(${a}))`,
+      () => `(Math.${r.pick(["floor", "ceil", "abs", "round"])}(${a}))`,
       () => `(${cond(c, d - 1)} ? ${a} : ${b})`,
     ])();
   };
@@ -572,7 +585,7 @@ function randomKernel(seed) {
     }
     if (k < 3 && c.muts.length) return `${r.pick(c.muts)} = ${expr(c, 2)};`;
     if (k < 5) return `${r.pick(arrays)}${at(c.i, "base")} = ${expr(c, 2)};`;
-    if (k < 6) return r.chance(0.5) ? `s = ck(s + ${expr(c, 1)});` : "count += 1;";
+    if (k < 6) return r.chance(0.5) ? `s += (${expr(c, 1)});` : "count += 1;";
     const block = () => {
       const inner = { ...c, vars: [...c.vars], muts: [...c.muts] };
       return Array.from({ length: 1 + r.int(3) }, () => stmt(inner, d - 1)).join(" ");
@@ -590,9 +603,7 @@ ${loops}
 let h = 1.0;
 for (let i = 0; i < 40; i++) { h = (h * 3 + (A[i] >= -99999 ? A[i] : 77)) % 1021; h = (h * 3 + (B[i] >= -99999 ? B[i] : 77)) % 1021; h = (h * 3 + (C[i] >= -99999 ? C[i] : 77)) % 1021; }
 ctx.hud.score = h * 2 + (s >= -99999 ? s % 64 : 77) + count % 32;`;
-  // The JIT never sees `ck`; the reference uses it to spot values a 32-bit float would round.
-  const text = kernel(body, arrays.map((a) => F(a)).join(""));
-  return { src: text.replaceAll("s = ck(s + ", "s += (").replaceAll("ck(", "("), checked: text };
+  return kernel(body, arrays.map((a) => F(a)).join(""));
 }
 
 const FN_SEEDS = onBun ? 1500 : 120;
@@ -609,34 +620,24 @@ await test(`random: ${FN_SEEDS} integer functions`, async () => {
 });
 
 const KERNEL_SEEDS = onBun ? 2000 : 200;
-await test(`random: ${KERNEL_SEEDS} seeds of 32-bit exact kernels`, async () => {
-  let run = 0;
+await test(`random: ${KERNEL_SEEDS} kernels`, async () => {
   let compiled = 0;
-  let exact = true;
-  globalThis.ck = (x) => {
-    if (Number.isFinite(x) && (Math.abs(x) > 32768 || !Number.isInteger(x * 256) || Object.is(x, -0))) exact = false;
-    return x;
-  };
   for (let seed = 1; seed <= KERNEL_SEEDS; seed++) {
-    const { src, checked } = randomKernel(seed);
+    const src = randomKernel(seed);
     const opts = { frames: 1 + (seed % 2) };
-    exact = true;
-    const want = refKernel(checked, opts);
-    if (!exact) continue;
+    const want = refKernel(src, opts);
     const got = await runKernel(src, opts);
-    run++;
     assert.ok(got.ok && Object.is(got.score, want), `seed ${seed}: expected ${show(want)}, got ${show(got.score ?? got.error)} (usedJit ${got.usedJit})\n${src}`);
     if (got.usedJit) compiled++;
   }
-  delete globalThis.ck;
-  assert.ok(run > KERNEL_SEEDS * 0.3 && compiled > run * 0.8, `${run} kernels ran, ${compiled} compiled`);
+  assert.ok(compiled > KERNEL_SEEDS * 0.9, `only ${compiled} of ${KERNEL_SEEDS} were compiled`);
 });
 
 // ---------------------------------------------------------------------------------------------------------
 // Kernels the compiler must get right or leave to the VM: names, module shape, and values at the edges
 // ---------------------------------------------------------------------------------------------------------
 
-const K = (name, top, body, opts = {}, tol = 1e-4, engine = null) => [`kernel: ${name}`, () => checkKernel(kernel(body, top), opts, tol, engine)];
+const K = (name, top, body, opts = {}, libm = true, engine = null) => [`kernel: ${name}`, () => checkKernel(kernel(body, top), opts, libm, engine)];
 const throwsInKernel = (name, top, body) => [
   `kernel: ${name}`,
   async () => {
@@ -652,57 +653,56 @@ const system = (src) => `let n = 1;\nexport const systems = [${src}];`;
 
 const STRICT_CASES = [
   // Names and scopes
-  K("a local const that shadows a module const as a loop bound", "const N = 64;", "let s = 0; const N = 20; for (let i = 0; i < N; i++) s += 1; ctx.hud.score = s;", {}, 0),
-  K("a loop variable with the name of a module const", "const i = 100;", "let s = 0; for (let i = 0; i < 4; i++) { const q = i * 2; s += q; } ctx.hud.score = s;", {}, 0),
-  K("var declared again in an inner block", "", "var x = 1; if (ctx.tick > 0) { var x = 7; } ctx.hud.score = x;", {}, 0),
-  K("var as the loop variable, read after the loop", "", "var i = 5; for (var i = 0; i < 32; i++) {} ctx.hud.score = i;", {}, 0),
-  K("var without a value keeps the previous iteration's", "", "let s = 0; for (let i = 0; i < 9; i++) { var x; if (i % 3 === 0) x = i * 0.5; s += x; } ctx.hud.score = s;", {}, 0),
-  K("var declared again without a value", "", "var x = 1; var x; ctx.hud.score = x;", {}, 0),
+  K("a local const that shadows a module const as a loop bound", "const N = 64;", "let s = 0; const N = 20; for (let i = 0; i < N; i++) s += 1; ctx.hud.score = s;", {}, false),
+  K("a loop variable with the name of a module const", "const i = 100;", "let s = 0; for (let i = 0; i < 4; i++) { const q = i * 2; s += q; } ctx.hud.score = s;", {}, false),
+  K("var declared again in an inner block", "", "var x = 1; if (ctx.tick > 0) { var x = 7; } ctx.hud.score = x;", {}, false),
+  K("var as the loop variable, read after the loop", "", "var i = 5; for (var i = 0; i < 32; i++) {} ctx.hud.score = i;", {}, false),
+  K("var without a value keeps the previous iteration's", "", "let s = 0; for (let i = 0; i < 9; i++) { var x; if (i % 3 === 0) x = i * 0.5; s += x; } ctx.hud.score = s;", {}, false),
+  K("var declared again without a value", "", "var x = 1; var x; ctx.hud.score = x;", {}, false),
   throwsInKernel("assigning a const that is not a constant expression", F("A", 4), "const q = A[0]; q = 5; ctx.hud.score = q;"),
   throwsInKernel("assigning a const in a NEON loop", "", LOOP32("const q = i; q += 1; s += q;")),
   throwsInKernel("a let declared twice", "", "let a = 1; let a = 2; ctx.hud.score = a;"),
-  ["kernel: an assignment in an arrow function without braces", () => checkKernel("export const systems = [{ run: (ctx) => (ctx.hud.score = 5) }];", {}, 0, null)],
-  K("an assignment in a return statement", "", "return (ctx.hud.score = 5);", {}, 0),
-  ["kernel: a system property with a side effect", () => checkKernel("let n = 1;\nexport const systems = [{ id: (n = 5), run(ctx) { ctx.hud.score = n; } }];", {}, 0, null)],
-  ["kernel: a second `run` from a spread", () => checkKernel("export const systems = [{ run(ctx) { ctx.hud.score = 1; }, ...{ run(ctx) { ctx.hud.score = 9; } } }];", {}, 0, null)],
+  ["kernel: an assignment in an arrow function without braces", () => checkKernel("export const systems = [{ run: (ctx) => (ctx.hud.score = 5) }];", {}, false, null)],
+  K("an assignment in a return statement", "", "return (ctx.hud.score = 5);", {}, false),
+  ["kernel: a system property with a side effect", () => checkKernel("let n = 1;\nexport const systems = [{ id: (n = 5), run(ctx) { ctx.hud.score = n; } }];", {}, false, null)],
+  ["kernel: a second `run` from a spread", () => checkKernel("export const systems = [{ run(ctx) { ctx.hud.score = 1; }, ...{ run(ctx) { ctx.hud.score = 9; } } }];", {}, false, null)],
   throwsInKernel("a local read before its declaration", "", "ctx.hud.score = a; const a = 1;"),
   throwsInKernel("a hidden module variable read before the local's declaration", "let a = 5;", "const b = a; const a = 1; ctx.hud.score = b;"),
   throwsInKernel("an undeclared name", "", "ctx.hud.score = 1; if (ctx.tick > 0) missing = 2;"),
-  K("sibling blocks reuse a name for a float and a large integer", "let g = -8;", LET("{ const a = 0.5; s += a; } { const a = g >>> 1; s += a & 1023; }"), {}, 0, "jit"),
-  K("an inner float hides an outer integer", "", LET("const a = 2147483647 | 0; for (let i = 0; i < 3; i++) { const a = i * 0.5; s += a; } s += a & 1023;"), {}, 0, "jit"),
-  K("three levels of the same name", "", LET("let a = 1; { a += 1; let b = a; { let a = b * 2.5; a += 1; s += a; } s += a; } s += a * 10;"), {}, 0, "jit"),
-  ["kernel: `run` without parameters", () => checkKernel("let n = 0;\nexport const systems = [{ run() { n += 1; } }];", { frames: 3 }, 0, null)],
-  ["kernel: a getter for `run`", () => checkKernel(system("{ get run() { return (ctx) => { ctx.hud.score = n + 4; }; } }"), {}, 0, "vm")],
+  K("sibling blocks reuse a name for a float and a large integer", "let g = -8;", LET("{ const a = 0.5; s += a; } { const a = g >>> 1; s += a & 1023; }"), {}, false, "jit"),
+  K("an inner float hides an outer integer", "", LET("const a = 2147483647 | 0; for (let i = 0; i < 3; i++) { const a = i * 0.5; s += a; } s += a & 1023;"), {}, false, "jit"),
+  K("three levels of the same name", "", LET("let a = 1; { a += 1; let b = a; { let a = b * 2.5; a += 1; s += a; } s += a; } s += a * 10;"), {}, false, "jit"),
+  ["kernel: `run` without parameters", () => checkKernel("let n = 0;\nexport const systems = [{ run() { n += 1; } }];", { frames: 3 }, false, null)],
+  ["kernel: a getter for `run`", () => checkKernel(system("{ get run() { return (ctx) => { ctx.hud.score = n + 4; }; } }"), {}, false, "vm")],
   // Integers, floats and booleans
   K("a stale cos after x[i] += a * b", F("A"), `for (let i = 0; i < 40; i++) A[i] = i * 0.1;\n${LOOP32("const p = Math.sin(A[i]); A[i] += p * 2; s += p * 10 + Math.cos(A[i]);")}`),
   K("a stale cos after x[i] -= a * b on another index", F("A", 48), `for (let i = 0; i < 48; i++) A[i] = i * 0.1; const base = ctx.tick * 4;\n${LOOP32("const p = Math.sin(A[base + i]); A[base + i] -= p * 2; s += p * 10 + Math.cos(A[base + i]);")}`),
   K("a stale cos between two adjacent transform stores", "", "const t = ctx.transforms; for (let i = 0; i < 200; i++) { const b = i * 12; t[b] = Math.sin(t[b]); t[b + 1] = Math.cos(t[b]); } let s = 0; for (let i = 0; i < 200; i++) { const b = i * 12; s += t[b + 1]; } ctx.hud.score = s;", { entities: 200 }),
   K("a stale cos after three equal transform stores", "", "const t = ctx.transforms; let s = 0; for (let i = 0; i < 200; i++) { const b = i * 12; const v = i * 0.01; const q = Math.sin(t[b]); t[b] = v; t[b + 1] = v; t[b + 2] = v; s += q + Math.cos(t[b]); } ctx.hud.score = s;", { entities: 200 }),
-  K("2^31 stored in a module variable", "let g = 0;", "g = 2147483648; ctx.hud.score = g;", {}, 0),
-  K("a large sum stored in a module variable", "let g = 0;", "let s = 0; for (let k = 0; k < 200; k++) { for (let i = 0; i < 4096; i++) s += 4096; } g = s; ctx.hud.score = g;", {}, 0),
-  K("exp of a large number is Infinity", "let a = 100.5;", "ctx.hud.score = Math.exp(a * 10);", {}, 0),
-  K("exp of a very negative number is 0", "let a = -100.5;", "ctx.hud.score = Math.exp(a * 10) === 0 ? 1 : 2;", {}, 0),
-  K("log of Infinity is Infinity", "let z = 0.0;", "ctx.hud.score = Math.log(1 / z);", {}, 0),
-  K("atan2(Infinity, Infinity) is PI / 4", "let z = 0.0;", "ctx.hud.score = Math.atan2(1 / z, 1 / z);", {}, 1e-5),
-  K("hypot of large values that fit a float", "let a = 1e20;", "ctx.hud.score = Math.hypot(a, a) / 1e20;", {}, 1e-5),
-  K("hypot(Infinity, NaN) is Infinity", "let z = 0.0;", "ctx.hud.score = Math.hypot(1 / z, z / z);", {}, 0),
-  K("Math.round(-0.25) is -0", "let a = -0.25;", "ctx.hud.score = 1 / Math.round(a);", {}, 0),
-  K("ToInt32 below -2^63 in a small world", "let x = 0.5;", "const t = ctx.transforms; for (let i = 0; i < 2; i++) { const b = i * 12; t[b] = 1; } x = -123456789012345678901.5; ctx.hud.score = x | 0;", {}, 0),
-  K("a boolean or a number, by condition", "", "const a = ctx.tick > 0 ? ctx.tick > 5 : 3; ctx.hud.score = a === false ? 1 : 2;", {}, 0),
-  K("a boolean in arithmetic", "", "const a = ctx.tick > 0; ctx.hud.score = -a + a * 4 + (a + 1);", {}, 0),
-  K("floor and ceil of an integer quotient", "let a = 2000000001;", "ctx.hud.score = Math.floor(a / 2) - 1000000000 + (Math.ceil(a / 2) - 1000000000) * 10;", {}, 0),
-  K("a comparison of large integers", "let a = 16777217; let b = 16777216;", "ctx.hud.score = (a > b ? 1 : 0) + (a === b ? 4 : 0);", {}, 0),
-  K("a score that counts past 2^24", "", "ctx.hud.score += 16777217; ctx.hud.score += 1;", { frames: 3 }, 0),
-  K("integers past 2^24 in a NEON loop", "", LOOP32("const v = i * 1000000; s += v % 7;"), {}, 0),
-  K("an outer integer past 2^24 in a NEON loop", F("A", 32), "let k = 16777216; for (let j = 0; j < 5; j++) k += 1; for (let i = 0; i < 32; i++) A[i] = (k + i) % 10; let s = 0; for (let i = 0; i < 32; i++) s = s * 0.5 + A[i]; ctx.hud.score = s;", {}, 1e-6),
-  K("a NEON sum that passes 2^31", "", "let s = 0; for (let i = 0; i < 4096; i++) s += 1000000; ctx.hud.score = s;", {}, 0),
-  K("a NEON division is rounded once", F("A", 32), "let bad = 0; for (let i = 0; i < 32; i++) A[i] = (i + 1) / (i + 1); for (let i = 0; i < 32; i++) if (A[i] !== 1) bad += 1; ctx.hud.score = bad;", {}, 0),
-  K("Math.round keeps -0 in lanes", F("A", 32), "for (let i = 0; i < 32; i++) A[i] = Math.round(i * -0.01); let s = 0; for (let i = 0; i < 32; i++) if (1 / A[i] < 0) s += 1; ctx.hud.score = s;", {}, 0),
-  K("hypot of tiny and of huge values in lanes", F("A", 32), "for (let i = 0; i < 32; i++) A[i] = Math.hypot(1e-30 * i, 1e-30) * 1e30 + Math.hypot(1e25 * i, 1e25) / 1e25; let s = 0; for (let i = 0; i < 32; i++) s += A[i]; ctx.hud.score = s;", {}, 1e-5),
-  K("exp far outside its range, in lanes", F("A", 32), "for (let i = 0; i < 32; i++) A[i] = i < 16 ? -800 - i : 800 + i; let s = 0; for (let i = 0; i < 32; i++) { const e = Math.exp(A[i]); if (e === 0) s += 1; if (e === 1 / 0) s += 100; } ctx.hud.score = s;", {}, 0),
-  K("a product minus an equal product is 0", "let a = 1.1; let b = 0.7;", "ctx.hud.score = a * b - b * a;", {}, 0),
-  // A 32-bit float stops growing long before a double does
-  K("a loop that a float controls ends", "", "let t = 1; let n = 0; while (t < 1.0001) { t += 2e-8; n++; } ctx.hud.score = n;", {}, 0),
+  K("2^31 stored in a module variable", "let g = 0;", "g = 2147483648; ctx.hud.score = g;", {}, false),
+  K("a large sum stored in a module variable", "let g = 0;", "let s = 0; for (let k = 0; k < 200; k++) { for (let i = 0; i < 4096; i++) s += 4096; } g = s; ctx.hud.score = g;", {}, false),
+  K("exp of a large number is Infinity", "let a = 100.5;", "ctx.hud.score = Math.exp(a * 10);", {}, false),
+  K("exp of a very negative number is 0", "let a = -100.5;", "ctx.hud.score = Math.exp(a * 10) === 0 ? 1 : 2;", {}, false),
+  K("log of Infinity is Infinity", "let z = 0.0;", "ctx.hud.score = Math.log(1 / z);", {}, false),
+  K("atan2(Infinity, Infinity) is PI / 4", "let z = 0.0;", "ctx.hud.score = Math.atan2(1 / z, 1 / z);", {}, true),
+  K("hypot of large values that fit a float", "let a = 1e20;", "ctx.hud.score = Math.hypot(a, a) / 1e20;", {}, true),
+  K("hypot(Infinity, NaN) is Infinity", "let z = 0.0;", "ctx.hud.score = Math.hypot(1 / z, z / z);", {}, false),
+  K("Math.round(-0.25) is -0", "let a = -0.25;", "ctx.hud.score = 1 / Math.round(a);", {}, false),
+  K("ToInt32 below -2^63 in a small world", "let x = 0.5;", "const t = ctx.transforms; for (let i = 0; i < 2; i++) { const b = i * 12; t[b] = 1; } x = -123456789012345678901.5; ctx.hud.score = x | 0;", {}, false),
+  K("a boolean or a number, by condition", "", "const a = ctx.tick > 0 ? ctx.tick > 5 : 3; ctx.hud.score = a === false ? 1 : 2;", {}, false),
+  K("a boolean in arithmetic", "", "const a = ctx.tick > 0; ctx.hud.score = -a + a * 4 + (a + 1);", {}, false),
+  K("floor and ceil of an integer quotient", "let a = 2000000001;", "ctx.hud.score = Math.floor(a / 2) - 1000000000 + (Math.ceil(a / 2) - 1000000000) * 10;", {}, false),
+  K("a comparison of large integers", "let a = 16777217; let b = 16777216;", "ctx.hud.score = (a > b ? 1 : 0) + (a === b ? 4 : 0);", {}, false),
+  K("a score that counts past 2^24", "", "ctx.hud.score += 16777217; ctx.hud.score += 1;", { frames: 3 }, false),
+  K("integers past 2^24 in a NEON loop", "", LOOP32("const v = i * 1000000; s += v % 7;"), {}, false),
+  K("an outer integer past 2^24 in a NEON loop", F("A", 32), "let k = 16777216; for (let j = 0; j < 5; j++) k += 1; for (let i = 0; i < 32; i++) A[i] = (k + i) % 10; let s = 0; for (let i = 0; i < 32; i++) s = s * 0.5 + A[i]; ctx.hud.score = s;", {}, true),
+  K("a NEON sum that passes 2^31", "", "let s = 0; for (let i = 0; i < 4096; i++) s += 1000000; ctx.hud.score = s;", {}, false),
+  K("a NEON division is rounded once", F("A", 32), "let bad = 0; for (let i = 0; i < 32; i++) A[i] = (i + 1) / (i + 1); for (let i = 0; i < 32; i++) if (A[i] !== 1) bad += 1; ctx.hud.score = bad;", {}, false),
+  K("Math.round keeps -0 in lanes", F("A", 32), "for (let i = 0; i < 32; i++) A[i] = Math.round(i * -0.01); let s = 0; for (let i = 0; i < 32; i++) if (1 / A[i] < 0) s += 1; ctx.hud.score = s;", {}, false),
+  K("hypot of tiny and of huge values in lanes", F("A", 32), "for (let i = 0; i < 32; i++) A[i] = Math.hypot(1e-30 * i, 1e-30) * 1e30 + Math.hypot(1e25 * i, 1e25) / 1e25; let s = 0; for (let i = 0; i < 32; i++) s += A[i]; ctx.hud.score = s;", {}, true),
+  K("exp far outside its range, in lanes", F("A", 32), "for (let i = 0; i < 32; i++) A[i] = i < 16 ? -800 - i : 800 + i; let s = 0; for (let i = 0; i < 32; i++) { const e = Math.exp(A[i]); if (e === 0) s += 1; if (e === 1 / 0) s += 100; } ctx.hud.score = s;", {}, false),
+  K("a product minus an equal product is 0", "let a = 1.1; let b = 0.7;", "ctx.hud.score = a * b - b * a;", {}, false),
+  K("a loop that a float controls ends", "", "let t = 1; let n = 0; while (t < 1.0001) { t += 2e-8; n++; } ctx.hud.score = n;", {}, false),
 ];
 
 for (const [name, fn] of STRICT_CASES) await test(name, fn);

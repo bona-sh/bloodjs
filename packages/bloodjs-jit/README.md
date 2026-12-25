@@ -4,9 +4,9 @@
 
 # bloodjs-jit
 
-**Native ARM64 + 4-wide NEON JIT compiler for [BloodJS](https://github.com/julionav/bloodjs).**
+**Native ARM64 + NEON JIT compiler for [BloodJS](https://github.com/julionav/bloodjs).**
 
-Emits executable ARM64 scalar and NEON SIMD machine code directly from JavaScript in microseconds (no LLVM, no Clang, no `node-gyp`). JavaScript it can't compile runs in the BloodJS VM instead, and the result says which one ran (`usedJit`, and `fallbackReason` for functions). A kernel that declares a `var` twice, hides a module-level name, or uses other features the compiler can't follow exactly also runs in the VM.
+Emits ARM64 machine code directly from JavaScript in microseconds, with no LLVM, Clang, or `node-gyp`. Loops whose iterations don't depend on each other run four at a time in NEON registers. JavaScript it can't compile exactly runs in the BloodJS VM instead, and the result says which one ran (`usedJit`).
 
 > **Only run code you trust.** Compiled code has no step or memory limit. For untrusted scripts, use [`bloodjs`](https://www.npmjs.com/package/bloodjs).
 
@@ -33,7 +33,7 @@ const fib = await compileAndRunFn(
 );
 // { ok: true, value: 317811, usedJit: true, backend: "bun:ffi" | "native-cli", ... }
 
-// 2. JIT-compile a Float32Array numeric/ECS kernel to 4-wide NEON
+// 2. JIT-compile a numeric kernel over a Float32Array
 const kernel = await runKernel(
   `export const systems = [{
     run(ctx) {
@@ -63,19 +63,15 @@ npx bloodjs-jit --eval-fn fib 28 -e 'function fib(n){return n<=1?n:fib(n-1)+fib(
 
 ## Numeric results
 
-- **Functions** (`compileAndRunFn`) give the same result as JavaScript. If the JIT can't guarantee that, the function runs in the VM.
-- **Kernels** (`runKernel`) compute in 32-bit floats, so results can differ from JavaScript by rounding. In a chaotic simulation, that difference grows over time.
-- **`Math.sin` and `Math.cos` in kernels** are accurate for small angles only. The error is about 0.00002 at 1,000 and 0.0003 at 10,000, and the result is meaningless by 10 billion. Keep angles within a few turns of zero.
-- **Values too big for a 32-bit float** (above about 3.4 × 10³⁸) become `Infinity` or `NaN` in kernels.
-- **Whole numbers** are exact on their own, but one above 16,777,216 is rounded when it's used in float math.
-- **Very small results** of `Math.exp` (below about 1.7 × 10⁻³⁸) become 0, and `Math.log` is inaccurate below about 1.2 × 10⁻³⁸.
-- **Negative zero** isn't kept in whole-number variables, so `1 / -0` can give `Infinity`.
+- **Functions and kernels give the BloodJS VM's result bit for bit.** They compute in 64-bit floats, as JavaScript does. Code for which the JIT can't guarantee that runs in the VM.
+- **`Math.sin` and similar functions** can differ from Node's in the last digit, because BloodJS has its own implementation of them.
+- **Up to 0.3.0**, kernels computed in 32-bit floats, so their results could differ from JavaScript.
 
 ## Performance (macOS arm64)
 
-On 17 numeric kernels, the JIT is **6.2× faster than Node's V8** and **4.6× faster than Bun's JSC** by geomean. It wins 15 of 17 against each and loses on `1000_boids_flocking` and `64_pvp_bots_ai`. Compiling a kernel takes 11–120 µs.
+@JP@
 
-These are the kinds of loops the JIT was built for, and 32-bit math is part of the lead. [Full tables and scripts](https://github.com/julionav/bloodjs/tree/main/benchmarks).
+These are the kinds of loops the JIT was built for. [Full tables and scripts](https://github.com/julionav/bloodjs/tree/main/benchmarks).
 
 ## License
 

@@ -6,7 +6,7 @@ export interface NativePaths {
 }
 
 export interface KernelOptions {
-  /** Integer from 0 to 4294967295; 0 means 1. Default 1. */
+  /** Integer from 0 to 1000000; 0 means 1. Default 1. */
   entities?: number;
   /** Integer from 0 to 4294967295; 0 means 1. Default 1. */
   frames?: number;
@@ -33,7 +33,7 @@ export type JitFnResult =
   | { ok: false; error: string };
 
 export type JitKernelResult =
-  | { ok: true; score: number; compileUs: number; perFrameUs: number; totalUs: number; usedJit: boolean; backend: "bun:ffi" | "native-cli" }
+  | { ok: true; score: number; compileUs: number; perFrameUs: number; totalUs: number; usedJit: boolean; /** Only with the "native-cli" backend. */ fallbackReason?: string; backend: "bun:ffi" | "native-cli" }
   | { ok: false; error: string };
 
 export type NativeEvalResult<T = unknown> =

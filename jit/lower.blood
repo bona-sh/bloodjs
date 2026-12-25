@@ -1,0 +1,2017 @@
+namespace bloodjs_jit
+
+// Analysed AOT form -> SSA.
+//
+// This makes the same choices as `aot_emit.blood`: a value is an integer, an f64 or a boolean by the
+// same rules, `undefined` is NaN or i64::MIN, and whatever that file refuses is refused here too.
+// Functions are always inlined, and module variables live in registers for the whole step.
+
+/// A lowered value; the fields mean what they mean in `bloodjs.Ex`.
+@derive(Copy)
+pub struct Lx {
+    v: u32          // value, unless `r` is Lit or Und
+    alt: u32        // IntZ: the exact f64
+    r: bloodjs.Rp
+    n: f64
+}
+
+/// Control leaving a block, with what is known there.
+pub struct Edge {
+    blk: u32
+    second: bool    // which successor of the block
+    env: Vec<u32>
+    avail: Vec<Avail>
+}
+
+@derive(Copy, Eq)
+pub enum FrKind {
+    Loop
+    Switch
+    Func
+}
+
+pub struct Fr {
+    kind: FrKind
+    brk: Vec<Edge>     // Func: returns
+    cont: Vec<Edge>
+    vals: Vec<u32>     // Func: the value of each return
+    ret: Option<bloodjs.Rp>
+    sid: u32           // Loop: its statement
+}
+
+/// A comparison that has not been turned into a branch or a value yet.
+@derive(Copy)
+pub struct Cc {
+    k: u32    // 0 false, 1 true, 2 integers, 3 numbers
+    cc: u32
+    a: u32
+    b: u32
+}
+
+pub struct Lo {
+    pub f: Ir
+    env: Vec<u32>        // value of every variable, or NONE
+    avail: Vec<Avail>
+    frames: Vec<Fr>
+    fast: bool           // `transforms` is long enough for every index the analysis bounded
+    st: u32
+    tf: u32
+    len: u32
+    var_off: Vec<u32>
+    arr_off: Vec<u64>
+    loop_writes: Vec<Vec<bool>>     // per open loop: arrays it writes
+    loop_loads: Vec<Vec<Avail>>     // per open loop: loads placed in front of it
+    cond: u32            // conditional blocks around this point, inside the innermost loop
+    left: bool           // some path has left the innermost loop's iteration before this point
+    returned: bool       // some path has returned from the function that is being written
+    simd: bool           // run loops four iterations at once and drop branches where that is exact
+    pairs: Vec<VPair>    // vectors that `avail` refers to
+    over: Vec<Over>      // nodes that were computed for all lanes before, while a lane runs on its own
+    lane: i64            // that lane
+    scalar: Vec<u32>     // loops without a vector form, whatever their plan says
+    lost: u32            // the loop that turned out to be one, if lowering fails
+}
+
+/// The state of a loop while its body is lowered.
+struct LoopCx {
+    head: u32
+    kept: Vec<Avail>
+    phis: Vec<(u32, u32)>
+    start: Vec<u32>
+    was_cond: u32
+    was_left: bool
+}
+
+const CC_EQ: u32 = 0u32
+const CC_NE: u32 = 1u32
+const CC_LO: u32 = 3u32
+const CC_MI: u32 = 4u32
+const CC_PL: u32 = 5u32
+const CC_VS: u32 = 6u32
+const CC_VC: u32 = 7u32
+const CC_LS: u32 = 9u32
+const CC_GE: u32 = 10u32
+const CC_LT: u32 = 11u32
+const CC_GT: u32 = 12u32
+const CC_LE: u32 = 13u32
+
+const MAX_AVAIL: u64 = 48u64
+const IF_CONV_COST: u32 = 6u32
+const TOO_DEAR: u32 = 1000u32
+
+priv fn jit_err(msg: str) -> bloodjs.JsError { bloodjs.js_compile_err("JIT: ${msg}") }
+
+priv fn lx_v(v: u32, r: bloodjs.Rp) -> Lx { Lx { v, alt: NONE, r, n: 0.0 } }
+
+priv fn lx_lit(n: f64) -> Lx { Lx { v: NONE, alt: NONE, r: .Lit, n } }
+
+priv fn lx_und() -> Lx { Lx { v: NONE, alt: NONE, r: .Und, n: 0.0 } }
+
+priv fn lx_int_lit(x: Lx) -> bool { x.r == .Lit && x.n.trunc() == x.n && x.n.abs() <= bloodjs.AV_SAFE }
+
+priv fn lx_intish(x: Lx) -> bool { x.r == .Int || x.r == .IntZ || lx_int_lit(x) }
+
+priv fn rp_ty(r: bloodjs.Rp) -> Ty {
+    match r {
+        .Int | .IntU | .IntZ | .Bool => .I,
+        _ => .F,
+    }
+}
+
+priv fn mk_of(t: bloodjs.TaKind) -> u32 {
+    match t {
+        .F32 => MK_F32,
+        .F64 | .Js => MK_F64,
+        .I32 => MK_I32,
+        .U32 => MK_U32,
+        .U16 => MK_U16,
+        .U8 => MK_U8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conversions
+// ---------------------------------------------------------------------------
+
+priv fn Lo.rp_default(mut l: Lo, r: bloodjs.Rp) -> u32 fails { bloodjs.JsError } {
+    match r {
+        .Int | .Bool => l.f.const_i(0i64)?,
+        .IntU => l.f.const_i(std.i64.MIN)?,
+        _ => l.f.const_f(std.f64.NAN)?,
+    }
+}
+
+pub fn Lo.to_f(mut l: Lo, x: Lx) -> u32 fails { bloodjs.JsError } {
+    match x.r {
+        .Lit => l.f.const_f(x.n)?,
+        .Und => l.f.const_f(std.f64.NAN)?,
+        .F64 => x.v,
+        .Int | .Bool => l.f.un(.I2F, .F, x.v)?,
+        .IntU => {
+            let min: u32 = l.f.const_i(std.i64.MIN)?
+            let nan: u32 = l.f.const_f(std.f64.NAN)?
+            let v: u32 = l.f.un(.I2F, .F, x.v)?
+            l.f.sel(.SelI, .F, CC_EQ, x.v, min, nan, v)?
+        },
+        .IntZ => x.alt,
+    }
+}
+
+pub fn Lo.to_i(mut l: Lo, x: Lx) -> u32 fails { bloodjs.JsError } {
+    match x.r {
+        .Lit => l.f.const_i(x.n.to_i64())?,
+        .Und => l.f.const_i(0i64)?,
+        .F64 => l.f.un(.F2I, .I, x.v)?,
+        _ => x.v,
+    }
+}
+
+pub fn Lo.conv(mut l: Lo, x: Lx, to: bloodjs.Rp) -> u32 fails { bloodjs.JsError } {
+    match to {
+        .Int => l.to_i(x)?,
+        .IntU => match x.r {
+            .Und => l.f.const_i(std.i64.MIN)?,
+            .F64 => {
+                let min: u32 = l.f.const_i(std.i64.MIN)?
+                let v: u32 = l.f.un(.F2I, .I, x.v)?
+                l.f.sel(.SelF, .I, CC_VS, x.v, x.v, min, v)?
+            },
+            _ => l.to_i(x)?,
+        },
+        .Bool => if x.r == .Bool { x.v } else { l.f.const_i(0i64)? },
+        _ => l.to_f(x)?,
+    }
+}
+
+/// ToInt32, as a sign-extended i64
+priv fn Lo.to_i32(mut l: Lo, x: Lx, av: bloodjs.AV) -> u32 fails { bloodjs.JsError } {
+    let small: bool = av.in_range(-bloodjs.AV_2_31, bloodjs.AV_2_31 - 1.0) && !av.nan && !av.und
+    match x.r {
+        .Lit => l.f.const_i(bloodjs.aot_const_i32(x.n).to_i64())?,
+        .Und => l.f.const_i(0i64)?,
+        .Bool => x.v,
+        .F64 => if small { l.f.un(.F2I, .I, x.v)? } else { l.f.un(.ToI32, .I, x.v)? },
+        // The low 32 bits; those of the undefined marker are zero
+        _ => if small { x.v } else { l.f.un(.Sxtw, .I, x.v)? },
+    }
+}
+
+/// ToUint32, as a zero-extended i64
+priv fn Lo.to_u32(mut l: Lo, x: Lx, av: bloodjs.AV) -> u32 fails { bloodjs.JsError } {
+    if x.r == .Lit { return l.f.const_i(bloodjs.aot_const_i32(x.n).to_i64() & 0xFFFF_FFFFi64)? }
+    let fits: bool = av.in_range(0.0, bloodjs.AV_2_32 - 1.0) && !av.nan && !av.und
+    if x.r == .Int || x.r == .IntU || x.r == .IntZ { return if fits { x.v } else { l.f.un(.Uxtw, .I, x.v)? } }
+    if x.r == .F64 && fits { return l.f.un(.F2I, .I, x.v)? }
+    let v: u32 = l.to_i32(x, av)?
+    if x.r == .Bool { return v }
+    l.f.un(.Uxtw, .I, v)?
+}
+
+priv fn cc_const(b: bool) -> Cc { Cc { k: if b { 1u32 } else { 0u32 }, cc: 0u32, a: NONE, b: NONE } }
+
+priv fn cc_int(cc: u32, a: u32, b: u32) -> Cc { Cc { k: 2u32, cc, a, b } }
+
+priv fn cc_num(cc: u32, a: u32, b: u32) -> Cc { Cc { k: 3u32, cc, a, b } }
+
+/// Inverting an ARM condition also gives NaN operands to the other side.
+priv fn cc_not(c: Cc) -> Cc {
+    if c.k < 2u32 { return cc_const(c.k == 0u32) }
+    let r: Cc = c
+    r.cc = c.cc ^ 1u32
+    r
+}
+
+/// A comparison of two constant integers has only one outcome.
+priv fn Lo.settled(l: Lo, c: Cc) -> Cc {
+    if c.k != 2u32 || !l.f.is_const_i(c.a) || !l.f.is_const_i(c.b) { return c }
+    let x: i64 = l.f.at(c.a).imm
+    let y: i64 = l.f.at(c.b).imm
+    match c.cc {
+        CC_EQ => cc_const(x == y),
+        CC_NE => cc_const(x != y),
+        CC_LT => cc_const(x < y),
+        CC_LE => cc_const(x <= y),
+        CC_GT => cc_const(x > y),
+        CC_GE => cc_const(x >= y),
+        _ => c,
+    }
+}
+
+/// The comparison a boolean value came from, or one of the value with 0.
+pub fn Lo.cc_of(mut l: Lo, v: u32) -> Cc fails { bloodjs.JsError } {
+    let x: Ins = l.f.at(v)
+    match x.op {
+        .SetI => cc_int(x.cc, x.a, x.b),
+        .SetF => cc_num(x.cc, x.a, x.b),
+        .ConstI => cc_const(x.imm != 0i64),
+        _ => {
+            let z: u32 = l.f.const_i(0i64)?
+            cc_int(CC_NE, v, z)
+        },
+    }
+}
+
+pub fn Lo.cc_val(mut l: Lo, c: Cc) -> u32 fails { bloodjs.JsError } {
+    match c.k {
+        0u32 => l.f.const_i(0i64)?,
+        1u32 => l.f.const_i(1i64)?,
+        2u32 => l.f.set_cc(.SetI, c.cc, c.a, c.b)?,
+        _ => l.f.set_cc(.SetF, c.cc, c.a, c.b)?,
+    }
+}
+
+pub fn Lo.pick(mut l: Lo, c: Cc, ty: Ty, x: u32, y: u32) -> u32 fails { bloodjs.JsError } {
+    match c.k {
+        0u32 => y,
+        1u32 => x,
+        2u32 => l.f.sel(.SelI, ty, c.cc, c.a, c.b, x, y)?,
+        _ => l.f.sel(.SelF, ty, c.cc, c.a, c.b, x, y)?,
+    }
+}
+
+pub fn Lo.truthy(mut l: Lo, x: Lx, av: bloodjs.AV) -> Cc fails { bloodjs.JsError } {
+    match x.r {
+        .Lit => cc_const(x.n != 0.0 && !x.n.is_nan()),
+        .Und => cc_const(false),
+        .Bool => l.cc_of(x.v)?,
+        .Int | .IntZ => {
+            let z: u32 = l.f.const_i(0i64)?
+            cc_int(CC_NE, x.v, z)
+        },
+        .IntU => {
+            // Neither 0 nor i64::MIN: twice the value is not 0
+            let one: u32 = l.f.const_i(1i64)?
+            let z: u32 = l.f.const_i(0i64)?
+            let t: u32 = l.f.bin(.Lsl, .I, x.v, one)?
+            cc_int(CC_NE, t, z)
+        },
+        .F64 => {
+            let z: u32 = l.f.const_f(0.0)?
+            if av.nan || av.und || av.is_bottom() {
+                let m: u32 = l.f.un(.FAbs, .F, x.v)?
+                cc_num(CC_GT, m, z)
+            } else {
+                cc_num(CC_NE, x.v, z)
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Control flow
+// ---------------------------------------------------------------------------
+
+/// End the block here and go wherever the edge ends up.
+pub fn Lo.leave(mut l: Lo) -> Edge {
+    let b: u32 = l.f.cur
+    l.f.blks[b.to_u64()].t = .Jump
+    l.f.cur = NONE
+    Edge { blk: b, second: false, env: l.env.clone(), avail: l.avail.clone() }
+}
+
+/// End the block with a branch.
+pub fn Lo.branch(mut l: Lo, cond: Cc) -> (Vec<Edge>, Vec<Edge>) {
+    let c: Cc = l.settled(cond)
+    let t: Vec<Edge> = []
+    let e: Vec<Edge> = []
+    if c.k < 2u32 {
+        let x: Edge = l.leave()
+        if c.k == 1u32 { t.push(move x) } else { e.push(move x) }
+        return (t, e)
+    }
+    let b: u32 = l.f.cur
+    let bi: u64 = b.to_u64()
+    l.f.blks[bi].t = if c.k == 2u32 { .BrI } else { .BrF }
+    l.f.blks[bi].cc = c.cc
+    l.f.blks[bi].a = c.a
+    l.f.blks[bi].b = c.b
+    l.f.cur = NONE
+    t.push(Edge { blk: b, second: false, env: l.env.clone(), avail: l.avail.clone() })
+    e.push(Edge { blk: b, second: true, env: l.env.clone(), avail: l.avail.clone() })
+    (t, e)
+}
+
+priv fn Lo.link(mut l: Lo, e: Edge, to: u32) {
+    let b: u64 = e.blk.to_u64()
+    if e.second { l.f.blks[b].s2 = to } else { l.f.blks[b].s1 = to }
+    l.f.blks[to.to_u64()].preds.push(e.blk)
+}
+
+/// Continue where all these edges meet.
+pub fn Lo.enter(mut l: Lo, es: Vec<Edge>) fails { bloodjs.JsError } {
+    let _ = l.enter_with(es, [], .No)?
+}
+
+/// The same, with a value that depends on the edge taken.
+priv fn Lo.enter_with(mut l: Lo, es: Vec<Edge>, vals: Vec<u32>, ty: Ty) -> u32 fails { bloodjs.JsError } {
+    l.f.cur = NONE
+    if es.is_empty() { return NONE }
+    l.env = es[0].env.clone()
+    l.avail = es[0].avail.clone()
+    let here: u32 = if l.f.open.is_empty() { NONE } else { l.f.open[l.f.open.len() - 1u64] }
+    if es.len() == 1u64 {
+        let b: u64 = es[0].blk.to_u64()
+        if l.f.blks[b].t == .Jump && l.f.blks[b].loop_id == here {
+            // Nothing else comes here: carry on in the same block
+            l.f.blks[b].t = .Open
+            l.f.cur = es[0].blk
+            return if vals.is_empty() { NONE } else { vals[0] }
+        }
+    }
+    let to: u32 = l.f.new_blk()
+    for e in es { l.link(e, to) }
+    l.f.cur = to
+    for i in 0u64..l.env.len() {
+        let x: u32 = l.env[i]
+        let same: bool = true
+        let some: bool = true
+        for e in es {
+            if e.env[i] != x { same = false }
+            if e.env[i] == NONE { some = false }
+        }
+        if same { continue }
+        if !some {
+            l.env[i] = NONE
+            continue
+        }
+        let xs: Vec<u32> = Vec.with_capacity(es.len())
+        for e in es { xs.push(e.env[i]) }
+        l.env[i] = l.f.phi(to, l.f.at(x).ty, move xs)?
+    }
+    if es.len() > 1u64 {
+        let keep: Vec<Avail> = []
+        for a in l.avail {
+            let all: bool = true
+            for k in 1u64..es.len() { if !es[k].avail.contains(a) { all = false } }
+            if all { keep.push(a) }
+        }
+        l.avail = keep
+    }
+    if vals.is_empty() { return NONE }
+    let same: bool = true
+    for v in vals { if v != vals[0] { same = false } }
+    if same { return vals[0] }
+    l.f.phi(to, ty, vals.clone())?
+}
+
+/// Whatever comes after this point cannot be reached. The trap catches a mistake about that.
+priv fn Lo.stop(mut l: Lo) fails { bloodjs.JsError } {
+    if l.f.cur == NONE { return }
+    let _ = l.f.append(l.f.cur, ins(.Trap, .No))?
+    l.f.blks[l.f.cur.to_u64()].t = .Halt
+    l.f.cur = NONE
+}
+
+pub fn Lo.arm(mut l: Lo) {
+    l.f.push_scope()
+    l.cond += 1u32
+}
+
+pub fn Lo.arm_end(mut l: Lo) {
+    l.f.pop_scope(false)
+    l.cond -= 1u32
+}
+
+// ---------------------------------------------------------------------------
+// Memory
+// ---------------------------------------------------------------------------
+
+pub fn Lo.base(mut l: Lo, a: u32) -> u32 fails { bloodjs.JsError } {
+    if a == 0u32 { return l.tf }
+    let off: u32 = l.f.const_i(l.arr_off[a.to_u64()].to_i64())?
+    l.f.bin(.Add, .I, l.st, off)?
+}
+
+/// Split an index into a value and a constant.
+pub fn Lo.split(l: Lo, v: u32) -> (u32, i64) {
+    let r: u32 = v
+    let k: i64 = 0i64
+    for _ in 0u64..8u64 {
+        let x: Ins = l.f.at(r)
+        if x.op == .ConstI && within(x.imm, 0x4000_0000i64) { return (NONE, k + x.imm) }
+        if x.op == .Add && l.f.is_const_i(x.b) && within(l.f.at(x.b).imm, 0x100_0000i64) {
+            k += l.f.at(x.b).imm
+            r = x.a
+        } else if x.op == .Add && l.f.is_const_i(x.a) && within(l.f.at(x.a).imm, 0x100_0000i64) {
+            k += l.f.at(x.a).imm
+            r = x.b
+        } else if x.op == .Sub && l.f.is_const_i(x.b) && within(l.f.at(x.b).imm, 0x100_0000i64) {
+            k -= l.f.at(x.b).imm
+            r = x.a
+        } else {
+            break
+        }
+    }
+    (r, k)
+}
+
+/// Address of element `u + k` as a base value and a byte offset an instruction can hold.
+priv fn Lo.addr(mut l: Lo, a: u32, mk: u32, u: u32, k: i64) -> (u32, i64) fails { bloodjs.JsError } {
+    let sh: u32 = mk_shift(mk)
+    let size: i64 = 1i64 << sh.to_i64()
+    let disp: i64 = k * size
+    let max: i64 = 4095i64 * size
+    if u == NONE {
+        if a != 0u32 && l.arr_off[a.to_u64()].to_i64() + disp <= max { return (l.st, l.arr_off[a.to_u64()].to_i64() + disp) }
+        let b: u32 = l.base(a)?
+        if disp >= 0i64 && disp <= max { return (b, disp) }
+        let d: u32 = l.f.const_i(disp)?
+        return (l.f.bin(.Add, .I, b, d)?, 0i64)
+    }
+    let b: u32 = l.base(a)?
+    let x: Ins = ins(.AddSh, .I)
+    x.a = b
+    x.b = u
+    x.imm = sh.to_i64()
+    let p: u32 = l.f.pure(x)?
+    if disp >= -256i64 && disp <= max { return (p, disp) }
+    let d: u32 = l.f.const_i(disp)?
+    (l.f.bin(.Add, .I, p, d)?, 0i64)
+}
+
+priv fn mk_ty(mk: u32) -> Ty {
+    match mk {
+        MK_F32 => .S,
+        MK_F64 => .F,
+        _ => .I,
+    }
+}
+
+priv fn Lo.index_ok(l: Lo, g: bloodjs.Aot, a: u32, i: bloodjs.AV) -> bool { bloodjs.aot_index_ok(g, l.fast, a, i) }
+
+/// An index as an integer; anything that is not a valid index becomes a huge unsigned one.
+priv fn Lo.index(mut l: Lo, x: Lx, av: bloodjs.AV) -> u32 fails { bloodjs.JsError } {
+    match x.r {
+        .Lit => l.f.const_i(if lx_int_lit(x) && x.n >= 0.0 { x.n.to_i64() } else { -1i64 })?,
+        .Und => l.f.const_i(-1i64)?,
+        .F64 => {
+            let v: u32 = l.f.un(.F2I, .I, x.v)?
+            if av.fits_int() && av.lo >= 0.0 { return v }
+            let back: u32 = l.f.un(.I2F, .F, v)?
+            let bad: u32 = l.f.const_i(-1i64)?
+            l.f.sel(.SelF, .I, CC_EQ, back, x.v, v, bad)?
+        },
+        _ => x.v,
+    }
+}
+
+/// Load an element that exists, or find what it is known to hold.
+pub fn Lo.load(mut l: Lo, g: bloodjs.Aot, a: u32, i: u32) -> u32 fails { bloodjs.JsError } {
+    let mk: u32 = mk_of(g.arrs[a.to_u64()].ty)
+    let (u, k) = l.split(i)
+    for e in l.avail { if e.arr == a && e.base == u && e.disp == k { return e.val } }
+    for ls in l.loop_loads { for e in ls { if e.arr == a && e.base == u && e.disp == k { return e.val } } }
+    let (b, disp) = l.addr(a, mk, u, k)?
+    let x: Ins = ins(.Load, mk_ty(mk))
+    x.cc = mk
+    x.a = b
+    x.imm = disp
+    // Out of the loops that write nothing to the array: always when the element exists whatever
+    // happens, and otherwise from a loop that is certain to get here once it starts
+    let there: bool = u == NONE && k >= 0i64 && k.to_u64() < (if a == 0u32 { if l.fast && g.host_ok { g.host_need } else { 0u64 } } else { g.arrs[a.to_u64()].len })
+    let to: u64 = l.f.open.len()
+    while to > 0u64 && !l.loop_writes[to - 1u64][a.to_u64()] && (there || (to == l.f.open.len() && l.cond == 0u32 && !l.left)) {
+        if l.f.loops_around(b) >= to { break }
+        to -= 1u64
+    }
+    if to < l.f.open.len() {
+        let pre: u32 = l.f.loops[l.f.open[to].to_u64()].pre
+        let v: u32 = l.f.append(pre, x)?
+        l.loop_loads[to].push(Avail { arr: a, base: u, disp: k, val: v })
+        return v
+    }
+    let v: u32 = l.f.append(l.f.cur, x)?
+    if l.avail.len() < MAX_AVAIL { l.avail.push(Avail { arr: a, base: u, disp: k, val: v }) }
+    v
+}
+
+pub fn Lo.store(mut l: Lo, g: bloodjs.Aot, a: u32, i: u32, v: u32) fails { bloodjs.JsError } {
+    let mk: u32 = mk_of(g.arrs[a.to_u64()].ty)
+    let (u, k) = l.split(i)
+    let (b, disp) = l.addr(a, mk, u, k)?
+    let x: Ins = ins(.Store, .No)
+    x.cc = mk
+    x.a = b
+    x.b = v
+    x.imm = disp
+    let _ = l.f.append(l.f.cur, x)?
+    // Only another constant distance from the same value is certain to be another element
+    l.forget(a, u, k, 1i64)
+    let held: u32 = match mk {
+        MK_F32 | MK_F64 | MK_I32 => v,
+        MK_U32 => l.f.un(.Uxtw, .I, v)?,
+        _ => {
+            let m: u32 = l.f.const_i(if mk == MK_U16 { 0xFFFFi64 } else { 0xFFi64 })?
+            l.f.bin(.And, .I, v, m)?
+        },
+    }
+    if l.avail.len() < MAX_AVAIL { l.avail.push(Avail { arr: a, base: u, disp: k, val: held }) }
+}
+
+/// What storing `x` puts into an element.
+pub fn Lo.elem(mut l: Lo, x: Lx, av: bloodjs.AV, t: bloodjs.TaKind) -> u32 fails { bloodjs.JsError } {
+    match t {
+        .F32 => {
+            let v: u32 = l.to_f(x)?
+            l.f.un(.Narrow, .S, v)?
+        },
+        .F64 | .Js => l.to_f(x)?,
+        _ => l.to_i32(x, av)?,
+    }
+}
+
+priv fn Lo.count(mut l: Lo, g: bloodjs.Aot, a: u32) -> u32 fails { bloodjs.JsError } {
+    if a == 0u32 { l.len } else { l.f.const_i(g.arrs[a.to_u64()].len.to_i64())? }
+}
+
+priv fn Lo.lx_load(mut l: Lo, g: bloodjs.Aot, n: bloodjs.INode) -> Lx fails { bloodjs.JsError } {
+    let ty: bloodjs.TaKind = g.arrs[n.v.to_u64()].ty
+    let iav: bloodjs.AV = g.nval[n.a.to_u64()]
+    if iav.is_boolish() { fail jit_err("indexing with a boolean is not supported") }
+    let x: Lx = l.lx(g, n.a)?
+    let i: u32 = l.index(x, iav)?
+    let r: bloodjs.Rp = if bloodjs.em_is_float(ty) { .F64 } else { .Int }
+    if l.index_ok(g, n.v, iav) {
+        let v: u32 = l.load(g, n.v, i)?
+        return lx_v(if ty == .F32 { l.f.un(.Widen, .F, v)? } else { v }, r)
+    }
+    let len: u32 = l.count(g, n.v)?
+    let (yes, no) = l.branch(cc_int(CC_LO, i, len))
+    l.enter(yes)?
+    l.arm()
+    let got: u32 = l.load(g, n.v, i)?
+    if ty == .F32 { got = l.f.un(.Widen, .F, got)? }
+    l.arm_end()
+    let a: Edge = l.leave()
+    l.enter(no)?
+    l.arm()
+    let und: u32 = l.rp_default(if r == .Int { .IntU } else { .F64 })?
+    l.arm_end()
+    let b: Edge = l.leave()
+    let v: u32 = l.enter_with([move a, move b], [got, und], if r == .Int { .I } else { .F })?
+    lx_v(v, if r == .Int { .IntU } else { .F64 })
+}
+
+priv fn Lo.lx_store(mut l: Lo, g: bloodjs.Aot, n: bloodjs.INode) -> Lx fails { bloodjs.JsError } {
+    let ty: bloodjs.TaKind = g.arrs[n.v.to_u64()].ty
+    let iav: bloodjs.AV = g.nval[n.a.to_u64()]
+    let vav: bloodjs.AV = g.nval[n.b.to_u64()]
+    if iav.is_boolish() { fail jit_err("indexing with a boolean is not supported") }
+    if iav.und { fail jit_err("the index of an assignment may be undefined") }
+    if ty == .Js && (vav.und || vav.is_boolish()) { fail jit_err("an array may only hold numbers") }
+    let ok: bool = l.index_ok(g, n.v, iav)
+    if ty == .Js && !ok && !iav.is_bottom() { fail jit_err("an assignment to an array may be out of range") }
+    let ix: Lx = l.lx(g, n.a)?
+    let i: u32 = l.index(ix, iav)?
+    let x: Lx = l.lx(g, n.b)?
+    let v: u32 = l.elem(x, vav, ty)?
+    if ok {
+        l.store(g, n.v, i, v)?
+        return x
+    }
+    let len: u32 = l.count(g, n.v)?
+    let (yes, no) = l.branch(cc_int(CC_LO, i, len))
+    l.enter(yes)?
+    l.arm()
+    l.store(g, n.v, i, v)?
+    l.arm_end()
+    let es: Vec<Edge> = no
+    es.push(l.leave())
+    l.enter(es)?
+    x
+}
+
+/// The start or end of `fill`: counted from the end when negative, then clamped to the array.
+priv fn Lo.rel(mut l: Lo, x: u32, len: u32) -> u32 fails { bloodjs.JsError } {
+    let n: u32 = l.f.un(.I2F, .F, len)?
+    let z: u32 = l.f.const_f(0.0)?
+    let zi: u32 = l.f.const_i(0i64)?
+    let t: u32 = l.f.un(.FTrunc, .F, x)?
+    let back: u32 = l.f.bin(.FAdd, .F, t, n)?
+    let r: u32 = l.f.sel(.SelF, .F, CC_MI, t, z, back, t)?
+    let i: u32 = l.f.un(.F2I, .I, r)?
+    let low: u32 = l.f.sel(.SelF, .I, CC_GT, r, z, i, zi)?
+    l.f.sel(.SelF, .I, CC_GT, r, n, len, low)?
+}
+
+priv fn Lo.fill(mut l: Lo, g: bloodjs.Aot, n: bloodjs.INode) fails { bloodjs.JsError } {
+    let ty: bloodjs.TaKind = g.arrs[n.v.to_u64()].ty
+    let vav: bloodjs.AV = g.nval[n.a.to_u64()]
+    if ty == .Js && (vav.und || vav.is_boolish()) { fail jit_err("an array may only hold numbers") }
+    let x: Lx = l.lx(g, n.a)?
+    let len: u32 = l.count(g, n.v)?
+    let lo: u32 = l.f.const_i(0i64)?
+    let hi: u32 = len
+    if n.b != bloodjs.NO_NODE {
+        let y: Lx = l.lx(g, n.b)?
+        if y.r != .Und {
+            let v: u32 = l.to_f(y)?
+            lo = l.rel(v, len)?
+        }
+    }
+    if n.c != bloodjs.NO_NODE {
+        let z: Lx = l.lx(g, n.c)?
+        if z.r != .Und {
+            if g.nval[n.c.to_u64()].und { fail jit_err("the end of fill() may be undefined or NaN") }
+            let v: u32 = l.to_f(z)?
+            hi = l.rel(v, len)?
+        }
+    }
+    let mk: u32 = mk_of(ty)
+    let v: u32 = l.elem(x, vav, ty)?
+    let b: u32 = l.base(n.v)?
+    let p: Ins = ins(.AddSh, .I)
+    p.a = b
+    p.imm = mk_shift(mk).to_i64()
+    let q: Ins = p
+    p.b = lo
+    q.b = hi
+    let y: Ins = ins(.Fill, .No)
+    y.cc = mk
+    y.a = l.f.pure(p)?
+    y.c = l.f.pure(q)?
+    y.b = v
+    let _ = l.f.append(l.f.cur, y)?
+    l.forget(n.v, NONE - 1u32, 0i64, 1i64)
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+/// How much computing a pure expression costs, or TOO_DEAR when it must only run where it is written.
+priv fn lo_cost(g: bloodjs.Aot, id: u32) -> u32 {
+    let n: bloodjs.INode = g.node(id)
+    if n.eff { return TOO_DEAR }
+    let av: bloodjs.AV = g.nval[id.to_u64()]
+    if av.is_bottom() { return TOO_DEAR }
+    match n.op {
+        .Num | .Bool | .Undef | .Var | .Len => 0u32,
+        .Neg | .Pos | .Not | .BitNot => 1u32 + lo_cost(g, n.a),
+        .Bin => {
+            let own: u32 = match n.bop {
+                .Div => 3u32,
+                .Mod | .Pow => TOO_DEAR,
+                _ => 1u32,
+            }
+            own + lo_cost(g, n.a) + lo_cost(g, n.b)
+        },
+        .Cmp => 1u32 + lo_cost(g, n.a) + lo_cost(g, n.b),
+        .Cond => 1u32 + lo_cost(g, n.a) + lo_cost(g, n.b) + lo_cost(g, n.c),
+        .And | .Or => 1u32 + lo_cost(g, n.a) + lo_cost(g, n.b),
+        .Math => {
+            let sum: u32 = match n.mf {
+                .Abs | .Floor | .Ceil | .Trunc | .Fround | .Min | .Max | .Sign => 1u32,
+                .Sqrt | .Round => 3u32,
+                _ => TOO_DEAR,
+            }
+            for i in 0u32..n.b { sum += lo_cost(g, g.kids[(n.a + i).to_u64()]) }
+            sum
+        },
+        _ => TOO_DEAR,
+    }
+}
+
+pub fn Lo.lx_const(mut l: Lo, av: bloodjs.AV) -> Lx fails { bloodjs.JsError } {
+    if av.single() is .Some(x) { return lx_lit(x) }
+    if av.und { return lx_und() }
+    lx_v(l.f.const_i(if av.t { 1i64 } else { 0i64 })?, .Bool)
+}
+
+/// Evaluating this never finishes, says the analysis.
+priv fn Lo.never(mut l: Lo, g: bloodjs.Aot, id: u32) fails { bloodjs.JsError } {
+    l.discard(g, id)?
+    let _ = l.f.append(l.f.cur, ins(.Trap, .No))?
+}
+
+/// Representation for a value that comes from one of two places.
+priv fn lx_unify(av: bloodjs.AV, x: Lx, y: Lx) -> bloodjs.Rp fails { bloodjs.JsError } {
+    if av.is_boolish() || (av.is_bottom() && x.r == .Bool && y.r == .Bool) {
+        return bloodjs.rp_of(bloodjs.av_join(av, bloodjs.av_true()), true, "an expression")?
+    }
+    let n: bloodjs.AV = av
+    n.und = false
+    let intish: bool = (lx_intish(x) || x.r == .IntU || x.r == .Und) && (lx_intish(y) || y.r == .IntU || y.r == .Und)
+    if intish && n.fits_int() && !n.nz { return if av.und { .IntU } else { .Int } }
+    .F64
+}
+
+pub fn Lo.lx(mut l: Lo, g: bloodjs.Aot, id: u32) -> Lx fails { bloodjs.JsError } {
+    let n: bloodjs.INode = g.node(id)
+    let av: bloodjs.AV = g.nval[id.to_u64()]
+    if !l.over.is_empty() { for o in l.over { if o.node == id { return lx_v(l.lane_of(o.v)?, .F64) } } }
+    match n.op {
+        .Num => return lx_lit(n.num),
+        .Bool => return lx_v(l.f.const_i(if n.num != 0.0 { 1i64 } else { 0i64 })?, .Bool),
+        .Undef => return lx_und(),
+        _ => {},
+    }
+    if av.is_const() {
+        l.discard(g, id)?
+        return l.lx_const(av)?
+    }
+    if av.is_bottom() {
+        l.never(g, id)?
+        return lx_und()
+    }
+    match n.op {
+        .Num | .Bool | .Undef => lx_und(),
+        .Var => {
+            let r: bloodjs.Rp = bloodjs.em_var_rp(g, n.v)?
+            let v: u32 = l.env[n.v.to_u64()]
+            if v == NONE { fail jit_err("a variable is read before it has a value") }
+            lx_v(v, if r == .IntU && !av.und { .Int } else { r })
+        },
+        .Len => lx_v(l.len, .Int),
+        .Load => l.lx_load(g, n)?,
+        .Store => l.lx_store(g, n)?,
+        .Fill => {
+            l.fill(g, n)?
+            lx_und()
+        },
+        .Assign => l.assign(g, n, av, true)?,
+        .Bin => {
+            let x: Lx = l.lx(g, n.a)?
+            let y: Lx = l.lx(g, n.b)?
+            l.lx_bin(n.bop, av, g.nval[n.a.to_u64()], x, g.nval[n.b.to_u64()], y)?
+        },
+        .Neg => {
+            let x: Lx = l.lx(g, n.a)?
+            if lx_intish(x) && x.r != .Lit && av.fits_int() {
+                let v: u32 = l.f.un(.Neg, .I, x.v)?
+                if av.nz {
+                    let e: u32 = l.to_f(x)?
+                    return Lx { v, alt: l.f.un(.FNeg, .F, e)?, r: .IntZ, n: 0.0 }
+                }
+                return lx_v(v, .Int)
+            }
+            let e: u32 = l.to_f(x)?
+            lx_v(l.f.un(.FNeg, .F, e)?, .F64)
+        },
+        .Pos => l.to_num(l.lx(g, n.a)?)?,
+        .BitNot => {
+            let x: Lx = l.lx(g, n.a)?
+            let v: u32 = l.to_i32(x, g.nval[n.a.to_u64()])?
+            lx_v(l.f.un(.Not, .I, v)?, .Int)
+        },
+        .Not | .Cmp => {
+            let c: Cc = l.cc(g, id)?
+            lx_v(l.cc_val(c)?, .Bool)
+        },
+        .And | .Or | .Nullish => l.logical(g, id, n, av)?,
+        .Cond => {
+            let (t, e) = bloodjs.av_truth(g.nval[n.a.to_u64()])
+            if t != e {
+                l.discard(g, n.a)?
+                return l.lx(g, if t { n.b } else { n.c })?
+            }
+            if lo_cost(g, n.b) + lo_cost(g, n.c) <= IF_CONV_COST {
+                let c: Cc = l.cc(g, n.a)?
+                let x: Lx = l.lx(g, n.b)?
+                let y: Lx = l.lx(g, n.c)?
+                return l.pick_lx(c, av, x, y)?
+            }
+            let (yes, no) = l.cond(g, n.a)?
+            // Constants that the analysis did not follow can still settle it
+            if yes.is_empty() || no.is_empty() {
+                let k: u32 = if no.is_empty() { n.b } else { n.c }
+                l.enter(if no.is_empty() { yes } else { no })?
+                return l.lx(g, k)?
+            }
+            l.enter(yes)?
+            l.arm()
+            let x: Lx = l.lx(g, n.b)?
+            l.arm_end()
+            let ax: Edge = l.leave()
+            l.enter(no)?
+            l.arm()
+            let y: Lx = l.lx(g, n.c)?
+            l.arm_end()
+            let ay: Edge = l.leave()
+            l.join2(av, x, move ax, y, move ay)?
+        },
+        .Math => l.lx_math(g, n, av)?,
+        .Seq => {
+            l.discard(g, n.a)?
+            l.lx(g, n.b)?
+        },
+        .Call => l.call(g, n, av, true)?,
+    }
+}
+
+priv fn Lo.pick_lx(mut l: Lo, c: Cc, av: bloodjs.AV, x: Lx, y: Lx) -> Lx fails { bloodjs.JsError } {
+    let r: bloodjs.Rp = lx_unify(av, x, y)?
+    let a: u32 = l.conv(x, r)?
+    let b: u32 = l.conv(y, r)?
+    lx_v(l.pick(c, rp_ty(r), a, b)?, r)
+}
+
+/// Convert in a block that has already ended.
+priv fn Lo.conv_at(mut l: Lo, blk: u32, x: Lx, r: bloodjs.Rp) -> u32 fails { bloodjs.JsError } {
+    let was: u32 = l.f.cur
+    l.f.cur = blk
+    l.f.push_scope()
+    let v: u32 = l.conv(x, r)?
+    l.f.pop_scope(false)
+    l.f.cur = was
+    v
+}
+
+/// The value of an expression that took one of two ways.
+priv fn Lo.join2(mut l: Lo, av: bloodjs.AV, x: Lx, move ax: Edge, y: Lx, move ay: Edge) -> Lx fails { bloodjs.JsError } {
+    let r: bloodjs.Rp = lx_unify(av, x, y)?
+    let a: u32 = l.conv_at(ax.blk, x, r)?
+    let b: u32 = l.conv_at(ay.blk, y, r)?
+    lx_v(l.enter_with([move ax, move ay], [a, b], rp_ty(r))?, r)
+}
+
+/// ToNumber
+priv fn Lo.to_num(mut l: Lo, x: Lx) -> Lx fails { bloodjs.JsError } {
+    match x.r {
+        .Bool => lx_v(x.v, .Int),
+        .IntU => lx_v(l.to_f(x)?, .F64),
+        .Und => lx_lit(std.f64.NAN),
+        _ => x,
+    }
+}
+
+priv fn Lo.assign(mut l: Lo, g: bloodjs.Aot, n: bloodjs.INode, av: bloodjs.AV, want: bool) -> Lx fails { bloodjs.JsError } {
+    let x: Lx = l.lx(g, n.a)?
+    if !bloodjs.em_live(g, n.v) { return x }
+    let r: bloodjs.Rp = bloodjs.em_var_rp(g, n.v)?
+    let v: u32 = l.conv(x, r)?
+    l.env[n.v.to_u64()] = v
+    // The variable drops an undefined that nothing reads from it, but this expression still has that value
+    if want && av.und && r != .IntU && r != .F64 { return x }
+    lx_v(v, if r == .IntU && !av.und { .Int } else { r })
+}
+
+priv fn Lo.lx_bin(mut l: Lo, op: bloodjs.BinOp, av: bloodjs.AV, xav: bloodjs.AV, x: Lx, yav: bloodjs.AV, y: Lx) -> Lx fails { bloodjs.JsError } {
+    let ints: bool = lx_intish(x) && lx_intish(y)
+    match op {
+        .Add | .Sub => {
+            if ints && av.fits_int() && !av.nz {
+                let a: u32 = l.to_i(x)?
+                let b: u32 = l.to_i(y)?
+                return lx_v(l.f.bin(if op == .Add { .Add } else { .Sub }, .I, a, b)?, .Int)
+            }
+            let a: u32 = l.to_f(x)?
+            let b: u32 = l.to_f(y)?
+            lx_v(l.f.bin(if op == .Add { .FAdd } else { .FSub }, .F, a, b)?, .F64)
+        },
+        .Mul => {
+            let a: u32 = l.to_f(x)?
+            let b: u32 = l.to_f(y)?
+            let e: u32 = l.f.bin(.FMul, .F, a, b)?
+            if ints && av.fits_int() {
+                let i: u32 = l.to_i(x)?
+                let j: u32 = l.to_i(y)?
+                let v: u32 = l.f.bin(.Mul, .I, i, j)?
+                if av.nz { return Lx { v, alt: e, r: .IntZ, n: 0.0 } }
+                return lx_v(v, .Int)
+            }
+            lx_v(e, .F64)
+        },
+        .Mod => {
+            if ints && av.fits_int() && xav.fits_int() && yav.fits_int() && (yav.lo > 0.0 || yav.hi < 0.0) {
+                let i: u32 = l.to_i(x)?
+                let j: u32 = l.to_i(y)?
+                let v: u32 = l.irem(i, j, xav.lo >= 0.0)?
+                if !av.nz { return lx_v(v, .Int) }
+                if xav.nz {
+                    let a: u32 = l.to_f(x)?
+                    let b: u32 = l.to_f(y)?
+                    return Lx { v, alt: l.f.call(H_FMOD, [a, b])?, r: .IntZ, n: 0.0 }
+                }
+                // The remainder has the sign of the left side, also when it is zero
+                let z: u32 = l.f.const_i(0i64)?
+                let e: u32 = l.f.un(.I2F, .F, v)?
+                let m: u32 = l.f.un(.FAbs, .F, e)?
+                let nm: u32 = l.f.un(.FNeg, .F, m)?
+                return Lx { v, alt: l.f.sel(.SelI, .F, CC_LT, i, z, nm, m)?, r: .IntZ, n: 0.0 }
+            }
+            let a: u32 = l.to_f(x)?
+            let b: u32 = l.to_f(y)?
+            lx_v(l.f.call(H_FMOD, [a, b])?, .F64)
+        },
+        .Div => {
+            let a: u32 = l.to_f(x)?
+            let b: u32 = l.to_f(y)?
+            lx_v(l.f.bin(.FDiv, .F, a, b)?, .F64)
+        },
+        .Pow => {
+            let a: u32 = l.to_f(x)?
+            let b: u32 = l.to_f(y)?
+            lx_v(l.f.call(H_POW, [a, b])?, .F64)
+        },
+        .BitAnd | .BitOr | .BitXor => {
+            let a: u32 = l.to_i32(x, xav)?
+            let b: u32 = l.to_i32(y, yav)?
+            let o: JOp = if op == .BitAnd { .And } else if op == .BitOr { .Or } else { .Xor }
+            lx_v(l.f.bin(o, .I, a, b)?, .Int)
+        },
+        .Shl => {
+            let a: u32 = l.to_i32(x, xav)?
+            let k: u32 = l.shift(y, yav)?
+            let v: u32 = l.f.bin(.Lsl, .I, a, k)?
+            if y.r == .Lit {
+                let p: f64 = 2.0f64.pow((bloodjs.aot_const_i32(y.n) & 31i32).to_f64())
+                if xav.has() && !xav.nan && !xav.und && xav.lo * p >= -bloodjs.AV_2_31 && xav.hi * p <= bloodjs.AV_2_31 - 1.0 { return lx_v(v, .Int) }
+            }
+            lx_v(l.f.un(.Sxtw, .I, v)?, .Int)
+        },
+        .Shr => {
+            let a: u32 = l.to_i32(x, xav)?
+            let k: u32 = l.shift(y, yav)?
+            lx_v(l.f.bin(.Asr, .I, a, k)?, .Int)
+        },
+        _ => {
+            let a: u32 = l.to_u32(x, xav)?
+            let k: u32 = l.shift(y, yav)?
+            lx_v(l.f.bin(.Lsr, .I, a, k)?, .Int)
+        },
+    }
+}
+
+/// How far a shift goes: the low five bits.
+priv fn Lo.shift(mut l: Lo, y: Lx, yav: bloodjs.AV) -> u32 fails { bloodjs.JsError } {
+    if y.r == .Lit { return l.f.const_i((bloodjs.aot_const_i32(y.n) & 31i32).to_i64())? }
+    let v: u32 = l.to_i32(y, yav)?
+    let m: u32 = l.f.const_i(31i64)?
+    l.f.bin(.And, .I, v, m)?
+}
+
+priv fn Lo.irem(mut l: Lo, a: u32, b: u32, pos: bool) -> u32 fails { bloodjs.JsError } {
+    let y: Ins = l.f.at(b)
+    if pos && y.op == .ConstI && y.imm > 0i64 && (y.imm & (y.imm - 1i64)) == 0i64 {
+        let m: u32 = l.f.const_i(y.imm - 1i64)?
+        return l.f.bin(.And, .I, a, m)?
+    }
+    l.f.bin(.Rem, .I, a, b)?
+}
+
+priv fn Lo.logical(mut l: Lo, g: bloodjs.Aot, id: u32, n: bloodjs.INode, av: bloodjs.AV) -> Lx fails { bloodjs.JsError } {
+    let aav: bloodjs.AV = g.nval[n.a.to_u64()]
+    if n.op != .Nullish && !av.is_num() && !av.und && av.is_boolish() {
+        let c: Cc = l.cc(g, id)?
+        return lx_v(l.cc_val(c)?, .Bool)
+    }
+    let (t, e) = bloodjs.av_truth(aav)
+    let run: bool = if n.op == .And { t } else if n.op == .Or { e } else { aav.und }
+    let skip: bool = if n.op == .And { e } else if n.op == .Or { t } else { aav.is_num() || aav.is_boolish() }
+    let x: Lx = l.lx(g, n.a)?
+    if !run { return x }
+    if !skip { return l.lx(g, n.b)? }
+    // The condition under which the right side runs
+    let c: Cc = if n.op == .Nullish {
+        if x.r == .IntU {
+            let min: u32 = l.f.const_i(std.i64.MIN)?
+            cc_int(CC_EQ, x.v, min)
+        } else {
+            if aav.nan { fail jit_err("?? may see undefined and NaN, which compiled code cannot tell apart") }
+            let v: u32 = l.to_f(x)?
+            cc_num(CC_VS, v, v)
+        }
+    } else if n.op == .And {
+        l.truthy(x, aav)?
+    } else {
+        cc_not(l.truthy(x, aav)?)
+    }
+    if lo_cost(g, n.b) <= IF_CONV_COST {
+        let y: Lx = l.lx(g, n.b)?
+        return l.pick_lx(c, av, y, x)?
+    }
+    let from: u32 = l.f.cur
+    let (yes, no) = l.branch(c)
+    if yes.is_empty() {
+        l.enter(no)?
+        return x
+    }
+    l.enter(yes)?
+    l.arm()
+    let y: Lx = l.lx(g, n.b)?
+    l.arm_end()
+    let ay: Edge = l.leave()
+    if no.is_empty() {
+        l.enter([move ay])?
+        return y
+    }
+    let r: bloodjs.Rp = lx_unify(av, x, y)?
+    let b: u32 = l.conv_at(ay.blk, y, r)?
+    let a: u32 = l.conv_at(from, x, r)?
+    let es: Vec<Edge> = no
+    es.push(move ay)
+    lx_v(l.enter_with(es, [a, b], rp_ty(r))?, r)
+}
+
+/// Evaluate for the truth value, as a comparison.
+pub fn Lo.cc(mut l: Lo, g: bloodjs.Aot, id: u32) -> Cc fails { bloodjs.JsError } {
+    let n: bloodjs.INode = g.node(id)
+    let av: bloodjs.AV = g.nval[id.to_u64()]
+    let (t, e) = bloodjs.av_truth(av)
+    if t != e {
+        l.discard(g, id)?
+        return cc_const(t)
+    }
+    if !t {
+        l.never(g, id)?
+        return cc_const(false)
+    }
+    match n.op {
+        .Not => cc_not(l.cc(g, n.a)?),
+        .Cmp => l.cmp(g, n)?,
+        .And | .Or => {
+            let and: bool = n.op == .And
+            let (at, af) = bloodjs.av_truth(g.nval[n.a.to_u64()])
+            if !at || !af {
+                l.discard(g, n.a)?
+                if at == and { return l.cc(g, n.b)? }
+                return cc_const(at)
+            }
+            if lo_cost(g, n.b) <= IF_CONV_COST {
+                let x: Cc = l.cc(g, n.a)?
+                let y: Cc = l.cc(g, n.b)?
+                if x.k < 2u32 { return if (x.k == 1u32) == and { y } else { x } }
+                if y.k < 2u32 { return if (y.k == 1u32) == and { x } else { y } }
+                let a: u32 = l.cc_val(x)?
+                let b: u32 = l.cc_val(y)?
+                let v: u32 = l.f.bin(if and { .And } else { .Or }, .I, a, b)?
+                return l.cc_of(v)?
+            }
+            // Made here, where they reach both ways out
+            let one: u32 = l.f.const_i(1i64)?
+            let zero: u32 = l.f.const_i(0i64)?
+            let (yes, no) = l.cond(g, id)?
+            l.enter(yes)?
+            if l.f.cur == NONE {
+                l.enter(no)?
+                return cc_const(false)
+            }
+            let es: Vec<Edge> = [l.leave()]
+            let vs: Vec<u32> = [one]
+            l.enter(no)?
+            if l.f.cur != NONE {
+                es.push(l.leave())
+                vs.push(zero)
+            }
+            let v: u32 = l.enter_with(es, vs, .I)?
+            l.cc_of(v)?
+        },
+        _ => {
+            let x: Lx = l.lx(g, id)?
+            l.truthy(x, av)?
+        },
+    }
+}
+
+/// Evaluate for the truth value, as the ways out of it.
+pub fn Lo.cond(mut l: Lo, g: bloodjs.Aot, id: u32) -> (Vec<Edge>, Vec<Edge>) fails { bloodjs.JsError } {
+    let n: bloodjs.INode = g.node(id)
+    let (t, e) = bloodjs.av_truth(g.nval[id.to_u64()])
+    if t && e {
+        if n.op == .Not {
+            let (yes, no) = l.cond(g, n.a)?
+            return (no, yes)
+        }
+        if n.op == .And || n.op == .Or {
+            let and: bool = n.op == .And
+            let (at, af) = bloodjs.av_truth(g.nval[n.a.to_u64()])
+            if at && af {
+                let (y1, n1) = l.cond(g, n.a)?
+                l.enter(if and { y1 } else { n1 })?
+                if l.f.cur == NONE { return (y1, n1) }
+                l.arm()
+                let (y2, n2) = l.cond(g, n.b)?
+                l.arm_end()
+                let yes: Vec<Edge> = y2
+                let no: Vec<Edge> = n2
+                if and { no.append_move(move n1) } else { yes.append_move(move y1) }
+                return (yes, no)
+            }
+        }
+    }
+    let c: Cc = l.cc(g, id)?
+    l.branch(c)
+}
+
+priv fn Lo.cmp(mut l: Lo, g: bloodjs.Aot, n: bloodjs.INode) -> Cc fails { bloodjs.JsError } {
+    let xav: bloodjs.AV = g.nval[n.a.to_u64()]
+    let yav: bloodjs.AV = g.nval[n.b.to_u64()]
+    let x: Lx = l.lx(g, n.a)?
+    let y: Lx = l.lx(g, n.b)?
+    let (ci, cf) = match n.bop {
+        .Lt => (CC_LT, CC_MI),
+        .Le => (CC_LE, CC_LS),
+        .Gt => (CC_GT, CC_GT),
+        .Ge => (CC_GE, CC_GE),
+        _ => {
+            let strict: bool = n.bop == .StrictEq || n.bop == .StrictNe
+            let c: Cc = l.equal(x, xav, y, yav, strict)?
+            return if n.bop == .Eq || n.bop == .StrictEq { c } else { cc_not(c) }
+        },
+    }
+    if lx_intish(x) && lx_intish(y) {
+        let a: u32 = l.to_i(x)?
+        let b: u32 = l.to_i(y)?
+        return cc_int(ci, a, b)
+    }
+    let a: u32 = l.to_f(x)?
+    let b: u32 = l.to_f(y)?
+    cc_num(cf, a, b)
+}
+
+priv fn lx_only_und(x: Lx, av: bloodjs.AV) -> bool { x.r == .Und || (av.und && !av.is_num() && !av.is_boolish()) }
+
+priv fn Lo.equal(mut l: Lo, x: Lx, xav: bloodjs.AV, y: Lx, yav: bloodjs.AV, strict: bool) -> Cc fails { bloodjs.JsError } {
+    if xav.is_bottom() || yav.is_bottom() { return cc_const(false) }
+    if lx_only_und(y, yav) || lx_only_und(x, xav) {
+        let flip: bool = lx_only_und(x, xav)
+        let av: bloodjs.AV = if flip { yav } else { xav }
+        let z: Lx = if flip { y } else { x }
+        if !av.und { return cc_const(false) }
+        if !av.is_num() && !av.is_boolish() { return cc_const(true) }
+        if z.r == .IntU {
+            let min: u32 = l.f.const_i(std.i64.MIN)?
+            return cc_int(CC_EQ, z.v, min)
+        }
+        if av.nan { fail jit_err("a comparison with undefined may see NaN, which compiled code cannot tell apart") }
+        let v: u32 = l.to_f(z)?
+        return cc_num(CC_VS, v, v)
+    }
+    if x.r == .Bool && y.r == .Bool { return cc_int(CC_EQ, x.v, y.v) }
+    if (x.r == .Bool || y.r == .Bool) && strict { return cc_const(false) }
+    if (lx_intish(x) || x.r == .IntU) && (lx_intish(y) || y.r == .IntU) {
+        let a: u32 = l.to_i(x)?
+        let b: u32 = l.to_i(y)?
+        return cc_int(CC_EQ, a, b)
+    }
+    let a: u32 = l.to_f(x)?
+    let b: u32 = l.to_f(y)?
+    if xav.und && yav.und {
+        if xav.nan || yav.nan { fail jit_err("a comparison may see undefined and NaN, which compiled code cannot tell apart") }
+        let eq: u32 = l.f.set_cc(.SetF, CC_EQ, a, b)?
+        let na: u32 = l.f.set_cc(.SetF, CC_VS, a, a)?
+        let nb: u32 = l.f.set_cc(.SetF, CC_VS, b, b)?
+        let both: u32 = l.f.bin(.And, .I, na, nb)?
+        let any: u32 = l.f.bin(.Or, .I, eq, both)?
+        return l.cc_of(any)?
+    }
+    cc_num(CC_EQ, a, b)
+}
+
+priv fn math_helper(f: bloodjs.MathFn) -> u32 {
+    match f {
+        .Sin => H_SIN,
+        .Cos => H_COS,
+        .Tan => H_TAN,
+        .Exp => H_EXP,
+        .Log => H_LN,
+        .Cbrt => H_CBRT,
+        .Log2 => H_LOG2,
+        .Log10 => H_LOG10,
+        .Expm1 => H_EXPM1,
+        .Log1p => H_LOG1P,
+        .Sinh => H_SINH,
+        .Cosh => H_COSH,
+        .Tanh => H_TANH,
+        .Asin => H_ASIN,
+        .Acos => H_ACOS,
+        .Atan => H_ATAN,
+        .Asinh => H_ASINH,
+        .Acosh => H_ACOSH,
+        .Atanh => H_ATANH,
+        _ => NONE,
+    }
+}
+
+priv fn Lo.lx_math(mut l: Lo, g: bloodjs.Aot, n: bloodjs.INode, av: bloodjs.AV) -> Lx fails { bloodjs.JsError } {
+    let xs: Vec<Lx> = []
+    let avs: Vec<bloodjs.AV> = []
+    let cnt: u64 = n.b.to_u64()
+    for i in 0u64..cnt {
+        let k: u32 = g.kids[n.a.to_u64() + i]
+        xs.push(l.lx(g, k)?)
+        avs.push(g.nval[k.to_u64()])
+    }
+    let x: Lx = xs[0]
+    let xav: bloodjs.AV = avs[0]
+    match n.mf {
+        .ToNum => return l.to_num(x)?,
+        .Floor | .Ceil | .Trunc | .Round => if lx_intish(x) { return x },
+        .Min | .Max => return l.min_max(n.mf == .Min, xs, avs)?,
+        .Imul => {
+            let a: u32 = l.to_i32(x, xav)?
+            let b: u32 = l.to_i32(xs[1], avs[1])?
+            let v: u32 = l.f.bin(.Mul, .I, a, b)?
+            return lx_v(l.f.un(.Sxtw, .I, v)?, .Int)
+        },
+        .Clz32 => {
+            let a: u32 = l.to_u32(x, xav)?
+            return lx_v(l.f.un(.Clz32, .I, a)?, .Int)
+        },
+        .IsNan => if x.r == .Bool || lx_intish(x) { return lx_v(l.f.const_i(0i64)?, .Bool) },
+        .NumIsNan => if av.t && av.f && xav.und { fail jit_err("Number.isNaN may see undefined and NaN, which compiled code cannot tell apart") },
+        _ => {},
+    }
+    let v: u32 = l.to_f(x)?
+    if n.mf == .Abs && lx_intish(x) {
+        // Exact either way; the integer form keeps later arithmetic in integers
+        let i: u32 = l.to_i(x)?
+        let z: u32 = l.f.const_i(0i64)?
+        let m: u32 = l.f.un(.Neg, .I, i)?
+        return lx_v(l.f.sel(.SelI, .I, CC_LT, i, z, m, i)?, .Int)
+    }
+    let r: u32 = match n.mf {
+        .Sqrt => l.f.un(.FSqrt, .F, v)?,
+        .Abs => l.f.un(.FAbs, .F, v)?,
+        .Floor => l.f.un(.FFloor, .F, v)?,
+        .Ceil => l.f.un(.FCeil, .F, v)?,
+        .Trunc => l.f.un(.FTrunc, .F, v)?,
+        .Round => {
+            // floor(x), or one more when that is at least half away. -(-1 - floor(x)) is floor(x) + 1
+            // with the -0 that JS wants for [-0.5, 0)
+            let lo: u32 = l.f.un(.FFloor, .F, v)?
+            let d: u32 = l.f.bin(.FSub, .F, v, lo)?
+            let half: u32 = l.f.const_f(0.5)?
+            let m1: u32 = l.f.const_f(-1.0)?
+            let up: u32 = l.f.bin(.FSub, .F, m1, lo)?
+            let hi: u32 = l.f.un(.FNeg, .F, up)?
+            l.f.sel(.SelF, .F, CC_MI, d, half, lo, hi)?
+        },
+        .Sign => {
+            let z: u32 = l.f.const_f(0.0)?
+            let p: u32 = l.f.const_f(1.0)?
+            let m: u32 = l.f.const_f(-1.0)?
+            let low: u32 = l.f.sel(.SelF, .F, CC_MI, v, z, m, v)?
+            l.f.sel(.SelF, .F, CC_GT, v, z, p, low)?
+        },
+        .Fround => {
+            let s: u32 = l.f.un(.Narrow, .S, v)?
+            l.f.un(.Widen, .F, s)?
+        },
+        .Hypot => {
+            if cnt == 1u64 {
+                l.f.un(.FAbs, .F, v)?
+            } else if cnt == 2u64 {
+                let w: u32 = l.to_f(xs[1])?
+                l.f.bin(.Hypot, .F, v, w)?
+            } else {
+                if cnt > 8u64 { fail jit_err("Math.hypot of more than 8 numbers") }
+                // A zero adds nothing
+                let vs: Vec<u32> = []
+                for y in xs { vs.push(l.to_f(y)?) }
+                while vs.len() < 8u64 { vs.push(l.f.const_f(0.0)?) }
+                l.f.call(H_HYPOT8, move vs)?
+            }
+        },
+        .Atan2 | .Pow => {
+            let w: u32 = l.to_f(xs[1])?
+            l.f.call(if n.mf == .Pow { H_POW } else { H_ATAN2 }, [v, w])?
+        },
+        .IsNan | .NumIsNan => return lx_v(l.f.set_cc(.SetF, CC_VS, v, v)?, .Bool),
+        .IsFinite | .NumIsFinite => {
+            let m: u32 = l.f.un(.FAbs, .F, v)?
+            let inf: u32 = l.f.const_f(std.f64.INFINITY)?
+            return lx_v(l.f.set_cc(.SetF, CC_MI, m, inf)?, .Bool)
+        },
+        .NumIsInteger | .NumIsSafeInteger => {
+            let m: u32 = l.f.un(.FAbs, .F, v)?
+            let t: u32 = l.f.un(.FTrunc, .F, v)?
+            let top: u32 = l.f.const_f(if n.mf == .NumIsInteger { std.f64.MAX } else { 9007199254740991.0 })?
+            let a: u32 = l.f.set_cc(.SetF, CC_LS, m, top)?
+            let b: u32 = l.f.set_cc(.SetF, CC_EQ, t, v)?
+            return lx_v(l.f.bin(.And, .I, a, b)?, .Bool)
+        },
+        _ => {
+            let h: u32 = math_helper(n.mf)
+            if h == NONE { fail jit_err("a Math function is not supported") }
+            l.f.call(h, [v])?
+        },
+    }
+    lx_v(r, .F64)
+}
+
+priv fn Lo.min_max(mut l: Lo, min: bool, xs: Vec<Lx>, avs: Vec<bloodjs.AV>) -> Lx fails { bloodjs.JsError } {
+    let r: Lx = xs[0]
+    let rav: bloodjs.AV = bloodjs.av_tonum(avs[0])
+    for i in 1u64..xs.len() {
+        let y: Lx = xs[i]
+        let yav: bloodjs.AV = bloodjs.av_tonum(avs[i])
+        r = if lx_intish(r) && lx_intish(y) && !rav.nz && !yav.nz {
+            let a: u32 = l.to_i(r)?
+            let b: u32 = l.to_i(y)?
+            lx_v(l.f.sel(.SelI, .I, if min { CC_LT } else { CC_GT }, a, b, a, b)?, .Int)
+        } else {
+            let a: u32 = l.to_f(r)?
+            let b: u32 = l.to_f(y)?
+            lx_v(l.f.bin(if min { .FMin } else { .FMax }, .F, a, b)?, .F64)
+        }
+        rav = if min { bloodjs.av_min(rav, yav) } else { bloodjs.av_max(rav, yav) }
+    }
+    if xs.len() == 1u64 && (r.r == .Bool || r.r == .IntU) { return lx_v(l.to_f(r)?, .F64) }
+    if r.r == .Und { lx_lit(std.f64.NAN) } else { r }
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+// ---------------------------------------------------------------------------
+
+/// Run a function's body here. Returns its value, or NONE when it has none.
+priv fn Lo.inline(mut l: Lo, g: bloodjs.Aot, fi: u32, ret: Option<bloodjs.Rp>) -> u32 fails { bloodjs.JsError } {
+    let f: u64 = fi.to_u64()
+    for i in 0u64..g.fns[f].vars.len() {
+        let v: u32 = g.fns[f].vars[i]
+        if bloodjs.em_live(g, v) {
+            let r: bloodjs.Rp = bloodjs.em_var_rp(g, v)?
+            l.env[v.to_u64()] = l.conv(lx_und(), r)?
+        }
+    }
+    let was_left: bool = l.left
+    let was_returned: bool = l.returned
+    l.returned = false
+    l.frames.push(Fr { kind: .Func, brk: [], cont: [], vals: [], ret, sid: bloodjs.NO_NODE })
+    l.f.push_scope()
+    l.list(g, g.fns[f].body)?
+    if l.f.cur != NONE {
+        let v: u32 = if ret is .Some(r) { l.rp_default(r)? } else { NONE }
+        let e: Edge = l.leave()
+        let top: u64 = l.frames.len() - 1u64
+        l.frames[top].brk.push(move e)
+        l.frames[top].vals.push(v)
+    }
+    let fr: Fr = l.frames.pop() catch { NotFound { .. } => fail jit_err("no function") }
+    l.f.pop_scope(fr.brk.len() == 1u64)
+    // Returning early only skips the rest of the function
+    l.left = was_left
+    l.returned = was_returned
+    if fr.brk.is_empty() { return NONE }
+    let ty: Ty = if ret is .Some(r) { rp_ty(r) } else { .No }
+    if ret is .Some(_) { l.enter_with(fr.brk, fr.vals, ty)? } else {
+        l.enter(fr.brk)?
+        NONE
+    }
+}
+
+priv fn Lo.call(mut l: Lo, g: bloodjs.Aot, n: bloodjs.INode, av: bloodjs.AV, want: bool) -> Lx fails { bloodjs.JsError } {
+    let f: u64 = n.v.to_u64()
+    let vals: Vec<Lx> = []
+    for i in 0u64..n.b.to_u64() { vals.push(l.lx(g, g.kids[n.a.to_u64() + i])?) }
+    let was: Vec<u32> = l.env.clone()
+    for i in 0u64..vals.len() {
+        let p: u32 = g.fns[f].params[i]
+        if bloodjs.em_live(g, p) {
+            let r: bloodjs.Rp = bloodjs.em_var_rp(g, p)?
+            l.env[p.to_u64()] = l.conv(vals[i], r)?
+        }
+    }
+    let ret: Option<bloodjs.Rp> = bloodjs.em_ret_rp(g, n.v)?
+    let v: u32 = l.inline(g, n.v, ret)?
+    if l.f.cur == NONE {
+        // It never returns. What follows is never run, but it still has to be somewhere
+        l.f.cur = l.f.new_blk()
+        l.env = was
+        l.avail = []
+        let _ = l.f.append(l.f.cur, ins(.Trap, .No))?
+        return if ret is .Some(r) && want { lx_v(l.rp_default(r)?, r) } else { lx_und() }
+    }
+    for i in 0u64..was.len() { if i >= g.vars.len() || g.vars[i].kind != .Module { l.env[i] = was[i] } }
+    let .Some(r) = ret else { return lx_und() }
+    lx_v(v, if r == .IntU && !av.und { .Int } else { r })
+}
+
+/// Do only what an expression does.
+priv fn Lo.discard(mut l: Lo, g: bloodjs.Aot, id: u32) fails { bloodjs.JsError } {
+    if !g.eff(id) { return }
+    let n: bloodjs.INode = g.node(id)
+    let av: bloodjs.AV = g.nval[id.to_u64()]
+    match n.op {
+        .Assign => {
+            if !bloodjs.em_live(g, n.v) { return l.discard(g, n.a)? }
+            let _ = l.assign(g, n, av, false)?
+        },
+        .Store => {
+            let _ = l.lx_store(g, n)?
+        },
+        .Fill => l.fill(g, n)?,
+        .Seq => {
+            l.discard(g, n.a)?
+            l.discard(g, n.b)?
+        },
+        .Call => {
+            let _ = l.call(g, n, av, false)?
+        },
+        .And | .Or | .Cond => {
+            let (t, e) = bloodjs.av_truth(g.nval[n.a.to_u64()])
+            let on: u32 = if n.op == .Or { bloodjs.NO_NODE } else { n.b }
+            let off: u32 = if n.op == .Or { n.b } else if n.op == .Cond { n.c } else { bloodjs.NO_NODE }
+            if t != e {
+                l.discard(g, n.a)?
+                let k: u32 = if t { on } else { off }
+                if k != bloodjs.NO_NODE { l.discard(g, k)? }
+                return
+            }
+            if !t { return l.discard(g, n.a)? }
+            let (yes, no) = l.cond(g, n.a)?
+            let out: Vec<Edge> = []
+            l.discard_arm(g, move yes, on, mut out)?
+            l.discard_arm(g, move no, off, mut out)?
+            l.enter(out)?
+        },
+        .Nullish => {
+            let _ = l.logical(g, id, n, av)?
+        },
+        .Bin | .Cmp | .Neg | .Pos | .Not | .BitNot | .Math | .Load => {
+            if n.op == .Math {
+                for i in 0u32..n.b { l.discard(g, g.kids[(n.a + i).to_u64()])? }
+            } else {
+                l.discard(g, n.a)?
+                if n.b != bloodjs.NO_NODE { l.discard(g, n.b)? }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn Lo.discard_arm(mut l: Lo, g: bloodjs.Aot, move es: Vec<Edge>, id: u32, mut out: Vec<Edge>) fails { bloodjs.JsError } {
+    if id == bloodjs.NO_NODE || !g.eff(id) {
+        out.append_move(move es)
+        return
+    }
+    l.enter(es)?
+    if l.f.cur == NONE { return }
+    l.arm()
+    l.discard(g, id)?
+    l.arm_end()
+    out.push(l.leave())
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+/// Lower a list. Afterwards `f.cur` is NONE when its end cannot be reached.
+priv fn Lo.list(mut l: Lo, g: bloodjs.Aot, li: u32) fails { bloodjs.JsError } {
+    for i in 0u64..g.lists[li.to_u64()].len() {
+        if l.f.cur == NONE { return }
+        let sid: u32 = g.lists[li.to_u64()][i]
+        // The analysis stops where nothing can follow
+        if !g.seen[sid.to_u64()] { return l.stop()? }
+        l.stmt(g, sid)?
+    }
+}
+
+/// Which arrays running a list may write.
+priv fn writes_list(g: bloodjs.Aot, li: u32, mut out: Vec<bool>, mut done: Vec<bool>) {
+    if li == bloodjs.NO_NODE { return }
+    for sid in g.lists[li.to_u64()] {
+        if !g.seen[sid.to_u64()] { return }
+        let s: bloodjs.IStmt = g.stmts[sid.to_u64()]
+        match s.k {
+            .Expr | .Decl | .Return => writes_node(g, s.a, mut out, mut done),
+            .If => {
+                writes_node(g, s.a, mut out, mut done)
+                writes_list(g, s.b, mut out, mut done)
+                writes_list(g, s.c, mut out, mut done)
+            },
+            .Loop => writes_loop(g, s, mut out, mut done),
+            .Switch => {
+                writes_node(g, s.a, mut out, mut done)
+                for c in g.cases[s.b.to_u64()] { writes_list(g, c, mut out, mut done) }
+            },
+            .Scope => writes_list(g, s.b, mut out, mut done),
+            .Break | .Continue => {},
+        }
+    }
+}
+
+priv fn writes_loop(g: bloodjs.Aot, s: bloodjs.IStmt, mut out: Vec<bool>, mut done: Vec<bool>) {
+    writes_node(g, s.a, mut out, mut done)
+    writes_list(g, s.b, mut out, mut done)
+    writes_list(g, s.c, mut out, mut done)
+}
+
+priv fn writes_node(g: bloodjs.Aot, id: u32, mut out: Vec<bool>, mut done: Vec<bool>) {
+    if !g.eff(id) { return }
+    let n: bloodjs.INode = g.node(id)
+    match n.op {
+        .Store | .Fill => out[n.v.to_u64()] = true,
+        .Call => if !done[n.v.to_u64()] {
+            done[n.v.to_u64()] = true
+            writes_list(g, g.fns[n.v.to_u64()].body, mut out, mut done)
+        },
+        _ => {},
+    }
+    if n.op == .Math || n.op == .Call {
+        for i in 0u32..n.b { writes_node(g, g.kids[(n.a + i).to_u64()], mut out, mut done) }
+        return
+    }
+    writes_node(g, n.a, mut out, mut done)
+    writes_node(g, n.b, mut out, mut done)
+    writes_node(g, n.c, mut out, mut done)
+}
+
+/// Whether running a list does nothing but assign a few cheap values to variables.
+priv fn only_assigns(g: bloodjs.Aot, li: u32, mut cost: u32) -> bool {
+    if li == bloodjs.NO_NODE { return true }
+    for sid in g.lists[li.to_u64()] {
+        let s: bloodjs.IStmt = g.stmts[sid.to_u64()]
+        if !g.seen[sid.to_u64()] || s.k != .Expr { return false }
+        let n: bloodjs.INode = g.node(s.a)
+        if n.op != .Assign { return false }
+        cost += 1u32 + lo_cost(g, n.a)
+        if cost > IF_CONV_COST { return false }
+    }
+    true
+}
+
+priv fn Lo.if_stmt(mut l: Lo, g: bloodjs.Aot, sid: u32, s: bloodjs.IStmt) fails { bloodjs.JsError } {
+    let (t, e) = bloodjs.av_truth(g.nval[s.a.to_u64()])
+    if t != e {
+        l.discard(g, s.a)?
+        let k: u32 = if t { s.b } else { s.c }
+        if k != bloodjs.NO_NODE { l.list(g, k)? }
+        return
+    }
+    if l.simd && l.frames.len() > 0u64 {
+        let fr: u64 = l.frames.len() - 1u64
+        if l.frames[fr].kind == .Loop && bloodjs.aot_can_select(g, l.frames[fr].sid, sid) { return l.select(g, s, NONE)? }
+    }
+    let cost: u32 = 0u32
+    if t && lo_cost(g, s.a) <= IF_CONV_COST && only_assigns(g, s.b, mut cost) && only_assigns(g, s.c, mut cost) {
+        // Both sides are cheap and touch nothing but variables: compute both and pick
+        let c: Cc = l.cc(g, s.a)?
+        let was: Vec<u32> = l.env.clone()
+        l.list(g, s.b)?
+        let yes: Vec<u32> = std.mem.replace(mut l.env, was)
+        if s.c != bloodjs.NO_NODE { l.list(g, s.c)? }
+        for i in 0u64..yes.len() {
+            if yes[i] == l.env[i] { continue }
+            if yes[i] == NONE || l.env[i] == NONE {
+                l.env[i] = NONE
+                continue
+            }
+            l.env[i] = l.pick(c, l.f.at(yes[i]).ty, yes[i], l.env[i])?
+        }
+        return
+    }
+    let (yes, no) = l.cond(g, s.a)?
+    let out: Vec<Edge> = []
+    l.arm_list(g, move yes, s.b, mut out)?
+    l.arm_list(g, move no, s.c, mut out)?
+    l.enter(out)?
+}
+
+priv fn Lo.arm_list(mut l: Lo, g: bloodjs.Aot, move es: Vec<Edge>, li: u32, mut out: Vec<Edge>) fails { bloodjs.JsError } {
+    if li == bloodjs.NO_NODE || g.lists[li.to_u64()].is_empty() {
+        out.append_move(move es)
+        return
+    }
+    l.enter(es)?
+    if l.f.cur == NONE { return }
+    l.arm()
+    l.list(g, li)?
+    l.arm_end()
+    if l.f.cur != NONE { out.push(l.leave()) }
+}
+
+pub fn Lo.stmt(mut l: Lo, g: bloodjs.Aot, sid: u32) fails { bloodjs.JsError } {
+    let s: bloodjs.IStmt = g.stmts[sid.to_u64()]
+    match s.k {
+        .Expr => l.discard(g, s.a)?,
+        .Decl => {
+            if !bloodjs.em_live(g, s.v) { return l.discard(g, s.a)? }
+            let x: Lx = l.lx(g, s.a)?
+            let r: bloodjs.Rp = bloodjs.em_var_rp(g, s.v)?
+            l.env[s.v.to_u64()] = l.conv(x, r)?
+        },
+        .If => {
+            let simd: bool = l.simd
+            if bloodjs.aot_runs_once(g, s) { l.simd = false }
+            l.if_stmt(g, sid, s)?
+            l.simd = simd
+        },
+        .Loop => {
+            if l.simd && l.fast { l.vector_loop(g, sid, s)? }
+            if l.f.cur != NONE { l.loop_stmt(g, sid, s)? }
+        },
+        .Scope => l.list(g, s.b)?,
+        .Switch => l.switch_stmt(g, s)?,
+        .Break => {
+            l.left = true
+            let e: Edge = l.leave()
+            let n: u64 = l.frames.len()
+            if n == 0u64 || l.frames[n - 1u64].kind == .Func { fail jit_err("break outside a loop") }
+            l.frames[n - 1u64].brk.push(move e)
+        },
+        .Continue => {
+            l.left = true
+            let e: Edge = l.leave()
+            let k: u64 = l.frames.len()
+            while k > 0u64 && l.frames[k - 1u64].kind == .Switch { k -= 1u64 }
+            if k == 0u64 || l.frames[k - 1u64].kind != .Loop { fail jit_err("continue outside a loop") }
+            l.frames[k - 1u64].cont.push(move e)
+        },
+        .Return => {
+            l.left = true
+            l.returned = true
+            let k: u64 = l.frames.len()
+            while k > 0u64 && l.frames[k - 1u64].kind != .Func { k -= 1u64 }
+            if k == 0u64 { fail jit_err("return outside a function") }
+            let v: u32 = NONE
+            if l.frames[k - 1u64].ret is .Some(r) {
+                let x: Lx = if s.a == bloodjs.NO_NODE { lx_und() } else { l.lx(g, s.a)? }
+                v = l.conv(x, r)?
+            } else if s.a != bloodjs.NO_NODE {
+                l.discard(g, s.a)?
+            }
+            let e: Edge = l.leave()
+            l.frames[k - 1u64].brk.push(move e)
+            l.frames[k - 1u64].vals.push(v)
+        },
+    }
+}
+
+priv fn Lo.switch_stmt(mut l: Lo, g: bloodjs.Aot, s: bloodjs.IStmt) fails { bloodjs.JsError } {
+    let x: Lx = l.lx(g, s.a)?
+    let sel: u32 = l.to_i(x)?
+    l.frames.push(Fr { kind: .Switch, brk: [], cont: [], vals: [], ret: .None, sid: bloodjs.NO_NODE })
+    let n: u64 = g.cases[s.b.to_u64()].len()
+    let chk: Vec<Edge> = [l.leave()]   // still looking for the case
+    let fall: Vec<Edge> = []            // came out of the case before
+    l.cond += 1u32
+    for k in 0u64..n {
+        let body: u32 = g.cases[s.b.to_u64()][k]
+        if g.lists[body.to_u64()].is_empty() { continue }
+        l.enter(chk)?
+        l.f.push_scope()
+        let kc: u32 = l.f.const_i(k.to_i64())?
+        l.f.pop_scope(false)
+        let c: Cc = if l.f.is_const_i(sel) { cc_const(l.f.at(sel).imm <= k.to_i64()) } else { cc_int(CC_LE, sel, kc) }
+        let (yes, no) = l.branch(c)
+        chk = no
+        yes.append_move(move fall)
+        fall = []
+        l.enter(yes)?
+        if l.f.cur != NONE {
+            l.f.push_scope()
+            l.list(g, body)?
+            l.f.pop_scope(false)
+            if l.f.cur != NONE { fall.push(l.leave()) }
+        }
+        if chk.is_empty() && fall.is_empty() && k + 1u64 < n {
+            // Every way in has been taken
+            break
+        }
+        if chk.is_empty() {
+            // Only falling through is left
+            for j in k + 1u64..n {
+                let next: u32 = g.cases[s.b.to_u64()][j]
+                if g.lists[next.to_u64()].is_empty() { continue }
+                l.enter(fall)?
+                fall = []
+                if l.f.cur == NONE { break }
+                l.f.push_scope()
+                l.list(g, next)?
+                l.f.pop_scope(false)
+                if l.f.cur != NONE { fall.push(l.leave()) }
+            }
+            break
+        }
+    }
+    l.cond -= 1u32
+    let fr: Fr = l.frames.pop() catch { NotFound { .. } => fail jit_err("no switch") }
+    let out: Vec<Edge> = chk
+    out.append_move(move fall)
+    out.append_move(std.mem.take(mut fr.brk))
+    l.enter(out)?
+}
+
+priv fn Lo.loop_stmt(mut l: Lo, g: bloodjs.Aot, sid: u32, s: bloodjs.IStmt) fails { bloodjs.JsError } {
+    let out: Vec<Edge> = []
+    // `while` becomes `if` around `do while`, so that the block in front of the body only runs when the body does
+    let chk: bool = false
+    if !s.flag && s.a != bloodjs.NO_NODE {
+        let (t, e) = bloodjs.av_truth(g.nval[s.a.to_u64()])
+        if !t { return l.discard(g, s.a)? }
+        chk = e || g.eff(s.a)
+        if chk {
+            let (yes, no) = l.cond(g, s.a)?
+            out.append_move(move no)
+            l.enter(yes)?
+            if l.f.cur == NONE { return l.enter(out)? }
+        }
+    }
+    let cx: LoopCx = l.loop_open(g, sid, s)?
+    l.list(g, s.b)?
+    let top: u64 = l.frames.len() - 1u64
+    let ends: Vec<Edge> = std.mem.take(mut l.frames[top].cont)
+    l.f.pop_scope(ends.is_empty())
+    if l.f.cur != NONE { ends.push(l.leave()) }
+    for e in mut ends { e.avail = cx.kept.clone() }
+    l.enter(ends)?
+    let back: Vec<Edge> = []
+    if l.f.cur != NONE {
+        if s.flag {
+            if s.a == bloodjs.NO_NODE {
+                back.push(l.leave())
+            } else {
+                let (yes, no) = l.cond(g, s.a)?
+                back = yes
+                out.append_move(move no)
+            }
+        } else {
+            if s.c != bloodjs.NO_NODE { l.list(g, s.c)? }
+            if l.f.cur != NONE {
+                if chk {
+                    let (yes, no) = l.cond(g, s.a)?
+                    back = yes
+                    out.append_move(move no)
+                } else {
+                    back.push(l.leave())
+                }
+            }
+        }
+    }
+    l.loop_close(cx, back, mut out)?
+    l.enter(out)?
+}
+
+/// Start a loop here: what follows is its body, up to `loop_close`.
+pub fn Lo.loop_open(mut l: Lo, g: bloodjs.Aot, sid: u32, s: bloodjs.IStmt) -> LoopCx fails { bloodjs.JsError } {
+    let writes: Vec<bool> = []
+    let done: Vec<bool> = []
+    for _ in 0u64..g.arrs.len() { writes.push(false) }
+    for _ in 0u64..g.fns.len() { done.push(false) }
+    writes_loop(g, s, mut writes, mut done)
+
+    l.f.push_scope()
+    let into: Edge = l.leave()
+    let pre: u32 = l.f.new_blk()
+    l.link(into, pre)
+    let id: u32 = l.f.loops.len().to_u32()
+    l.f.loops.push(LoopInfo {
+        parent: if l.f.open.is_empty() { NONE } else { l.f.open[l.f.open.len() - 1u64] },
+        pos: l.f.open.len().to_u32(),
+        pre,
+        scope: l.f.scope(),
+    })
+    l.f.open.push(id)
+    let kept: Vec<Avail> = []
+    for a in l.avail { if !writes[(a.arr & ~VTAG).to_u64()] { kept.push(a) } }
+    l.avail = kept.clone()
+    l.loop_writes.push(move writes)
+    l.loop_loads.push([])
+    let was_cond: u32 = l.cond
+    let was_left: bool = l.left
+    l.cond = 0u32
+    l.left = false
+
+    let head: u32 = l.f.new_blk()
+    l.f.blks[pre.to_u64()].t = .Jump
+    l.f.blks[pre.to_u64()].s1 = head
+    l.f.blks[head.to_u64()].preds.push(pre)
+    l.f.cur = head
+    let phis: Vec<(u32, u32)> = []
+    for v in g.sets[s.v.to_u64()] {
+        let x: u32 = l.env[v.to_u64()]
+        if x == NONE || !bloodjs.em_live(g, v) { continue }
+        let had: bool = false
+        for p in phis { if p.0 == v { had = true } }
+        if had { continue }
+        let p: u32 = l.f.phi(head, l.f.at(x).ty, [x])?
+        l.env[v.to_u64()] = p
+        phis.push((v, p))
+    }
+    let start: Vec<u32> = l.env.clone()
+
+    l.frames.push(Fr { kind: .Loop, brk: [], cont: [], vals: [], ret: .None, sid })
+    l.f.push_scope()
+    l.f.push_scope()
+    LoopCx { head, kept: move kept, phis: move phis, start: move start, was_cond, was_left }
+}
+
+/// End a loop that these edges repeat, and add the ways that leave it to `out`.
+pub fn Lo.loop_close(mut l: Lo, cx: LoopCx, back: Vec<Edge>, mut out: Vec<Edge>) fails { bloodjs.JsError } {
+    for e in back {
+        l.link(e, cx.head)
+        for p in cx.phis {
+            let ai: u64 = l.f.at(p.1).c.to_u64()
+            let v: u32 = e.env[p.0.to_u64()]
+            if v == NONE { fail jit_err("a variable has no value at the end of a loop") }
+            l.f.args[ai].push(v)
+        }
+        for i in 0u64..cx.start.len() {
+            if cx.start[i] == NONE || e.env[i] == cx.start[i] { continue }
+            let known: bool = false
+            for p in cx.phis { if p.0.to_u64() == i { known = true } }
+            if !known { fail jit_err("a loop changes a variable it was not known to change") }
+        }
+    }
+    let fr: Fr = l.frames.pop() catch { NotFound { .. } => fail jit_err("no loop") }
+    out.append_move(std.mem.take(mut fr.brk))
+    l.f.pop_scope(false)
+    l.f.pop_scope(false)
+    let _ = l.f.open.pop() catch { NotFound { .. } => 0u32 }
+    let _ = l.loop_writes.pop() catch { NotFound { .. } => [] }
+    let _ = l.loop_loads.pop() catch { NotFound { .. } => [] }
+    l.cond = cx.was_cond
+    // `break` and `continue` only left this loop, but `return` left the ones around it as well
+    l.left = cx.was_left || l.returned
+}
+
+// ---------------------------------------------------------------------------
+// Module
+// ---------------------------------------------------------------------------
+
+/// Where the module's state is: one buffer with the variables first, then the arrays.
+pub struct Layout {
+    pub vars: Vec<u32>
+    pub arrs: Vec<u64>
+    pub bytes: u64
+}
+
+pub fn state_layout(g: bloodjs.Aot) -> Layout {
+    let at: u64 = 0u64
+    let vars: Vec<u32> = []
+    for i in 0u32..g.vars.len().to_u32() {
+        let kept: bool = g.vars[i.to_u64()].kind == .Module && bloodjs.em_live(g, i)
+        vars.push(if kept { at.to_u32() } else { NONE })
+        if kept { at += 8u64 }
+    }
+    let arrs: Vec<u64> = []
+    for a in g.arrs {
+        at = (at + 63u64) & ~63u64
+        // A multiple of 4096 fits in one `add`
+        let bytes: u64 = a.len << mk_shift(mk_of(a.ty)).to_u64()
+        if at + bytes > 4096u64 { at = (at + 4095u64) & ~4095u64 }
+        arrs.push(at)
+        if !a.host { at += bytes }
+    }
+    Layout { vars, arrs, bytes: at + 64u64 }
+}
+
+/// What to generate code for.
+@derive(Copy, Eq)
+pub enum Stage {
+    Init         // the module's top level
+    Step         // the systems, for transforms as long as the module needs
+    StepChecked  // the systems, for any transforms
+}
+
+/// Lower the module's initialisation, which gets the first `ctx.hud.score` as `dt`, or one step of its
+/// systems.
+pub fn lower_module(g: bloodjs.Aot, lay: Layout, stage: Stage, cpu: i32) -> Ir fails { bloodjs.JsError } {
+    let scalar: Vec<u32> = []
+    let simd: bool = stage == .Step
+    while true {
+        let l: Lo = Lo.start(g, lay, stage, scalar)
+        l.simd = simd
+        l.f.has_jscvt = cpu == CPU_ARM64_JS
+        l.f.x64 = cpu == CPU_X64
+        match (try l.module(g, lay, stage)) {
+            .Ok(_) => {
+                let f: Ir = l.f
+                f.clean()
+                f.fold_addresses()
+                return f
+            },
+            .Err(e) => {
+                // Vector loops are longer than plain ones: a module too large with them may fit without
+                if simd && l.f.ins.len() >= IR_MAX_INS {
+                    simd = false
+                } else if l.lost != bloodjs.NO_NODE {
+                    scalar.push(l.lost)
+                } else {
+                    fail e
+                }
+            },
+        }
+    }
+    fail jit_err("no code")
+}
+
+priv fn Lo.start(g: bloodjs.Aot, lay: Layout, stage: Stage, scalar: Vec<u32>) -> Lo {
+    let env: Vec<u32> = Vec.with_capacity(g.vars.len())
+    for _ in 0u64..g.vars.len() { env.push(NONE) }
+    Lo {
+        f: Ir.new(),
+        env,
+        avail: [],
+        frames: [],
+        fast: stage != .StepChecked,
+        st: 0u32,
+        tf: 0u32,
+        len: 0u32,
+        var_off: lay.vars.clone(),
+        arr_off: lay.arrs.clone(),
+        loop_writes: [],
+        loop_loads: [],
+        cond: 0u32,
+        left: false,
+        returned: false,
+        simd: false,
+        pairs: [],
+        over: [],
+        lane: 0i64,
+        scalar: scalar.clone(),
+        lost: bloodjs.NO_NODE,
+    }
+}
+
+priv fn Lo.module(mut l: Lo, g: bloodjs.Aot, lay: Layout, stage: Stage) fails { bloodjs.JsError } {
+    let init: bool = stage == .Init
+    let pars: Vec<u32> = []
+    for i in 0i64..6i64 {
+        let x: Ins = ins(if i < 4i64 { .ParI } else { .ParF }, if i < 4i64 { .I } else { .F })
+        x.imm = if i < 4i64 { i } else { i - 4i64 }
+        pars.push(l.f.append(0u32, x)?)
+    }
+    l.st = pars[0]
+    l.tf = pars[1]
+    l.len = pars[2]
+    l.env[bloodjs.HV_TICK.to_u64()] = pars[3]
+    l.env[bloodjs.HV_DT.to_u64()] = pars[4]
+    l.env[bloodjs.HV_TIME.to_u64()] = pars[5]
+    let first: Vec<u32> = []
+    for i in 0u32..g.vars.len().to_u32() {
+        let off: u32 = lay.vars[i.to_u64()]
+        if off == NONE {
+            first.push(NONE)
+            continue
+        }
+        let r: bloodjs.Rp = bloodjs.em_var_rp(g, i)?
+        let v: u32 = if init {
+            if i == bloodjs.HV_SCORE { pars[4] } else { l.rp_default(r)? }
+        } else {
+            let x: Ins = ins(.Load, rp_ty(r))
+            x.cc = if rp_ty(r) == .I { MK_I64 } else { MK_F64 }
+            x.a = l.st
+            x.imm = off.to_i64()
+            l.f.append(0u32, x)?
+        }
+        first.push(if init { NONE } else { v })
+        l.env[i.to_u64()] = v
+    }
+    if init {
+        let _ = l.inline(g, 0u32, .None)?
+    } else {
+        for s in g.systems {
+            if l.f.cur == NONE { break }
+            let _ = l.inline(g, s, .None)?
+        }
+    }
+    if l.f.cur != NONE {
+        for i in 0u64..g.vars.len() {
+            if lay.vars[i] == NONE || l.env[i] == first[i] { continue }
+            let x: Ins = ins(.Store, .No)
+            x.cc = if l.f.at(l.env[i]).ty == .I { MK_I64 } else { MK_F64 }
+            x.a = l.st
+            x.b = l.env[i]
+            x.imm = lay.vars[i].to_i64()
+            let _ = l.f.append(l.f.cur, x)?
+        }
+        let b: u64 = l.f.cur.to_u64()
+        l.f.blks[b].t = .Ret
+        l.f.blks[b].a = l.env[bloodjs.HV_SCORE.to_u64()]
+    }
+}
