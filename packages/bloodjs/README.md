@@ -113,7 +113,7 @@ The script runs synchronously, but `evalSync` returns a promise because the Wasm
 
 ## Performance
 
-A fresh sandbox that makes one async host call takes about **0.11 ms on Node** and 0.08 ms on Bun, on an Apple Silicon Mac. The same test with QuickJS-WASI takes about 0.42 ms on both.
+A fresh sandbox that makes one async host call takes about **0.20 ms on Node** and 0.13 ms on Bun, on a rented Linux x86-64 machine. The same test with QuickJS-WASI takes 0.67 ms and 0.95 ms.
 
 This is an interpreter, so long-running computation is much slower than in V8. [Full results and scripts](https://github.com/julionav/bloodjs/tree/main/benchmarks).
 

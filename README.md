@@ -73,45 +73,56 @@ BloodJS was first built to script a game engine. It has three ways to run code:
 |---|---|---|
 | **VM** *(default)* | Untrusted scripts, AI agents, plugins, general JS | Register VM with step and memory limits, `async`/`await`, and snapshots. It generates no machine code, so it also works where that's forbidden. |
 | **AOT** (`--aot`) | Shipping your own numeric kernels, including on iOS and Wasm | Turns a numeric JS module into Blood source, which you compile into your app with the Blood toolchain. Nothing is compiled at run time. |
-| **JIT** (`bloodjs-jit`) | Hot reload of your own numeric kernels on ARM64 | Emits ARM64 + NEON code in @JC@ per kernel. Code it can't compile runs in the VM instead, and the result tells you which one ran. |
+| **JIT** (`bloodjs-jit`) | Hot reload of your own numeric kernels on ARM64 | Emits machine code in about 0.04 to 1 ms per kernel, with no compiler installed. Code it can't compile runs in the VM instead, and the result tells you which one ran. |
+
+`--aot` is part of the native `bloodjs` command, which you [download](https://github.com/julionav/bloodjs/releases) or [build from source](#build-from-source). It isn't in the npm packages.
+
+AOT and the JIT both run loops whose iterations don't depend on each other four at a time, in 64-bit floats.
 
 **`--aot` gives the VM's results bit for bit, or refuses to compile.** It accepts numbers, booleans, typed arrays, config objects, functions, and ordinary control flow. Anything else (strings, closures over changing variables, recursion, dynamic arrays, `Math.random`) is a compile error that says what to change. Random programs and a fixed set are checked against both the VM and Node ([`conformance/aot/`](conformance/aot/)).
 
-**The JIT gives the VM's results bit for bit too, or runs the code in the VM.** It is checked against the VM with the same programs. Up to 0.3.0, its kernels computed in 32-bit floats and could differ from JavaScript.
+**The JIT gives the VM's results bit for bit too, or runs the code in the VM.** It is checked against the VM with the same programs.
+
+**Where the JIT runs:**
+
+| Platform | npm package | Tested |
+|---|---|---|
+| macOS arm64 | `bloodjs-jit` | Yes |
+| Linux arm64 | None yet, [download](https://github.com/julionav/bloodjs/releases) or build from source | In an emulator only |
+| Linux x86-64 with AVX2, BMI2, and FMA | None yet, [download](https://github.com/julionav/bloodjs/releases) or build from source | Yes |
 
 **`Math.sin` and similar functions can differ from Node's in the last digit.** BloodJS has its own implementation of them. The VM, `--aot`, and the JIT all give the same result.
 
-**Use only trusted code with AOT and the JIT.** Array accesses are bounds-checked, but compiled code has no step or memory limit, so an endless loop won't stop.
+**Use only trusted code with AOT and the JIT.** Array accesses are bounds-checked, but compiled code has no step or memory limit, so an endless loop hangs your program, just as it would in Node.
 
 ## Benchmarks
 
-Measured on one Apple Silicon Mac, using 19 small workloads written for this project. [`benchmarks/`](benchmarks/) has every row, the scripts to reproduce them, and corrections to numbers we published earlier.
+Measured on a rented Linux x86-64 machine (4 cores of an AMD EPYC 9355P) with `bloodjs` 0.4.0 and `bloodjs-jit` 0.3.0, using 19 small workloads written for this project. We haven't measured these versions on a Mac yet. [`benchmarks/`](benchmarks/) has every row, the scripts to reproduce them, and corrections to numbers we published earlier.
 
 **VM against other interpreters.** All engines run the same file and produce identical results:
 
 | | Geomean | Rows won |
 |---|---:|---:|
-| vs QuickJS-NG 0.18 | **2.0× faster** | 19/19 |
-| vs Hermes (`-O`) | **1.4× faster** | 16/19 |
-| vs JSC with its JIT off | **2.1× faster** | 18/19 |
+| vs QuickJS-NG 0.18 | **1.7× faster** | 17/19 |
+| vs Hermes (`-O`) | **1.15× faster** | 13/19 |
 
 **Numeric kernels against engines with a JIT.** `--aot` and the JIT give the same results as V8 on these kernels, bit for bit:
 
 | | vs Node V8 | vs Bun JSC |
 |---|---:|---:|
-| `--aot` native, 9 kernels | **2.2×** (9/9 won) | **1.7×** (8/9 won) |
-| `--aot` in Wasm, 9 kernels | **1.7×** (8/9 won) | not measured |
-| `bloodjs-jit`, 17 kernels | **6.2×** (15/17 won) | **4.6×** (15/17 won) |
+| `--aot` native, 9 kernels | **3.7×** (9/9 won) | **3.1×** (9/9 won) |
+| `--aot` in Wasm, 9 kernels | **2.5×** (9/9 won) | not measured |
+| `bloodjs-jit`, 17 kernels | **2.8×** (15/17 won) | **2.2×** (14/17 won) |
 
-V8 and JSC with their JITs on are much faster than the BloodJS VM. V8 is 2.4–34× faster on these workloads, except the JSON round trip, where BloodJS wins.
+V8 and JSC with their JITs on are much faster than the BloodJS VM. V8 is 2.8–36× faster on these workloads, except the JSON round trip, where BloodJS wins.
 
 **Sandbox:**
 
 | | BloodJS | QuickJS |
 |---|---:|---:|
-| Fresh sandbox + one async host call (Wasm, on Node) | 0.11 ms | 0.32 ms |
-| Cold start of the native binary | 1.8 ms | 2.2 ms |
-| Pause → save → restore → resume (native) | 42 µs | not built in |
+| Fresh sandbox + one async host call (Wasm, on Node) | 0.20 ms | 0.67 ms |
+| Cold start of the native binary | 2.1 ms | 2.3 ms |
+| Pause → save → restore → resume (native) | 50 µs | not built in |
 
 ## Tested like a sandbox should be
 
@@ -122,11 +133,12 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **Contracts:** `requires`/`ensures` clauses guard the NaN-boxed value representation, so a number can't be mistaken for an object handle.
 - **Allocation budgets:** `@budget(max_heap_allocs: 0)` traps on any heap allocation in steady-state hot paths.
 - **Mutation testing:** a deliberately broken sandbox mutant must be caught, or the suite fails.
-- **AOT against the VM and Node:** 450 fixed programs and thousands of random ones must give the same results bit for bit, or be refused by the compiler.
+- **AOT against the VM and Node:** 354 fixed programs and thousands of random ones must give the same results bit for bit, natively and as Wasm. Another 139 programs must be refused by the compiler.
 - **JIT against the VM:** the same programs, and modules that call the `Math` functions on hard inputs, must give the same results bit for bit.
+- **Endless loops:** 18 programs that never finish must hang when compiled too, because an optimizer that drops such a loop returns a result JavaScript never gives.
 - **Conformance against Node:** [`conformance/`](conformance/) runs 2,021 snippets in BloodJS and Node and compares the results. BloodJS passes **1,948 (96.4%)**. The 73 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, not the official test262.
 
-These run in the Blood test suite and the conformance runner. The CI workflows are set up for Linux x64, Linux arm64, and macOS arm64, but haven't completed a run yet. The published results come from running the same steps by hand on macOS arm64 and Linux arm64. Linux x64 is untested for this release.
+These run in the Blood test suite, the conformance runner, and the scripts in [`conformance/aot/`](conformance/README.md). The CI workflows are set up for Linux x64, Linux arm64, and macOS arm64, but haven't completed a run yet. The results here come from running the same steps by hand on macOS arm64 and Linux x64.
 
 ## Language support
 
@@ -186,7 +198,7 @@ blood build bloodjs.main --opt 3 --lto thin -o ./bloodjs
 Build the Wasm module for the npm package. The linker script gives it the 8 MB stack that deeply nested programs need:
 
 ```sh
-export BLOOD_WASM_LD="$PWD/wasm/wasm-ld.sh"   # needs wasm-ld from LLVM
+export BLOOD_WASM_LD="$PWD/wasm/wasm-ld.sh"   # needs Clang and wasm-ld 20 or later
 cd wasm && blood build bloodjs_wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 -o ../packages/bloodjs/dist/bloodjs.wasm
 ```
 
@@ -208,7 +220,7 @@ export const systems = [{
 
 The output is Blood source. Add it to a Blood package, call `aot_step` from a function you `@export`, and build it for any target Blood supports. We've built it for macOS, iOS, Linux x64, and Wasm.
 
-Build the ARM64 + NEON JIT and run its benchmarks:
+Build the JIT for your machine and run its benchmarks:
 
 ```sh
 cd jit && blood build bloodjs_jit.main --opt 3 --lto thin -o ../bloodjs-jit
@@ -218,7 +230,7 @@ cd jit && blood build bloodjs_jit.main --opt 3 --lto thin -o ../bloodjs-jit
 ## Repository
 
 - **Root `.blood` files:** the VM, compiler, sandbox, snapshots, RegExp engine, and AOT compiler
-- **[`jit/`](jit/):** ARM64 and 4-wide NEON JIT (macOS arm64 + Linux arm64)
+- **[`jit/`](jit/):** the JIT, for ARM64 (NEON) and x86-64 (AVX2)
 - **[`wasm/`](wasm/):** WebAssembly build (zero imports)
 - **[`packages/bloodjs/`](packages/bloodjs/):** universal npm package (`bloodjs`)
 - **[`packages/bloodjs-jit/`](packages/bloodjs-jit/):** native JIT npm package (`bloodjs-jit`)
