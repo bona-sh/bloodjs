@@ -858,16 +858,19 @@
     };
   }
 
+  // `frames`: these games change as they run, and some frames cost more than others. So every engine times the
+  // same ones: the first `frames` frames of a fresh game, again and again. The other workloads do the same work
+  // each time, and run in batches. bench.blood and jit/main.blood time the compiled kernels with the same counts.
   var benchmarks = [
-    { suite: "zomi", name: "step_50", initBatch: 80, create: makeTransformLoop(50) },
-    { suite: "zomi", name: "step_500", initBatch: 20, create: makeTransformLoop(500) },
-    { suite: "zomi", name: "step_5000", initBatch: 4, create: makeTransformLoop(5000) },
-    { suite: "zomi", name: "2000_homing_bullets", initBatch: 4, create: makeHomingBullets() },
-    { suite: "zomi", name: "1000_boids_flocking", initBatch: 2, create: makeBoids() },
-    { suite: "zomi", name: "500_enemies_chase", initBatch: 15, create: makeEnemies() },
-    { suite: "zomi", name: "5000_particles_pool", initBatch: 4, create: makeParticles() },
-    { suite: "zomi", name: "64_pvp_bots_ai", initBatch: 12, create: makeBots() },
-    { suite: "zomi", name: "tail_soa_1000", initBatch: 15, create: makeTailSoa() },
+    { suite: "zomi", name: "step_50", frames: 600, create: makeTransformLoop(50) },
+    { suite: "zomi", name: "step_500", frames: 300, create: makeTransformLoop(500) },
+    { suite: "zomi", name: "step_5000", frames: 60, create: makeTransformLoop(5000) },
+    { suite: "zomi", name: "2000_homing_bullets", frames: 60, create: makeHomingBullets() },
+    { suite: "zomi", name: "1000_boids_flocking", frames: 60, create: makeBoids() },
+    { suite: "zomi", name: "500_enemies_chase", frames: 300, create: makeEnemies() },
+    { suite: "zomi", name: "5000_particles_pool", frames: 60, create: makeParticles() },
+    { suite: "zomi", name: "64_pvp_bots_ai", frames: 300, create: makeBots() },
+    { suite: "zomi", name: "tail_soa_1000", frames: 300, create: makeTailSoa() },
     { suite: "compute", name: "ml_matmul_64", initBatch: 4, create: makeMlMatmul64() },
     { suite: "compute", name: "ml_mlp_softmax_128", initBatch: 20, create: makeMlMlpSoftmax128() },
     { suite: "compute", name: "audio_fm_synth_4096", initBatch: 8, create: makeAudioFmSynth4096() },
@@ -887,28 +890,45 @@
     var parityScore = b.create()(b.suite === "zomi" ? PARITY_FRAMES : 1);
     var checksum = 0;
     if (seeded) for (var ci = 0; ci < seeded.length; ci++) checksum += seeded[ci];
-    var runner = b.create();
-    // Warm up
-    runner(b.initBatch);
-
-    // Calibrate batch to >= 50ms per trial
-    var batch = b.initBatch;
-    for (var c = 0; c < 6; c++) {
-      var ct0 = nowMs();
-      runner(batch);
-      var cdt = nowMs() - ct0;
-      if (cdt >= 50 || batch >= 200000) break;
-      var mult = cdt < 1 ? 8 : Math.min(8, Math.max(2, Math.ceil(60 / cdt)));
-      batch = Math.min(200000, batch * mult);
-    }
-
     var trials = 5;
     var samples = [];
-    for (var t = 0; t < trials; t++) {
-      var t0 = nowMs();
-      runner(batch);
-      var dtMs = nowMs() - t0;
-      samples.push((dtMs * 1000.0) / batch);
+    var batch = 0;
+    var t = 0;
+    if (b.frames) {
+      // The first round lets the JITs warm up. Building a new game is not timed
+      for (t = -1; t < trials; t++) {
+        var ms = 0;
+        batch = 0;
+        while (ms < 50) {
+          var game = b.create();
+          var g0 = nowMs();
+          game(b.frames);
+          ms += nowMs() - g0;
+          batch += b.frames;
+        }
+        if (t >= 0) samples.push((ms * 1000.0) / batch);
+      }
+    } else {
+      var runner = b.create();
+      // Warm up
+      runner(b.initBatch);
+
+      // Calibrate batch to >= 50ms per trial
+      batch = b.initBatch;
+      for (var c = 0; c < 6; c++) {
+        var ct0 = nowMs();
+        runner(batch);
+        var cdt = nowMs() - ct0;
+        if (cdt >= 50 || batch >= 200000) break;
+        var mult = cdt < 1 ? 8 : Math.min(8, Math.max(2, Math.ceil(60 / cdt)));
+        batch = Math.min(200000, batch * mult);
+      }
+
+      for (t = 0; t < trials; t++) {
+        var t0 = nowMs();
+        runner(batch);
+        samples.push(((nowMs() - t0) * 1000.0) / batch);
+      }
     }
     samples.sort(function (a, c2) { return a - c2; });
     var p50 = samples[Math.floor(samples.length / 2)];

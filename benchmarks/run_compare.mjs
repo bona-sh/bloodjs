@@ -4,8 +4,9 @@
 //   node benchmarks/run_compare.mjs [--passes 3] [--bloodjs ./bloodjs] [--jit ./bloodjs-jit]
 //
 // Engines take turns; each row keeps its fastest pass, which filters out other load on the machine.
-// Exits 1 if any engine's score or checksum differs from Node's. `--aot` rows time the kernels in
-// aot_kernels.blood, whose results are checked by conformance/aot/ and benchmarks/run_wasm_aot.mjs.
+// The JIT and `--aot` rows come from benchmark programs of their own (jit/main.blood, bench.blood), which run
+// the same kernels from the same start for the same number of frames.
+// Exits 1 if any engine's score or checksum differs from Node's.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
@@ -70,7 +71,7 @@ const aotNames = {
   aot_500_enemies_chase_combat: "500_enemies_chase",
   aot_5000_particles_pool: "5000_particles_pool",
   aot_64_pvp_bots_tactical_ai: "64_pvp_bots_ai",
-  aot_tail_gc_soa_1500f: "tail_soa_1000",
+  aot_tail_soa_1000: "tail_soa_1000",
   aot_step_50: "step_50",
   aot_step_500: "step_500",
   aot_step_5000: "step_5000",
@@ -90,7 +91,11 @@ for (let pass = 0; pass < passes; pass++) {
   }
   for (const line of execFileSync(bloodjs, ["--quick"], { encoding: "utf8" }).split("\n")) {
     const m = line.match(nativeRow);
-    if (m && aotNames[m[2]]) keepFastest("bloodjs_aot", aotNames[m[2]], Number(m[3]));
+    const name = m && aotNames[m[2]];
+    if (!name) continue;
+    keepFastest("bloodjs_aot", name, Number(m[3]));
+    const state = line.match(/score=(\S+), checksum=(\S+)/);
+    (states.bloodjs_aot ??= {})[name] = [Number(state?.[1]), Number(state?.[2])];
   }
   if (!existsSync(bloodjsJit)) continue;
   for (const line of execFileSync(bloodjsJit, [], { encoding: "utf8" }).split("\n")) {

@@ -22,11 +22,18 @@ const time = (fn) => {
 };
 const median = (xs) => xs.sort((a, b) => a - b)[xs.length >> 1];
 
-// Frames that take about TARGET_MS, so that timer resolution and per-call setup stop mattering.
-const calibrate = (run) => {
-  let frames = 50;
-  while (time(() => run(frames)) < TARGET_MS && frames < 1e6) frames *= 2;
-  return frames;
+// Some frames of these games cost more than others, so both sides time the same ones: the first FRAMES of a fresh
+// game, as often as it takes to fill TARGET_MS. Building the game is timed apart and left out.
+const FRAMES = 120;
+const perFrame = (run, build) => {
+  let ms = 0;
+  let frames = 0;
+  while (ms < TARGET_MS) {
+    const setup = build ? time(build) : 0;
+    ms += run() - setup;
+    frames += FRAMES;
+  }
+  return (ms * 1000) / frames;
 };
 
 let failed = false;
@@ -34,22 +41,23 @@ const ratios = [];
 console.log("workload".padEnd(22), "V8 JIT µs".padStart(10), "Wasm AOT µs".padStart(12), "ratio".padStart(7));
 for (const spec of WORKLOADS) {
   const aotRun = (frames) => exp.bjs_bench_aot(spec.id, frames);
-  const v8Run = spec.createRunner();
 
   const v8Score = spec.createRunner()(CHECK_FRAMES);
   const aotScore = aotRun(CHECK_FRAMES);
   const agrees = v8Score === aotScore;
   if (!agrees) failed = true;
 
-  const aotFrames = calibrate(aotRun);
-  const v8Frames = calibrate(v8Run);
   const aot = [];
   const v8 = [];
-  for (let i = 0; i < ROUNDS; i++) {
-    // Each AOT call builds its state from scratch: subtract a short run to leave only the frames.
-    const setup = time(() => aotRun(2));
-    aot.push(((time(() => aotRun(aotFrames + 2)) - setup) * 1000) / aotFrames);
-    v8.push((time(() => v8Run(v8Frames)) * 1000) / v8Frames);
+  for (let i = -1; i < ROUNDS; i++) {
+    const a = perFrame(() => time(() => aotRun(FRAMES)), () => aotRun(0));
+    const v = perFrame(() => {
+      const game = spec.createRunner();
+      return time(() => game(FRAMES));
+    });
+    if (i < 0) continue; // warm-up
+    aot.push(a);
+    v8.push(v);
   }
   const [a, v] = [median(aot), median(v8)];
   ratios.push(v / a);

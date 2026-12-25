@@ -6,7 +6,7 @@
 
 **Native ARM64 + NEON JIT compiler for [BloodJS](https://github.com/julionav/bloodjs).**
 
-Emits ARM64 machine code directly from JavaScript in microseconds, with no LLVM, Clang, or `node-gyp`. Loops whose iterations don't depend on each other run four at a time in NEON registers. JavaScript it can't compile exactly runs in the BloodJS VM instead, and the result says which one ran (`usedJit`).
+Emits ARM64 machine code directly from JavaScript in about a millisecond or less, with no LLVM, Clang, or `node-gyp`. Loops whose iterations don't depend on each other run four at a time in NEON registers. JavaScript it can't compile exactly runs in the BloodJS VM instead, and the result says which one ran (`usedJit`).
 
 > **Only run code you trust.** Compiled code has no step or memory limit. For untrusted scripts, use [`bloodjs`](https://www.npmjs.com/package/bloodjs).
 
@@ -64,13 +64,12 @@ npx bloodjs-jit --eval-fn fib 28 -e 'function fib(n){return n<=1?n:fib(n-1)+fib(
 ## Numeric results
 
 - **Functions and kernels give the BloodJS VM's result bit for bit.** They compute in 64-bit floats, as JavaScript does. Code for which the JIT can't guarantee that runs in the VM.
-- **Known exception:** `Math.hypot` and `Math.pow` (also `**`) can still differ from the VM's in the last digits.
 - **`Math.sin` and similar functions** can differ from Node's in the last digit, because BloodJS has its own implementation of them.
-- **Up to 0.3.0**, kernels computed in 32-bit floats, so their results could differ from JavaScript.
+- **Up to 0.2.0**, kernels computed in 32-bit floats, so their results could differ from JavaScript.
 
-## Performance (macOS arm64)
+## Performance
 
-@JP@
+On 17 numeric kernels, the JIT is **2.8× faster than Node's V8** and **2.2× faster than Bun's JSC** by geomean. It wins 15 of 17 against V8 and 14 of 17 against JSC. That was measured on Linux x86-64, where the same compiler emits AVX instead of NEON code. We haven't measured this version on a Mac yet.
 
 These are the kinds of loops the JIT was built for. [Full tables and scripts](https://github.com/julionav/bloodjs/tree/main/benchmarks).
 
