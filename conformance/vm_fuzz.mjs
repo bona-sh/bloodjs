@@ -210,7 +210,7 @@ function arrays(r) {
   }
   if (r.p(0.4)) lines.push('  let t = 0; const w = M.map((o) => o % 4); for (let i = 0; i < w.length; i++) t = (t * 31 + (w[i] | 0) + i) | 0; out.push(t);');
   lines.push(`  return S(out);\n}\nfor (let k = 0; k < ${r.of(1, 2, 5)}; k++) console.log(run(k));`);
-  if (r.p(0.25)) lines.push(`for (const T of [Uint8Array, Int32Array, Float32Array, Uint8ClampedArray, Float64Array]) { const q = new T(9); q.fill(${val()}, ${r.of('0', '-3', '2', 'undefined', '1.7')}, ${r.of('undefined', '7', '-1', 'NaN', '99')}); console.log(all(q)); }`);
+  if (r.p(0.25)) lines.push(`for (const T of [Uint8Array, Int32Array, Float32Array, Uint8ClampedArray, Float64Array]) { const q = new T(9); q.fill(${val()}, ${r.of('0', '-3', '2', '1.7', 'null')}, ${r.of('undefined', '7', '-1', 'NaN', '99')}); console.log(all(q)); }`);   // not `undefined, 7`: Node forgets the 7 there
   return lines.join('\n');
 }
 
@@ -260,11 +260,14 @@ export function generate(seed, kind) {
   return `// ${k} ${seed}\n${SHOW}try {\n${KINDS[k](new Rng(seed))}\n} catch (e) { console.log('throws', e.name); }\n`;
 }
 
+// Strict, and typed arrays take no named properties, as in BloodJS (README, "Limits")
+const LIKE_BLOODJS = `'use strict'; for (const n of ['Uint8Array', 'Int8Array', 'Uint8ClampedArray', 'Uint16Array', 'Int16Array', 'Uint32Array', 'Int32Array', 'Float32Array', 'Float64Array']) globalThis[n] = new Proxy(globalThis[n], { construct: (T, a) => Object.preventExtensions(new T(...a)) }); `;
+
 /** What Node prints, or null when it takes too long. */
 export function nodeOutput(src) {
   const out = [];
   try {
-    vm.runInNewContext(src, { console: { log: (...a) => out.push(a.join(' ')) } }, { timeout: 500 });
+    vm.runInNewContext(LIKE_BLOODJS + src, { console: { log: (...a) => out.push(a.join(' ')) } }, { timeout: 500 });
   } catch (e) {
     if (e.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') return null;
     throw e;
