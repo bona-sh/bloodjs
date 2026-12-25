@@ -133,6 +133,30 @@ void bjs_jit_buf_copy_f32_out(float *dst, size_t count, uint64_t src_addr) {
     }
 }
 
+void bjs_jit_buf_copy_i32_in(uint64_t dst_addr, const int32_t *src, size_t count) {
+    if (dst_addr != 0 && src != NULL && count > 0) {
+        memcpy((void *)(uintptr_t)dst_addr, src, count * sizeof(int32_t));
+    }
+}
+
+void bjs_jit_buf_copy_i32_out(int32_t *dst, size_t count, uint64_t src_addr) {
+    if (dst != NULL && src_addr != 0 && count > 0) {
+        memcpy(dst, (const void *)(uintptr_t)src_addr, count * sizeof(int32_t));
+    }
+}
+
+void bjs_jit_buf_copy_f64_in(uint64_t dst_addr, const double *src, size_t count) {
+    if (dst_addr != 0 && src != NULL && count > 0) {
+        memcpy((void *)(uintptr_t)dst_addr, src, count * sizeof(double));
+    }
+}
+
+void bjs_jit_buf_copy_f64_out(double *dst, size_t count, uint64_t src_addr) {
+    if (dst != NULL && src_addr != 0 && count > 0) {
+        memcpy(dst, (const void *)(uintptr_t)src_addr, count * sizeof(double));
+    }
+}
+
 typedef double (*jit_step_fn)(void *state, void *transforms, uint64_t len, int64_t tick, double dt, double time);
 
 double bjs_jit_run_step(uint64_t fn_addr, uint64_t state, uint64_t transforms, uint64_t len, int64_t tick, double dt, double time) {
