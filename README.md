@@ -6,7 +6,7 @@
 
 **A JavaScript runtime you can confine, pause, and resume, with an optional AOT compiler and ARM64 JIT for numeric kernels.**
 
-BloodJS runs untrusted JavaScript with no ambient access: no filesystem, network, process, or timers. Scripts can only call the functions you hand them. A script waiting on one of those calls can be saved to a few kilobytes and resumed later, in another process or on another machine.
+BloodJS runs untrusted JavaScript with no ambient access: no filesystem, network, process, or timers. Scripts can only call the functions you hand them. A script waiting on one of those calls can be saved to a small file and resumed later, in another process or on another machine.
 
 The core is written entirely in [Blood](https://github.com/anomalyco/blood), with no dependencies and no C. (The optional JIT needs a small C shim for executable memory.) Run it natively, on Cloudflare Workers, or from npm:
 
@@ -65,7 +65,7 @@ const done = restored.step([{ promiseId: call.promiseId, ok: true, value: true }
 done.value; // "shipped"
 ```
 
-Snapshots use `BJSS`, a compact binary format that is checksummed and structurally verified on load. A small paused script takes about 6 KB. A snapshot only loads in a build that uses the same format version, so finish or discard paused scripts before you upgrade. The checksum catches corruption, not tampering, so sign snapshots that cross a trust boundary.
+Snapshots use `BJSS`, a compact binary format that is checksummed and structurally verified on load. A small paused script takes about 6 KB in 0.4.0 and 16 KB on `main`. A snapshot only loads in a build that uses the same format version, so finish or discard paused scripts before you upgrade. The checksum catches corruption, not tampering, so sign snapshots that cross a trust boundary.
 
 ## Built for game engines: VM, AOT, and JIT
 
@@ -99,7 +99,7 @@ AOT and the JIT both run loops whose iterations don't depend on each other four 
 
 ## Benchmarks
 
-Measured on a rented Linux x86-64 machine (4 cores of an AMD EPYC 9355P) with `bloodjs` 0.4.0 and `bloodjs-jit` 0.3.0, using 19 small workloads written for this project. We haven't measured these versions on a Mac yet. [`benchmarks/`](benchmarks/) has every row, the scripts to reproduce them, and corrections to numbers we published earlier.
+Measured on a rented Linux x86-64 machine (4 cores of an AMD EPYC 9355P) with `bloodjs` 0.4.0 and `bloodjs-jit` 0.3.0, using 19 small workloads written for this project. We haven't measured these versions on a Mac yet. The `main` branch differs: its VM is faster, and it starts slower ([compared with QuickJS](#compared-with-quickjs)). [`benchmarks/`](benchmarks/) has every row, the scripts to reproduce them, and corrections to numbers we published earlier.
 
 **VM against other interpreters.** All engines run the same file and produce identical results:
 
@@ -125,6 +125,104 @@ V8 and JSC with their JITs on are much faster than the BloodJS VM. V8 is 2.8–3
 | Fresh sandbox + one async host call (Wasm, on Node) | 0.20 ms | 0.67 ms |
 | Cold start of the native binary | 2.1 ms | 2.3 ms |
 | Pause → save → restore → resume (native) | 50 µs | not built in |
+
+## Compared with QuickJS
+
+[QuickJS](https://github.com/quickjs-ng/quickjs) is the usual choice for a small JavaScript engine that you embed. Pick BloodJS to pause and save running scripts, to compile numeric game code, or to embed in Blood. Pick QuickJS if you need the whole language or the smallest, fastest-starting engine.
+
+Measured on 24 December 2026 with the `main` branch and QuickJS-NG 0.18, on the same rented Linux x86-64 machine (4 AMD EPYC cores) unless a row says otherwise:
+
+| | BloodJS | QuickJS-NG |
+|---|---:|---:|
+| Speed on 19 workloads, no JIT | **1.9× faster** (19/19 won) | 1× |
+| Cold start, whole process | 2.4 ms | **1.6 ms** |
+| Fresh Wasm sandbox + one async host call, on Node | **0.39 ms** | 0.55 ms (QuickJS-WASI 3.6.2) |
+| Pause → save → restore → resume | **0.18 ms**, 16 KB | Not built in |
+| Memory of a small script, whole process (macOS arm64) | 2.1 MB | **1.3 MB** |
+| Native command, stripped | 4.2 MB | **1.7 MB** |
+| Wasm module | 3.5 MB | **0.6 MB** (QuickJS-WASI 3.6.2) |
+
+An empty process takes 0.9 ms of each cold start. Version 0.4.0 of BloodJS starts faster than `main` does (1.3 ms cold, 0.15 ms for the Wasm sandbox): the built-ins added since then are set up each time.
+
+| | BloodJS | QuickJS-NG |
+|---|---|---|
+| **Language** | ES5.1 and ES2015–ES2020, with [gaps](#language-support) | Nearly all of modern JavaScript, with `Proxy`, `eval`, and `import` |
+| **Limits** | Steps, memory, call depth, and time | Memory, stack size, and a callback that can stop the script |
+| **Waiting scripts** | Can be saved to bytes and resumed on another machine | Stay in the process that started them |
+| **Compiled code** | `--aot` and a JIT for numeric kernels | None, bytecode only |
+| **Written in** | Blood | C |
+| **Embed from** | [Blood](#embed-it-in-a-blood-program), JavaScript, and Wasm | C, and other languages through bindings |
+| **Maturity** | New: its tests are its own, and few programs use it yet | QuickJS has been in use since 2019, and is tested with test262 |
+
+## Embed it in a Blood program
+
+Add the package. `Clock` and `Random` are for the engine, the other three for its command-line program, which comes with it:
+
+```sh
+blood pkg add github:julionav/bloodjs@v0.4.0 --caps Clock,Env,Fs,Random,Stdio
+```
+
+Then give a script the functions it may call, and answer the calls:
+
+```blood
+namespace demo
+
+const SCRIPT: str = """
+    const user = await tools.getUser("u_1");
+    return "Hello, " + user.name;
+"""
+
+/// Run a script and answer the calls it makes to the host. Returns its result as JSON.
+fn run_script(src: str) -> str fails { bloodjs.JsError } {
+    let opts: bloodjs.SandboxOptions = bloodjs.SandboxOptions.default()
+    opts.step_budget = 10_000_000
+    opts.memory_limit = 32 * 1024 * 1024
+    let host: bloodjs.SandboxHost = bloodjs.SandboxHost.new(opts)
+
+    // Everything the script can reach outside of JavaScript is what you register here
+    let tools: u32 = host.make_namespace("tools")?
+    host.register_ns_async_fn(tools, "getUser", 1)?
+
+    let _ = host.start_async("script.js", src)?
+    loop {
+        for call in host.take_pending_calls() {
+            let id: str = host.to_json(call.args[0])?
+            host.resolve_call_json(call.promise_id, "{\"id\":$id,\"name\":\"Ada\"}")?
+        }
+        match host.pump()? {
+            .Some(.Ok(value)) => return host.to_json(value)?,
+            .Some(.Err(reason)) => fail bloodjs.js_runtime_err(host.val_to_str(reason)),
+            .None => {},
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, bloodjs.JsError } {
+    std.sys.Stdio.write_out(run_script(SCRIPT)?)?   // "Hello, Ada"
+}
+```
+
+A limit that is reached comes back as an error, such as `JsError.StepBudgetExceeded`. If you register more than one function, `call.fn_id` is the number you gave it (`1` above).
+
+**Save a waiting script** and go on in another process:
+
+```blood
+let calls: Vec<bloodjs.PendingHostCall> = host.take_pending_calls()   // keep these next to the bytes
+let bytes: Vec<u8> = host.to_bytes()?
+
+let later: bloodjs.SandboxHost = bloodjs.SandboxHost.from_bytes(bytes)?
+later.resolve_call_json(calls[0].promise_id, "{\"name\":\"Ada\"}")?
+let result = later.pump()?
+```
+
+**Run a game loop.** `GameHost` calls each exported system once a step, and keeps its state when you reload the module:
+
+```blood
+let game: bloodjs.GameHost = bloodjs.GameHost.new(100)
+let _ = game.load_module("game.js", "export const systems = [{ name: 'score', run(ctx) { ctx.hud.score = ctx.tick * 10; } }];")?
+game.step(1.0 / 60.0)?
+let score: f64 = game.hud_score()   // 10
+```
 
 ## Tested like a sandbox should be
 
