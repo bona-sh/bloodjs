@@ -396,7 +396,6 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - The prototype of a function can only be another function: `Child.__proto__ = Parent` works. That of a class that extends another, an array, a `Map`, or another built-in value can't be changed, with `__proto__` or `Object.setPrototypeOf`, and such a value can't be the prototype of an object: all throw a `TypeError`. Built-in prototypes can: `Object.create(Array.prototype)` inherits `map` and the rest.
 - A method that a getter returns is read after the arguments of its call when the getter comes from `Object.defineProperty` and not from a class or object literal. That shows only if both do something visible.
 - Error messages show at most the first 1,000 bytes of a value.
-- Array methods work on any object with a `length` (`Array.prototype.push.call(obj, 1)`), but those that change the array, and `concat`, throw a `TypeError` when called on a string. The third argument of a callback called for a string is an array of its characters.
 - `byteLength`, `byteOffset`, and `buffer` of an `ArrayBuffer` or `DataView` are properties of the object itself, and a script can assign to them.
 - `arguments` is a real array: `Array.isArray(arguments)` is `true`.
 - Functions keep no source text: `String(fn)` gives `function name() { [native code] }`.
@@ -433,6 +432,7 @@ Build the Wasm module for the npm package. The linker script gives it the 8 MB s
 ```sh
 export BLOOD_WASM_LD="$PWD/wasm/wasm-ld.sh"   # needs Clang and wasm-ld 20 or later
 cd wasm && blood build bloodjs_wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 -o ../packages/bloodjs/dist/bloodjs.wasm
+wasm-opt -Os --all-features ../packages/bloodjs/dist/bloodjs.wasm -o ../packages/bloodjs/dist/bloodjs.wasm   # Binaryen: 10% smaller, as fast
 ```
 
 Compile a numeric kernel ahead of time:
