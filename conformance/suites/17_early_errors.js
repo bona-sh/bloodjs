@@ -39,7 +39,35 @@ const refused = {
   export_in_function: "function f() { export const a = 1; }",
   import_in_block: "{ import 'x'; }",
   import_and_let_same_name: "import { a } from 'x'; let a;",
-  // Escapes
+  // Escapes and characters of names
+  escaped_keyword_as_name: String.raw`var v\u0061r = 1;`,
+  escaped_keyword_as_shorthand: String.raw`({ v\u0061r });`,
+  escaped_keyword: String.raw`n\u0065w Object;`,
+  escaped_operator: String.raw`typ\u0065of 1;`,
+  escaped_else: String.raw`if (1) {} \u0065lse {}`,
+  escaped_async_method: String.raw`({ \u0061sync m() {} });`,
+  escaped_getter: String.raw`({ g\u0065t m() {} });`,
+  escaped_static: String.raw`class A { st\u0061tic m() {} }`,
+  escaped_of: String.raw`for (var x \u006ff []) ;`,
+  escaped_let: String.raw`l\u0065t
+    a`,
+  escape_without_digits: String.raw`var a\u = 1;`,
+  escape_with_empty_braces: String.raw`var a\u{} = 1;`,
+  escape_of_a_digit_first: String.raw`var \u0030a = 1;`,
+  escape_of_a_minus: String.raw`var a\u002d = 1;`,
+  escape_beyond_unicode: String.raw`var a\u{110000} = 1;`,
+  escaped_surrogates: String.raw`var \ud83d\ude00 = 1;`,
+  emoji_in_a_name: "var a😀 = 1;",
+  joiner_first_in_a_name: "var \u200da = 1;",
+  zero_width_space: "var a\u200b= 1;",
+  digit_first_in_a_group_name: "/(?<1a>a)/;",
+  emoji_in_a_group_name: "/(?<a😀>a)/;",
+  // super
+  super_as_name: "var super = 1;",
+  super_alone_in_a_method: "({ m() { return super; } });",
+  new_super_call: "class A extends Object { constructor() { new super(); } }",
+  super_with_private_name: "class A extends Object { #x; m() { return super.#x; } }",
+  catch_pattern_and_let_same_name: "try {} catch ([a]) { let a; }",
   string_escape_8: String.raw`'\8';`,
   string_escape_9: String.raw`'\9';`,
   string_escape_1: String.raw`'\1';`,
@@ -211,6 +239,31 @@ export default {
       x++; return x;`),
     T("trailing_commas_where_allowed", `
       function f(a, b,) { return [a, b]; } const [x, , y,] = [1, 2, 3,]; const { p, } = { p: 4, }; return [f(1, 2,), x, y, p];`),
+    T("escapes_in_names", String.raw`
+      var \u0061b = 1, a\u{63} = 2, a\u0030 = 3; const o = { v\u0061r: 4, \u{69}f: 5, g\u0065t: 6, \u0061sync: 7 };
+      class A { static #\u0061 = 8; static st\u0061tic = 9; static g() { return this.#a; } } const { \u0061sync, v\u0061r: d } = o;
+      l\u006fop: for (;;) { break loop; } function f\u{000000066}() {} return [ab, ac, a0, Object.keys(o), o.\u0069f, A.g(), A.static, async, d, ff.name];`),
+    T("names_in_all_scripts", `
+      var ℘ = 1, ก = 2, 𠮷 = 3, 𝒜b = 4, a\u200cb = 5, a\u200d = 6, e\u0301 = 7, ℮ = 8, אב = 9, नमस्ते = 10; class A { static #ℼ = 11; static g() { return this.#ℼ; } }
+      return [℘ + ก + 𠮷 + 𝒜b, a\u200cb, a\u200d, e\u0301, ℮, אב, नमस्ते, A.g(), typeof ab, "aa".replace(/(?<ก℘>a)\\k<ก℘>/, "[$<ก℘>]")];`),
+    T("all_spaces_of_the_standard", `
+      return\u00a0[1,\u1680 2,\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a 3,\u202f 4,\u205f 5,\u3000 6,\ufeff 7];`),
+    T("pattern_targets_that_are_members_of_literals", `
+      const r = []; const p = x => { r.push(x); return {}; };
+      [{ set x(v) { r.push(v); } }.x, [].y, p("a").z] = [1, 2, 3]; ({ a: { set x(v) { r.push(v); } }["x"] } = { a: 4 });
+      for ({ set x(v) { r.push(v); } }.x of [5, 6]); return r;`),
+    T("computed_pattern_key_and_rest", `
+      const k = { toString() { return "a"; } }; const { [k]: a, ...r } = { a: 1, b: 2 }; let c, s; ({ [k]: c, ...s } = { a: 3, b: 4 }); return [a, r, c, s];`),
+    T("catch_pattern_does_not_see_the_block", `
+      let x = "outside"; try { throw []; } catch ([a = () => x]) { let x = "inside"; return [a(), x]; }`),
+    T("in_between_question_mark_and_colon_of_a_loop_head", `
+      const o = { a: 1 }; const r = []; for (let i = 0 ? 1 : 2; i < 4; i++) r.push(i); for (let i = 1 ? "a" in o : 0; i; i = false) r.push(i); return r;`),
+    T("symbol_equals_object_that_gives_it", `
+      const s = Symbol("a"), o = { [Symbol.toPrimitive]: () => s }; return [s == o, o == s, s != o, Symbol("a") == o, o == "a"];`),
+    T("static_prototype_accessor_is_refused", `
+      const r = []; for (const f of [() => class { static get ["prototype"]() {} }, () => class { static set ["proto" + "type"](v) {} }]) { try { f(); r.push("no"); } catch (e) { r.push(e.name); } } return r;`),
+    T("wrong_result_of_a_derived_constructor_passes_its_catch", `
+      class B {} class A extends B { constructor() { super(); try { return 0; } catch (e) { return {}; } } } try { new A(); return "no"; } catch (e) { return e.name; }`),
     T("escapes_that_look_like_octal", String.raw`return ["\0", "\0a", "\x31", "\u{31}", "a\
 b"];`),
   ],

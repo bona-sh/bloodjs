@@ -4,7 +4,7 @@ export const BUILT_INS = {
   globalThis: "Object Array Number parseFloat parseInt Infinity NaN undefined Boolean String Symbol Date Promise " +
     "RegExp Error AggregateError EvalError RangeError ReferenceError SyntaxError TypeError URIError globalThis JSON " +
     "Math ArrayBuffer Uint8Array Int8Array Uint16Array Int16Array Uint32Array Int32Array Float32Array Float64Array " +
-    "Uint8ClampedArray DataView Map BigInt Set Iterator WeakMap WeakSet Reflect decodeURI decodeURIComponent encodeURI " +
+    "Uint8ClampedArray BigInt64Array BigUint64Array DataView Map BigInt Set Iterator WeakMap WeakSet Reflect decodeURI decodeURIComponent encodeURI " +
     "encodeURIComponent escape unescape isFinite isNaN console structuredClone queueMicrotask atob btoa",
   Object: "assign getOwnPropertyDescriptor getOwnPropertyDescriptors getOwnPropertyNames getOwnPropertySymbols hasOwn " +
     "is preventExtensions seal create defineProperties defineProperty freeze getPrototypeOf setPrototypeOf " +
@@ -22,16 +22,16 @@ export const BUILT_INS = {
   "String.prototype": "at charAt charCodeAt codePointAt concat endsWith includes indexOf lastIndexOf localeCompare " +
     "match matchAll normalize padEnd padStart repeat replace replaceAll search slice split substr substring startsWith " +
     "toString trim trimStart trimLeft trimEnd trimRight toLocaleLowerCase toLocaleUpperCase toLowerCase toUpperCase " +
-    "valueOf",
+    "valueOf isWellFormed toWellFormed",
   Symbol: "for keyFor asyncIterator hasInstance isConcatSpreadable iterator match matchAll replace search species " +
     "split toPrimitive toStringTag unscopables",
   "Symbol.prototype": "toString valueOf",
   Date: "now parse UTC",
-  "Date.prototype": "toString toDateString toTimeString toISOString toUTCString toGMTString getDate setDate getDay " +
+  "Date.prototype": "toString toDateString toTimeString toISOString toUTCString getDate setDate getDay " +
     "getFullYear setFullYear getHours setHours getMilliseconds setMilliseconds getMinutes setMinutes getMonth setMonth " +
     "getSeconds setSeconds getTime setTime getTimezoneOffset getUTCDate setUTCDate getUTCDay getUTCFullYear " +
     "setUTCFullYear getUTCHours setUTCHours getUTCMilliseconds setUTCMilliseconds getUTCMinutes setUTCMinutes " +
-    "getUTCMonth setUTCMonth getUTCSeconds setUTCSeconds valueOf getYear toJSON toLocaleString toLocaleDateString " +
+    "getUTCMonth setUTCMonth getUTCSeconds setUTCSeconds valueOf toJSON toLocaleString toLocaleDateString " +
     "toLocaleTimeString",
   Promise: "all allSettled any race resolve reject",
   "Promise.prototype": "then catch finally",
@@ -59,8 +59,10 @@ export const BUILT_INS = {
   Float32Array: "BYTES_PER_ELEMENT",
   Float64Array: "BYTES_PER_ELEMENT from of",
   Uint8ClampedArray: "BYTES_PER_ELEMENT",
+  BigInt64Array: "BYTES_PER_ELEMENT",
+  BigUint64Array: "BYTES_PER_ELEMENT",
   "DataView.prototype": "getInt8 setInt8 getUint8 setUint8 getInt16 setInt16 getUint16 setUint16 getInt32 setInt32 " +
-    "getUint32 setUint32 getFloat32 setFloat32 getFloat64 setFloat64",
+    "getUint32 setUint32 getFloat32 setFloat32 getFloat64 setFloat64 getBigInt64 setBigInt64 getBigUint64 setBigUint64",
   Map: "groupBy",
   "Map.prototype": "get set has delete clear entries forEach keys values",
   BigInt: "asUintN asIntN",
