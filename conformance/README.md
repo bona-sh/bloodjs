@@ -51,6 +51,7 @@ Intentionally out of scope for the confined sandbox: `eval`, `new Function`, dyn
 | `27_weak_bigint_chains.js` | `WeakMap` and `WeakSet`, text and comparison of long `BigInt`s, long prototype chains | 14 |
 | `28_long_code_wide_objects.js` | Long functions, objects and classes with many properties, texts as numbers | 15 |
 | `29_private_members_builtins.js` | Private members and who has them, objects that inherit from built-in prototypes, `Set` methods, `Array.from`, names that go during `for..in` | 25 |
+| `30_keys_and_locale_text.js` | Property keys that look like names the engine uses itself, `toLocaleString` of arrays and other values | 39 |
 
 [`aot/`](aot/) holds the checks for `--aot`: `corpus.mjs` runs 426 fixed programs and `fuzz.mjs` runs random ones. Each must give the results of the VM and Node bit for bit, or be refused by the compiler. `reduce.mjs` shrinks a failing program.
 
