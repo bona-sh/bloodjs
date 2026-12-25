@@ -232,12 +232,13 @@ function execProcess(cmd, args, timeoutMs) {
     const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
     const stdoutChunks = [];
     const stderrChunks = [];
-    let timedOut = false;
     let settled = false;
 
+    // On a busy machine this process can stand still for seconds while it starts others, so it may hear late that the
+    // child ended. A child that has ended can't be killed: only one that this kill ended was over its time.
+    let killed = false;
     const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGKILL");
+      killed = child.kill("SIGKILL");
     }, timeoutMs);
 
     child.stdout.on("data", (chunk) => stdoutChunks.push(chunk));
@@ -253,7 +254,7 @@ function execProcess(cmd, args, timeoutMs) {
         stdout: Buffer.concat(stdoutChunks).toString("utf8"),
         stderr: Buffer.concat(stderrChunks).toString("utf8"),
         error: err,
-        timedOut,
+        timedOut: false,
         elapsedMs: performance.now() - t0,
       });
     });
@@ -268,7 +269,7 @@ function execProcess(cmd, args, timeoutMs) {
         stdout: Buffer.concat(stdoutChunks).toString("utf8"),
         stderr: Buffer.concat(stderrChunks).toString("utf8"),
         error: null,
-        timedOut,
+        timedOut: killed && signal === "SIGKILL",
         elapsedMs: performance.now() - t0,
       });
     });
