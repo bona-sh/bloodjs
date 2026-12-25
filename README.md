@@ -355,14 +355,14 @@ These run in the Blood test suite, the conformance runner, and the scripts in [`
 
 ## Language support
 
-BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020**: classes, closures, destructuring, spread, template literals, `async`/`await`, `Promise.{all,race,allSettled,any}`, optional chaining, `??`, labels, private class members, generators, async generators, `for await`, tagged templates, `Symbol`, property descriptors, `BigInt`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Reflect`, `JSON`, `Date`, and typed arrays (`Float32Array`, `Float64Array`, `Int32Array`, `Uint32Array`, `Int16Array`, `Uint16Array`, `Uint8Array`, `Int8Array`, `Uint8ClampedArray`), which can share an `ArrayBuffer`. An entry of a `WeakMap` or `WeakSet` goes away, and its memory is free again, once its key is no longer used. Iterator helpers such as `map` and `take` work too. RegExp has lookahead, lookbehind, named groups, backreferences, `\p{…}`, and the `d` flag, and matching counts towards the step limit, so a bad pattern can't hang the host.
+BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020**: classes, closures, destructuring, spread, template literals, `async`/`await`, `Promise.{all,race,allSettled,any}`, optional chaining, `??`, labels, private class members, generators, async generators, `for await`, tagged templates, `Symbol`, property descriptors, `BigInt`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Reflect`, `JSON`, `Date`, and typed arrays (`Float32Array`, `Float64Array`, `Int32Array`, `Uint32Array`, `Int16Array`, `Uint16Array`, `Uint8Array`, `Int8Array`, `Uint8ClampedArray`, `BigInt64Array`, `BigUint64Array`), which can share an `ArrayBuffer`. An entry of a `WeakMap` or `WeakSet` goes away, and its memory is free again, once its key is no longer used. Iterator helpers such as `map` and `take` work too. RegExp has lookahead, lookbehind, named groups, backreferences, `\p{…}`, and the `d` flag, and matching counts towards the step limit, so a bad pattern can't hang the host.
 
 Some newer functions work too: `toSorted`, `toReversed`, `toSpliced`, and `with` of arrays, the `Set` methods such as `union`, `Object.groupBy`, `Map.groupBy`, and `structuredClone`. Every host has the same built-ins: the command, an engine in your program, and the npm package. The code behind some of them loads when a script first uses it, and counts towards the memory limit from then on. To load it ahead of time, call `host.vm.install_library()`.
 
 **Not supported.** Using one of these gives an error:
 
 - **Syntax:** `new.target`, `import`, and classes that extend a built-in other than the error types and `Iterator`
-- **Globals:** `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `BigInt64Array`, `SharedArrayBuffer`, `Atomics`, `setTimeout`, and wrapper objects such as `new Number(1)`
+- **Globals:** `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `SharedArrayBuffer`, `Atomics`, `setTimeout`, and wrapper objects such as `new Number(1)`
 - **Methods:** `Promise.withResolvers`, `Promise.try`, `Array.fromAsync`, `isWellFormed`, and `Error.captureStackTrace`
 - **RegExp:** the `v` flag
 - **Left out for safety:** `eval`, `Function`, `import()`
@@ -378,7 +378,7 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - Plain calls can nest 10,000 deep. Calls that go through a built-in function, such as a callback of `map`, a getter, or `toString`, use the host's stack and nest far less: from about 20 deep on a small thread. Going over throws a `RangeError`, which a script can catch.
 - Deleting keys from an object with many of them is slow, because the keys keep their order: with 20,000 keys, a delete takes about 100 times as long as in a `Map`. After a delete, finding keys in an object with 500 to 4,000 of them is slower too. Without deletes, objects are as fast as a `Map`, and about 300,000 short keys with numbers fit in the default 32 MB.
 - Without the `u` flag, a RegExp still treats an emoji as one character: `.` matches all of it, and `[\uD800-\uDFFF]` matches nothing.
-- `lastIndex` of a RegExp is a whole number: `re.lastIndex = -1` reads back as `0`.
+- `lastIndex` of a RegExp is a whole number: `re.lastIndex = -1` reads back as `0`, and an object converts to a number when it is assigned, not when the RegExp runs.
 - The state of a RegExp match counts towards the memory limit, about 300 bytes for each repeat of a group (`(?:a|b)*`). Repeating a single character or class (`[ab]*`) takes none. Groups can nest up to 255 deep.
 - `JSON.parse` throws a `RangeError` for data nested more than 500 deep, and so does making a prototype chain longer than 1,000 objects.
 - Every kind of object takes properties of your own, also functions, arrays, Maps, typed arrays, and promises. Where a built-in function would have to use such a property and can't, it throws a `TypeError`: `finally` of a promise with its own `then`, resolving with a promise whose own `then` is not a function, and string methods given a RegExp with its own `exec`, `flags`, or flag such as `global`.
@@ -394,7 +394,7 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - The prototype of a function can only be another function: `Child.__proto__ = Parent` works. That of a class that extends another, an array, a `Map`, or another built-in value can't be changed, with `__proto__` or `Object.setPrototypeOf`, and such a value can't be the prototype of an object: all throw a `TypeError`. Built-in prototypes can: `Object.create(Array.prototype)` inherits `map` and the rest.
 - A method that a getter returns is read after the arguments of its call when the getter comes from `Object.defineProperty` and not from a class or object literal. That shows only if both do something visible.
 - Error messages show at most the first 1,000 bytes of a value.
-- Array methods that change the array (such as `push`), and `concat`, `with`, `toSorted`, `toReversed`, and `toSpliced`, only work on real arrays. On an array-like object they throw a `TypeError`.
+- Array methods work on any object with a `length` (`Array.prototype.push.call(obj, 1)`), but those that change the array, and `concat`, throw a `TypeError` when called on a string. The third argument of a callback called for a string is an array of its characters.
 - `arguments` is a real array: `Array.isArray(arguments)` is `true`.
 - Functions keep no source text: `String(fn)` gives `function name() { [native code] }`. `delete fn.name` throws.
 - `next` of one kind of built-in iterator also accepts an iterator of another kind.
