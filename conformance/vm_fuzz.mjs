@@ -295,8 +295,48 @@ function run(k) {\n  const out = [], A = newA(), M = newM(), N = [${nums}];\n  c
   return lines.join('\n');
 }
 
+/** Many functions that call each other, with too few and too many arguments, captured variables, methods and classes. */
+function manyCalls(r) {
+  const n = r.int(3, 8), P = ['a', 'b', 'c', 'd', 'e'], out = [];
+  const num = () => r.of('1', '2', '-3', '0', '0.5', '7', '-0', '1e10', '2147483647'), known = [];   // functions made so far, and how many parameters they have
+  const expr = (vars, d = 0) => {
+    const x = r.next(), v = () => (vars.length ? r.of(...vars) : num());
+    if (d > 2 || x < 0.4) return r.of(v(), v(), v(), 'g0', 'g1', num());
+    if (x < 0.75 || known.length === 0) return `(${expr(vars, d + 1)} ${r.of('+', '-', '*', '%', '&', '^', '+')} ${expr(vars, d + 1)})`;
+    if (x < 0.93) { const f = r.of(...known); return f.call(r.list(Math.max(0, f.params + r.of(0, 0, 0, 0, -1, 1, 2)), () => expr(vars, d + 2)).join(', ')); }
+    return `(${expr(vars, d + 1)} ${r.of('<', '>=', '===')} ${expr(vars, d + 1)} ? ${expr(vars, d + 1)} : ${expr(vars, d + 1)})`;
+  };
+  const body = (vars, name) => {
+    const st = [], mine = [...vars];
+    if (r.p(0.08)) { st.push(`let ${r.list(r.of(30, 200, 236, 238, 240, 242), (i) => `r${i} = ${i % 7}`).join(', ')};`); mine.push('r7', 'r29'); }
+    if (r.p(0.3)) st.push(`if (depth > 40) return ${num()}; depth++;`, r.p(0.7) ? `const back = ${name}(${expr(mine, 1)}); depth--;` : 'depth--;');
+    if (r.p(0.4)) { st.push(`${r.of('let', 'const', 'var')} v = ${expr(mine, 1)};`); mine.push('v'); }
+    if (r.p(0.3)) st.push(r.of(`g0 = ${expr(mine, 1)};`, 'g1++;', `if (g1 > 1e6) g1 = 0;`, `g0 = (g0 + ${expr(mine, 1)}) | 0;`));
+    if (r.p(0.2)) st.push(`if (${expr(mine, 1)} > ${num()}) return ${expr(mine, 1)};`);
+    if (r.p(0.12)) st.push(`for (let i = 0; i < ${r.int(1, 4)}; i++) { ${mine.length ? `g0 += ${r.of(...mine)};` : 'g0++;'} }`);
+    if (r.p(0.1)) st.push(`try { if (g1 % 3 === 1) throw new Error('e'); } catch (x) { g1 += 2; }`);
+    if (r.p(0.12) && vars.length) { st.push(`const inner = (z) => z + ${r.of(...vars)}${r.p(0.3) && P.includes(vars[0]) ? `, ${vars[0]}2 = () => { ${vars[0]} = 5; }` : ''};`); st.push(`g0 = inner(${num()});`); }
+    if (r.p(0.9)) st.push(`return ${expr(mine)};`);
+    return st.join(' ');
+  };
+  for (let i = 0; i < n; i++) {
+    const params = P.slice(0, r.int(0, 4)), name = `f${i}`, kind = r.int(0, 9), p = params.map((x) => (r.p(0.07) ? `${x} = ${num()}` : x));
+    if (kind === 0) { const list = [...params, '...rest'].join(', '); out.push(`const ${name} = (${list}) => { ${body([...params, 'rest.length', '(rest[1] ?? 3)'], name)} };`); }
+    else if (kind === 1) out.push(`const ${name}o = { k: ${num()}, m(${p.join(', ')}) { ${body([...params, 'this.k'], 'this.m')} } };`);
+    else if (kind === 2) out.push(`class C${i} { constructor(${p.join(', ')}) { this.k = ${expr(params, 1)}; } get w() { return this.k; } }`);
+    else if (kind === 3) out.push(`const ${name} = ((q) => (${p.join(', ')}) => { ${body([...params, 'q'], name)} })(${num()});`);
+    else if (kind < 7) out.push(`const ${name} = (${p.join(', ')}) => ${expr(params)};`);
+    else out.push(`function ${name}(${p.join(', ')}) { ${body(params, name)} }`);
+    known.push({ params: params.length, call: kind === 1 ? (a) => `${name}o.m(${a})` : kind === 2 ? (a) => `new C${i}(${a}).${r.of('k', 'w')}` : r.p(0.1) ? (a) => `${name}.call(${['null', a].filter(Boolean).join(', ')})` : (a) => `${name}(${a})` });
+  }
+  const last = () => { const f = r.of(...known.slice(-3)); return f.call(r.list(Math.max(0, f.params + r.of(0, 0, 0, 1, -1)), () => r.of('i', num(), 'i', '"s"', 'undefined')).join(', ')); };
+  return `let g0 = 1, g1 = 2, depth = 0;\n${out.join('\n')}\nfunction run(n) { let t = 0; const o = []; for (let i = 0; i < n; i++) { try { const v = ${last()}; t += v; if (i < 4) o.push(v, ${last()}); } catch (e) { depth = 0; if (i < 4) o.push(e.name); } } return S(o) + S(t); }
+for (let k = 0; k < 3; k++) console.log(run(${r.of(3, 30)}), S(g0), S(g1));`;
+}
+
 /** Functions that call themselves. */
 function calls(r) {
+  if (r.p(0.6)) return manyCalls(r);
   const op = () => r.of('+', '+', '-', '*'), k = () => r.int(1, 3);
   const base = r.of('return n;', 'return 1;', 'return n + 1;', `return ${r.of('0', '-1', '1000000', '0.5')};`), stop = r.of('<', '<=', '<=');
   const self = () => `f(n - ${k()})`;
@@ -441,6 +481,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       while (high - low > 1) { const mid = (low + high) >> 1; if (await passes(mid, '--no-fast-paths')) high = mid; else low = mid; }
       if (!(await passes(high)) || (await passes(high - 1))) say.push(`needs another --max-steps than ${high}`);
     }
+    // Limits aside, a program that Node runs to its end must not fail
+    if (say.length === 0 && fast.bad && truth !== null && !/limit|SIGTERM|too large/i.test(fast.bad)) say.push(`fails: ${fast.bad}`);
     if (say.length === 0) {
       if (truth === null || fast.bad) skipped++;
       rmSync(file);
