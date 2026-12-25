@@ -78,9 +78,217 @@ pub fn compile_jit_kernel(src: str, transforms_len: Option<u64>, score: f64, wid
     if need > 0u64 && transforms_len.is_none() { k.checked = .Some(generate(g, lay, .StepChecked, helpers)?) }
     k.state = JitMem.buf_alloc(lay.bytes)
     if k.state == 0u64 { fail bloodjs.js_runtime_err("JIT: out of memory") }
-    let init: JitCode = generate(g, lay, .Init, helpers)?
-    let _ = JitMem.run_step(init.addr, k.state, 0u64, 0u64, 0i64, score, 0.0)
-    init.release()
+    if !try_direct_init(g, lay, k.state, score) {
+        let init: JitCode = generate(g, lay, .Init, helpers)?
+        let _ = JitMem.run_step(init.addr, k.state, 0u64, 0u64, 0i64, score, 0.0)
+        init.release()
+    }
     k.compile_us = (std.perf.now_ns() - t0).to_f64() / 1000.0
     k
+}
+
+@derive(Copy)
+priv struct InitOp {
+    is_fill: bool
+    arr: u32
+    idx: u64
+    val: bloodjs.AV
+}
+
+/// Convert a compile-time constant AV to its 64-bit representation in `r`, matching `Lo.lx_const` + `Lo.conv`.
+priv fn const_av_bits(av: bloodjs.AV, r: bloodjs.Rp) -> Option<u64> {
+    if av.single() is .Some(n) {
+        return match r {
+            .Int | .IntU => .Some(n.to_i64().to_u64()),
+            .Bool => .Some(0u64),
+            .F64 => .Some(std.f64.to_bits(n)),
+            _ => .None,
+        }
+    }
+    if av.und {
+        return match r {
+            .Int | .Bool => .Some(0u64),
+            .IntU => .Some(std.i64.MIN.to_u64()),
+            .F64 => .Some(std.f64.to_bits(std.f64.NAN)),
+            _ => .None,
+        }
+    }
+    let b: u64 = if av.t { 1u64 } else { 0u64 }
+    match r {
+        .Int | .IntU | .Bool => .Some(b),
+        .F64 => .Some(std.f64.to_bits(if av.t { 1.0 } else { 0.0 })),
+        _ => .None,
+    }
+}
+
+/// Convert a constant AV to its raw element bits for typed array `ty`.
+priv fn const_elem_bits(av: bloodjs.AV, ty: bloodjs.TaKind) -> Option<u64> {
+    let n: f64 = if av.single() is .Some(x) {
+        x
+    } else if av.und {
+        std.f64.NAN
+    } else if av.t {
+        1.0
+    } else {
+        0.0
+    }
+    match ty {
+        .F32 => .Some(std.f32.to_bits(n.to_f32()).to_u64()),
+        .F64 | .Js => .Some(std.f64.to_bits(n)),
+        .I32 | .U32 => .Some(bloodjs.aot_const_i32(n).to_u32().to_u64()),
+        .U16 => .Some((bloodjs.aot_const_i32(n).to_u32() & 0xFFFFu32).to_u64()),
+        .U8 => .Some((bloodjs.aot_const_i32(n).to_u32() & 0xFFu32).to_u64()),
+    }
+}
+
+priv fn collect_direct_init(g: bloodjs.Aot, lay: Layout, li: u32, mut var_bits: Vec<u64>, mut ops: Vec<InitOp>) -> bool {
+    if li == bloodjs.NO_NODE { return true }
+    for sid in g.lists[li.to_u64()] {
+        if !g.seen[sid.to_u64()] { return false }
+        let s: bloodjs.IStmt = g.stmts[sid.to_u64()]
+        match s.k {
+            .Scope => if !collect_direct_init(g, lay, s.b, mut var_bits, mut ops) { return false },
+            .Decl => {
+                if g.eff(s.a) { return false }
+                if !bloodjs.em_live(g, s.v) { continue }
+                if lay.vars[s.v.to_u64()] == NONE { return false }
+                let av: bloodjs.AV = g.nval[s.a.to_u64()]
+                if !av.is_const() { return false }
+                let .Ok(r) = (try bloodjs.em_var_rp(g, s.v)) else { return false }
+                let .Some(bits) = const_av_bits(av, r) else { return false }
+                var_bits[s.v.to_u64()] = bits
+            },
+            .Expr => {
+                let n: bloodjs.INode = g.node(s.a)
+                match n.op {
+                    .Assign => {
+                        if g.eff(n.a) { return false }
+                        if !bloodjs.em_live(g, n.v) { continue }
+                        if lay.vars[n.v.to_u64()] == NONE { return false }
+                        let av: bloodjs.AV = g.nval[n.a.to_u64()]
+                        if !av.is_const() { return false }
+                        let .Ok(r) = (try bloodjs.em_var_rp(g, n.v)) else { return false }
+                        let .Some(bits) = const_av_bits(av, r) else { return false }
+                        var_bits[n.v.to_u64()] = bits
+                    },
+                    .Fill => {
+                        if n.b != bloodjs.NO_NODE || n.c != bloodjs.NO_NODE || g.eff(n.a) { return false }
+                        let arr: bloodjs.IArr = g.arrs[n.v.to_u64()]
+                        if arr.host { return false }
+                        let av: bloodjs.AV = g.nval[n.a.to_u64()]
+                        if !av.is_const() { return false }
+                        if arr.ty == .Js && (av.und || av.is_boolish()) { return false }
+                        let bytes: u64 = arr.len << mk_shift(mk_of(arr.ty)).to_u64()
+                        if bytes % 4u64 != 0u64 || bytes > 262_144u64 { return false }
+                        ops.push(InitOp { is_fill: true, arr: n.v, idx: 0u64, val: av })
+                    },
+                    .Store => {
+                        if g.eff(n.a) || g.eff(n.b) { return false }
+                        let arr: bloodjs.IArr = g.arrs[n.v.to_u64()]
+                        if arr.host || arr.ty == .U8 || arr.ty == .U16 { return false }
+                        let iav: bloodjs.AV = g.nval[n.a.to_u64()]
+                        let vav: bloodjs.AV = g.nval[n.b.to_u64()]
+                        if !iav.is_const() || !vav.is_const() || iav.is_boolish() || iav.und { return false }
+                        if arr.ty == .Js && (vav.und || vav.is_boolish()) { return false }
+                        let .Some(ix) = iav.single() else { return false }
+                        if ix < 0.0 || ix.trunc() != ix {
+                            if arr.ty == .Js { return false }
+                            continue
+                        }
+                        let idx: u64 = ix.to_u64()
+                        if idx >= arr.len {
+                            if arr.ty == .Js { return false }
+                            continue
+                        }
+                        ops.push(InitOp { is_fill: false, arr: n.v, idx, val: vav })
+                    },
+                    _ => return false,
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn write_u64_to_buf(addr: u64, bits: u64) needs { JitMem } {
+    let lo: f32 = std.f32.from_bits((bits & 0xFFFF_FFFFu64).to_u32())
+    let hi: f32 = std.f32.from_bits((bits >> 32u64).to_u32())
+    let pair: Vec<f32> = [lo, hi]
+    JitMem.buf_copy_f32_in(addr, pair.view_of())
+}
+
+/// Initialize `state` directly when top-level module code has only constant assignments, fills, and stores.
+/// Avoids compiling, `mmap`ing, and `munmap`ing a one-shot Init JIT function on every load / HMR reload.
+priv fn try_direct_init(g: bloodjs.Aot, lay: Layout, state: u64, score: f64) -> bool needs { JitMem } {
+    let var_bits: Vec<u64> = Vec.with_capacity(g.vars.len())
+    for i in 0u32..g.vars.len().to_u32() {
+        let off: u32 = lay.vars[i.to_u64()]
+        if off == NONE {
+            var_bits.push(0u64)
+            continue
+        }
+        if i == bloodjs.HV_SCORE {
+            var_bits.push(std.f64.to_bits(score))
+            continue
+        }
+        let .Ok(r) = (try bloodjs.em_var_rp(g, i)) else { return false }
+        var_bits.push(match r {
+            .Int | .Bool => 0u64,
+            .IntU => std.i64.MIN.to_u64(),
+            _ => std.f64.to_bits(std.f64.NAN),
+        })
+    }
+    let ops: Vec<InitOp> = []
+    if !collect_direct_init(g, lay, g.fns[0].body, mut var_bits, mut ops) { return false }
+    // `buf_alloc` already zero-filled `state`; only write non-zero module variables
+    for i in 0u64..g.vars.len() {
+        if lay.vars[i] != NONE && var_bits[i] != 0u64 {
+            write_u64_to_buf(state + lay.vars[i].to_u64(), var_bits[i])
+        }
+    }
+    for op in ops {
+        let arr: bloodjs.IArr = g.arrs[op.arr.to_u64()]
+        let base: u64 = state + lay.arrs[op.arr.to_u64()]
+        let .Some(ebits) = const_elem_bits(op.val, arr.ty) else { return false }
+        if op.is_fill {
+            let bytes: u64 = arr.len << mk_shift(mk_of(arr.ty)).to_u64()
+            if bytes == 0u64 { continue }
+            let words: u64 = bytes / 4u64
+            let buf: Vec<f32> = Vec.with_capacity(words)
+            match arr.ty {
+                .F64 | .Js => {
+                    let lo: f32 = std.f32.from_bits((ebits & 0xFFFF_FFFFu64).to_u32())
+                    let hi: f32 = std.f32.from_bits((ebits >> 32u64).to_u32())
+                    for _ in 0u64..arr.len {
+                        buf.push(lo)
+                        buf.push(hi)
+                    }
+                },
+                .U16 => {
+                    let w: f32 = std.f32.from_bits((ebits | (ebits << 16u64)).to_u32())
+                    for _ in 0u64..words { buf.push(w) }
+                },
+                .U8 => {
+                    let p: u64 = ebits | (ebits << 8u64) | (ebits << 16u64) | (ebits << 24u64)
+                    let w: f32 = std.f32.from_bits(p.to_u32())
+                    for _ in 0u64..words { buf.push(w) }
+                },
+                _ => {
+                    let w: f32 = std.f32.from_bits(ebits.to_u32())
+                    for _ in 0u64..words { buf.push(w) }
+                },
+            }
+            JitMem.buf_copy_f32_in(base, buf.view_of())
+        } else {
+            let off: u64 = op.idx << mk_shift(mk_of(arr.ty)).to_u64()
+            if arr.ty == .F64 || arr.ty == .Js {
+                write_u64_to_buf(base + off, ebits)
+            } else {
+                let one: Vec<f32> = [std.f32.from_bits(ebits.to_u32())]
+                JitMem.buf_copy_f32_in(base + off, one.view_of())
+            }
+        }
+    }
+    true
 }
