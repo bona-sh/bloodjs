@@ -65,7 +65,7 @@ const done = restored.step([{ promiseId: call.promiseId, ok: true, value: true }
 done.value; // "shipped"
 ```
 
-Snapshots use `BJSS`, a compact binary format that is checksummed and structurally verified on load. A small paused script takes about 6 KB in 0.4.0 and 16 KB on `main`. A snapshot only loads in a build that uses the same format version, so finish or discard paused scripts before you upgrade. The checksum catches corruption, not tampering, so sign snapshots that cross a trust boundary.
+Snapshots use `BJSS`, a compact binary format that is checksummed and structurally verified on load. A small paused script takes about 6 KB. A snapshot only loads in a build that uses the same format version, so finish or discard paused scripts before you upgrade. The checksum catches corruption, not tampering, so sign snapshots that cross a trust boundary.
 
 ## Built for game engines: VM, AOT, and JIT
 
@@ -99,7 +99,7 @@ AOT and the JIT both run loops whose iterations don't depend on each other four 
 
 ## Benchmarks
 
-Measured on a rented Linux x86-64 machine (4 cores of an AMD EPYC 9355P) with `bloodjs` 0.4.0 and `bloodjs-jit` 0.3.0, using 19 small workloads written for this project. We haven't measured these versions on a Mac yet. The `main` branch differs: its VM is faster, and it starts slower ([compared with QuickJS](#compared-with-quickjs)). [`benchmarks/`](benchmarks/) has every row, the scripts to reproduce them, and corrections to numbers we published earlier.
+Measured on a rented Linux x86-64 machine (4 cores of an AMD EPYC 9355P) with `bloodjs` 0.4.0 and `bloodjs-jit` 0.3.0, using 19 small workloads written for this project. We haven't measured these versions on a Mac yet. The `main` branch differs: its VM is faster, and a sandbox takes a little longer to start ([compared with QuickJS](#compared-with-quickjs)). [`benchmarks/`](benchmarks/) has every row, the scripts to reproduce them, and corrections to numbers we published earlier.
 
 **VM against other interpreters.** All engines run the same file and produce identical results:
 
@@ -128,21 +128,21 @@ V8 and JSC with their JITs on are much faster than the BloodJS VM. V8 is 2.8–3
 
 ## Compared with QuickJS
 
-[QuickJS](https://github.com/quickjs-ng/quickjs) is the usual choice for a small JavaScript engine that you embed. Pick BloodJS to pause and save running scripts, to compile numeric game code, or to embed in Blood. Pick QuickJS if you need the whole language or the smallest, fastest-starting engine.
+[QuickJS](https://github.com/quickjs-ng/quickjs) is the usual choice for a small JavaScript engine that you embed. Pick BloodJS to pause and save running scripts, to compile numeric game code, or to embed in Blood. Pick QuickJS if you need the whole language or the smallest engine.
 
 Measured on 24 December 2026 with the `main` branch and QuickJS-NG 0.18, on the same rented Linux x86-64 machine (4 AMD EPYC cores) unless a row says otherwise:
 
 | | BloodJS | QuickJS-NG |
 |---|---:|---:|
 | Speed on 19 workloads, no JIT | **1.9× faster** (19/19 won) | 1× |
-| Cold start, whole process | 2.4 ms | **1.6 ms** |
-| Fresh Wasm sandbox + one async host call, on Node | **0.39 ms** | 0.55 ms (QuickJS-WASI 3.6.2) |
-| Pause → save → restore → resume | **0.18 ms**, 16 KB | Not built in |
-| Memory of a small script, whole process (macOS arm64) | 2.1 MB | **1.3 MB** |
+| Cold start, whole process | **2.0 ms** | 2.1 ms |
+| Fresh Wasm sandbox + one async host call, on Node | **0.22 ms** | 0.58 ms (QuickJS-WASI 3.6.2) |
+| Pause → save → restore → resume | **0.06 ms**, 6 KB | Not built in |
+| Memory of a small script, whole process (macOS arm64) | 1.6 MB | **1.3 MB** |
 | Native command, stripped | 4.2 MB | **1.7 MB** |
 | Wasm module | 3.5 MB | **0.6 MB** (QuickJS-WASI 3.6.2) |
 
-An empty process takes 0.9 ms of each cold start. Version 0.4.0 of BloodJS starts faster than `main` does (1.3 ms cold, 0.15 ms for the Wasm sandbox): the built-ins added since then are set up each time.
+Start-up times are medians of seven rounds, and BloodJS was ahead in each. An empty process takes 1.2 ms of each cold start. Version 0.4.0 of BloodJS makes a Wasm sandbox in 0.15 ms: it has fewer built-ins to set up.
 
 | | BloodJS | QuickJS-NG |
 |---|---|---|
