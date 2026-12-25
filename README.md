@@ -252,7 +252,7 @@ Start-up times are medians of five runs, and they depend on the machine: on a sl
 Add the package. `Clock` and `Random` are for the engine, the other three for its command-line program, which comes with it:
 
 ```sh
-blood pkg add github:bona-sh/bloodjs@v0.5.0 --caps Clock,Env,Fs,Random,Stdio
+blood pkg add github:bona-sh/bloodjs@v0.5.1 --caps Clock,Env,Fs,Random,Stdio
 ```
 
 Then give a script the functions it may call, and answer the calls:
