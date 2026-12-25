@@ -1,11 +1,12 @@
 # BloodJS benchmarks
 
-Everything here was measured on a rented Linux x86-64 machine (4 cores of an AMD EPYC 9355P), with `bloodjs` 0.4.0 and `bloodjs-jit` 0.3.0. Every table has a script that reproduces it. Times are medians in **µs**, lower is faster. A ratio below 1 means BloodJS was slower. A second machine of the same kind gave ratios within 8% on every geomean in tables 1 to 3.
+Unless a table says otherwise, everything here was measured on a rented Linux x86-64 machine (4 cores of an AMD EPYC 9355P), with `bloodjs` 0.4.0 and `bloodjs-jit` 0.3.0. The tables for the `main` branch are marked: they come from machines of the same kind, on 25 December 2026, with the engine of commit `20010ea`. Every table has a script that reproduces it. Times are in **µs**, lower is faster. A ratio below 1 means BloodJS was slower. A second machine of the same kind gave ratios within 8% on every geomean in tables 1 to 3.
 
 | Script | What it measures |
 |---|---|
 | `node benchmarks/run_compare.mjs --passes 6` | Tables 1 to 3. Writes [`results.json`](results.json). |
 | `node benchmarks/run_general.mjs` | [Ordinary programs](#ordinary-programs), against QuickJS-NG. |
+| `node benchmarks/run_big_program.mjs` | [A big program](#a-big-program) of many small functions, against QuickJS-NG. |
 | `node benchmarks/run_sandbox.mjs [path/to/quickjs-wasi]` | Sandbox start-up and one host call, against QuickJS-WASI. |
 | `node benchmarks/run_wasm_aot.mjs` | Table 5. |
 | `node benchmarks/run_cold_start.mjs` | Cold start of the native binary. |
@@ -49,44 +50,87 @@ Engines: QuickJS-NG 0.18, Hermes (`-O`, the v0.13.0 release, which reports itsel
 | **Geomean** | | | | **1.66×** | **1.15×** |
 | **Rows won** | | | | 17/19 | 13/19 |
 
+### The `main` branch
+
+The same workloads and script with the engine of the `main` branch, on Linux x86-64, four passes:
+
+| Workload | BloodJS VM | vs QuickJS |
+|---|---:|---:|
+| `step_50` | 3.13 | 2.70× |
+| `step_500` | 29.04 | 2.90× |
+| `step_5000` | 297.80 | 2.85× |
+| `2000_homing_bullets` | 201.80 | 3.68× |
+| `1000_boids_flocking` | 1,677.76 | 2.54× |
+| `500_enemies_chase` | 32.52 | 3.61× |
+| `5000_particles_pool` | 264.53 | 3.77× |
+| `64_pvp_bots_ai` | 66.18 | 2.91× |
+| `tail_soa_1000` | 31.07 | 2.36× |
+| `ml_matmul_64` | 2,390.95 | 2.42× |
+| `ml_mlp_softmax_128` | 82.36 | 2.31× |
+| `audio_fm_synth_4096` | 237.42 | 1.90× |
+| `image_sobel_128` | 589.52 | 3.33× |
+| `physics_nbody_128` | 484.72 | 2.96× |
+| `quant_blackscholes_4096` | 420.08 | 3.40× |
+| `fib_28` | 2,770.60 | 6.06× |
+| `sieve_10k` | 116.98 | 2.20× |
+| `json_roundtrip_100` | 20.76 | 7.02× |
+| `oop_gc_churn_500` | 21.50 | 4.21× |
+| **Geomean** | | **3.14×** |
+| **Rows won** | | 19/19 |
+
 ### Ordinary programs
 
-The workloads above are mostly game and number code, and the engine was tuned on them. [`general.js`](general.js) has 28 small programs of other kinds that it was not tuned on. Measured on 25 December 2026 with the `main` branch (`403e7eb`), on a machine of the same kind. Two more runs gave geomeans of 1.06× and 1.10×.
+The workloads above are mostly game and number code, and the engine was tuned on them. [`general.js`](general.js) has 28 small programs of other kinds. With the `main` branch, on Linux x86-64:
 
 | Program | BloodJS VM | QuickJS-NG | vs QuickJS |
 |---|---:|---:|---:|
-| `binary_trees` | 1231 | 1762 | 1.43× |
-| `nqueens` | 113 | 211 | 1.87× |
-| `mandelbrot` | 1822 | 2757 | 1.51× |
-| `spectral_norm` | 1305 | 1345 | 1.03× |
-| `fannkuch` | 1385 | 1705 | 1.23× |
-| `levenshtein` | 2167 | 1378 | 0.64× *(slower)* |
-| `word_count_map` | 1096 | 1471 | 1.34× |
-| `object_dictionary` | 1585 | 1057 | 0.67× *(slower)* |
-| `classes_and_methods` | 1278 | 1123 | 0.88× *(slower)* |
-| `closures_compose` | 1543 | 1431 | 0.93× *(slower)* |
-| `sort_records` | 1063 | 1196 | 1.12× |
-| `quicksort_ints` | 2005 | 2372 | 1.18× |
-| `tokenizer` | 234 | 327 | 1.40× |
-| `expression_parser` | 955 | 906 | 0.95× *(slower)* |
-| `string_build` | 2675 | 1013 | 0.38× *(slower)* |
-| `regex_scan` | 320 | 75 | 0.23× *(slower)* |
-| `generators` | 917 | 497 | 0.54× *(slower)* |
-| `destructure_spread` | 375 | 1985 | 5.30× |
-| `functional_chain` | 480 | 602 | 1.25× |
-| `crc32` | 410 | 492 | 1.20× |
-| `game_of_life` | 2255 | 2506 | 1.11× |
-| `heap_queue` | 1794 | 1849 | 1.03× |
-| `tak` | 280 | 224 | 0.80× *(slower)* |
-| `collatz` | 2179 | 1587 | 0.73× *(slower)* |
-| `matmul_nested_arrays` | 395 | 384 | 0.97× *(slower)* |
-| `exceptions` | 140 | 426 | 3.04× |
-| `linked_list` | 366 | 934 | 2.55× |
-| `vm_interpreter` | 981 | 944 | 0.96× *(slower)* |
-| **Geomean** | | | **1.08×** |
-| **Rows won** | | | 16/28 |
+| `binary_trees` | 922 | 1291 | 1.40× |
+| `nqueens` | 73 | 165 | 2.25× |
+| `mandelbrot` | 730 | 2071 | 2.84× |
+| `spectral_norm` | 1108 | 1019 | 0.92× *(slower)* |
+| `fannkuch` | 779 | 1351 | 1.73× |
+| `levenshtein` | 604 | 1022 | 1.69× |
+| `word_count_map` | 868 | 1106 | 1.27× |
+| `object_dictionary` | 770 | 784 | 1.02× |
+| `classes_and_methods` | 764 | 807 | 1.06× |
+| `closures_compose` | 934 | 1010 | 1.08× |
+| `sort_records` | 449 | 850 | 1.89× |
+| `quicksort_ints` | 1609 | 1837 | 1.14× |
+| `tokenizer` | 118 | 248 | 2.11× |
+| `expression_parser` | 464 | 699 | 1.51× |
+| `string_build` | 201 | 780 | 3.88× |
+| `regex_scan` | 46 | 57 | 1.25× |
+| `generators` | 203 | 369 | 1.82× |
+| `destructure_spread` | 296 | 1440 | 4.86× |
+| `functional_chain` | 167 | 427 | 2.56× |
+| `crc32` | 229 | 387 | 1.69× |
+| `game_of_life` | 1029 | 1955 | 1.90× |
+| `heap_queue` | 950 | 1428 | 1.50× |
+| `tak` | 190 | 179 | 0.94× *(slower)* |
+| `collatz` | 1256 | 1256 | 1.00× *(slower)* |
+| `matmul_nested_arrays` | 290 | 303 | 1.04× |
+| `exceptions` | 111 | 308 | 2.77× |
+| `linked_list` | 297 | 724 | 2.44× |
+| `vm_interpreter` | 502 | 714 | 1.42× |
+| **Geomean** | | | **1.65×** |
+| **Rows won** | | | 25/28 |
+
+Two more runs gave geomeans of 1.63× and 1.65×. On a Mac (M4 Max), the same script gives 2.08×.
+
+The first time we measured these programs, the geomean was 1.08× on Linux x86-64. Since then we have looked for slow spots in them and sped those up, so expect less of a gain on your own code. Not everything got faster: `spectral_norm` takes about 17% longer than it did.
 
 Hermes is missing because the release we use cannot run `general.js`. We left out a 29th program, which fills and searches a `Set`, because QuickJS-NG was about 50× slower on it, which would have raised the geomean by itself.
+
+### A big program
+
+The programs above spend their time in a few loops. A large program often has none: it calls many functions of a line or two, which read variables of the function around them, on objects of many different layouts. `run_big_program.mjs` makes one with about 600 functions in 60 modules, each with its own object layout, and measures one frame of it. With the `main` branch, on Linux x86-64:
+
+| | One frame | vs QuickJS |
+|---|---:|---:|
+| BloodJS VM | 286 | 1.20× |
+| QuickJS-NG | 344 | |
+
+A second run gave 1.18×, and a Mac (M4 Max) 1.34×. Here the cost of a call counts most, and the work that made the programs above faster helps little: before it, the ratio was 1.16× on Linux.
 
 ## 2. JIT against V8 and JSC with their JITs on
 
@@ -158,6 +202,14 @@ Native build:
 | `Promise.all` fan-out, inside the VM | 6.8 µs |
 | Suspend → bytes → restore → resume | 50 µs, 5,219 bytes |
 | Cold start, whole process (regex + Promise + JSON) | 2.1 ms (QuickJS-NG: 2.3 ms; an empty process: 1.6 ms) |
+
+The `main` branch has more built-ins to set up and to save than 0.4.0. Medians of seven rounds on another Linux x86-64 machine, which was slower that day, so only compare within a row:
+
+| | BloodJS `main` | BloodJS 0.4.0 | QuickJS |
+|---|---:|---:|---:|
+| Fresh sandbox + one async host call, Node 22 | 0.32 ms | 0.24 ms | 0.86 ms |
+| Cold start, whole process | 2.4 ms | 2.5 ms | 2.7 ms |
+| Suspend → bytes → restore → resume (fastest of each round) | 114 µs, 6,233 bytes | 73 µs, 5,219 bytes | not built in |
 
 ## 5. `--aot` compiled to Wasm
 

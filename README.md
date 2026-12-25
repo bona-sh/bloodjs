@@ -101,9 +101,9 @@ AOT and the JIT both run loops whose iterations don't depend on each other four 
 
 ## Benchmarks
 
-Measured on a rented Linux x86-64 machine (4 cores of an AMD EPYC 9355P) with `bloodjs` 0.4.0 and `bloodjs-jit` 0.3.0, using 19 small workloads written for this project, mostly game and number code. We haven't measured these versions on a Mac yet. The `main` branch differs: its VM is faster, and a sandbox takes a little longer to start ([compared with QuickJS](#compared-with-quickjs)). [`benchmarks/`](benchmarks/) has every row, the scripts to reproduce them, and corrections to numbers we published earlier.
+Measured on a rented Linux x86-64 machine (4 cores of an AMD EPYC 9355P) with `bloodjs` 0.4.0 and `bloodjs-jit` 0.3.0, using 19 small workloads written for this project, mostly game and number code. We haven't measured these versions on a Mac yet. The `main` branch differs: its VM is faster, and a sandbox takes longer to start ([compared with QuickJS](#compared-with-quickjs)). [`benchmarks/`](benchmarks/) has every row, the scripts to reproduce them, and corrections to numbers we published earlier.
 
-**VM against other interpreters.** All engines run the same file and produce identical results. On [ordinary programs](#compared-with-quickjs), the VM is about as fast as QuickJS:
+**VM against other interpreters.** All engines run the same file and produce identical results. For the `main` branch and for ordinary programs, see [compared with QuickJS](#compared-with-quickjs):
 
 | | Geomean | Rows won |
 |---|---:|---:|
@@ -132,22 +132,24 @@ V8 and JSC with their JITs on are much faster than the BloodJS VM. V8 is 2.8–3
 
 [QuickJS](https://github.com/quickjs-ng/quickjs) is the usual choice for a small JavaScript engine that you embed. Pick BloodJS to pause and save running scripts, to compile numeric game code, or to embed in Blood. Pick QuickJS if you need the whole language or the smallest engine.
 
-Measured on 24 December 2026 with the `main` branch and QuickJS-NG 0.18, on the same rented Linux x86-64 machine (4 AMD EPYC cores) unless a row says otherwise:
+Measured on 25 December 2026 with the `main` branch and QuickJS-NG 0.18, on rented Linux x86-64 machines (4 AMD EPYC cores) unless a row says otherwise. [`benchmarks/`](benchmarks/) has the rows and the scripts:
 
 | | BloodJS | QuickJS-NG |
 |---|---:|---:|
-| Speed on 19 game and number workloads, no JIT | **1.9× faster** (19/19 won) | 1× |
-| Speed on 28 ordinary programs, no JIT | **1.1× faster** (16/28 won) | 1× |
-| Cold start, whole process | **2.0 ms** | 2.1 ms |
-| Fresh Wasm sandbox + one async host call, on Node | **0.22 ms** | 0.58 ms (QuickJS-WASI 3.6.2) |
-| Pause → save → restore → resume | **0.06 ms**, 6 KB | Not built in |
-| Memory of a small script, whole process (macOS arm64) | 1.6 MB | **1.3 MB** |
-| Native command, stripped | 4.4 MB | **1.7 MB** |
-| Wasm module | 3.6 MB | **0.6 MB** (QuickJS-WASI 3.6.2) |
+| Speed on 19 game and number workloads, no JIT | **3.1× faster** (19/19 won) | 1× |
+| Speed on 28 ordinary programs, no JIT | **1.6× faster** (25/28 won) | 1× |
+| The same on a Mac (M4 Max) | **2.1× faster** (28/28 won) | 1× |
+| Speed on [one big program](benchmarks/README.md#a-big-program) of many small functions, no JIT | **1.2× faster** | 1× |
+| Cold start, whole process | **2.4 ms** | 2.7 ms |
+| Fresh Wasm sandbox + one async host call, on Node | **0.32 ms** | 0.86 ms (QuickJS-WASI 3.6.2) |
+| Pause → save → restore → resume | **0.11 ms**, 6 KB | Not built in |
+| Memory of a small script, whole process (macOS arm64) | 1.34 MB | **1.28 MB** |
+| Native command, stripped | 4.9 MB | **1.7 MB** |
+| Wasm module | 4.1 MB | **0.6 MB** (QuickJS-WASI 3.6.2) |
 
-The two speed rows differ because the engine was tuned on the first set. The [ordinary programs](benchmarks/README.md#ordinary-programs) are parsers, sorting, maps, classes and strings. BloodJS wins clearly on destructuring, exceptions and linked lists (2.5–5×), and loses clearly on regular expressions, building strings, and generators (about 2–4× slower).
+How much faster depends on the program. The first 19 are the ones that the engine was tuned on most. The [ordinary programs](benchmarks/README.md#ordinary-programs) are parsers, sorting, maps, classes and strings, and we have sped up slow spots in them too, so expect less on your own code. On Linux, BloodJS wins clearly on destructuring, building strings, exceptions and linked lists (2.4–5×). It's about as fast as QuickJS on classes, closures and matrix code on plain arrays, and slightly slower on `spectral_norm` (9% more time) and `tak`, which is all recursion (6%).
 
-Start-up times are medians of seven rounds, and BloodJS was ahead in each. An empty process takes 1.2 ms of each cold start. Version 0.4.0 of BloodJS makes a Wasm sandbox in 0.15 ms: it has fewer built-ins to set up.
+Start-up times are medians of seven rounds, and BloodJS was ahead in each. An empty process takes 1.8 ms of each cold start. Version 0.4.0 of BloodJS makes a Wasm sandbox in 0.24 ms in the same test, and pauses and resumes in 0.07 ms: it has fewer built-ins to set up and to save.
 
 | | BloodJS | QuickJS-NG |
 |---|---|---|
