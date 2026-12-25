@@ -365,7 +365,7 @@ Some newer functions work too: `toSorted`, `toReversed`, `toSpliced`, and `with`
 - **Globals:** `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `BigInt64Array`, `SharedArrayBuffer`, `Atomics`, `setTimeout`, and wrapper objects such as `new Number(1)`
 - **Methods:** `Promise.withResolvers`, `Promise.try`, `Array.fromAsync`, `isWellFormed`, and `Error.captureStackTrace`
 - **RegExp:** the `v` flag
-- **Left out for safety:** `eval`, `Function`, `import()`
+- **Left out for safety:** `eval`, `import()`, and making functions from text. `Function` exists for `instanceof`, `f.constructor`, and its prototype, but calling it, with or without `new`, throws an `EvalError`, as do the constructors of async functions and generators
 
 This list covers what we know about. Anything else added after ES2020 is probably missing too.
 
@@ -388,15 +388,16 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - An object used as a key in `o[key] += 1` or `o[key]++` converts to text once, as the standard says. Node converts it for the read and again for the write.
 - A call can have any number of arguments, and a function about 30,000 parameters and variables. With more, it is refused with an error. Chains of operators, calls, members, `? :`, and `else if` can have any length.
 - Deeply nested code is refused with an error too, because the compiler uses the host's stack: about 110 parentheses, calls, or arrays inside each other, 140 `try`, 100 `if` or `while`, 60 `for` loops, functions, or classes, and 40 to 50 function or class expressions. `--aot` takes about 110 parentheses, but 45 `? :`, 28 `for` loops, and 27 function calls.
-- Built-in methods can't be replaced (`Array.prototype.map = …`), and neither can `Math`, those of its functions that compile to instructions (such as `Math.sin`), `NaN`, and `Infinity`: that throws a `TypeError`. Their property descriptors say so too.
-- You can add properties to the prototypes of `Object`, `Array`, `String`, `Number`, `BigInt`, `Map`, `Set`, `RegExp`, `ArrayBuffer`, `Iterator`, the error types, and the typed arrays, which all share one. All values see them, and `for…in` lists them. Accessors are refused there. The other built-in prototypes, such as those of `Boolean`, `Symbol`, `Date`, `Promise`, `WeakMap`, and functions, throw a `TypeError`.
+- Built-in methods can't be replaced (`Array.prototype.map = …`), and neither can `Math`, those of its functions that compile to instructions (such as `Math.sin`), `NaN`, and `Infinity`: that throws a `TypeError`. The getters of built-in prototypes, such as `size` of `Map.prototype`, can't be replaced either. The property descriptors of all these say so: `writable` and `configurable` are false, where Node gives true.
+- You can add properties to the prototypes of `Object`, `Array`, `String`, `Number`, `BigInt`, `Map`, `Set`, `RegExp`, `ArrayBuffer`, `Iterator`, the error types, and the typed arrays. All values see them, and `for…in` lists them. Accessors are refused there. The other built-in prototypes, such as those of `Boolean`, `Symbol`, `Date`, `Promise`, `WeakMap`, and functions, throw a `TypeError`.
 - Arrays, strings, and typed arrays don't see a number that is a name on `Object.prototype` (`Object.prototype[3] = 'x'`, then `[1, 2][3]`), and a read-only property there doesn't stop an object from getting its own by assignment.
 - The prototype of a function can only be another function: `Child.__proto__ = Parent` works. That of a class that extends another, an array, a `Map`, or another built-in value can't be changed, with `__proto__` or `Object.setPrototypeOf`, and such a value can't be the prototype of an object: all throw a `TypeError`. Built-in prototypes can: `Object.create(Array.prototype)` inherits `map` and the rest.
 - A method that a getter returns is read after the arguments of its call when the getter comes from `Object.defineProperty` and not from a class or object literal. That shows only if both do something visible.
 - Error messages show at most the first 1,000 bytes of a value.
 - Array methods that change the array (such as `push`), and `concat`, `with`, `toSorted`, `toReversed`, and `toSpliced`, only work on real arrays. On an array-like object they throw a `TypeError`.
+- `byteLength`, `byteOffset`, and `buffer` of an `ArrayBuffer` or `DataView` are properties of the object itself, and a script can assign to them.
 - `arguments` is a real array: `Array.isArray(arguments)` is `true`.
-- Functions keep no source text: `String(fn)` gives `function name() { [native code] }`. `delete fn.name` throws.
+- Functions keep no source text: `String(fn)` gives `function name() { [native code] }`.
 - `next` of one kind of built-in iterator also accepts an iterator of another kind.
 - `structuredClone` throws a plain `Error` for what it can't copy, such as a function or a symbol.
 - Promise callbacks can run in a slightly different order when a promise resolves to another promise.
