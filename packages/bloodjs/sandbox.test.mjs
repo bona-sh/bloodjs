@@ -514,6 +514,13 @@ await test("no host object leaks into the sandbox, not even from inside a host c
   assert.deepEqual(v, [...names.map(() => "undefined"), []]);
   const escape = await run({ f: async () => ({}) }, `const o = await f(); return o.constructor.constructor("return process")()`);
   assert.equal(escape.ok, false);
+  // There is a `Function`, and what leads to it, but nothing makes code from text
+  for (const how of ["Function('return process')()", "new Function('return process')()", "(async () => {}).constructor('return process')()",
+    "(function* () {}).constructor('return process')().next()", "Reflect.construct(Function, ['return process'])()", "Function.bind(null, 'return process')()()", "o.f.constructor('return process')()"]) {
+    const r = await run({ f: async () => ({}) }, `const o = { f: () => 1 }; return ${how}`);
+    assert.equal(r.ok, false);
+    assert.match(r.error, /Code generation from strings disallowed/);
+  }
 });
 
 // ---------------------------------------------------------------- 5. Sandbox snapshots
@@ -539,7 +546,7 @@ await test("saving and restoring twice gives the same bytes, and toBytes returns
 await test("a snapshot in another format version is refused", async () => {
   const sb = await Sandbox.start("return await host.f(1)", { namespaces: { host: [["f", 1]] } });
   const bytes = sb.toBytes();
-  assert.equal(bytes[4], 8);
+  assert.equal(bytes[4], 9);
   const [call] = sb.pendingCalls;
   for (const old of [3, 5]) { // what 0.3.0 and 0.4.0 wrote
     bytes[4] = old;
@@ -1068,7 +1075,7 @@ await test("a parameter default cannot read a parameter that is not initialised 
 await test("identifiers may contain letters outside ASCII", async () => {
   await sameRun(`const año = await val(1); const o = { é: 2 }; return año + o.é`, "all", 1);
 });
-await bug("identifiers may contain \\u escapes", async () => {
+await test("identifiers may contain \\u escapes", async () => {
   await sameRun("let \\u0061b = await val(1); return ab", "all", 1);
 });
 await test("a script that made 510,000 short-lived promises under the default limits resumes after a host call", async () => {

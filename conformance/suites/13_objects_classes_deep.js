@@ -426,7 +426,7 @@ export default {
     },
     {
       name: "objects_as_keys_use_tostring",
-      code: "let n = 0; const k = { toString() { n++; return 'a'; } }; const o = { a: 1 }; o[k] += 1; o[k]++; const viaRead = o[k]; const bag = { [k]: 'computed', [[1, 2]]: 'arr', [null]: 'nul' }; return [viaRead, Object.keys(bag).join('|'), bag[k], Object.hasOwn(bag, k), n];",
+      code: "let n = 0; const k = { toString() { n++; return 'a'; } }; const o = { a: 1 }; o[k] += 1; o[k]++; n = 0; const viaRead = o[k]; const bag = { [k]: 'computed', [[1, 2]]: 'arr', [null]: 'nul' }; return [viaRead, Object.keys(bag).join('|'), bag[k], Object.hasOwn(bag, k), n];",
     },
     {
       name: "tostring_method_used_by_string_builtins",

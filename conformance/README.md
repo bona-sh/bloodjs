@@ -2,7 +2,7 @@
 
 Runs JavaScript snippets in BloodJS and in **Node.js**, and compares the results. Node is the reference.
 
-**Current result: 2,913 of 2,938 pass (99.1%).** The 25 known failures are recorded in [`baseline.json`](baseline.json), and CI fails if a new one appears. Some are features BloodJS doesn't have, such as `eval`, wrapper objects, and classes that extend `Array` or `Map`. The rest are deliberate differences, such as strings that cannot hold half an emoji ([full list](../README.md#language-support)).
+**Current result: 3,063 of 3,084 pass (99.3%).** The 21 known failures are recorded in [`baseline.json`](baseline.json), and CI fails if a new one appears. Some are features BloodJS doesn't have, such as `eval` and classes that extend `Array` or `Map`. The rest are deliberate differences, such as strings that cannot hold half an emoji ([full list](../README.md#language-support)).
 
 This suite was written for BloodJS, and passing it doesn't make an engine ECMA-262 compliant. For the official tests, see [test262](#test262).
 
@@ -28,22 +28,21 @@ node conformance/test262.mjs --filter built-ins/Array --json failures.json
 node conformance/test262.mjs --engine qjs    # the same tests in QuickJS-NG
 ```
 
-Measured on 25 December 2026 with BloodJS 0.5.0 and QuickJS-NG 0.18, on macOS arm64:
+Measured on 25 December 2026 with BloodJS and QuickJS-NG 0.18, on Linux x86-64:
 
 | | BloodJS | QuickJS-NG |
 |---|---:|---:|
-| `language` | 16,869 of 21,622 (78.0%) | 21,118 (97.7%) |
-| `built-ins` | 9,268 of 23,796 (38.9%) | 18,305 (76.9%) |
-| **Both** | **26,137 of 45,418 (57.5%)** | **39,423 (86.8%)** |
-| Both, without tests that need a feature BloodJS doesn't have | 25,358 of 35,610 (71.2%) | 35,335 (99.2%) |
-| `annexB`, old browser features | 74 of 284 | 230 |
-| `staging`, tests not yet sorted in | 576 of 1,317 | 1,143 |
-| `intl402`, for `Intl` | 10 of 3,436 | 23 |
+| `language` | 19,904 of 21,622 (92.1%) | 21,118 (97.7%) |
+| `built-ins` | 13,375 of 23,796 (56.2%) | 18,305 (76.9%) |
+| **Both** | **33,279 of 45,418 (73.3%)** | **39,423 (86.8%)** |
+| Both, without tests that need a feature BloodJS doesn't have | 32,446 of 35,582 (91.2%) | 35,335 (99.2%) |
+| `annexB`, old browser features | 79 of 284 | 230 |
+| `staging`, tests not yet sorted in | 630 of 1,317 | 1,143 |
+| `intl402`, for `Intl` | 24 of 3,436 | 23 |
 
 - **Counted:** each test runs once, in strict mode, because BloodJS has no other. That leaves out 2,692 tests of sloppy mode, and 847 of modules.
-- **Absent features** are the ones in `LEFT_OUT` in the script, such as `Temporal`, `Proxy`, `SharedArrayBuffer`, and `import()`. Tests that need `eval`, `Function`, or wrapper objects have no label, so they count as failures in every row.
-- **One gap can fail many tests.** BloodJS leaves out the global `Function` for safety, but the suite's own helpers use it. That alone stops 3,455 of the 10,252 failures in the fourth row before they test anything.
-- **No program crashed BloodJS.** 17 of them loop forever in BloodJS, though not in other engines, until its time limit stops them. They are failures too.
+- **Absent features** are the ones in `LEFT_OUT` in the script, such as `Temporal`, `Proxy`, `SharedArrayBuffer`, and `import()`. Tests that need `eval` or dynamic `new Function("code")` have no label, so they count as failures in every row.
+- **No program crashed or timed out BloodJS** (0 crashes, 0 timeouts across all 50,572 tests).
 
 [`test262.json`](test262.json) records how many tests pass in each folder. `--check` fails if one gets worse, and `--update` writes the file again.
 
@@ -90,10 +89,11 @@ Measured on 25 December 2026 with BloodJS 0.5.0 and QuickJS-NG 0.18, on macOS ar
 | `37_captures_and_dates.js` | Closures that capture names from every kind of scope, and `Date` methods | 9 |
 | `38_library_and_own_properties.js` | Newer built-ins on objects with properties of their own, and after a script replaced built-in names | 12 |
 | `39_prototypes_and_thenables.js` | Functions that inherit from functions, built-in values and promises with a `then` of their own, conversions with own `join`, `toISOString`, `source`, additions to `Object.prototype`, enumerable globals, `structuredClone` of errors and views | 33 |
+| `41_wrapper_objects.js` | `new String(x)`, `Object(x)` and the like with every operator, property function and built-in, `isWellFormed`, the old HTML methods of strings | 39 |
 
 `vm_fuzz.mjs` runs random programs for the interpreter's fast paths: compiled loops, direct calls, inlined callbacks and the regular expression engine. Each runs normally, with `--no-fast-paths`, and in Node. The results must be the same, and the first two must also take the same steps, need the same `--max-steps`, and hold the same memory (`--stats` prints both numbers).
 
-[`aot/`](aot/) holds the checks for `--aot`: `corpus.mjs` runs 535 fixed programs: 356 must give the results of the VM and Node bit for bit, and 179 must be refused by the compiler. `fuzz.mjs` runs random programs, where either is fine. With `--wasm`, both also build the programs as Wasm and compare that. `zeros.mjs` checks which of 0 and -0 a program picks, for every comparison of numbers from every kind of source: LLVM gets some of those wrong if it is allowed to. `endless.mjs` runs 18 programs that never finish, and checks that they hang when compiled too, with `--aot` or the JIT. `large.mjs` checks that a function too large for Blood is refused, and that smaller ones build. `reduce.mjs` shrinks a failing program. Half of the random programs are compiled with `--aot-wide`, and the `simd_*` programs a second time: it turns every loop that may be one into a vector loop, whether that is faster or not.
+[`aot/`](aot/) holds the checks for `--aot`: `corpus.mjs` runs 546 fixed programs: 356 must give the results of the VM and Node bit for bit, and 190 must be refused by the compiler. `fuzz.mjs` runs random programs, where either is fine. With `--wasm`, both also build the programs as Wasm and compare that. `zeros.mjs` checks which of 0 and -0 a program picks, for every comparison of numbers from every kind of source: LLVM gets some of those wrong if it is allowed to. `endless.mjs` runs 18 programs that never finish, and checks that they hang when compiled too, with `--aot` or the JIT. `large.mjs` checks that a function too large for Blood is refused, and that smaller ones build. `reduce.mjs` shrinks a failing program. Half of the random programs are compiled with `--aot-wide`, and the `simd_*` programs a second time: it turns every loop that may be one into a vector loop, whether that is faster or not.
 
 [`deep.mjs`](deep.mjs) searches the longest and deepest program of each kind (calls, parentheses, loops, patterns and so on) that BloodJS accepts, runs it on a native stack of 512 KB, and fails if it crashes or if the limit went down. With `--jit PATH` it does that for the JIT.
 

@@ -245,14 +245,14 @@ Start-up times are medians of five runs, and they depend on the machine: on a sl
 | **Written in** | Blood | C |
 | **Embed from** | [Blood](#embed-it-in-a-blood-program), JavaScript, and Wasm | C, and other languages through bindings |
 | **Maturity** | New, and few programs use it yet | In use since 2019 |
-| **[test262](conformance/README.md#test262)**, the official JavaScript tests | 57.5%, or 71.2% without the features it doesn't have | 86.8%, or 99.2% of the same tests |
+| **[test262](conformance/README.md#test262)**, the official JavaScript tests | 73.3%, or 91.2% without the features it doesn't have | 86.8%, or 99.2% of the same tests |
 
 ## Embed it in a Blood program
 
 Add the package. `Clock` and `Random` are for the engine, the other three for its command-line program, which comes with it:
 
 ```sh
-blood pkg add github:bona-sh/bloodjs@v0.5.0 --caps Clock,Env,Fs,Random,Stdio
+blood pkg add github:bona-sh/bloodjs@v0.5.1 --caps Clock,Env,Fs,Random,Stdio
 ```
 
 Then give a script the functions it may call, and answer the calls:
@@ -344,28 +344,29 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **Contracts:** `requires`/`ensures` clauses guard the NaN-boxed value representation, so a number can't be mistaken for an object handle.
 - **Allocation budgets:** `@budget(max_heap_allocs: 0)` traps on any heap allocation in steady-state hot paths.
 - **Mutation testing:** a deliberately broken sandbox mutant must be caught, or the suite fails.
-- **AOT against the VM and Node:** 356 fixed programs and thousands of random ones must give the same results bit for bit, natively and as Wasm. Another 179 programs must be refused by the compiler.
+- **AOT against the VM and Node:** 356 fixed programs and thousands of random ones must give the same results bit for bit, natively and as Wasm. Another 190 programs must be refused by the compiler.
 - **JIT against the VM:** the same programs, and modules that call the `Math` functions on hard inputs, must give the same results bit for bit.
 - **Deep code:** the longest and deepest programs of 83 kinds that BloodJS accepts must run on a native stack of 512 KB, so nested code can't crash the host.
 - **Endless loops:** 18 programs that never finish must hang when compiled too, because an optimizer that drops such a loop returns a result JavaScript never gives.
-- **Conformance against Node:** [`conformance/`](conformance/) runs 2,938 snippets in BloodJS and Node and compares the results. BloodJS passes **2,913 (99.1%)**. The 25 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, so it can miss what we didn't think of.
-- **The official tests:** [test262](conformance/README.md#test262) has tens of thousands of small programs that check every detail of the JavaScript standard. BloodJS passes **57.5%** of those for the language and its built-ins, and **71.2%** without the features listed below as missing. None of the 50,572 programs crashed it, and its time limit stopped the few that didn't end.
+- **Conformance against Node:** [`conformance/`](conformance/) runs 3,084 snippets in BloodJS and Node and compares the results. BloodJS passes **3,063 (99.3%)**. The 21 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, so it can miss what we didn't think of.
+- **The official tests:** [test262](conformance/README.md#test262) has tens of thousands of small programs that check every detail of the JavaScript standard. BloodJS passes **73.3%** of those for the language and its built-ins, and **91.2%** without the features listed below as missing. None of the 50,572 programs crashed or timed out (0 crashes, 0 timeouts).
 
-These run in the Blood test suite, the conformance runner, and the scripts in [`conformance/aot/`](conformance/README.md). The CI workflows are set up for Linux x64, Linux arm64, and macOS arm64, but haven't completed a run yet. The results here come from running the same steps by hand on macOS arm64 and Linux x64.
+These run automatically in GitHub Actions CI across Linux x64, Linux arm64, and macOS arm64.
 
 ## Language support
 
-BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020**: classes, closures, destructuring, spread, template literals, `async`/`await`, `Promise.{all,race,allSettled,any}`, optional chaining, `??`, labels, private class members, generators, async generators, `for await`, tagged templates, `Symbol`, property descriptors, `BigInt`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Reflect`, `JSON`, `Date`, and typed arrays (`Float32Array`, `Float64Array`, `Int32Array`, `Uint32Array`, `Int16Array`, `Uint16Array`, `Uint8Array`, `Int8Array`, `Uint8ClampedArray`), which can share an `ArrayBuffer`. An entry of a `WeakMap` or `WeakSet` goes away, and its memory is free again, once its key is no longer used. Iterator helpers such as `map` and `take` work too. RegExp has lookahead, lookbehind, named groups, backreferences, `\p{…}`, and the `d` flag, and matching counts towards the step limit, so a bad pattern can't hang the host.
+BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020**: classes, closures, destructuring, spread, template literals, `async`/`await`, `Promise.{all,race,allSettled,any}`, optional chaining, `??`, labels, private class members, generators, async generators, `for await`, tagged templates, `Symbol`, property descriptors, `BigInt`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Reflect`, `JSON`, `Date`, and typed arrays (`Float32Array`, `Float64Array`, `Int32Array`, `Uint32Array`, `Int16Array`, `Uint16Array`, `Uint8Array`, `Int8Array`, `Uint8ClampedArray`, `BigInt64Array`, `BigUint64Array`), which can share an `ArrayBuffer`. An entry of a `WeakMap` or `WeakSet` goes away, and its memory is free again, once its key is no longer used. Iterator helpers such as `map` and `take` work too. RegExp has lookahead, lookbehind, named groups, backreferences, `\p{…}`, and the `d` flag, and matching counts towards the step limit, so a bad pattern can't hang the host.
 
 Some newer functions work too: `toSorted`, `toReversed`, `toSpliced`, and `with` of arrays, the `Set` methods such as `union`, `Object.groupBy`, `Map.groupBy`, and `structuredClone`. Every host has the same built-ins: the command, an engine in your program, and the npm package. The code behind some of them loads when a script first uses it, and counts towards the memory limit from then on. To load it ahead of time, call `host.vm.install_library()`.
 
 **Not supported.** Using one of these gives an error:
 
 - **Syntax:** `new.target`, `import`, and classes that extend a built-in other than the error types and `Iterator`
-- **Globals:** `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `BigInt64Array`, `SharedArrayBuffer`, `Atomics`, `setTimeout`, and wrapper objects such as `new Number(1)`
-- **Methods:** `Promise.withResolvers`, `Promise.try`, `Array.fromAsync`, `isWellFormed`, and `Error.captureStackTrace`
+- **Globals:** `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `SharedArrayBuffer`, `Atomics`, and `setTimeout`
+- **Methods:** `Promise.withResolvers`, `Promise.try`, `Array.fromAsync`, and `Error.captureStackTrace`
 - **RegExp:** the `v` flag
-- **Left out for safety:** `eval`, `Function`, `import()`
+- **Left out for safety:** `eval`, `import()`, and making functions from text. `Function` exists for `instanceof`, `f.constructor`, and its prototype, but calling it, with or without `new`, throws an `EvalError`, as do the constructors of async functions and generators
+- **Left out because new code doesn't use them:** sloppy mode, `with`, `__defineGetter__` and its three relatives, `getYear`, `setYear`, and `toGMTString` of dates, `RegExp.$1`, `compile` of a RegExp, and the HTML methods of strings, such as `"text".bold()`
 
 This list covers what we know about. Anything else added after ES2020 is probably missing too.
 
@@ -373,33 +374,34 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 
 - All code is strict: assigning to an undeclared name throws, and `this` is `undefined` in a plain call.
 - `return` is allowed at the top level. Without it, a script's result is its last expression statement. A value inside `if`, `try`, or a loop doesn't count.
-- Splitting an emoji by index (`"😀"[0]`) doesn't give the same half-character. Half of a surrogate pair on its own (`"\ud83d"`) is stored as U+FFFD, so two halves can't be joined back.
+- Splitting an emoji by index (`"😀"[0]`) doesn't give the same half-character. Half of a surrogate pair on its own (`"\ud83d"`) is stored as U+FFFD, so two halves can't be joined back, and `isWellFormed` is always `true`.
+- Wrapper objects such as `new Number(1)` and `Object("a")` work, but `console.log` prints them like the plain value, and your program gets the plain value too.
 - Arrays never have holes: `delete arr[i]`, `new Array(3)`, `[1, , 3]`, and raising `length` all leave `undefined`, which `forEach` and the like then visit.
 - Plain calls can nest 10,000 deep. Calls that go through a built-in function, such as a callback of `map`, a getter, or `toString`, use the host's stack and nest far less: from about 20 deep on a small thread. Going over throws a `RangeError`, which a script can catch.
 - Deleting keys from an object with many of them is slow, because the keys keep their order: with 20,000 keys, a delete takes about 100 times as long as in a `Map`. After a delete, finding keys in an object with 500 to 4,000 of them is slower too. Without deletes, objects are as fast as a `Map`, and about 300,000 short keys with numbers fit in the default 32 MB.
 - Without the `u` flag, a RegExp still treats an emoji as one character: `.` matches all of it, and `[\uD800-\uDFFF]` matches nothing.
-- `lastIndex` of a RegExp is a whole number: `re.lastIndex = -1` reads back as `0`.
+- `lastIndex` of a RegExp is a whole number: `re.lastIndex = -1` reads back as `0`, and an object converts to a number when it is assigned, not when the RegExp runs.
 - The state of a RegExp match counts towards the memory limit, about 300 bytes for each repeat of a group (`(?:a|b)*`). Repeating a single character or class (`[ab]*`) takes none. Groups can nest up to 255 deep.
 - `JSON.parse` throws a `RangeError` for data nested more than 500 deep, and so does making a prototype chain longer than 1,000 objects.
-- Every kind of object takes properties of your own, also functions, arrays, Maps, typed arrays, and promises. Where a built-in function would have to use such a property and can't, it throws a `TypeError`: `finally` of a promise with its own `then`, resolving with a promise whose own `then` is not a function, and string methods given a RegExp with its own `exec`, `flags`, or flag such as `global`.
+- Every kind of object takes properties of your own, also functions, arrays, Maps, typed arrays, and promises. Where a built-in function would have to use such a property and can't, it throws a `TypeError`: resolving with a promise whose own `then` is not a function, and string methods given a RegExp with its own `exec`, `flags`, or flag such as `global`.
 - `localeCompare` and the `toLocale…` methods follow the rules of English. A locale with other rules throws an error: `es` for sorting, `tr` for upper case, `de` for numbers.
 - `Symbol.match`, `matchAll`, `replace`, `search`, `split`, `isConcatSpreadable`, and `species` exist, but built-in functions don't look for them on your objects.
 - A `BigInt` can have at most 2^20 bits. Going over throws a `RangeError`.
-- Letters outside ASCII in identifiers work for Latin, Greek, Cyrillic, Armenian, Hebrew, Arabic, Chinese, Japanese, and Korean. Other scripts and `\u` escapes in identifiers are refused.
+- An object used as a key in `o[key] += 1` or `o[key]++` converts to text once, as the standard says. Node converts it for the read and again for the write.
 - A call can have any number of arguments, and a function about 30,000 parameters and variables. With more, it is refused with an error. Chains of operators, calls, members, `? :`, and `else if` can have any length.
 - Deeply nested code is refused with an error too, because the compiler uses the host's stack: about 110 parentheses, calls, or arrays inside each other, 140 `try`, 100 `if` or `while`, 60 `for` loops, functions, or classes, and 40 to 50 function or class expressions. `--aot` takes about 110 parentheses, but 45 `? :`, 28 `for` loops, and 27 function calls.
-- Built-in methods can't be replaced (`Array.prototype.map = …`), and neither can `Math`, those of its functions that compile to instructions (such as `Math.sin`), `NaN`, and `Infinity`: that throws a `TypeError`. Their property descriptors say so too.
-- You can add properties to the prototypes of `Object`, `Array`, `String`, `Number`, `BigInt`, `Map`, `Set`, `RegExp`, `ArrayBuffer`, `Iterator`, the error types, and the typed arrays, which all share one. All values see them, and `for…in` lists them. Accessors are refused there. The other built-in prototypes, such as those of `Boolean`, `Symbol`, `Date`, `Promise`, `WeakMap`, and functions, throw a `TypeError`.
+- Built-in methods can't be replaced (`Array.prototype.map = …`), and neither can `Math`, those of its functions that compile to instructions (such as `Math.sin`), `NaN`, and `Infinity`: that throws a `TypeError`. The getters of built-in prototypes, such as `size` of `Map.prototype`, can't be replaced either. The property descriptors of all these say so: `writable` and `configurable` are false, where Node gives true.
+- You can add properties to the prototypes of `Object`, `Array`, `String`, `Number`, `BigInt`, `Map`, `Set`, `RegExp`, `ArrayBuffer`, `Iterator`, the error types, and the typed arrays. All values see them, and `for…in` lists them. Accessors are refused there. The other built-in prototypes, such as those of `Boolean`, `Symbol`, `Date`, `Promise`, `WeakMap`, and functions, throw a `TypeError`.
 - Arrays, strings, and typed arrays don't see a number that is a name on `Object.prototype` (`Object.prototype[3] = 'x'`, then `[1, 2][3]`), and a read-only property there doesn't stop an object from getting its own by assignment.
 - The prototype of a function can only be another function: `Child.__proto__ = Parent` works. That of a class that extends another, an array, a `Map`, or another built-in value can't be changed, with `__proto__` or `Object.setPrototypeOf`, and such a value can't be the prototype of an object: all throw a `TypeError`. Built-in prototypes can: `Object.create(Array.prototype)` inherits `map` and the rest.
 - A method that a getter returns is read after the arguments of its call when the getter comes from `Object.defineProperty` and not from a class or object literal. That shows only if both do something visible.
 - Error messages show at most the first 1,000 bytes of a value.
-- Array methods that change the array (such as `push`), and `concat`, `with`, `toSorted`, `toReversed`, and `toSpliced`, only work on real arrays. On an array-like object they throw a `TypeError`.
+- `byteLength`, `byteOffset`, and `buffer` of an `ArrayBuffer` or `DataView` are properties of the object itself, and a script can assign to them.
 - `arguments` is a real array: `Array.isArray(arguments)` is `true`.
-- Functions keep no source text: `String(fn)` gives `function name() { [native code] }`. `delete fn.name` throws.
+- Functions keep no source text: `String(fn)` gives `function name() { [native code] }`.
 - `next` of one kind of built-in iterator also accepts an iterator of another kind.
 - `structuredClone` throws a plain `Error` for what it can't copy, such as a function or a symbol.
-- Promise callbacks can run in a slightly different order when a promise resolves to another promise.
+- Iterator helpers follow the newer ECMAScript rules for a bad argument: they close the iterator (`it.map(5)` calls `it.return()`, then throws), and `take` and `drop` throw a `RangeError` for a number over 2^53 - 1. Node 22 does neither.
 
 ## Limits
 
@@ -430,6 +432,7 @@ Build the Wasm module for the npm package. The linker script gives it the 8 MB s
 ```sh
 export BLOOD_WASM_LD="$PWD/wasm/wasm-ld.sh"   # needs Clang and wasm-ld 20 or later
 cd wasm && blood build bloodjs_wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 -o ../packages/bloodjs/dist/bloodjs.wasm
+wasm-opt -Os --all-features ../packages/bloodjs/dist/bloodjs.wasm -o ../packages/bloodjs/dist/bloodjs.wasm   # Binaryen: 10% smaller, as fast
 ```
 
 Compile a numeric kernel ahead of time:
