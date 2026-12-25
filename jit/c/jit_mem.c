@@ -64,21 +64,16 @@ int32_t bjs_jit_write_code(uint64_t dst_addr, const uint8_t *src, size_t len, ui
     memcpy(dst, src, len);
     pthread_jit_write_protect_np(1);
     sys_icache_invalidate(dst, len);
-#elif defined(__linux__)
-    if (mprotect(dst, (size_t)alloc_size, PROT_READ | PROT_WRITE) != 0) {
-        return -1;
-    }
-    memcpy(dst, src, len);
-    if (mprotect(dst, (size_t)alloc_size, PROT_READ | PROT_EXEC) != 0) {
-        return -1;
-    }
-    __builtin___clear_cache((char *)dst, (char *)dst + len);
 #else
-    if (mprotect(dst, (size_t)alloc_size, PROT_READ | PROT_WRITE) != 0) {
+    // Whole pages: pieces of code that are together in one region need not begin or end with one
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    uintptr_t from = (uintptr_t)dst & ~(page - 1);
+    size_t size = (((uintptr_t)dst + (size_t)alloc_size + page - 1) & ~(page - 1)) - from;
+    if (mprotect((void *)from, size, PROT_READ | PROT_WRITE) != 0) {
         return -1;
     }
     memcpy(dst, src, len);
-    if (mprotect(dst, (size_t)alloc_size, PROT_READ | PROT_EXEC) != 0) {
+    if (mprotect((void *)from, size, PROT_READ | PROT_EXEC) != 0) {
         return -1;
     }
     __builtin___clear_cache((char *)dst, (char *)dst + len);
