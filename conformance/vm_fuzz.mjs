@@ -1,4 +1,4 @@
-// node conformance/vm_fuzz.mjs [--bin PATH] [--base PATH] [--seed N] [--count N] [--kind loops|arrays|calls|regex|text]
+// node conformance/vm_fuzz.mjs [--bin PATH] [--base PATH] [--seed N] [--count N] [--kind loops|arrays|callbacks|calls|regex|text]
 //
 // Random programs for the interpreter's fast paths (num_loop, call_fast, cb_fast, the regular expression engine).
 // Each runs three times: normally, with `--no-fast-paths`, and in Node. The results must be the same, and the
@@ -242,6 +242,59 @@ function arrays(r) {
   return lines.join('\n');
 }
 
+/** Built-ins that call a function for every element or comparison, with functions that branch, read tables, write outer variables, call and throw. */
+function callbacks(r) {
+  const num = () => r.of('1', '2', '-3', '0', '0.5', '7', '-0', '2147483647', '4', '5', '6', '1e10');
+  const odd = () => r.of('"s"', '"12"', '""', 'true', 'null', 'undefined', 'NaN', '10n', '{}', '[4]', '{ valueOf() { hits++; return 3; } }');
+  const plain = r.p(0.7), val = () => (plain || r.p(0.8) ? num() : odd()), n = r.int(2, 24);
+  const objs = r.list(n, () => { const ks = [`a: ${val()}`, `b: ${val()}`, `c: ${r.int(0, 7)}`, `t: ${r.of("'x'", "'yy'", "'漢字'", "''", '[1, 2]', '[]')}`]; if (r.p(0.15)) ks.reverse(); if (r.p(0.05)) ks.push('get b() { hits++; return 2; }'); return `{ ${ks.join(', ')} }`; });
+  let onM = false, names = [];
+  const atom = () => r.of(...(onM ? ['o', 'o', 'o', 'T[o & 7]', 'T[o]', 'M[i]'] : ['o.a', 'o.b', 'o.c', 'o.c', 'T[o.c]', 'o.t.length', 'A[i].a']), 'i', 'k', 'sum', 'lim', num(), 'T.length', 'T[i]', onM ? 'M.length' : 'A.length', ...names, ...names);
+  const cond = (d) => r.of(`${expr(d)} ${r.of('<', '<=', '>', '>=', '===', '!==')} ${r.p(0.5) ? num() : expr(d)}`, `${atom()} ${r.of('<', '>', '===')} ${num()}`, `!(${expr(d)})`, expr(d), `${atom()} > ${num()} && ${atom()} ${r.of('<', '!==')} ${num()}`, `${atom()} === ${num()} || ${atom()}`);
+  const expr = (d = 0) => {
+    if (d > 2 || r.p(0.4)) return atom();
+    const x = r.next();
+    if (x < 0.6) return `(${expr(d + 1)} ${r.of('+', '+', '-', '*', '/', '%', '&', '|', '^', '>>>', '<<')} ${expr(d + 1)})`;
+    if (x < 0.85) return `(${cond(d + 1)} ? ${expr(d + 1)} : ${expr(d + 1)})`;
+    return r.of(`-(${atom()})`, `(${atom()} || ${atom()})`, `(${atom()} ?? 1)`, `half(${expr(d + 1)})`, `Math.floor(${expr(d + 1)})`, `(${expr(d + 1)} | 0)`);
+  };
+  const upset = (arr) => r.of(`if (i === 1) throw new RangeError('one');`, `if (i === 2 && ${arr}.length < 40) ${arr}.push(${arr}[0]);`, `if (i === 1) ${arr}.length = Math.min(${arr}.length, ${r.int(1, 4)});`, `if (i === 0) ${arr}[1] = ${arr}[0];`, `log.push(${arr}.reduce((x, y, j) => x + j, i));`, `for (let q = 0; q < 3; q++) sum += q;`, `try { null.x; } catch (e) { hits++; }`, `log.push(i);`);
+  const body = (params) => {
+    if (r.p(0.35)) return `(${params}) => ${expr()}`;
+    const st = [];
+    if (r.p(0.2)) st.push(upset(onM ? 'M' : 'A'));
+    const was = names;
+    if (r.p(0.4)) { st.push(`${r.of('const', 'let')} v = ${expr()};`); names = [...names, 'v']; }
+    if (r.p(0.4)) st.push(`if (${cond(1)}) return ${expr()};`);
+    if (r.p(0.35)) st.push(r.of(`sum += ${expr(1)};`, `if (${cond(1)}) sum = ${expr(1)};`, 'lim++;', `sum = (sum * 31 + ${expr(1)}) | 0;`));
+    if (r.p(0.75)) st.push(`return ${expr()};`);
+    names = was;
+    return r.p(0.6) ? `(${params}) => { ${st.join(' ')} }` : `function (${params}) { ${st.join(' ')} }`;
+  };
+  // Orders that do not contradict themselves: otherwise the result depends on how the engine sorts
+  const compare = () => {
+    const key = onM ? r.of((x) => x, (x) => `(${x} & 7)`, (x) => `T[${x} & 7]`, (x) => `half(${x})`) : r.of((x) => `${x}.c`, (x) => `T[${x}.c]`, (x) => `(${x}.c & 3)`, (x) => `${x}.t.length`, (x) => `(${x}.c > 3 ? 1 : 0)`), a = key('a'), b = key('b');
+    return r.of(`(a, b) => ${a} - ${b}`, `(a, b) => ${b} - ${a}`, `(a, b) => ${a} < ${b} ? -1 : ${a} > ${b} ? 1 : 0`, `(a, b) => { if (${a} === ${b}) return 0; return ${a} > ${b} ? 1 : -1; }`,
+      `(a, b) => (${a} - ${b}) || (${onM ? 'a - b' : 'a.c - b.c'})`, `function (a, b) { const x = ${a}, y = ${b}; if (x < y) return 1; if (x > y) return -1; return 0; }`, `(a, b) => { hits |= 1; return ${a} - ${b}; }`,
+      `(a, b) => ${r.of('0', 'null', 'undefined', 'NaN', '"x"', 'false', '({})')}`, `(a, b) => String(${a} - ${b})`, `(a, b) => ${a} < ${b} ? '-1' : ${a} > ${b} ? '1' : '0'`, `(a, b) => ${a} > ${b} || -(${a} < ${b})`, `(a, b) => ({ valueOf: () => ${a} - ${b} })`, `(a, b) => { if (hits++ >= 0) throw new TypeError('x'); return 0; }`, `(a, ...b) => ${a} - ${key('b[0]')}`, 'Math.sign.bind(null, 0)');
+  };
+  const nums = r.list(r.int(2, 40), () => r.of('1', '2', '-3', '0', '0.5', '7', '5', '1e10', '-2', '3', '9', '6')).join(', ');
+  const lines = [`let hits = 0, sum = 0, lim = 3; const T = [3, 1, 4, 1.5, -5, 9, 2, 6], half = (x) => x / 2, log = [];
+const newA = () => [${objs.join(', ')}], newM = () => [${r.list(n, val).join(', ')}];
+function run(k) {\n  const out = [], A = newA(), M = newM(), N = [${nums}];\n  const T1 = (f) => { try { out.push(f()); } catch (e) { out.push(e.name); } };`];
+  for (let j = r.int(1, 5); j > 0; j--) {
+    onM = r.p(0.45);
+    const arr = onM ? 'M' : 'A', pick = r.int(0, 9), more = r.of('', '', '', ', 5', ', { z: 1 }');
+    if (pick < 3) { names = ['s', 's', 's', 'no']; lines.push(`  T1(() => ${arr}.${r.of('reduce', 'reduce', 'reduceRight')}(${body(r.of('s, o, i, all, no', 's, o, i, all, no', 's, o, i, ...no'))}${r.of(', 0', ', 0', ', ""', ', 1.5', onM ? '' : ', 1')}));`); }
+    else if (pick < 6) { names = ['no']; lines.push(`  T1(() => ${arr}.${r.of('some', 'every', 'find', 'findIndex', 'findLast', 'findLastIndex', 'some', 'find')}(${body(r.of('o, i, all, no', 'o, i, all, no', 'o, i, ...no'))}${more}));`); }
+    else if (pick < 9) { const from = onM ? 'N' : 'A'; lines.push(`  T1(() => ${r.of(`${from}.sort`, `${from}.slice().sort`, `${from}.toSorted`)}(${compare()}));`); }
+    else { names = []; lines.push(`  T1(() => ${arr}.${r.of('map', 'filter', 'forEach', 'flatMap')}(${body('o, i')}));`); }
+    if (r.p(0.1)) { const was = onM; onM = true; lines.push(`  T1(() => all(new ${r.of('Int32Array', 'Float64Array', 'Uint8Array')}([5, 3, 200, 1, -4, 3]).sort(${compare()})));`); onM = was; }
+  }
+  lines.push(`  return S(out) + S(A) + S(M) + S(N);\n}\nfor (let k = 0; k < ${r.of(1, 2, 5)}; k++) console.log(run(k), S(sum), hits > 0, lim, S(log));`);
+  return lines.join('\n');
+}
+
 /** Functions that call themselves. */
 function calls(r) {
   const op = () => r.of('+', '+', '-', '*'), k = () => r.int(1, 3);
@@ -325,9 +378,9 @@ for (let k = 0; k < 3; k++) { ${gen ? `const it = run(param); let x = it.next(),
 console.log(cut(kept), cut(last), cut(box && box.v), cut(Object.keys(o)), cut([...m.keys()]), param);`;
 }
 
-const KINDS = { loops: (r) => new Loops(r).program(), arrays, calls, regex, text };
+const KINDS = { loops: (r) => new Loops(r).program(), arrays, callbacks, calls, regex, text };
 export function generate(seed, kind) {
-  const names = ['loops', 'loops', 'text', 'arrays', 'loops', 'calls', 'loops', 'regex'];
+  const names = ['loops', 'loops', 'text', 'arrays', 'loops', 'calls', 'callbacks', 'regex'];
   const k = kind ?? names[seed % names.length];
   return `// ${k} ${seed}\n${SHOW}try {\n${KINDS[k](new Rng(seed))}\n} catch (e) { console.log('throws', e.name); }\n`;
 }
