@@ -1,0 +1,327 @@
+// node conformance/vm_fuzz.mjs [--bin PATH] [--base PATH] [--seed N] [--count N] [--kind loops|arrays|calls|regex]
+//
+// Random programs for the interpreter's fast paths (num_loop, call_fast, cb_fast, the regular expression engine).
+// Each runs three times: normally, with `--no-fast-paths`, and in Node. The results must be the same, and the
+// first two must also take the same steps and hold the same memory. `--base` compares with an older build too.
+import { execFile, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { availableParallelism, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const arg = (name, dflt) => {
+  const i = process.argv.indexOf(`--${name}`);
+  return i < 0 ? dflt : process.argv[i + 1];
+};
+
+/** Random choices that depend on the seed only. */
+class Rng {
+  constructor(seed) { this.s = Math.imul(seed + 1, 0x9e3779b1) >>> 0; for (let i = 0; i < 4; i++) this.next(); }
+  next() {
+    let t = (this.s = (this.s + 0x6d2b79f5) | 0);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  p(x) { return this.next() < x; }
+  int(lo, hi) { return lo + Math.floor(this.next() * (hi - lo + 1)); }
+  of(...a) { return a[Math.floor(this.next() * a.length)]; }
+  list(n, f) { return Array.from({ length: n }, (_, i) => f(i)); }
+}
+
+const SHOW = `const S = (v) => typeof v === 'bigint' ? v + 'n' : typeof v === 'string' ? JSON.stringify(v) : typeof v === 'object' && v !== null ? Array.isArray(v) ? '[' + Array.from(v, S).join() + ']' : JSON.stringify(v) : Object.is(v, -0) ? '-0' : String(v);
+const all = (a) => { const o = []; for (let i = 0; i < a.length; i++) o.push(S(a[i])); return o.join(' '); };
+`;
+
+/** Nested loops over numbers and arrays, with everything a compiled loop may get wrong. */
+class Loops {
+  constructor(r) { this.r = r; this.n = 0; this.lv = []; this.quiet = r.p(0.6); }
+  iv() { const r = this.r; return r.of(...this.ints, ...this.lv, ...this.lv); }
+  fv() { return this.r.of(...this.flts); }
+  il() { return this.r.of('0', '1', '2', '3', '-1', '-3', '7', '16', '255', '65535', '-128', '1000', '100000', '1000000000', '2147483647', '-2147483648'); }
+  fl() { return this.r.of('0.5', '1.5', '-2.25', '0.1', '1e10', '4294967296', '-0', '-1', '2', '1e300', 'NaN', '0'); }
+  ie(d = 0) {
+    const r = this.r, x = r.next();
+    if (d > 2 || x < 0.25) return this.iv();
+    if (x < 0.32) return this.il();
+    if (x < 0.55) return `(${this.ie(d + 1)} ${r.of('+', '-', '+', '*')} ${this.ie(d + 1)})`;
+    if (x < 0.64) return `((${this.iv()} ${r.of('+', '-')} ${r.of('1', '2', '7', this.iv())}) * ${r.of('4', '-3', '-9', '1000', '1000000000', '0')})`;
+    if (x < 0.8) return `(${this.ie(d + 1)} ${r.of('&', '|', '^', '<<', '>>', '>>>')} ${r.of(this.ie(d + 1), '0', '1', '7', '31', '32')})`;
+    if (x < 0.85) return `(${this.ie(d + 1)} % ${r.of('3', '7', '16', '-5', '0', this.iv())})`;
+    if (x < 0.94) return `${r.of(...this.ia)}[${this.ix(d + 1)}]`;
+    if (x < 0.96) return `${r.of('-', '~', '+')}(${this.ie(d + 1)})`;
+    if (x < 0.98) return `Math.${r.of('floor', 'ceil', 'round')}(${this.fe(d + 1)})`;
+    return `(${this.fe(d + 1)} | 0)`;
+  }
+  ix(d = 1) {
+    const r = this.r, x = r.next(), v = r.of(...(this.lv.length ? this.lv : this.ints));
+    if (x < 0.4) return v;
+    if (x < 0.5) return `${v} ${r.of('+', '-')} ${r.int(1, 4)}`;
+    if (x < 0.7) return `${v} + ${this.iv()}`;
+    if (x < 0.8) return `${v} + ${this.iv()} ${r.of('+', '-')} ${r.int(1, 3)}`;
+    if (x < 0.88) return `(${this.iv()} & ${r.of('7', '15', '31')})`;
+    if (x < 0.95) return `${v} * ${r.of('2', '3', '4', '-1')} + ${this.iv()}`;
+    return this.quiet ? v : this.ie(d + 1);
+  }
+  fe(d = 0) {
+    const r = this.r, x = r.next();
+    if (d > 2 || x < 0.2) return this.fv();
+    if (x < 0.28) return this.fl();
+    if (x < 0.5) return `${r.of(...this.fa)}[${this.ix(d + 1)}]`;
+    if (x < 0.76) return `(${this.fe(d + 1)} ${r.of('+', '-', '*', '*', '/')} ${this.fe(d + 1)})`;
+    if (x < 0.8) return this.iv();
+    if (x < 0.85) { const q = `${r.of(...this.fa)}[${this.ix(d + 1)}]`; return `(${q} * ${q} ${r.of('+', '-')} ${this.fv()})`; }
+    if (x < 0.89) { const a = this.fv(), b = this.fv(); return `(${a} * ${a} + ${b} * ${b})`; }
+    if (x < 0.92) return `(${this.fe(d + 1)} % ${r.of('1.5', '3', '-0.7', '0')})`;
+    if (x < 0.97) return `Math.${r.of('sqrt', 'abs', 'floor', 'ceil', 'round', 'sign')}(${this.fe(d + 1)})`;
+    return r.p(0.5) ? `Math.${r.of('min', 'max')}(${this.fe(d + 1)}, ${this.fe(d + 1)})` : `(${this.cond()} ? ${this.fe(d + 1)} : ${this.fe(d + 1)})`;
+  }
+  cond() {
+    const r = this.r, x = r.next(), o = r.of('<', '<=', '>', '>=', '===', '!==', '==');
+    if (x < 0.3) return `${this.ie(2)} ${o} ${this.ie(2)}`;
+    if (x < 0.42) return `${r.of(...this.ia)}[${this.ix()}] ${o} ${r.of(this.iv(), '0', '1')}`;
+    if (x < 0.5) return `${r.of(...this.ia, ...this.fa)}[${this.ix()}]`;
+    if (x < 0.64) return `${r.of(...this.fa)}[${this.ix()}] ${o} ${r.of(this.fl(), this.fv())}`;
+    if (x < 0.78) return `${this.fv()} ${o} ${this.fe(2)}`;
+    if (x < 0.88) return `(${this.ie(2)} & 1)`;
+    if (x < 0.94) return `!(${this.fe(2)} ${o} ${this.fe(2)})`;
+    return `(${this.iv()} ${o} ${this.iv()} ${r.of('&&', '||')} ${this.fv()} ${o} ${this.fl()})`;
+  }
+  body(n, d, inLoop) { return this.r.list(n, () => this.st(d, inLoop)).join(' '); }
+  st(d, inLoop) {
+    const r = this.r, x = r.next();
+    if (x < 0.17) return `${r.of(...this.ints)} ${r.of('=', '=', '+=', '-=', '^=', '|=', '*=', '&=')} ${this.ie()};`;
+    if (x < 0.34) return `${this.fv()} ${r.of('=', '+=', '-=', '*=', '+=')} ${this.fe()};`;
+    if (x < 0.46) return `${r.of(...this.fa)}[${this.ix()}] ${r.of('=', '=', '+=', '*=', '-=')} ${this.fe(1)};`;
+    if (x < 0.56) return `${r.of(...this.ia)}[${this.ix()}] ${r.of('=', '=', '+=', '-=', '|=')} ${r.of(this.ie(1), this.il(), this.fe(2))};`;
+    if (x < 0.6) return `${r.of(...this.ints)}${r.of('++', '--')};`;
+    if (x < 0.63) { const v = r.of(...this.ints, ...this.flts); return `${v} = +${v};`; }
+    if (x < 0.74) return `if (${this.cond()}) { ${this.body(r.int(0, 2), d + 1, inLoop)} }${r.p(0.35) ? ` else { ${this.body(r.int(0, 2), d + 1, inLoop)} }` : ''}`;
+    if (x < 0.77 && inLoop) return `if (${this.cond()}) ${r.of('continue', 'break')};`;
+    if (x < 0.8) {
+      const n = `k${this.n++}`, isInt = r.p(0.6), e = isInt ? this.ix() : this.fe(1), l = isInt ? this.lv : this.flts;
+      l.push(n);
+      const b = this.body(r.int(1, 2), d + 1, inLoop);
+      l.pop();
+      return `{ let ${n} = ${e}; ${b} }`;
+    }
+    if (x < 0.9 && d < 3) return this.loop(d + 1);
+    return d < 4 ? this.kernel() : `${this.fv()} += ${this.fe()};`;
+  }
+  limit() { const r = this.r; return r.of('n', 'n', 'N', 'm', String(r.int(2, 14)), `${r.of(...this.fa, ...this.ia)}.length`, r.of(...this.lv, 'n')); }
+  loop(d) {
+    const r = this.r, v = `i${this.n++}`, k = r.next(), lim = d < 3 ? this.limit() : r.of('3', '4', 'm'), from = r.of('0', '0', '0', '1', '2');
+    this.lv.push(v);
+    const b = this.body(r.int(1, 4), d, k < 0.75);
+    this.lv.pop();
+    if (k < 0.55) return `for (let ${v} = ${from}; ${v} ${r.of('<', '<', '<=')} ${lim}; ${v}++) { ${b} }`;
+    if (k < 0.66) return `for (let ${v} = ${from}; ${v} < ${lim}; ${v} += ${r.of('2', '3', 'step', '0.5')}) { ${b} }`;
+    if (k < 0.75) return `for (let ${v} = ${r.of('9', 'n')}; ${v} ${r.of('>=', '>')} 0; ${v}--) { ${b} }`;
+    if (k < 0.88) return `{ let ${v} = ${from}; while (${v} < ${lim}) { ${b} ${v} ${r.of('++', '+= 2', '+= step')}; } }`;
+    return `{ let ${v} = 0; do { ${b} ${v}++; } while (${v} < ${lim}); }`;
+  }
+  /** Short loops of the kinds that have instructions of their own. */
+  kernel() {
+    const r = this.r, v = `i${this.n++}`, any = () => r.of(...this.fa, ...this.fa, ...this.ia), A = any(), B = any(), C = any();
+    const bases = [...this.lv, ...this.ints, '0'], z = r.of('0', '0', '1', ...this.lv), o = r.of('<', '<', '<='), lim = this.limit();
+    const at = () => { const b = r.of(...bases); return r.of(v, `${b} + ${v}`, `${v} + ${b}`, `${b} * 4 + ${v}`); };
+    const a = at(), b = at(), f = this.fv(), g = this.fv(), h = `for (let ${v} = ${z}; ${v} ${o} ${lim}; ${v}++)`;
+    return r.of(
+      () => `${h} ${f} += ${A}[${v}];`,
+      () => `${h} ${A}[${a}] += ${g} * ${B}[${b}];`,
+      () => `${h} ${f} += ${A}[${a}] * ${B}[${b}];`,
+      () => `for (let ${v} = ${z}; ${v} ${o} ${lim}; ${v} += ${r.of('step', '2', '(m & 3 | 1)')}) ${A}[${v}] = ${r.of('1', '0', '-1', '127', '200', '-0')};`,
+      () => `{ let ${v} = ${r.of('2', 'step * 2', '1')}; while (${v} ${o} ${r.of(lim, '16', '40')}) { ${A}[${v}] = ${r.of('0', '1')}; ${v} += step; } }`,
+      () => `${h} { const q = ${a}; ${A}[q] += ${g} * ${B}[${r.of('q', v, `q + ${v}`, b)}]; }`,
+      () => `${h} ${A}[${a}] *= ${g};`,
+      () => `{ let q = 9; for (let ${v} = 0; ${v} < q; ${v}++) { q = (${this.iv()} + ${v}) & 15; ${A}[q] += ${g} * ${B}[${v}]; if (${v} > 40) break; } }`,
+      () => `{ let j = ${this.iv()} & 7, g = 0; while (j !== 3 && g < 20) { g++; ${f} += ${A}[j]; j = ${r.of(...this.ia)}[j] & 7; } }`,
+      () => `${h} ${A}[${v}] = ${B}[${a}] * ${g} + ${C}[${b}];`,
+      () => `${h} { const t = ${A}[${a}] * ${B}[${b}] * ${g}; ${f} += t; }`,
+      () => `${h} if (${A}[${v}]) {}`,
+      () => `${h} ${r.of(...this.ints)} = (${v} + ${r.int(1, 9)}) * ${r.of('1000000000', '-9', '65536')};`,
+    )();
+  }
+  program() {
+    const r = this.r, len = r.of(16, 40, 40, 100), names = [], params = [], src = [];
+    this.fa = [];
+    this.ia = [];
+    const make = (name, float) => {
+      const T = float ? r.of('Float32Array', 'Float32Array', 'Float32Array', 'Float64Array', 'Array') : r.of('Int32Array', 'Int32Array', 'Uint8Array', 'Uint8Array', 'Int16Array', 'Uint16Array', 'Uint32Array', 'Int8Array', 'Uint8ClampedArray', 'Array', 'Array');
+      const e = float ? r.of('i * 0.5', 'i', '(i * 7) % 11 - 3.5', '1', '0') : r.of('i', '(i * 7) % 11', 'i % 3', '0', 'i % 5 - 2', '(i * 40503) & 65535', '(i * 2654435761) | 0');
+      const odd = T === 'Array' ? r.of(e, e, e, `i % 6 === 5 ? ${r.of('undefined', '"4"', 'null', 'true', '"x"')} : ${e}`) : e;
+      src.push(`const ${name} = ${T === 'Array' ? '[]' : r.p(0.06) && /32Array$/.test(T) ? `new ${T}(new ArrayBuffer(${len * 4}))` : `new ${T}(${len})`}; for (let i = 0; i < ${len}; i++) ${T === 'Array' && r.p(0.1) ? 'if (i % 9) ' : ''}${name}[i] = ${odd};`);
+      names.push(name);
+      if (r.p(0.45)) return name;
+      params.push(`p${name}`);
+      return `p${name}`;
+    };
+    const nf = r.p(0.85) ? r.int(1, 4) : r.int(6, 10), ni = r.p(0.85) ? r.int(1, 3) : r.int(4, 7);
+    for (let i = 0; i < nf; i++) this.fa.push(make(`F${i}`, true));
+    for (let i = 0; i < ni; i++) this.ia.push(make(`I${i}`, false));
+    this.ints = r.p(0.4) ? ['a', 'b', 'c'] : ['a', 'b'];
+    this.flts = r.p(0.5) ? ['x', 'y', 'z'] : ['x', 'y'];
+    const body = r.list(r.int(1, 3), () => this.loop(1)).join('\n  ');
+    src.push(`${r.of('const', 'let')} N = ${r.of('7', '12', '16', '7.5')};`);
+    src.push(`function f(${[...params, 'n', 'm', 'step', 'x', 'y'].join(', ')}) {
+  let a = ${r.of('0', '1', '-5', '7')}, b = ${r.of('0', '3', '100', '2147483640')}, c = 1, z = 0.5;
+  ${body}
+  return [a, b, c, x, y, z, names[a & 3], [1, 2, 3][b & 1]].map(S).join(' ');
+}
+const names = ['A', 'B', 'C', 'D'];`);
+    const odd = r.p(0.15);
+    for (let i = r.int(1, 3); i > 0; i--) {
+      const as = params.map((p) => (r.p(0.8) ? p.slice(1) : r.of(...names)));
+      src.push(`console.log(f(${[...as, r.of('8', '12', '5', '16'), r.of('3', '6', '10'), r.of('1', '2', '3'), r.of('0.5', '2', '-1.25', '0', 'NaN'), odd ? r.of('"7"', 'undefined', 'null', '3n', '"ab"') : r.of('0', '1', '0.1', '-3', '-0')].join(', ')}));`);
+    }
+    src.push(`for (const q of [${names.join(', ')}]) console.log(all(q));`);
+    return src.join('\n');
+  }
+}
+
+/** Callbacks of filter, map, forEach and others over objects and mixed values. */
+function arrays(r) {
+  const val = () => r.of('1', '2', '-3', '0', '-0', '0.5', '2147483647', 'NaN', '"s"', '"12"', '""', 'true', 'null', 'undefined', '10n', '12345678901234567890n');
+  const plain = r.p(0.6), num = () => (plain ? r.of('1', '2', '-3', '0', '0.5', '7', '-0', '2147483647') : val());
+  const objs = r.list(r.int(3, 8), () => {
+    const ks = ['a', 'b', 'c'].filter(() => r.p(0.85));
+    if (r.p(0.3)) ks.reverse();
+    const extra = plain ? '' : r.of('', '', '', ', get b() { return hits++; }', ', __proto__: { c: 5 }');
+    return `{ ${ks.map((k) => `${k}: ${num()}`).join(', ')}${ks.length ? extra : extra.slice(2)} }`;
+  });
+  const expr = (d = 0) => {
+    const x = r.next();
+    if (d > 2 || x < 0.45) return r.of('o.a', 'o.b', 'o.c', 'o.a', 'i', 'k', num(), 'o.missing');
+    if (x < 0.8) return `(${expr(d + 1)} ${r.of('+', '-', '*', '/', '%', '&', '|', '<<', '>>>', '<', '>=', '===', '!==', '==')} ${expr(d + 1)})`;
+    if (x < 0.9) return `${r.of('-', '+', '!', '~')}(${expr(d + 1)})`;
+    return r.of(`(${expr(d + 1)} ? ${expr(d + 1)} : ${expr(d + 1)})`, `(${expr(d + 1)} && ${expr(d + 1)})`, `Math.floor(${expr(d + 1)})`, `({ v: ${expr(d + 1)} })`);
+  };
+  const lines = [`let hits = 0; const A = [${objs.join(', ')}]; const M = [${r.list(r.int(2, 9), num).join(', ')}];`];
+  lines.push(`function run(k) {\n  const out = [];`);
+  for (let j = r.int(1, 4); j > 0; j--) {
+    const onM = r.p(0.4), e = onM ? expr().replaceAll(/\bo\.(a|b|c|missing)\b/g, 'o') : expr(), arr = onM ? 'M' : 'A';
+    const fn = r.of(`(o, i) => ${e.startsWith('(') || r.p(0.5) ? e : `{ return ${e}; }`}`, `function (o, i) { return ${e}; }`);
+    lines.push(`  out.push(${r.of(
+      `${arr}.map(${fn})`, `${arr}.map(${fn})`, `${arr}.filter(${fn}).length`, `${arr}.filter(${fn}).map((o) => ${onM ? 'o' : 'o.a'})`,
+      `(() => { let s = 0; ${arr}.forEach((o, i) => { s += ${e}; }); return s; })()`, `${arr}.some(${fn})`, `${arr}.findIndex(${fn})`,
+      `${arr}.reduce((s, o, i) => s + ${e}, 0)`,
+    )});`);
+  }
+  if (r.p(0.4)) lines.push('  let t = 0; const w = M.map((o) => o % 4); for (let i = 0; i < w.length; i++) t = (t * 31 + (w[i] | 0) + i) | 0; out.push(t);');
+  lines.push(`  return S(out);\n}\nfor (let k = 0; k < ${r.of(1, 2, 5)}; k++) console.log(run(k));`);
+  if (r.p(0.25)) lines.push(`for (const T of [Uint8Array, Int32Array, Float32Array, Uint8ClampedArray, Float64Array]) { const q = new T(9); q.fill(${val()}, ${r.of('0', '-3', '2', 'undefined', '1.7')}, ${r.of('undefined', '7', '-1', 'NaN', '99')}); console.log(all(q)); }`);
+  return lines.join('\n');
+}
+
+/** Functions that call themselves. */
+function calls(r) {
+  const op = () => r.of('+', '+', '-', '*'), k = () => r.int(1, 3);
+  const base = r.of('return n;', 'return 1;', 'return n + 1;', `return ${r.of('0', '-1', '1000000', '0.5')};`), stop = r.of('<', '<=', '<=');
+  const self = () => `f(n - ${k()})`;
+  const e = r.of(
+    `${self()} ${op()} ${self()}`, `n ${op()} ${self()}`, `${self()} ${op()} ${self()} ${op()} ${k()}`, `-n * ${self()}`,
+    `(${self()} ${r.of('^', '|', '&', '%')} ${r.of('n', '7', '65521')}) ${op()} ${self()}`, `${self()} ${op()} ${self()} ${op()} ${self()}`,
+  );
+  const mid = r.of('', `if (n === ${r.int(2, 6)}) return ${r.of('n * 2', '7', '-0', '1.5', 'n + "x"')};`, 'if (n & 1) return f(n - 1);', `if (n > ${r.int(4, 9)}) f = g;`, `if (n === 5) throw new Error("five");`);
+  const args = r.list(r.int(2, 5), () => r.of('3', '8', '11', '12', '2.5', '"4"', 'undefined', '-1', r.of('150', '40')));
+  const deep = args.map((a) => (Number(a) > 20 && (e.match(/f\(/g) ?? []).length > 1 ? '13' : a));
+  return `function g(n) { return n ${r.of('+ 100', '* 2', '- 0.5')}; }
+let f = function (n) { if (n ${stop} ${r.int(0, 2)}) ${base} ${mid} return ${e}; };
+const f0 = f;
+for (const x of [${deep.join(', ')}]) { f = f0; for (let i = 0; i < ${r.of(1, 3, 40)}; i++) { try { const v = f(x); if (i === 0) console.log(S(v)); } catch (err) { if (i === 0) console.log(err.name); } } }`;
+}
+
+/** Regular expressions over ASCII text: matches, groups, positions, replacements. */
+function regex(r) {
+  const atom = (d) => r.of('a', 'b', 'c', '1', ' ', 'ab', '.', '\\d', '\\w', '\\s', '\\D', '\\W', '[a-c]', '[^a]', '[0-9b]', '[^\\d ]', '\\b', '\\.', 'A', ...(d < 2 ? [`(${alt(d + 1)})`, `(?:${alt(d + 1)})`, `(${alt(d + 1)})`, `(?=${alt(d + 1)})`, `(?!${alt(d + 1)})`, `(?<n${d}${r.int(0, 99999)}>${alt(d + 1)})`] : []));
+  const piece = (d) => { const a = atom(d); return a === '\\b' || a.startsWith('(?=') || a.startsWith('(?!') ? a : (a.length > 1 && /^\w/.test(a) ? `(?:${a})` : a) + r.of('', '', '', '*', '+', '?', '{2}', '{1,3}', '*?', '+?', '{0,2}'); };
+  const seq = (d) => r.list(r.int(1, 4), () => piece(d)).join('');
+  const alt = (d) => (r.p(0.25) ? `${seq(d)}|${seq(d)}` : seq(d));
+  const pattern = `${r.p(0.12) ? '^' : ''}${alt(0)}${r.p(0.12) ? '$' : ''}`;
+  const text = () => JSON.stringify(r.list(r.int(0, 26), () => r.of('a', 'b', 'c', '1', '2', ' ', 'A', '.', 'ab', '\n')).join(''));
+  const flags = r.of('', 'g', 'i', 'gi', 'm', 'gm', 's', 'y', 'g');
+  return `const re = /${pattern}/${flags};
+for (const s of [${r.list(4, text).join(', ')}]) {
+  re.lastIndex = 0;
+  let m, k = 0;
+  while ((m = re.exec(s)) && k++ < 12) { console.log(m.index, S(Array.from(m)), re.lastIndex, S(m.groups ? Object.keys(m.groups).map((q) => m.groups[q]) : null)); if (m[0] === '') re.lastIndex++; if (!re.global && !re.sticky) break; }
+  re.lastIndex = 0;
+  console.log(re.test(s), re.lastIndex, S(s.replace(re, '<$&>')), s.search(re));
+  re.lastIndex = 0;
+  console.log(S(s.match(re)), S(s.split(re)));
+}`;
+}
+
+const KINDS = { loops: (r) => new Loops(r).program(), arrays, calls, regex };
+export function generate(seed, kind) {
+  const names = ['loops', 'loops', 'loops', 'arrays', 'loops', 'calls', 'loops', 'regex'];
+  const k = kind ?? names[seed % names.length];
+  return `// ${k} ${seed}\n${SHOW}try {\n${KINDS[k](new Rng(seed))}\n} catch (e) { console.log('throws', e.name); }\n`;
+}
+
+/** What Node prints, or null when it takes too long. */
+export function nodeOutput(src) {
+  const out = [];
+  try {
+    vm.runInNewContext(src, { console: { log: (...a) => out.push(a.join(' ')) } }, { timeout: 500 });
+  } catch (e) {
+    if (e.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') return null;
+    throw e;
+  }
+  return out.join('\n').trimEnd();
+}
+
+const run = (bin, args) => new Promise((done) => {
+  execFile(bin, args, { timeout: 20_000, maxBuffer: 1 << 26 }, (err, out, stderr) => {
+    const stats = /^steps (\d+) memory (\d+)$/m.exec(stderr);
+    done({ out: out.trimEnd(), steps: Number(stats?.[1]), memory: Number(stats?.[2]), bad: err ? `${err.signal ?? ''} ${stderr.trim().slice(0, 300)}`.trim() || 'failed' : '' });
+  });
+});
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const bin = arg('bin', join(here, '../bloodjs')), base = arg('base'), kind = arg('kind'), seed = Number(arg('seed', 1)), count = Number(arg('count', 2000));
+  if (!existsSync(bin)) { console.error(`no bloodjs at ${bin}: build it, or pass --bin`); process.exit(2); }
+  if (kind !== undefined && !(kind in KINDS)) { console.error(`--kind is one of ${Object.keys(KINDS).join(', ')}`); process.exit(2); }
+  const dir = join(tmpdir(), `bloodjs-vm-fuzz-${process.pid}`);
+  mkdirSync(dir, { recursive: true });
+  let next = seed, wrong = 0, skipped = 0, elsewhere = 0;
+  const one = async (i) => {
+    const src = generate(i, kind), file = join(dir, `seed${i}.js`), truth = nodeOutput(src);
+    writeFileSync(file, src);
+    const [fast, slow, old] = await Promise.all([run(bin, ['--stats', file]), run(bin, ['--stats', '--no-fast-paths', file]), base ? run(base, [file]) : null]);
+    const say = [];
+    if (fast.bad !== slow.bad) say.push(`fast: ${fast.bad || 'ok'}, plain: ${slow.bad || 'ok'}`);
+    if (fast.out !== slow.out) say.push('the fast paths change the result');
+    if (fast.steps !== slow.steps && !fast.bad && !slow.bad) say.push(`steps ${fast.steps}, plain ${slow.steps}`);
+    // Where a recursion leaves the fast path decides how far the register stack grows
+    const slack = src.startsWith('// calls') ? 512 : 0;
+    if (Math.abs(fast.memory - slow.memory) > slack && !fast.bad && !slow.bad) say.push(`memory ${fast.memory}, plain ${slow.memory}`);
+    if (old && old.out !== slow.out) say.push('differs from --base');
+    if (say.length === 0 && !fast.bad && truth !== null && fast.out !== truth) {
+      if (old) elsewhere++;   // an older difference to Node: not the fast paths
+      else say.push('differs from Node');
+    }
+    if (say.length === 0 && !fast.bad && fast.steps > 1 && i % 8 === 0) {
+      const passes = async (n, ...more) => !(await run(bin, ['--max-steps', String(n), ...more, file])).bad;
+      let low = 0, high = 2 * fast.steps + 64;   // the smallest limit that is enough without the fast paths
+      while (high - low > 1) { const mid = (low + high) >> 1; if (await passes(mid, '--no-fast-paths')) high = mid; else low = mid; }
+      if (!(await passes(high)) || (await passes(high - 1))) say.push(`needs another --max-steps than ${high}`);
+    }
+    if (say.length === 0) {
+      if (truth === null || fast.bad) skipped++;
+      rmSync(file);
+      return;
+    }
+    if (++wrong > 15) return;
+    const a = fast.out.split('\n'), b = (truth ?? slow.out).split('\n'), at = a.findIndex((l, j) => l !== b[j]);
+    console.log(`${file}: ${say.join('; ')}${at < 0 ? '' : `\n  line ${at + 1}: ${a[at]?.slice(0, 200)}\n  Node:   ${b[at]?.slice(0, 200)}`}`);
+  };
+  await Promise.all(Array.from({ length: Math.max(2, Number(arg('jobs', availableParallelism() >> 1))) }, async () => {
+    while (next < seed + count) await one(next++);
+  }));
+  console.log(`${count} programs from seed ${seed}: ${wrong} wrong, ${skipped} without an answer to compare${elsewhere ? `, ${elsewhere} that differ from Node in both builds` : ''}`);
+  if (wrong === 0) rmSync(dir, { recursive: true });
+  process.exit(wrong ? 1 : 0);
+}

@@ -75,6 +75,8 @@ priv const CH_D1: u8 = 17u8
 
 priv const MAX_LOOP_KF: u64 = 64u64
 priv const MAX_LOOP_KI: u64 = 32u64
+pub const MAX_VM_NUM_LOOP_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+priv const MAX_FN_NUM_LOOPS: u64 = 32u64
 
 // Micro-op codes (0..78 — compact jump table)
 priv const U_NOP: u8 = 0u8
@@ -280,28 +282,41 @@ pub struct NumLoop {
     pub bails: u32 = 0u32
     pub work: u64 = 0u64
     pub dead: bool = false
+    // Exact int/double tag fidelity masks for HOME_F64 slots (0..61)
+    pub f_int_ok_mask: u64 = 0u64
+    pub f_floor_mask: u64 = 0u64
+    pub f_uses_arr_mask: u64 = 0u64
 }
 
-/// Patch `F_NUM_LOOP` entries for all non-dead loops into `fast`, unfusing any overlapping neighbors.
+/// Patch `F_NUM_LOOP` entries for all non-dead loops into `fast`, unfusing only overlapping neighbors.
 /// Re-running `fuse_code` followed by this function restores exact original fused instructions for dead loops.
 pub fn patch_num_loops_into_fast(mut fast: Vec<u64>, code: [u64], loops: [NumLoop]) {
+    let any: bool = false
     for li in 0u64..loops.len() {
         if loops[li].dead { continue }
         let spc: u64 = loops[li].start_pc.to_u64()
         if spc < fast.len() {
-            // Unfuse any multi-instruction op whose span reaches `spc` (max run in fused.blood is 5)
+            // Unfuse ONLY multi-instruction ops whose actual span reaches `spc` (max run in fused.blood is 5)
             let from: u64 = if spc > 4u64 { spc - 4u64 } else { 0u64 }
             for p in from..spc {
-                if dec_op(fast[p]) != F_NUM_LOOP {
-                    fast[p] = code[p]
-                }
-            }
-            for p in 0u64..fast.len() {
-                if dec_op(fast[p]) == F_OF_ELEM && dec_imm(fast[p]).to_u64() == spc {
+                let fop: u8 = dec_op(fast[p])
+                if fop != F_NUM_LOOP && p + fused_len(fop) > spc {
                     fast[p] = code[p]
                 }
             }
             fast[spc] = enc_op(F_NUM_LOOP, 0u8, 0u8, 0u8, li.to_u32())
+            any = true
+        }
+    }
+    if any {
+        // Unfuse any `F_OF_ELEM` targeting a patched `F_NUM_LOOP` header in a single O(N) pass
+        for p in 0u64..fast.len() {
+            if dec_op(fast[p]) == F_OF_ELEM {
+                let t: u64 = dec_imm(fast[p]).to_u64()
+                if t < fast.len() && dec_op(fast[t]) == F_NUM_LOOP {
+                    fast[p] = code[p]
+                }
+            }
         }
     }
 }
@@ -309,7 +324,7 @@ pub fn patch_num_loops_into_fast(mut fast: Vec<u64>, code: [u64], loops: [NumLoo
 pub fn all_loops_bytes(loops: [NumLoop]) -> u64 {
     let n: u64 = 0u64
     for l in loops {
-        n += 192u64
+        n += 448u64
             + (l.uops.len() + l.kf.len() + l.ki.len()) * 8u64
             + (l.src_pcs.len() + l.arr_temp_ops.len()) * 4u64
             + (l.arr_srcs.len() + l.uv_srcs.len() + l.live_in_i.len() + l.live_in_f.len()
@@ -642,10 +657,27 @@ priv fn is_loop_op_allowed(op: u8) -> bool {
     }
 }
 
+/// Fast pre-check that all opcodes in `[start_pc .. end_pc)` are allowed (runs before liveness).
+priv fn loop_span_ops_ok(code: [u64], str_ids: [u32], length_sid: u32, start_pc: u64, end_pc: u64) -> bool {
+    for pc in start_pc..end_pc {
+        let ins: u64 = code[pc]
+        let op: u8 = dec_op(ins)
+        if op == OP_GET_PROP {
+            let si: u64 = dec_imm(ins).to_u64()
+            if si >= str_ids.len() || str_ids[si] != length_sid { return false }
+        } else if !is_loop_op_allowed(op) {
+            return false
+        }
+    }
+    true
+}
+
 /// Find and compile non-overlapping eligible numeric loops in `code`, preferring outermost loops.
-pub fn compile_num_loops(code: [u64], consts: [u64], str_ids: [u32], length_sid: u32) -> Vec<NumLoop> {
+/// Bounded to linear O(N) total analysis work and capped uncharged storage (`max_bytes`).
+pub fn compile_num_loops(code: [u64], consts: [u64], str_ids: [u32], length_sid: u32, max_bytes: u64) -> Vec<NumLoop> {
     let n: u64 = code.len()
-    if n < 2u64 || n > 16384u64 { return [] }
+    if n < 2u64 || n > 8192u64 || max_bytes < 512u64 { return [] }
+    let fn_byte_cap: u64 = std.num.min(max_bytes, n * 24u64 + 4096u64)
     // Collect candidate `[start, end)` spans from backward branches
     let starts: Vec<u64> = []
     let ends: Vec<u64> = []
@@ -683,18 +715,48 @@ pub fn compile_num_loops(code: [u64], consts: [u64], str_ids: [u32], length_sid:
         starts[j] = s
         ends[j] = e
     }
-    let live: Vec<RegSet> = compute_liveness(code)
-    let covered: Vec<bool> = std.Vec.filled(n, false)
-    let out: Vec<NumLoop> = []
+    // Pre-filter candidates within a strict linear work budget BEFORE computing whole-function liveness
+    let cand_s: Vec<u64> = []
+    let cand_e: Vec<u64> = []
+    let pre_work: u64 = n * 4u64 + 512u64
     for k in 0u64..starts.len() {
         let s: u64 = starts[k]
         let e: u64 = ends[k]
-        if e - s > 2048u64 { continue }
+        let span: u64 = e - s
+        if span > 1024u64 || span > pre_work { continue }
+        pre_work -= span
+        if loop_span_ops_ok(code, str_ids, length_sid, s, e) {
+            cand_s.push(s)
+            cand_e.push(e)
+            if cand_s.len() >= 64u64 { break }
+        }
+    }
+    if cand_s.is_empty() { return [] }
+
+    let live: Vec<RegSet> = compute_liveness(code)
+    let covered: Vec<bool> = std.Vec.filled(n, false)
+    let out: Vec<NumLoop> = []
+    let work_left: u64 = n * 4u64 + 512u64
+    let bytes_used: u64 = 0u64
+    for k in 0u64..cand_s.len() {
+        if out.len() >= MAX_FN_NUM_LOOPS { break }
+        let s: u64 = cand_s[k]
+        let e: u64 = cand_e[k]
+        let span: u64 = e - s
+        if span > work_left { continue }
         let overlap: bool = for pc in s..e {
             if covered[pc] { break true }
         } else { false }
         if overlap { continue }
+        work_left -= span
         if try_compile_loop(code, consts, str_ids, length_sid, live.view_of(), s, e) is .Some(nl) {
+            let lb: u64 = 448u64
+                + (nl.uops.len() + nl.kf.len() + nl.ki.len()) * 8u64
+                + (nl.src_pcs.len() + nl.arr_temp_ops.len()) * 4u64
+                + (nl.arr_srcs.len() + nl.uv_srcs.len() + nl.live_in_i.len() + nl.live_in_f.len()
+                    + nl.live_out_i.len() + nl.live_out_f.len() + nl.bail_i.len() + nl.bail_f.len()) * 2u64
+            if bytes_used + lb > fn_byte_cap { break }
+            bytes_used += lb
             for pc in s..e { covered[pc] = true }
             out.push(move nl)
         }
@@ -729,6 +791,7 @@ priv fn intern_kf(mut kf: Vec<f64>, val: f64) -> u32 {
     for i in 0u64..kf.len() {
         if std.f64.to_bits(kf[i]) == bits { return i.to_u32() }
     }
+    if kf.len() >= MAX_LOOP_KF { return std.u32.MAX }
     let idx: u32 = kf.len().to_u32()
     kf.push(val)
     idx
@@ -738,6 +801,7 @@ priv fn intern_ki(mut ki: Vec<i64>, val: i64) -> u32 {
     for i in 0u64..ki.len() {
         if ki[i] == val { return i.to_u32() }
     }
+    if ki.len() >= MAX_LOOP_KI { return std.u32.MAX }
     let idx: u32 = ki.len().to_u32()
     ki.push(val)
     idx
@@ -865,10 +929,16 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
         // Mark any non-array reads of a register as numeric use; clear bb_uv on write
         let (reads, wr) = ins_rw(ins)
         if arr_r < 256u64 { rs_clear(mut reads, arr_r) }
-        for r in 0u64..256u64 {
-            if rs_has(reads, r) && bb_uv[r] != 0xFFFFu16 {
-                if upval_is_arr_temp[bb_uv_pc[r]] { return .None }
-                bb_uv_used_num[r] = true
+        let rws: [u64; 4] = [reads.w0, reads.w1, reads.w2, reads.w3]
+        for wi in 0u64..4u64 {
+            let w: u64 = rws[wi]
+            while w != 0u64 {
+                let r: u64 = (wi << 6u64) + w.trailing_zeros()
+                w = w & (w - 1u64)
+                if bb_uv[r] != 0xFFFFu16 {
+                    if upval_is_arr_temp[bb_uv_pc[r]] { return .None }
+                    bb_uv_used_num[r] = true
+                }
             }
         }
         if wr < 256u64 && !fused_cmp[rel] {
@@ -938,8 +1008,12 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
             OP_SET_ELEM | OP_SET_ELEM_OFF | OP_ADD_ELEM_OFF => { rs_clear(mut reads, dec_a(ins)) },
             _ => {},
         }
-        for r in 0u64..256u64 {
-            if rs_has(reads, r) {
+        let rws: [u64; 4] = [reads.w0, reads.w1, reads.w2, reads.w3]
+        for wi in 0u64..4u64 {
+            let w: u64 = rws[wi]
+            while w != 0u64 {
+                let r: u64 = (wi << 6u64) + w.trailing_zeros()
+                w = w & (w - 1u64)
                 if arr_local_reg[r] { return .None }
                 if home[r] == HOME_NONE { home[r] = HOME_INT }
             }
@@ -955,9 +1029,17 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
             OP_BIT_NOT | OP_BIT_AND_I32 | OP_USHR_I32 | OP_ADD_I32 | OP_SUB_I32 | OP_MUL_I32 => { used_as_int_hint[dec_b(ins)] = true },
             OP_INC_REG | OP_DEC_REG | OP_FOR_LT_INC_K | OP_FOR_LE_INC_K | OP_GET_PROP => { used_as_int_hint[dec_a(ins)] = true },
             OP_FOR_LT_INC | OP_FOR_LE_INC => { used_as_int_hint[dec_a(ins)] = true; used_as_int_hint[dec_b(ins)] = true },
+            OP_MOD => { used_as_int_hint[dec_b(ins)] = true; used_as_int_hint[dec_c(ins)] = true },
             OP_ADD_RK | OP_SUB_RK | OP_MUL_RK => {
                 if !const_exact_i32(consts[dec_imm(ins).to_u64()]).0 {
-                    for r in 0u64..256u64 { if rs_has(reads, r) { used_in_float_only[r] = true } }
+                    for wi in 0u64..4u64 {
+                        let w: u64 = rws[wi]
+                        while w != 0u64 {
+                            let r: u64 = (wi << 6u64) + w.trailing_zeros()
+                            w = w & (w - 1u64)
+                            used_in_float_only[r] = true
+                        }
+                    }
                 }
             },
             OP_DIV | OP_DIV_RK | OP_DIV_KR | OP_SUB_KR
@@ -965,14 +1047,21 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
             | OP_MATH_SQRT | OP_MATH_SIN | OP_MATH_COS | OP_MATH_TAN | OP_MATH_ABS | OP_MATH_FLOOR
             | OP_MATH_CEIL | OP_MATH_ROUND | OP_MATH_SIGN | OP_MATH_HYPOT | OP_MATH_ATAN2
             | OP_MATH_MIN | OP_MATH_MAX | OP_MATH_POW | OP_MATH_EXP | OP_MATH_LOG => {
-                for r in 0u64..256u64 { if rs_has(reads, r) { used_in_float_only[r] = true } }
+                for wi in 0u64..4u64 {
+                    let w: u64 = rws[wi]
+                    while w != 0u64 {
+                        let r: u64 = (wi << 6u64) + w.trailing_zeros()
+                        w = w & (w - 1u64)
+                        used_in_float_only[r] = true
+                    }
+                }
             },
             _ => {},
         }
     }
 
-    // Propagate int-hints across comparisons (e.g. `m <= N`, `i < limit`) so integer bounds stay HOME_INT
-    for _ in 0u64..2u64 {
+    // Propagate int-hints across comparisons and integer-index arithmetic (e.g. `m <= N`, `j = i - k; a[j]`)
+    for _ in 0u64..3u64 {
         for pc in start_pc..end_pc {
             let rel: u64 = pc - start_pc
             if skip_ins[rel] || upval_is_arr_temp[rel] { continue }
@@ -988,6 +1077,20 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
                 let r2: u64 = dec_b(ins)
                 if used_as_int_hint[r1] && !used_in_float_only[r1] && !used_in_float_only[r2] { used_as_int_hint[r2] = true }
                 if used_as_int_hint[r2] && !used_in_float_only[r2] && !used_in_float_only[r1] { used_as_int_hint[r1] = true }
+            } else if op == OP_ADD || op == OP_SUB || op == OP_MUL {
+                let d: u64 = dec_a(ins)
+                let r1: u64 = dec_b(ins)
+                let r2: u64 = dec_c(ins)
+                if used_as_int_hint[d] && !used_in_float_only[d] && !used_in_float_only[r1] && !used_in_float_only[r2] {
+                    used_as_int_hint[r1] = true
+                    used_as_int_hint[r2] = true
+                }
+            } else if op == OP_MOVE || op == OP_NEG || op == OP_POS {
+                let d: u64 = dec_a(ins)
+                let r1: u64 = dec_b(ins)
+                if used_as_int_hint[d] && !used_in_float_only[d] && !used_in_float_only[r1] {
+                    used_as_int_hint[r1] = true
+                }
             }
         }
     }
@@ -1061,6 +1164,71 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
         }
     }
 
+    // 5b. Compute exact int/double tag fidelity masks for HOME_F64 slots:
+    // - `f_int_ok[r]`: true if `r` is NOT statically guaranteed `val_f64` in `vm.blood`
+    // - `f_uses_arr[r]`: true if `r` depends (directly or transitively) on an array element load
+    // - `f_floor[r]`: true if EVERY write to `r` in the loop is `OP_MATH_FLOOR`/`OP_MATH_CEIL`/`OP_LOAD_INT`/int `OP_LOAD_K`
+    let f_int_ok: Vec<bool> = std.Vec.filled(256u64, true)
+    let f_uses_arr: Vec<bool> = std.Vec.filled(256u64, false)
+    let f_floor: Vec<bool> = std.Vec.filled(256u64, true)
+    for r in 0u64..256u64 {
+        if home[r] != HOME_F64 || !reg_written[r] { f_floor[r] = false }
+    }
+    let ftag_chg: bool = true
+    let ftag_it: u64 = 0u64
+    while ftag_chg && ftag_it < 16u64 {
+        ftag_chg = false
+        ftag_it += 1u64
+        for pc in start_pc..end_pc {
+            let rel: u64 = pc - start_pc
+            if skip_ins[rel] || fused_cmp[rel] || upval_is_arr_temp[rel] { continue }
+            let ins: u64 = code[pc]
+            let op: u8 = dec_op(ins)
+            let (_, wr) = ins_rw(ins)
+            if wr >= 256u64 || home[wr] != HOME_F64 { continue }
+            let is_floor_wr: bool = match op {
+                OP_MATH_FLOOR | OP_MATH_CEIL | OP_LOAD_INT => true,
+                OP_LOAD_K => is_int(consts[dec_imm(ins).to_u64()]),
+                _ => false,
+            }
+            if !is_floor_wr && f_floor[wr] { f_floor[wr] = false; ftag_chg = true }
+            let force_f64: bool = match op {
+                OP_DIV | OP_POW | OP_DIV_RK | OP_SUB_KR | OP_DIV_KR
+                | OP_FMADD | OP_FMADD_L | OP_FMADD_K | OP_FMSUB_K | OP_FMA_RKK | OP_FMADD_RK
+                | OP_MATH_SQRT | OP_MATH_SIN | OP_MATH_COS | OP_MATH_TAN | OP_MATH_ABS
+                | OP_MATH_ROUND | OP_MATH_SIGN | OP_MATH_HYPOT | OP_MATH_ATAN2
+                | OP_MATH_MIN | OP_MATH_MAX | OP_MATH_POW | OP_MATH_EXP | OP_MATH_LOG => true,
+                OP_LOAD_K | OP_ADD_RK | OP_SUB_RK | OP_MUL_RK => !is_int(consts[dec_imm(ins).to_u64()]),
+                OP_MOVE | OP_NEG | OP_POS | OP_ADD_I32 | OP_SUB_I32 | OP_MUL_I32 => !f_int_ok[dec_b(ins)],
+                OP_ADD | OP_SUB | OP_MUL | OP_MOD => !f_int_ok[dec_b(ins)] || !f_int_ok[dec_c(ins)],
+                OP_GET_ELEM_ADD_TO => !f_int_ok[wr],
+                OP_FOR_LT_INC_K | OP_FOR_LE_INC_K => !is_int(consts[dec_b(ins)]),
+                OP_FOR_LT_INC | OP_FOR_LE_INC => !f_int_ok[dec_b(ins)],
+                _ => false,
+            }
+            if force_f64 && f_int_ok[wr] { f_int_ok[wr] = false; ftag_chg = true }
+            let arr_dep: bool = match op {
+                OP_GET_ELEM | OP_GET_ELEM_OFF | OP_GET_UPVAL_ELEM | OP_GET_ELEM_ADD_TO => true,
+                OP_MOVE | OP_NEG | OP_POS | OP_ADD_I32 | OP_SUB_I32 | OP_MUL_I32
+                | OP_ADD_RK | OP_SUB_RK | OP_MUL_RK => f_uses_arr[dec_b(ins)],
+                OP_ADD | OP_SUB | OP_MUL | OP_MOD => f_uses_arr[dec_b(ins)] || f_uses_arr[dec_c(ins)],
+                _ => false,
+            }
+            if arr_dep && !f_uses_arr[wr] { f_uses_arr[wr] = true; ftag_chg = true }
+        }
+    }
+    let f_int_ok_mask: u64 = 0u64
+    let f_floor_mask: u64 = 0u64
+    let f_uses_arr_mask: u64 = 0u64
+    for r in 0u64..256u64 {
+        if home[r] == HOME_F64 {
+            let bbit: u64 = bit64(vslot[r].to_u64())
+            if f_int_ok[r] { f_int_ok_mask = f_int_ok_mask | bbit }
+            if f_floor[r] { f_floor_mask = f_floor_mask | bbit }
+            if f_uses_arr[r] { f_uses_arr_mask = f_uses_arr_mask | bbit }
+        }
+    }
+
     // 6. Determine live-in, live-out, and bail-out register lists
     // A register `r` is live-out if it is live at `end_pc` OR at any external jump target leaving `[start_pc .. end_pc)`.
     let exit_live: RegSet = live[end_pc]
@@ -1129,7 +1297,8 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
             let k1: i32 = if op1 == OP_MUL_I32 { dec_imm(i1).to_i32() } else { const_exact_i32(consts[dec_imm(i1).to_u64()]).1 }
             let uop0: u8 = if op == OP_ADD_I32 || op == OP_ADD_RK { U_ADD_IK } else { U_SUB_IK }
             uops.push(enc_op(uop0, SCRATCH_0, vslot[b], 0u8, k0.to_u32())); src_pcs.push(spc)
-            uops.push(enc_op(U_MUL_IK, vslot[dec_a(i1)], SCRATCH_0, 0u8, k1.to_u32())); src_pcs.push((pc + 1u64).to_u32())
+            // Must use `spc` (the ADD/SUB) on bail because the temp register `t` was never written
+            uops.push(enc_op(U_MUL_IK, vslot[dec_a(i1)], SCRATCH_0, 0u8, k1.to_u32())); src_pcs.push(spc)
             skip_lower[rel + 1u64] = true
             continue
         }
@@ -1285,6 +1454,7 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
                     uops.push(enc_op(U_LOAD_I, vslot[a], 0u8, 0u8, imm)); src_pcs.push(spc)
                 } else {
                     let kidx: u32 = intern_kf(mut kf, imm.to_i32().to_f64())
+                    if kidx == std.u32.MAX { return .None }
                     uops.push(enc_op(U_LOAD_F, vslot[a], 0u8, 0u8, kidx)); src_pcs.push(spc)
                 }
             },
@@ -1294,6 +1464,7 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
                     uops.push(enc_op(U_LOAD_I, vslot[a], 0u8, 0u8, as_i32_raw(kv).to_u32())); src_pcs.push(spc)
                 } else {
                     let kidx: u32 = intern_kf(mut kf, val_to_f64(kv))
+                    if kidx == std.u32.MAX { return .None }
                     uops.push(enc_op(U_LOAD_F, vslot[a], 0u8, 0u8, kidx)); src_pcs.push(spc)
                 }
             },
@@ -1353,6 +1524,7 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
                 } else {
                     let sb: u8 = ensure_f_reg(home[b], vslot[b], SCRATCH_0, mut uops, mut src_pcs, spc)
                     let kidx: u32 = intern_kf(mut kf, imm.to_i32().to_f64())
+                    if kidx == std.u32.MAX { return .None }
                     let uop: u8 = match op { OP_ADD_I32 => U_ADD_FK, OP_SUB_I32 => U_SUB_FK, _ => U_MUL_FK }
                     uops.push(enc_op(uop, vslot[a], sb, 0u8, kidx)); src_pcs.push(spc)
                 }
@@ -1365,6 +1537,7 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
                 } else {
                     let sb: u8 = ensure_f_reg(home[b], vslot[b], SCRATCH_0, mut uops, mut src_pcs, spc)
                     let kidx: u32 = intern_kf(mut kf, val_to_f64(consts[imm.to_u64()]))
+                    if kidx == std.u32.MAX { return .None }
                     let uop: u8 = match op {
                         OP_ADD_RK => U_ADD_FK, OP_SUB_RK => U_SUB_FK, OP_MUL_RK => U_MUL_FK,
                         OP_DIV_RK => U_DIV_FK, OP_SUB_KR => U_SUB_KF, _ => U_DIV_KF,
@@ -1377,6 +1550,7 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
                     uops.push(enc_op(if op == OP_INC_REG { U_INC_I } else { U_DEC_I }, vslot[a], 0u8, 0u8, 0u32)); src_pcs.push(spc)
                 } else {
                     let kidx: u32 = intern_kf(mut kf, 1.0)
+                    if kidx == std.u32.MAX { return .None }
                     uops.push(enc_op(if op == OP_INC_REG { U_ADD_FK } else { U_SUB_FK }, vslot[a], vslot[a], 0u8, kidx)); src_pcs.push(spc)
                 }
             },
@@ -1389,11 +1563,12 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
                 }
             },
             OP_POS => {
+                // Always emit a uop even when `a == b` so skipping an `if` body never collapses its target to `ui + 1`
                 if home[a] == HOME_INT {
-                    if vslot[a] != vslot[b] { uops.push(enc_op(U_MOV_I, vslot[a], vslot[b], 0u8, 0u32)); src_pcs.push(spc) }
+                    uops.push(enc_op(U_MOV_I, vslot[a], vslot[b], 0u8, 0u32)); src_pcs.push(spc)
                 } else if home[b] == HOME_INT {
                     uops.push(enc_op(U_I2F, vslot[a], vslot[b], 0u8, 0u32)); src_pcs.push(spc)
-                } else if vslot[a] != vslot[b] {
+                } else {
                     uops.push(enc_op(U_MOV_F, vslot[a], vslot[b], 0u8, 0u32)); src_pcs.push(spc)
                 }
             },
@@ -1452,24 +1627,30 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
                 let sb: u8 = ensure_f_reg(home[b], vslot[b], SCRATCH_0, mut uops, mut src_pcs, spc)
                 let sc: u8 = ensure_f_reg(home[c], vslot[c], SCRATCH_1, mut uops, mut src_pcs, spc)
                 let kidx: u32 = intern_kf(mut kf, val_to_f64(consts[imm.to_u64()]))
+                if kidx == std.u32.MAX { return .None }
                 uops.push(enc_op(if op == OP_FMADD_K { U_FMADD_FK } else { U_FMSUB_FK }, vslot[a], sb, sc, kidx)); src_pcs.push(spc)
             },
             OP_FMA_RKK => {
                 let sb: u8 = ensure_f_reg(home[b], vslot[b], SCRATCH_0, mut uops, mut src_pcs, spc)
                 let mk: u32 = intern_kf(mut kf, val_to_f64(consts[c]))
                 let ak: u32 = intern_kf(mut kf, val_to_f64(consts[imm.to_u64()]))
-                if mk >= 256u32 { return .None }
+                if mk >= 256u32 || ak == std.u32.MAX { return .None }
                 uops.push(enc_op(U_FMA_FKK, vslot[a], sb, mk.to_u8(), ak)); src_pcs.push(spc)
             },
             OP_FMADD_RK => {
                 let sb: u8 = ensure_f_reg(home[b], vslot[b], SCRATCH_0, mut uops, mut src_pcs, spc)
                 let sc: u8 = ensure_f_reg(home[c], vslot[c], SCRATCH_1, mut uops, mut src_pcs, spc)
                 let mk: u32 = intern_kf(mut kf, val_to_f64(consts[imm.to_u64()]))
+                if mk == std.u32.MAX { return .None }
                 uops.push(enc_op(U_FMADD_FRK, vslot[a], sb, sc, mk)); src_pcs.push(spc)
             },
             OP_MATH_SQRT | OP_MATH_SIN => {
                 let sb: u8 = ensure_f_reg(home[b], vslot[b], SCRATCH_0, mut uops, mut src_pcs, spc)
-                let kidx: u32 = if c == 1u64 { intern_kf(mut kf, val_to_f64(consts[imm.to_u64()])) } else { 0u32 }
+                let kidx: u32 = if c == 1u64 {
+                    let k: u32 = intern_kf(mut kf, val_to_f64(consts[imm.to_u64()]))
+                    if k == std.u32.MAX { return .None }
+                    k
+                } else { 0u32 }
                 uops.push(enc_op(if op == OP_MATH_SQRT { U_SQRT } else { U_SIN }, vslot[a], sb, c.to_u8(), kidx)); src_pcs.push(spc)
             },
             OP_MATH_COS | OP_MATH_TAN | OP_MATH_ABS | OP_MATH_EXP | OP_MATH_LOG | OP_MATH_ROUND | OP_MATH_SIGN => {
@@ -1629,7 +1810,11 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
         let tgt: u64 = fix_tgt[k]
         let fsrc: u64 = fix_src[k]
         let resolved: u32 = if tgt >= start_pc && tgt <= end_pc {
-            pc_to_uop[tgt - start_pc]
+            let r: u32 = pc_to_uop[tgt - start_pc]
+            // Reject empty/collapsed `if` bodies (`tgt` resolves to the very next uop `ui + 1`),
+            // where single jumps and fused `F_LE_JF`/`F_LT_JF` pairs charge steps differently.
+            if r.to_u64() == ui + 1u64 { return .None }
+            r
         } else {
             let ex_idx: u32 = uops.len().to_u32()
             let uop_op: u8 = dec_op(uops[ui])
@@ -1664,6 +1849,9 @@ priv fn try_compile_loop(code: [u64], consts: [u64], str_ids: [u32], length_sid:
         bail_i,
         bail_f,
         arr_temp_ops,
+        f_int_ok_mask,
+        f_floor_mask,
+        f_uses_arr_mask,
     })
 }
 
@@ -1693,8 +1881,33 @@ priv fn ensure_idx_reg(h: u8, sl: u8, scratch: u8, mut uops: Vec<u64>, mut src_p
 // ---------------------------------------------------------------------------
 
 priv fn uop_is_branch(op: u8) -> bool {
-    op == U_JMP || (op >= U_FOR_LT_I && op <= U_FOR_LE_ADD_IK)
-        || op == U_ELEM_JCMP_I || op == U_ELEM_JCMP_FK || op == U_ELEM_NEXT_JNE_IK
+    match op {
+        U_JMP
+        | U_FOR_LT_I | U_FOR_LE_I | U_FOR_LT_IK | U_FOR_LE_IK
+        | U_FOR_LT_F | U_FOR_LE_F | U_FOR_LT_FK | U_FOR_LE_FK
+        | U_FOR_LE_ADD_I | U_FOR_LT_ADD_I | U_FOR_LE_ADD_IK | U_FOR_LT_ADD_IK
+        | U_JF_I | U_JT_I | U_JF_F | U_JT_F
+        | U_JLT_I | U_JGE_I | U_JLE_I | U_JGT_I | U_JEQ_I | U_JNE_I
+        | U_JLT_IK | U_JGE_IK | U_JLE_IK | U_JGT_IK | U_JEQ_IK | U_JNE_IK
+        | U_JLT_F | U_JGE_F | U_JLE_F | U_JGT_F
+        | U_JNLE_F | U_JNGE_F | U_JLE_STRICT_F | U_JGE_STRICT_F | U_JEQ_F | U_JNE_F
+        | U_JLT_FK | U_JGE_FK | U_JLE_FK | U_JGT_FK
+        | U_JNLE_FK | U_JNGE_FK | U_JEQ_FK | U_JNE_FK
+        | U_ELEM_JCMP_I | U_ELEM_JCMP_FK | U_ELEM_NEXT_JNE_IK => true,
+        _ => false,
+    }
+}
+
+/// Union of all integer and float registers written by uops in `[start ..= end_incl]`.
+priv fn uop_body_writes(uops: [u64], start: u64, end_incl: u64) -> (u64, u64) {
+    let wi_all: u64 = 0u64
+    let wf_all: u64 = 0u64
+    for p in start..=end_incl {
+        let (_, wi, _, wf) = uop_rw_masks(uops[p])
+        wi_all = wi_all | wi
+        wf_all = wf_all | wf
+    }
+    (wi_all, wf_all)
 }
 
 @inline(always)
@@ -1951,7 +2164,7 @@ priv fn optimize_num_loop(
                 let h: u64 = dec_imm(uops[k + 1u64]).to_u64()
                 if h < k {
                     // Case (i): direct compare at header `h`
-                    if dec_imm(uops[h]).to_u64() == k + 2u64 && dec_a(uops[h]) == m {
+                    if dec_imm(uops[h]).to_u64() == k + 2u64 && dec_a(uops[h]) == m && dec_b(uops[h]) < MAX_I_REGS {
                         let hop: u8 = dec_op(uops[h])
                         let fop: u8 = if is_inc {
                             match hop {
@@ -2032,7 +2245,8 @@ priv fn optimize_num_loop(
                 let lim_k: u8 = if op1 == U_FOR_LE_ADD_IK || op1 == U_FOR_LT_ADD_IK { 1u8 } else { 0u8 }
                 let step_r: u64 = dec_c(u1)
                 let lim_r: u64 = dec_b(u1)
-                if m != step_r && (lim_k != 0u8 || m != lim_r) {
+                let (body_wi, _) = uop_body_writes(uops.view_of(), h, h + 1u64)
+                if (body_wi & bit64(step_r)) == 0u64 && (lim_k != 0u8 || (body_wi & bit64(lim_r)) == 0u64) {
                     let pa: u8 = (dec_a(u0) & 15u64).to_u8() | (is_le << 4u8) | (lim_k << 5u8)
                     let pimm: u32 = (lim_r & 63u64).to_u32() | ((dec_c(u0) & 255u64).to_u32() << 8u32) | (2u32 << 20u32)
                     ins_hdr.push(h); ins_end.push(h + 1u64); ins_uop.push(enc_op(U_LOOP_STRIDE_FILL_I, pa, m.to_u8(), step_r.to_u8(), pimm))
@@ -2054,7 +2268,8 @@ priv fn optimize_num_loop(
                 let is_le: u8 = if op1 == U_FOR_LE_I || op1 == U_FOR_LE_IK { 1u8 } else { 0u8 }
                 let lim_k: u8 = if op1 == U_FOR_LT_IK || op1 == U_FOR_LE_IK { 1u8 } else { 0u8 }
                 let lim_r: u64 = dec_b(u1)
-                if lim_k != 0u8 || ir != lim_r {
+                let (body_wi, _) = uop_body_writes(uops.view_of(), h, h + 1u64)
+                if lim_k != 0u8 || (body_wi & bit64(lim_r)) == 0u64 {
                     let pb: u8 = (dec_b(u0) & 15u64).to_u8() | (is_le << 4u8) | (lim_k << 5u8)
                     let pimm: u32 = (lim_r & 63u64).to_u32() | (2u32 << 20u32)
                     ins_hdr.push(h); ins_end.push(h + 1u64); ins_uop.push(enc_op(U_LOOP_SUM_REDUCE_F, dec_a(u0).to_u8(), pb, ir.to_u8(), pimm))
@@ -2079,19 +2294,23 @@ priv fn optimize_num_loop(
                 let idx_c: u64 = dec_a(u0)
                 let c_r1: u64 = dec_b(u0)
                 let c_r2: u64 = dec_c(u0)
-                if (c_r1 == j || c_r2 == j) && idx_c != j && (lim_k != 0u8 || lim_r != j)
+                let (body_wi, body_wf) = uop_body_writes(uops.view_of(), h, h + 4u64)
+                if (c_r1 == j || c_r2 == j) && idx_c != j
+                    && (lim_k != 0u8 || (body_wi & bit64(lim_r)) == 0u64)
                     && (out_i2[h + 4u64] & bit64(idx_c)) == 0u64
                 {
                     let base_c: u64 = if c_r1 == j { c_r2 } else { c_r1 }
-                    if base_c != j && base_c != idx_c {
+                    if (body_wi & bit64(base_c)) == 0u64 {
                         let (b_ok, arr_b, t1, has_bb, base_b) = match_f_load_j(u1, j)
-                        if b_ok && dec_op(u2) == U_MUL_F && dec_op(u3) == U_ELEM_ADD_F && dec_imm(u3) == 0u32 && dec_b(u3) == idx_c {
+                        if b_ok && (!has_bb || (body_wi & bit64(base_b)) == 0u64)
+                            && dec_op(u2) == U_MUL_F && dec_op(u3) == U_ELEM_ADD_F && dec_imm(u3) == 0u32 && dec_b(u3) == idx_c
+                        {
                             let t2: u64 = dec_a(u2)
                             let m1: u64 = dec_b(u2)
                             let m2: u64 = dec_c(u2)
                             if (m1 == t1 || m2 == t1) && dec_c(u3) == t2 && (out_f2[h + 4u64] & (bit64(t1) | bit64(t2))) == 0u64 {
                                 let a_f: u64 = if m1 == t1 { m2 } else { m1 }
-                                if a_f != t1 && a_f != t2 {
+                                if (body_wf & bit64(a_f)) == 0u64 {
                                     let arr_c: u64 = dec_a(u3)
                                     let pa: u8 = (arr_c & 15u64).to_u8() | ((arr_b & 15u64).to_u8() << 4u8)
                                     let pc_b: u8 = (a_f & 63u64).to_u8() | (lim_k << 6u8) | 128u8
@@ -2122,10 +2341,13 @@ priv fn optimize_num_loop(
                 let j: u64 = dec_a(u3)
                 let lim_k: u8 = if op3 == U_FOR_LT_IK { 1u8 } else { 0u8 }
                 let lim_r: u64 = dec_b(u3)
-                if lim_k != 0u8 || lim_r != j {
+                let (body_wi, body_wf) = uop_body_writes(uops.view_of(), h, h + 3u64)
+                if lim_k != 0u8 || (body_wi & bit64(lim_r)) == 0u64 {
                     // Check AXPY 4-uop: LOAD B; MUL; ADD_F[_SUM] C; FOR_LT
                     let (b_ok, arr_b, t1, has_bb, base_b) = match_f_load_j(u0, j)
-                    if b_ok && dec_op(u1) == U_MUL_F && (dec_op(u2) == U_ELEM_ADD_F || dec_op(u2) == U_ELEM_ADD_F_SUM) {
+                    if b_ok && (!has_bb || (body_wi & bit64(base_b)) == 0u64)
+                        && dec_op(u1) == U_MUL_F && (dec_op(u2) == U_ELEM_ADD_F || dec_op(u2) == U_ELEM_ADD_F_SUM)
+                    {
                         let t2: u64 = dec_a(u1)
                         let m1: u64 = dec_b(u1)
                         let m2: u64 = dec_c(u1)
@@ -2134,13 +2356,14 @@ priv fn optimize_num_loop(
                         } else if dec_op(u2) == U_ELEM_ADD_F_SUM && (dec_imm(u2) >> 8u32) == 0u32 && dec_b(u2) == t2 {
                             let sr1: u64 = dec_c(u2)
                             let sr2: u64 = (dec_imm(u2) & 63u32).to_u64()
-                            if sr1 == j && sr2 != j { (true, dec_a(u2), true, sr2) }
-                            else if sr2 == j && sr1 != j { (true, dec_a(u2), true, sr1) }
+                            if sr1 == j && (body_wi & bit64(sr2)) == 0u64 { (true, dec_a(u2), true, sr2) }
+                            else if sr2 == j && (body_wi & bit64(sr1)) == 0u64 { (true, dec_a(u2), true, sr1) }
                             else { (false, 0u64, false, 0u64) }
                         } else { (false, 0u64, false, 0u64) }
                         if c_ok && (m1 == t1 || m2 == t1) && (out_f2[h + 3u64] & (bit64(t1) | bit64(t2))) == 0u64 {
                             let a_f: u64 = if m1 == t1 { m2 } else { m1 }
-                            if a_f != t1 && a_f != t2 {
+                            if (body_wf & bit64(a_f)) == 0u64 {
+                                let arr_c: u64 = arr_c
                                 let pa: u8 = (arr_c & 15u64).to_u8() | ((arr_b & 15u64).to_u8() << 4u8)
                                 let pc_b: u8 = (a_f & 63u64).to_u8() | (lim_k << 6u8) | (if has_bc { 128u8 } else { 0u8 })
                                 let pimm: u32 = (lim_r & 63u64).to_u32()
@@ -2158,7 +2381,10 @@ priv fn optimize_num_loop(
                     // Check DOT 4-uop: LOAD A; LOAD B; FMADD acc, t1, t2, acc; FOR_LT
                     let (a_ok, arr_a, ta, has_ba, base_a) = match_f_load_j(u0, j)
                     let (b2_ok, arr_b2, tb, has_bb2, base_b2) = match_f_load_j(u1, j)
-                    if a_ok && b2_ok && ta != tb && dec_op(u2) == U_FMADD_F {
+                    if a_ok && b2_ok && (!has_ba || (body_wi & bit64(base_a)) == 0u64)
+                        && (!has_bb2 || (body_wi & bit64(base_b2)) == 0u64)
+                        && ta != tb && dec_op(u2) == U_FMADD_F
+                    {
                         let acc: u64 = dec_a(u2)
                         let f1r: u64 = dec_b(u2)
                         let f2r: u64 = dec_c(u2)
@@ -2274,7 +2500,8 @@ priv fn optimize_num_loop(
                     }
                 }
                 // 3b2. U_ELEM_LOAD_F t, arr, idx, 0 + forward U_J*_FK t, ki, tgt -> U_ELEM_JCMP_FK
-                if dec_imm(u0) == 0u32 && dec_a(u1) == t && dec_imm(u1).to_u64() > k3 + 1u64 {
+                // Require `tgt > k3 + 2` so an empty `if` body (jump to next uop) still charges a step
+                if dec_imm(u0) == 0u32 && dec_a(u1) == t && dec_imm(u1).to_u64() > k3 + 2u64 {
                     let ejf: u8 = match op1 {
                         U_JLT_FK => EJF_LT, U_JGE_FK => EJF_GE, U_JLE_FK => EJF_LE,
                         U_JGT_FK => EJF_GT, U_JNLE_FK => EJF_NLE, U_JNGE_FK => EJF_NGE,
@@ -2296,7 +2523,7 @@ priv fn optimize_num_loop(
             let t: u64 = dec_a(u0)
             let arr: u8 = (dec_b(u0) & 15u64).to_u8()
             let idx_r: u64 = dec_c(u0)
-            if (out_i2[k3 + 1u64] & bit64(t)) == 0u64 && dec_imm(u1).to_u64() > k3 + 1u64 {
+            if (out_i2[k3 + 1u64] & bit64(t)) == 0u64 && dec_imm(u1).to_u64() > k3 + 2u64 {
                 if (op1 == U_JNE_I || op1 == U_JEQ_I) && ((dec_a(u1) == t && dec_b(u1) != t) || (dec_b(u1) == t && dec_a(u1) != t)) {
                     let cmp_r: u64 = if dec_a(u1) == t { dec_b(u1) } else { dec_a(u1) }
                     let sub: u8 = if op1 == U_JNE_I { EJI_NE_R } else { EJI_EQ_R }
@@ -2443,6 +2670,16 @@ priv fn match_f_load_j(u: u64, j: u64) -> (bool, u64, u64, bool, u64) {
 // Runtime executor (`exec_num_loop`) — compact, unboxed, zero-machine-code
 // ---------------------------------------------------------------------------
 
+@inline(always)
+priv fn box_f_exact(fv: f64, can_int: bool) -> u64 {
+    if can_int && fv >= -2_147_483_648.0 && fv <= 2_147_483_647.0 && fv.trunc() == fv
+        && std.f64.to_bits(fv) != 0x8000_0000_0000_0000u64
+    {
+        return val_int(fv.to_i64().to_i32())
+    }
+    val_f64(fv)
+}
+
 @cold
 priv fn write_back_regs(
     mut regs: [u64],
@@ -2450,12 +2687,14 @@ priv fn write_back_regs(
     f: [f64; 64],
     list_i: [u16],
     list_f: [u16],
+    int_out_mask: u64,
 ) {
     for p in list_i {
         regs[unpack_reg(p)] = val_int(iv[unpack_slot(p)].to_i32())
     }
     for p in list_f {
-        regs[unpack_reg(p)] = val_f64(f[unpack_slot(p)])
+        let sl: u64 = unpack_slot(p)
+        regs[unpack_reg(p)] = box_f_exact(f[sl], ((int_out_mask >> sl) & 1u64) != 0u64)
     }
 }
 
@@ -2469,20 +2708,31 @@ priv fn restore_arr_temps_on_bail(
 ) {
     if nl.arr_temp_ops.is_empty() { return }
     let start: u64 = nl.start_pc.to_u64()
+    let end: u64 = nl.end_pc.to_u64()
     if bail_pc <= start { return }
     let rel_bail: u64 = bail_pc - start
-    // For each eliminated OP_GET_UPVAL r, uv that precedes `bail_pc` in the same basic block without overwrite, restore `regs[r]`
+    // For each eliminated OP_GET_UPVAL r, uv that precedes `bail_pc` in the same straight-line
+    // basic block without any intervening jump target, unconditional jump, or write to `r`, restore `regs[r]`.
     for entry in nl.arr_temp_ops {
         let uv_rel: u64 = (entry & 0xFFFFu32).to_u64()
         if uv_rel >= rel_bail { continue }
         let r: u64 = ((entry >> 16u32) & 0xFFu32).to_u64()
         let aslot: u64 = ((entry >> 24u32) & 15u32).to_u64()
-        // Check no jump target or write to `r` lies in (uv_rel .. rel_bail)
-        let still_live: bool = for p in (start + uv_rel + 1u64)..bail_pc {
+        let lo: u64 = start + uv_rel + 1u64
+        let still_live: bool = for p in lo..bail_pc {
+            if dec_op(code[p]) == OP_JMP { break false }
             let (_, wr) = ins_rw(code[p])
             if wr == r { break false }
         } else { true }
-        if still_live { regs[r] = arr_vals[aslot] }
+        if still_live {
+            let has_tgt: bool = for p in start..end {
+                if is_jump(dec_op(code[p])) {
+                    let t: u64 = dec_imm(code[p]).to_u64()
+                    if t >= lo && t <= bail_pc { break true }
+                }
+            } else { false }
+            if !has_tgt { regs[r] = arr_vals[aslot] }
+        }
     }
 }
 
@@ -2541,28 +2791,23 @@ priv fn resolve_loop_arr(vm: Vm, v: u64) -> (bool, u8, u64) {
 }
 
 @cold
-priv fn load_f_to_i_exact(fv: f64) -> (bool, i64) {
-    if fv >= -2_147_483_648.0 && fv <= 2_147_483_647.0 && fv.trunc() == fv && std.f64.to_bits(fv) != 0x8000_0000_0000_0000u64 {
-        (true, fv.to_i64())
-    } else {
-        (false, 0i64)
-    }
-}
-
-@cold
-priv fn elem_load_f_cold(vm: Vm, kind: u8, tid: u64, idx: u64) -> (bool, f64) {
+priv fn elem_load_f_cold(vm: Vm, kind: u8, tid: u64, idx: u64, mut saw_f64: bool) -> (bool, f64) {
     match kind {
-        LK_F32 => if idx < vm.f32_arrays[tid].len() { (true, vm.f32_arrays[tid][idx].to_f64()) } else { (false, 0.0) },
+        LK_F32 => if idx < vm.f32_arrays[tid].len() { saw_f64 = true; (true, vm.f32_arrays[tid][idx].to_f64()) } else { (false, 0.0) },
         LK_I32 => if idx < vm.i32_arrays[tid].len() { (true, vm.i32_arrays[tid][idx].to_f64()) } else { (false, 0.0) },
         LK_U8 => if idx < vm.u8_arrays[tid].len() { (true, vm.u8_arrays[tid][idx].to_f64()) } else { (false, 0.0) },
         LK_U16 => if idx < vm.u16_arrays[tid].len() { (true, vm.u16_arrays[tid][idx].to_f64()) } else { (false, 0.0) },
-        LK_F64 => if idx < vm.f64_arrays[tid].len() { (true, vm.f64_arrays[tid][idx]) } else { (false, 0.0) },
-        LK_U32 => if idx < vm.u32_arrays[tid].len() { (true, vm.u32_arrays[tid][idx].to_f64()) } else { (false, 0.0) },
+        LK_F64 => if idx < vm.f64_arrays[tid].len() { saw_f64 = true; (true, vm.f64_arrays[tid][idx]) } else { (false, 0.0) },
+        LK_U32 => if idx < vm.u32_arrays[tid].len() {
+            let v: u32 = vm.u32_arrays[tid][idx]
+            if v > 2_147_483_647u32 { saw_f64 = true }
+            (true, v.to_f64())
+        } else { (false, 0.0) },
         LK_I16 => if idx < vm.i16_arrays[tid].len() { (true, vm.i16_arrays[tid][idx].to_f64()) } else { (false, 0.0) },
         _ => {
             if idx < vm.arrays[tid].elems.len() {
                 let ev: u64 = vm.arrays[tid].elems[idx]
-                if ev < TAG_BASE { return (true, as_f64_raw(ev)) }
+                if ev < TAG_BASE { saw_f64 = true; return (true, as_f64_raw(ev)) }
                 if is_int(ev) { return (true, as_i32_raw(ev).to_f64()) }
             }
             (false, 0.0)
@@ -2581,17 +2826,12 @@ priv fn elem_load_i_cold(vm: Vm, kind: u8, tid: u64, idx: u64) -> (bool, i64) {
             let v: u32 = vm.u32_arrays[tid][idx]
             if v <= 2_147_483_647u32 { (true, v.to_i64()) } else { (false, 0i64) }
         } else { (false, 0i64) },
-        LK_F32 => if idx < vm.f32_arrays[tid].len() {
-            load_f_to_i_exact(vm.f32_arrays[tid][idx].to_f64())
-        } else { (false, 0i64) },
-        LK_F64 => if idx < vm.f64_arrays[tid].len() {
-            load_f_to_i_exact(vm.f64_arrays[tid][idx])
-        } else { (false, 0i64) },
+        // Never coerce float-tagged elements into HOME_INT so int/double tags stay exact on bail/exit
+        LK_F32 | LK_F64 => (false, 0i64),
         _ => {
             if idx < vm.arrays[tid].elems.len() {
                 let ev: u64 = vm.arrays[tid].elems[idx]
                 if is_int(ev) { return (true, as_i32_raw(ev).to_i64()) }
-                if ev < TAG_BASE { return load_f_to_i_exact(as_f64_raw(ev)) }
             }
             (false, 0i64)
         },
@@ -2600,7 +2840,7 @@ priv fn elem_load_i_cold(vm: Vm, kind: u8, tid: u64, idx: u64) -> (bool, i64) {
 
 @cold
 @overflow(wrap)
-priv fn elem_store_f_cold(mut vm: Vm, kind: u8, tid: u64, idx: u64, val: f64) -> bool {
+priv fn elem_store_f_cold(mut vm: Vm, kind: u8, tid: u64, idx: u64, val: f64, can_int: bool) -> bool {
     match kind {
         LK_F32 => if idx < vm.f32_arrays[tid].len() { vm.f32_arrays[tid][idx] = val.to_f32(); true } else { false },
         LK_F64 => if idx < vm.f64_arrays[tid].len() { vm.f64_arrays[tid][idx] = val; true } else { false },
@@ -2611,7 +2851,7 @@ priv fn elem_store_f_cold(mut vm: Vm, kind: u8, tid: u64, idx: u64, val: f64) ->
         LK_I16 => if idx < vm.i16_arrays[tid].len() { vm.i16_arrays[tid][idx] = f64_to_u32_exact(val).to_i16(); true } else { false },
         _ => {
             if idx < vm.arrays[tid].elems.len() && vm.arrays[tid].level != FROZEN {
-                vm.arrays[tid].elems[idx] = val_f64(val)
+                vm.arrays[tid].elems[idx] = box_f_exact(val, can_int)
                 true
             } else { false }
         },
@@ -2645,6 +2885,7 @@ priv fn ch_load_f(
     vm: Vm, ch: u8, kind: u8, tid: u64, idx: u64,
     tf: [f32], f1: [f32], f2: [f32], f3: [f32], f4: [f32], f5: [f32], f6: [f32], f7: [f32],
     i0: [i32], i1: [i32], i2: [i32], i3: [i32], u0: [u8], u1: [u8], u2: [u8], d0: [f64], d1: [f64],
+    mut saw_f64: bool,
 ) -> (bool, f64) {
     match ch {
         CH_TF => if idx < tf.len() { (true, tf[idx].to_f64()) } else { (false, 0.0) },
@@ -2664,15 +2905,14 @@ priv fn ch_load_f(
         CH_U2 => if idx < u2.len() { (true, u2[idx].to_f64()) } else { (false, 0.0) },
         CH_D0 => if idx < d0.len() { (true, d0[idx]) } else { (false, 0.0) },
         CH_D1 => if idx < d1.len() { (true, d1[idx]) } else { (false, 0.0) },
-        _ => elem_load_f_cold(vm, kind, tid, idx),
+        _ => elem_load_f_cold(vm, kind, tid, idx, mut saw_f64),
     }
 }
 
 @inline(always)
 priv fn ch_load_i(
     vm: Vm, ch: u8, kind: u8, tid: u64, idx: u64,
-    tf: [f32], f1: [f32], f2: [f32], f3: [f32], f4: [f32], f5: [f32], f6: [f32], f7: [f32],
-    i0: [i32], i1: [i32], i2: [i32], i3: [i32], u0: [u8], u1: [u8], u2: [u8], d0: [f64], d1: [f64],
+    i0: [i32], i1: [i32], i2: [i32], i3: [i32], u0: [u8], u1: [u8], u2: [u8],
 ) -> (bool, i64) {
     match ch {
         CH_I0 => if idx < i0.len() { (true, i0[idx].to_i64()) } else { (false, 0i64) },
@@ -2682,16 +2922,7 @@ priv fn ch_load_i(
         CH_U0 => if idx < u0.len() { (true, u0[idx].to_i64()) } else { (false, 0i64) },
         CH_U1 => if idx < u1.len() { (true, u1[idx].to_i64()) } else { (false, 0i64) },
         CH_U2 => if idx < u2.len() { (true, u2[idx].to_i64()) } else { (false, 0i64) },
-        CH_TF => if idx < tf.len() { load_f_to_i_exact(tf[idx].to_f64()) } else { (false, 0i64) },
-        CH_F1 => if idx < f1.len() { load_f_to_i_exact(f1[idx].to_f64()) } else { (false, 0i64) },
-        CH_F2 => if idx < f2.len() { load_f_to_i_exact(f2[idx].to_f64()) } else { (false, 0i64) },
-        CH_F3 => if idx < f3.len() { load_f_to_i_exact(f3[idx].to_f64()) } else { (false, 0i64) },
-        CH_F4 => if idx < f4.len() { load_f_to_i_exact(f4[idx].to_f64()) } else { (false, 0i64) },
-        CH_F5 => if idx < f5.len() { load_f_to_i_exact(f5[idx].to_f64()) } else { (false, 0i64) },
-        CH_F6 => if idx < f6.len() { load_f_to_i_exact(f6[idx].to_f64()) } else { (false, 0i64) },
-        CH_F7 => if idx < f7.len() { load_f_to_i_exact(f7[idx].to_f64()) } else { (false, 0i64) },
-        CH_D0 => if idx < d0.len() { load_f_to_i_exact(d0[idx]) } else { (false, 0i64) },
-        CH_D1 => if idx < d1.len() { load_f_to_i_exact(d1[idx]) } else { (false, 0i64) },
+        CH_TF | CH_F1 | CH_F2 | CH_F3 | CH_F4 | CH_F5 | CH_F6 | CH_F7 | CH_D0 | CH_D1 => (false, 0i64),
         _ => elem_load_i_cold(vm, kind, tid, idx),
     }
 }
@@ -2702,6 +2933,7 @@ priv fn ch_store_f(
     mut vm: Vm, ch: u8, kind: u8, tid: u64, idx: u64, val: f64,
     mut tf: [f32], mut f1: [f32], mut f2: [f32], mut f3: [f32], mut f4: [f32], mut f5: [f32], mut f6: [f32], mut f7: [f32],
     mut i0: [i32], mut i1: [i32], mut i2: [i32], mut i3: [i32], mut u0: [u8], mut u1: [u8], mut u2: [u8], mut d0: [f64], mut d1: [f64],
+    can_int: bool,
 ) -> bool {
     match ch {
         CH_TF => if idx < tf.len() { tf[idx] = val.to_f32(); true } else { false },
@@ -2721,7 +2953,7 @@ priv fn ch_store_f(
         CH_U0 => if idx < u0.len() { u0[idx] = f64_to_u32_exact(val).to_u8(); true } else { false },
         CH_U1 => if idx < u1.len() { u1[idx] = f64_to_u32_exact(val).to_u8(); true } else { false },
         CH_U2 => if idx < u2.len() { u2[idx] = f64_to_u32_exact(val).to_u8(); true } else { false },
-        _ => elem_store_f_cold(mut vm, kind, tid, idx, val),
+        _ => elem_store_f_cold(mut vm, kind, tid, idx, val, can_int),
     }
 }
 
@@ -2760,6 +2992,8 @@ priv fn ch_add_f(
     mut vm: Vm, ch: u8, kind: u8, tid: u64, idx: u64, rhs: f64,
     mut tf: [f32], mut f1: [f32], mut f2: [f32], mut f3: [f32], mut f4: [f32], mut f5: [f32], mut f6: [f32], mut f7: [f32],
     mut i0: [i32], mut i1: [i32], mut i2: [i32], mut i3: [i32], mut u0: [u8], mut u1: [u8], mut u2: [u8], mut d0: [f64], mut d1: [f64],
+    mut saw_f64: bool,
+    can_int: bool,
 ) -> bool {
     match ch {
         CH_TF => if idx < tf.len() { tf[idx] = (tf[idx].to_f64() + rhs).to_f32(); true } else { false },
@@ -2780,8 +3014,8 @@ priv fn ch_add_f(
         CH_U1 => if idx < u1.len() { u1[idx] = f64_to_u32_exact(u1[idx].to_f64() + rhs).to_u8(); true } else { false },
         CH_U2 => if idx < u2.len() { u2[idx] = f64_to_u32_exact(u2[idx].to_f64() + rhs).to_u8(); true } else { false },
         _ => {
-            let (ok, cur) = elem_load_f_cold(vm, kind, tid, idx)
-            ok && elem_store_f_cold(mut vm, kind, tid, idx, cur + rhs)
+            let (ok, cur) = elem_load_f_cold(vm, kind, tid, idx, mut saw_f64)
+            ok && elem_store_f_cold(mut vm, kind, tid, idx, cur + rhs, can_int && !saw_f64)
         },
     }
 }
@@ -2866,12 +3100,14 @@ priv fn loop_sum_f64(s: [f64], acc0: f64, i0: u64, end_excl: u64) -> f64 {
 }
 
 @inline(never)
-priv fn loop_sum_arr(s: [u64], acc0: f64, i0: u64, end_excl: u64) -> (bool, f64) {
+priv fn loop_sum_arr(s: [u64], acc0: f64, i0: u64, end_excl: u64, mut saw_f64: bool) -> (bool, f64) {
     if end_excl > s.len() { return (false, acc0) }
     let acc: f64 = acc0
+    let local_f64: bool = false
     for i in i0..end_excl {
         let ev: u64 = s[i]
         if ev < TAG_BASE {
+            local_f64 = true
             acc = acc + as_f64_raw(ev)
         } else if is_int(ev) {
             acc = acc + as_i32_raw(ev).to_f64()
@@ -2879,6 +3115,7 @@ priv fn loop_sum_arr(s: [u64], acc0: f64, i0: u64, end_excl: u64) -> (bool, f64)
             return (false, acc0)
         }
     }
+    if local_f64 { saw_f64 = true }
     (true, acc)
 }
 
@@ -3027,6 +3264,7 @@ priv fn exec_loop_idiom(
     mut d0: [f64], mut d1: [f64],
     steps: u64,
     budget: u64,
+    mut saw_f64: bool,
 ) -> (u64, u64, u64) {
     let op: u8 = dec_op(ins)
     let a: u64 = dec_a(ins) & 63u64
@@ -3103,7 +3341,7 @@ priv fn exec_loop_idiom(
                         CH_I1 => if end_u <= i1.len() { (true, loop_sum_i32(i1, acc0, i0_u, end_u)) } else { (false, acc0) },
                         CH_D0 => if end_u <= d0.len() { (true, loop_sum_f64(d0, acc0, i0_u, end_u)) } else { (false, acc0) },
                         CH_D1 => if end_u <= d1.len() { (true, loop_sum_f64(d1, acc0, i0_u, end_u)) } else { (false, acc0) },
-                        _ => if arr_kind[s] == LK_ARR { loop_sum_arr(vm.arrays[arr_tid[s]].elems.view_of(), acc0, i0_u, end_u) } else { (false, acc0) },
+                        _ => if arr_kind[s] == LK_ARR { loop_sum_arr(vm.arrays[arr_tid[s]].elems.view_of(), acc0, i0_u, end_u, mut saw_f64) } else { (false, acc0) },
                     }
                     if ok {
                         f[a] = acc1
@@ -3213,6 +3451,8 @@ priv fn run_num_loop_uops(
     mut d1: [f64],
     start_steps: u64,
     start_budget: u64,
+    int_out_mask: u64,
+    mut saw_f64: bool,
 ) -> (u8, u64, u64, u64, u64) {
     let steps: u64 = start_steps
     let budget: u64 = start_budget
@@ -3344,7 +3584,7 @@ priv fn run_num_loop_uops(
                 let raw_i: i64 = iv[c] + dec_imm(ins).to_i64()
                 if raw_i < 0i64 { return (1u8, cur_u, work, steps, budget) }
                 let s: u64 = b & 15u64
-                let (ok, val) = ch_load_f(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), tf, f1, f2, f3, f4, f5, f6, f7, i0, i1, i2, i3, u0, u1, u2, d0, d1)
+                let (ok, val) = ch_load_f(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), tf, f1, f2, f3, f4, f5, f6, f7, i0, i1, i2, i3, u0, u1, u2, d0, d1, mut saw_f64)
                 if !ok { return (1u8, cur_u, work, steps, budget) }
                 f[a] = val
             },
@@ -3352,7 +3592,7 @@ priv fn run_num_loop_uops(
                 let raw_i: i64 = iv[c] + dec_imm(ins).to_i64()
                 if raw_i < 0i64 { return (1u8, cur_u, work, steps, budget) }
                 let s: u64 = b & 15u64
-                let (ok, val) = ch_load_i(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), tf, f1, f2, f3, f4, f5, f6, f7, i0, i1, i2, i3, u0, u1, u2, d0, d1)
+                let (ok, val) = ch_load_i(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), i0, i1, i2, i3, u0, u1, u2)
                 if !ok { return (1u8, cur_u, work, steps, budget) }
                 iv[a] = val
             },
@@ -3360,7 +3600,8 @@ priv fn run_num_loop_uops(
                 let raw_i: i64 = iv[b] + dec_imm(ins).to_i64()
                 if raw_i < 0i64 { return (1u8, cur_u, work, steps, budget) }
                 let s: u64 = a & 15u64
-                if !ch_store_f(mut vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), f[c], mut tf, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut i0, mut i1, mut i2, mut i3, mut u0, mut u1, mut u2, mut d0, mut d1) {
+                let can_int: bool = !saw_f64 && ((int_out_mask >> c) & 1u64) != 0u64
+                if !ch_store_f(mut vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), f[c], mut tf, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut i0, mut i1, mut i2, mut i3, mut u0, mut u1, mut u2, mut d0, mut d1, can_int) {
                     return (1u8, cur_u, work, steps, budget)
                 }
             },
@@ -3378,7 +3619,8 @@ priv fn run_num_loop_uops(
                 if raw_i < 0i64 { return (1u8, cur_u, work, steps, budget) }
                 let s: u64 = a & 15u64
                 let rhs: f64 = if op == U_ELEM_ADD_F { f[c] } else { iv[c].to_f64() }
-                if !ch_add_f(mut vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), rhs, mut tf, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut i0, mut i1, mut i2, mut i3, mut u0, mut u1, mut u2, mut d0, mut d1) {
+                let can_int: bool = !saw_f64 && (op == U_ELEM_ADD_I || ((int_out_mask >> c) & 1u64) != 0u64)
+                if !ch_add_f(mut vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), rhs, mut tf, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut i0, mut i1, mut i2, mut i3, mut u0, mut u1, mut u2, mut d0, mut d1, mut saw_f64, can_int) {
                     return (1u8, cur_u, work, steps, budget)
                 }
             },
@@ -3386,7 +3628,7 @@ priv fn run_num_loop_uops(
                 let raw_i: i64 = iv[c] + dec_imm(ins).to_i64()
                 if raw_i < 0i64 { return (1u8, cur_u, work, steps, budget) }
                 let s: u64 = b & 15u64
-                let (ok, val) = ch_load_f(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), tf, f1, f2, f3, f4, f5, f6, f7, i0, i1, i2, i3, u0, u1, u2, d0, d1)
+                let (ok, val) = ch_load_f(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), tf, f1, f2, f3, f4, f5, f6, f7, i0, i1, i2, i3, u0, u1, u2, d0, d1, mut saw_f64)
                 if !ok { return (1u8, cur_u, work, steps, budget) }
                 f[a] = f[a] + val
             },
@@ -3455,7 +3697,7 @@ priv fn run_num_loop_uops(
                 let raw_i: i64 = s1 + off
                 if !in_i32(s1) || raw_i < 0i64 || !in_i32(raw_i) { return (1u8, cur_u, work, steps, budget) }
                 let s: u64 = b & 15u64
-                let (ok, val) = ch_load_f(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), tf, f1, f2, f3, f4, f5, f6, f7, i0, i1, i2, i3, u0, u1, u2, d0, d1)
+                let (ok, val) = ch_load_f(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), tf, f1, f2, f3, f4, f5, f6, f7, i0, i1, i2, i3, u0, u1, u2, d0, d1, mut saw_f64)
                 if !ok { return (1u8, cur_u, work, steps, budget) }
                 f[a] = val
             },
@@ -3466,7 +3708,7 @@ priv fn run_num_loop_uops(
                 let raw_i: i64 = s1 + off
                 if !in_i32(s1) || raw_i < 0i64 || !in_i32(raw_i) { return (1u8, cur_u, work, steps, budget) }
                 let s: u64 = b & 15u64
-                let (ok, val) = ch_load_i(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), tf, f1, f2, f3, f4, f5, f6, f7, i0, i1, i2, i3, u0, u1, u2, d0, d1)
+                let (ok, val) = ch_load_i(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), i0, i1, i2, i3, u0, u1, u2)
                 if !ok { return (1u8, cur_u, work, steps, budget) }
                 iv[a] = val
             },
@@ -3477,7 +3719,8 @@ priv fn run_num_loop_uops(
                 let raw_i: i64 = s1 + off
                 if !in_i32(s1) || raw_i < 0i64 || !in_i32(raw_i) { return (1u8, cur_u, work, steps, budget) }
                 let s: u64 = a & 15u64
-                if !ch_store_f(mut vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), f[b], mut tf, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut i0, mut i1, mut i2, mut i3, mut u0, mut u1, mut u2, mut d0, mut d1) {
+                let can_int: bool = !saw_f64 && ((int_out_mask >> b) & 1u64) != 0u64
+                if !ch_store_f(mut vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), f[b], mut tf, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut i0, mut i1, mut i2, mut i3, mut u0, mut u1, mut u2, mut d0, mut d1, can_int) {
                     return (1u8, cur_u, work, steps, budget)
                 }
             },
@@ -3488,7 +3731,8 @@ priv fn run_num_loop_uops(
                 let raw_i: i64 = s1 + off
                 if !in_i32(s1) || raw_i < 0i64 || !in_i32(raw_i) { return (1u8, cur_u, work, steps, budget) }
                 let s: u64 = a & 15u64
-                if !ch_add_f(mut vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), f[b], mut tf, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut i0, mut i1, mut i2, mut i3, mut u0, mut u1, mut u2, mut d0, mut d1) {
+                let can_int: bool = !saw_f64 && ((int_out_mask >> b) & 1u64) != 0u64
+                if !ch_add_f(mut vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), f[b], mut tf, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut i0, mut i1, mut i2, mut i3, mut u0, mut u1, mut u2, mut d0, mut d1, mut saw_f64, can_int) {
                     return (1u8, cur_u, work, steps, budget)
                 }
             },
@@ -3498,7 +3742,7 @@ priv fn run_num_loop_uops(
                 if raw_i < 0i64 { return (1u8, cur_u, work, steps, budget) }
                 let raw_b: u64 = dec_b(ins)
                 let s: u64 = raw_b & 15u64
-                let (ok, val) = ch_load_f(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), tf, f1, f2, f3, f4, f5, f6, f7, i0, i1, i2, i3, u0, u1, u2, d0, d1)
+                let (ok, val) = ch_load_f(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), tf, f1, f2, f3, f4, f5, f6, f7, i0, i1, i2, i3, u0, u1, u2, d0, d1, mut saw_f64)
                 if !ok { return (1u8, cur_u, work, steps, budget) }
                 let r: u64 = (imm & 63u32).to_u64()
                 f[a] = match ((raw_b >> 4u64) & 15u64).to_u8() {
@@ -3517,8 +3761,10 @@ priv fn run_num_loop_uops(
                 let raw_i: i64 = iv[b] + (imm >> 8u32).to_i64()
                 if raw_i < 0i64 { return (1u8, cur_u, work, steps, budget) }
                 let s: u64 = a & 15u64
-                let prod: f64 = f[c] * f[(imm & 63u32).to_u64()]
-                if !ch_add_f(mut vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), prod, mut tf, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut i0, mut i1, mut i2, mut i3, mut u0, mut u1, mut u2, mut d0, mut d1) {
+                let r2: u64 = (imm & 63u32).to_u64()
+                let prod: f64 = f[c] * f[r2]
+                let can_int: bool = !saw_f64 && ((int_out_mask >> c) & 1u64) != 0u64 && ((int_out_mask >> r2) & 1u64) != 0u64
+                if !ch_add_f(mut vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), prod, mut tf, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut i0, mut i1, mut i2, mut i3, mut u0, mut u1, mut u2, mut d0, mut d1, mut saw_f64, can_int) {
                     return (1u8, cur_u, work, steps, budget)
                 }
             },
@@ -3528,8 +3774,9 @@ priv fn run_num_loop_uops(
                 let idx_u: u64 = raw_i.to_u64()
                 let s: u64 = a & 15u64
                 let ch: u8 = arr_ch[s]
-                let (ok, cur_v) = ch_load_f(vm, ch, arr_kind[s], arr_tid[s], idx_u, tf, f1, f2, f3, f4, f5, f6, f7, i0, i1, i2, i3, u0, u1, u2, d0, d1)
-                if !ok || !ch_store_f(mut vm, ch, arr_kind[s], arr_tid[s], idx_u, cur_v * f[c], mut tf, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut i0, mut i1, mut i2, mut i3, mut u0, mut u1, mut u2, mut d0, mut d1) {
+                let (ok, cur_v) = ch_load_f(vm, ch, arr_kind[s], arr_tid[s], idx_u, tf, f1, f2, f3, f4, f5, f6, f7, i0, i1, i2, i3, u0, u1, u2, d0, d1, mut saw_f64)
+                let can_int: bool = !saw_f64 && ((int_out_mask >> c) & 1u64) != 0u64
+                if !ok || !ch_store_f(mut vm, ch, arr_kind[s], arr_tid[s], idx_u, cur_v * f[c], mut tf, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut i0, mut i1, mut i2, mut i3, mut u0, mut u1, mut u2, mut d0, mut d1, can_int) {
                     return (1u8, cur_u, work, steps, budget)
                 }
             },
@@ -3548,7 +3795,7 @@ priv fn run_num_loop_uops(
                 let s: u64 = raw_a & 15u64
                 let imm: u32 = dec_imm(ins)
                 let val: f64 = (f[c] * f[(imm & 63u32).to_u64()]) + f[((imm >> 6u32) & 63u32).to_u64()]
-                if !ch_store_f(mut vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), val, mut tf, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut i0, mut i1, mut i2, mut i3, mut u0, mut u1, mut u2, mut d0, mut d1) {
+                if !ch_store_f(mut vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), val, mut tf, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut i0, mut i1, mut i2, mut i3, mut u0, mut u1, mut u2, mut d0, mut d1, false) {
                     return (1u8, cur_u, work, steps, budget)
                 }
             },
@@ -3557,7 +3804,7 @@ priv fn run_num_loop_uops(
                 if raw_i < 0i64 { return (1u8, cur_u, work, steps, budget) }
                 let raw_a: u64 = dec_a(ins)
                 let s: u64 = raw_a & 15u64
-                let (ok, val) = ch_load_f(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), tf, f1, f2, f3, f4, f5, f6, f7, i0, i1, i2, i3, u0, u1, u2, d0, d1)
+                let (ok, val) = ch_load_f(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), tf, f1, f2, f3, f4, f5, f6, f7, i0, i1, i2, i3, u0, u1, u2, d0, d1, mut saw_f64)
                 if !ok { return (1u8, cur_u, work, steps, budget) }
                 let kv: f64 = kfb[c]
                 let take: bool = match ((raw_a >> 4u64) & 15u64).to_u8() {
@@ -3575,7 +3822,7 @@ priv fn run_num_loop_uops(
                 if raw_i < 0i64 { return (1u8, cur_u, work, steps, budget) }
                 let raw_a: u64 = dec_a(ins)
                 let s: u64 = raw_a & 15u64
-                let (ok, val) = ch_load_i(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), tf, f1, f2, f3, f4, f5, f6, f7, i0, i1, i2, i3, u0, u1, u2, d0, d1)
+                let (ok, val) = ch_load_i(vm, arr_ch[s], arr_kind[s], arr_tid[s], raw_i.to_u64(), i0, i1, i2, i3, u0, u1, u2)
                 if !ok { return (1u8, cur_u, work, steps, budget) }
                 if op == U_ELEM_JCMP_I {
                     let take: bool = match ((raw_a >> 4u64) & 15u64).to_u8() {
@@ -3605,7 +3852,7 @@ priv fn run_num_loop_uops(
                     vm, ins, kib, arr_ch, arr_kind, arr_tid, mut iv, mut f,
                     mut tf, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7,
                     mut i0, mut i1, mut i2, mut i3, mut u0, mut u1, mut u2, mut d0, mut d1,
-                    steps, budget,
+                    steps, budget, mut saw_f64,
                 )
                 steps = new_steps
                 work += idiom_work
@@ -4071,6 +4318,7 @@ pub fn exec_num_loop(
     // 1. Resolve & guard all arrays ONCE before the loop
     let has_arrs: bool = !nl.arr_srcs.is_empty()
     let need_ta_hoist: bool = false
+    let arr_has_float: bool = false
     let arr_kind: [u8; 16] = [0u8; 16]
     let arr_tid: [u64; 16] = [0u64; 16]
     let arr_vals: [u64; 16] = [0u64; 16]
@@ -4094,8 +4342,12 @@ pub fn exec_num_loop(
             arr_tid[su] = tid
             arr_vals[su] = v
             if k == LK_F32 {
+                arr_has_float = true
                 if tid == 0u64 { arr_ch[su] = CH_TF } else { need_ta_hoist = true }
-            } else if k == LK_I32 || k == LK_U8 || k == LK_F64 {
+            } else if k == LK_F64 {
+                arr_has_float = true
+                need_ta_hoist = true
+            } else if k == LK_I32 || k == LK_U8 {
                 need_ta_hoist = true
             }
         }
@@ -4104,15 +4356,22 @@ pub fn exec_num_loop(
     // 2. Hoist invariant scalar upvalues & array `.length` ONCE before the loop
     let uv_f: [f64; 32] = [0.0; 32]
     let uv_i: [i64; 32] = [0i64; 32]
+    let uv_non_int: bool = false
     for u in 0u64..nl.uv_srcs.len() {
         let src: u16 = nl.uv_srcs[u]
         if (src & UV_ARR_LEN_BIT) != 0u16 {
             let s: u64 = (src & 15u16).to_u64()
+            // In `vm_exec_frame`, `.length` on `VAL_TA_F32_0` (`LK_F32`, tid 0) exits to `vm_exec_core`
+            // and charges `CORE_OP`. Bail cleanly at entry when a step budget is active for exact parity.
+            if vm.step_budget > 0u64 && arr_kind[s] == LK_F32 && arr_tid[s] == 0u64 {
+                return (LOOP_BAIL_ENTRY, start_pc, 0u64, start_steps, start_budget)
+            }
             let alen: u64 = loop_arr_len(vm, arr_kind[s], arr_tid[s], tf)
             if (src & UV_INT_BIT) != 0u16 {
                 if alen > 2_147_483_647u64 { return (LOOP_BAIL_ENTRY, start_pc, 0u64, start_steps, start_budget) }
                 uv_i[u & 31u64] = alen.to_i64()
             } else {
+                if alen > 2_147_483_647u64 { uv_non_int = true }
                 uv_f[u & 31u64] = alen.to_f64()
             }
             continue
@@ -4123,16 +4382,13 @@ pub fn exec_num_loop(
         if cid >= vm.cells.len() || !vm.cell_alive[cid] { return (LOOP_BAIL_ENTRY, start_pc, 0u64, start_steps, start_budget) }
         let v: u64 = vm.cells[cid]
         if (src & UV_INT_BIT) != 0u16 {
+            // Strictly require `is_int(v)` so double tags never turn into int tags on exit/bail
             if is_int(v) {
                 uv_i[u & 31u64] = as_i32_raw(v).to_i64()
-            } else if v < TAG_BASE {
-                let fv: f64 = as_f64_raw(v)
-                if fv >= -2_147_483_648.0 && fv <= 2_147_483_647.0 && fv.trunc() == fv && std.f64.to_bits(fv) != 0x8000_0000_0000_0000u64 {
-                    uv_i[u & 31u64] = fv.to_i64()
-                } else { return (LOOP_BAIL_ENTRY, start_pc, 0u64, start_steps, start_budget) }
             } else { return (LOOP_BAIL_ENTRY, start_pc, 0u64, start_steps, start_budget) }
         } else {
             if v < TAG_BASE {
+                uv_non_int = true
                 uv_f[u & 31u64] = as_f64_raw(v)
             } else if is_int(v) {
                 uv_f[u & 31u64] = as_i32_raw(v).to_f64()
@@ -4143,24 +4399,28 @@ pub fn exec_num_loop(
     // 3. Unbox live-in registers ONCE before the loop
     let iv: [i64; 64] = [0i64; 64]
     let f: [f64; 64] = [0.0; 64]
+    let in_f_non_int: bool = false
     for p in nl.live_in_i {
         let v: u64 = regs[unpack_reg(p)]
+        // Strictly require `is_int(v)` so double tags never turn into int tags on exit/bail
         if is_int(v) {
             iv[unpack_slot(p)] = as_i32_raw(v).to_i64()
-        } else if v < TAG_BASE {
-            let fv: f64 = as_f64_raw(v)
-            if fv >= -2_147_483_648.0 && fv <= 2_147_483_647.0 && fv.trunc() == fv && std.f64.to_bits(fv) != 0x8000_0000_0000_0000u64 {
-                iv[unpack_slot(p)] = fv.to_i64()
-            } else { return (LOOP_BAIL_ENTRY, start_pc, 0u64, start_steps, start_budget) }
         } else { return (LOOP_BAIL_ENTRY, start_pc, 0u64, start_steps, start_budget) }
     }
     for p in nl.live_in_f {
         let v: u64 = regs[unpack_reg(p)]
+        let sl: u64 = unpack_slot(p)
         if v < TAG_BASE {
-            f[unpack_slot(p)] = as_f64_raw(v)
+            if ((nl.f_int_ok_mask >> sl) & 1u64) != 0u64 { in_f_non_int = true }
+            f[sl] = as_f64_raw(v)
         } else if is_int(v) {
-            f[unpack_slot(p)] = as_i32_raw(v).to_f64()
+            f[sl] = as_i32_raw(v).to_f64()
         } else { return (LOOP_BAIL_ENTRY, start_pc, 0u64, start_steps, start_budget) }
+    }
+    let int_out_mask: u64 = nl.f_floor_mask
+    if !uv_non_int && !in_f_non_int {
+        let base_ok: u64 = if arr_has_float { nl.f_int_ok_mask & ~nl.f_uses_arr_mask } else { nl.f_int_ok_mask }
+        int_out_mask = int_out_mask | base_ok
     }
 
     // 4. Copy small constant pools to bounds-free stack arrays
@@ -4175,6 +4435,7 @@ pub fn exec_num_loop(
     let work: u64 = 0u64
     let steps: u64 = start_steps
     let budget: u64 = start_budget
+    let saw_f64: bool = false
 
     if !need_ta_hoist {
         let ef1: [f32; 0] = []; let ef2: [f32; 0] = []; let ef3: [f32; 0] = []; let ef4: [f32; 0] = []
@@ -4187,7 +4448,7 @@ pub fn exec_num_loop(
             mut iv, mut f, mut tf,
             mut ef1, mut ef2, mut ef3, mut ef4, mut ef5, mut ef6, mut ef7,
             mut ei0, mut ei1, mut ei2, mut ei3, mut eu0, mut eu1, mut eu2, mut ed0, mut ed1,
-            start_steps, start_budget,
+            start_steps, start_budget, int_out_mask, mut saw_f64,
         )
         exit_kind = ek; exit_val = ev; work = wk; steps = st; budget = bg
     } else {
@@ -4288,19 +4549,20 @@ pub fn exec_num_loop(
             mut vu0.slice_mut(0u64, u0_len), mut vu1.slice_mut(0u64, u1_len),
             mut vu2.slice_mut(0u64, u2_len),
             mut vd0.slice_mut(0u64, d0_len), mut vd1.slice_mut(0u64, d1_len),
-            start_steps, start_budget,
+            start_steps, start_budget, int_out_mask, mut saw_f64,
         )
         exit_kind = ek; exit_val = ev; work = wk; steps = st; budget = bg
     }
 
+    let final_int_mask: u64 = if saw_f64 { nl.f_floor_mask | (int_out_mask & ~nl.f_uses_arr_mask) } else { int_out_mask }
     if exit_kind == 0u8 {
-        write_back_regs(mut regs, iv, f, nl.live_out_i.view_of(), nl.live_out_f.view_of())
+        write_back_regs(mut regs, iv, f, nl.live_out_i.view_of(), nl.live_out_f.view_of(), final_int_mask)
         return (LOOP_DONE, exit_val, work, steps, budget)
     }
 
     // Cold bailout / budget / timeout exit
     let bpc: u64 = nl.src_pcs[exit_val].to_u64()
-    write_back_regs(mut regs, iv, f, nl.bail_i.view_of(), nl.bail_f.view_of())
+    write_back_regs(mut regs, iv, f, nl.bail_i.view_of(), nl.bail_f.view_of(), final_int_mask)
     restore_arr_temps_on_bail(mut regs, code, nl, arr_vals, bpc)
     if exit_kind == 2u8 { return (LOOP_BUDGET, bpc, work, steps, budget) }
     if exit_kind == 3u8 { return (LOOP_TIMEOUT, bpc, work, steps, budget) }
@@ -4328,7 +4590,11 @@ pub fn dispatch_num_loop(
     let li: u64 = dec_imm(ins).to_u64()
     if hot_limit != 0u32 || cur_proto >= vm.proto_loops.len() || li >= vm.proto_loops[cur_proto].len() {
         protos[cur_proto].fast = fuse_code(protos[cur_proto].code)
-        if cur_proto < vm.proto_loops.len() { vm.proto_loops[cur_proto] = [] }
+        if cur_proto < vm.proto_loops.len() && !vm.proto_loops[cur_proto].is_empty() {
+            let lb: u64 = all_loops_bytes(vm.proto_loops[cur_proto].view_of())
+            vm.num_loop_bytes = if vm.num_loop_bytes >= lb { vm.num_loop_bytes - lb } else { 0u64 }
+            vm.proto_loops[cur_proto] = []
+        }
         return start_pc
     }
 
@@ -4381,6 +4647,8 @@ pub fn dispatch_num_loop(
             patch_num_loops_into_fast(mut new_fast, protos[cur_proto].code.view_of(), loops.view_of())
             vm.proto_loops[cur_proto] = move loops
         } else {
+            let lb: u64 = all_loops_bytes(loops.view_of())
+            vm.num_loop_bytes = if vm.num_loop_bytes >= lb { vm.num_loop_bytes - lb } else { 0u64 }
             vm.proto_loops[cur_proto] = []
         }
         protos[cur_proto].fast = move new_fast
