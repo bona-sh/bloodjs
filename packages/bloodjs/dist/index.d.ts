@@ -55,23 +55,26 @@ export interface EvalOptions extends InitOptions {
   globals?: Record<string, JsonValue | undefined>;
 }
 
+export interface ScriptError {
+  error: string;
+  errorKind: ErrorKind;
+  errorName: string;
+  errorMessage: string;
+}
+
+interface ScriptOutput {
+  logs: string[];
+  logEntries: LogEntry[];
+  /**
+   * The errors of promises that the script rejected and that had no handler once its promise jobs had run, at
+   * most 100 for each step of the script. Left out if there are none. They do not change `ok`.
+   */
+  unhandledRejections?: ScriptError[];
+}
+
 export type EvalResult<T = unknown> =
-  | {
-      ok: true;
-      value: T;
-      logs: string[];
-      logEntries: LogEntry[];
-      exited?: boolean;
-    }
-  | {
-      ok: false;
-      error: string;
-      errorKind: ErrorKind;
-      errorName: string;
-      errorMessage: string;
-      logs: string[];
-      logEntries: LogEntry[];
-    };
+  | ({ ok: true; value: T; exited?: boolean } & ScriptOutput)
+  | ({ ok: false } & ScriptError & ScriptOutput);
 
 export interface PendingHostCall {
   opId: number;
@@ -123,6 +126,8 @@ export class Sandbox {
   readonly errorMessage: string | undefined;
   readonly logs: string[];
   readonly logEntries: LogEntry[];
+  /** The errors of rejected promises that nobody handled so far. See `EvalResult`. */
+  readonly unhandledRejections: ScriptError[];
   readonly pendingCalls: PendingHostCall[];
   /** Calls to `syncFns` made since the last pause of a sandbox that is now done. */
   readonly syncCalls: PendingHostCall[];

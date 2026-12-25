@@ -246,9 +246,10 @@ await test("api: programs that JavaScript rejects are errors", async () => {
   assert.equal((await runKernel(kernel("ctx.hud.score = 1;", "function g() { let a; let a; }"))).ok, false);
 });
 
-await test("api: typed arrays hold no named properties", async () => {
-  const r = await compileAndRunFn("function f(n) { const a = new Int32Array(4); a[a[9]] = n; return a.length; }", "f", 1);
-  assert.equal(r.ok, false);
+await test("api: a property of a typed array that is no element is left to the VM", async () => {
+  const r = await compileAndRunFn("function f(n) { const a = new Int32Array(4); a[a[9]] = n; return a[a[9]]; }", "f", 7);
+  assert.equal(r.value, 7);
+  assert.equal(r.usedJit, false);
 });
 
 await test("api: evalNative values, errors and limits", async () => {

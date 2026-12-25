@@ -43,6 +43,9 @@ const values = [
   () => [S("n1") + S("n2"), 3, 1, 2].map(String),
   () => Object.create({ inh: S("inh") }, { own: { get() { junk(); return { o: S("own") }; }, enumerable: true } }),
   () => (function* () { let r = 0; while (r !== 5 && uid < 1e6) { junk(); r = yield { g: S("y") }; if (rnd(4) === 0) return { last: S("ret") }; } })(),
+  () => Object.assign(pick([() => [S("ta")], () => new Map(), () => () => 1, () => Promise.resolve(S("tp")), () => /t/])(), { then(ok, no) { junk(); pick([ok, no, junk])({ t: S("then") }); return S("tr"); } }),
+  () => Object.assign([S("ja"), S("jb")], { join() { junk(); return S("join"); } }),
+  () => { const up = Object.assign(() => 1, { sa: { s: S("sa") }, get sb() { junk(); return { s: S("sb") }; } }), f = function () { junk(); return S("heir"); }; f.__proto__ = up; return f; },
 ];
 
 // What methods are called on, with where to look for their names
@@ -74,6 +77,7 @@ const operators = [
   (a, b) => { const o = {}; for (const x of a) o[x] = b; return o; }, (a) => { const o = {}; for (const k in a) o[k] = a[k]; return o; },
   (a, b) => a?.[b], (a, b, c) => { a[b] = c; return a; }, (a, b) => a * b, (a, b) => a in b, (a, b) => ({ [a]: b, [b]: a }),
   (a, b) => delete a[b], (a, b) => a.p ??= [b], (a, b) => String.raw`x${a}y${b}`,
+  (a, b) => { const f = () => 1; Object.setPrototypeOf(f, Object.assign(() => 2, { up: a, b })); junk(); return [f.up, f.b, Object.getPrototypeOf(f).up === f.up]; },
   (a, b, c) => { class K { [a]() { return b; } static q = c; } return [new K()[a](), K.q]; }, (a, b) => a instanceof b,
 ];
 
