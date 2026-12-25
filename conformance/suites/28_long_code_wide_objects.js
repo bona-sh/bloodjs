@@ -63,5 +63,14 @@ export default {
       name: "small_texts_and_bigints_in_long_loops",
       code: "let s = '', n = 0n, k = 0;\nfor (let i = 0; i < 1000; i++) { s = 'k' + (i % 10); n = n * 3n % 1000003n + BigInt(i); k += s.length; if (s === 'k7' && n > 500000n) s = i + s; k += s.length; }\nreturn [s, String(n), k];",
     },
+    {
+      name: "waiting_with_many_captured_functions",
+      async: true,
+      code: Array.from({ length: 242 }, (_, i) => `function f${i}() { return f${(i + 1) % 242}; }`).join("\n") + "\nawait null;\nreturn [typeof f0(), f241()().name];",
+    },
+    {
+      name: "tables_that_grow_and_shrink",
+      code: "const t = {}, m = new Map(); let seed = 1, bad = 0;\nfor (let i = 0; i < 6000; i++) {\n  seed = seed * 48271 % 2147483647;\n  const k = 'k' + seed % 900, q = 'k' + (seed >> 8) % 900;\n  if (seed % 7 < 2) { delete t[k]; m.delete(k); } else { t[k] = i; m.set(k, i); }\n  if (t[q] !== m.get(q) || (q in t) !== m.has(q)) bad++;\n}\nObject.freeze(t);\nreturn [bad, m.size, Object.keys(t).join() === [...m.keys()].join(), Object.isFrozen(t), { ...t, more: 1 }.more, Object.keys(JSON.parse(JSON.stringify(t))).length];",
+    },
   ],
 };
