@@ -104,6 +104,43 @@ try {
     'function run(x){let s=0;for(let i=0;i<25;i++)for(let j=0;j<60;j++)s+=x*j;return s;}',
     'console.log(run(2),run(a),effects);'
   ].join('\n'), 1, 1);
+  compare('inline numeric closure with live captures', [
+    'function outer(){let scale=1.25,limit=31;',
+    'function term(i,j){return (i*j+0.25)*scale;}',
+    'function sum(){let s=0;for(let i=0;i<limit;i++){for(let j=0;j<19;j++){s+=term(i,j);}}return s;}',
+    'term(1,2);console.log(sum());scale=-0.75;limit=20;console.log(sum());scale=2;console.log(sum());}outer();'
+  ].join('\n'), 2, 3);
+  compare('inline target replacement and observable effects', [
+    'let effects=0, f=function(a,b){return (a+b)/1.5};',
+    'function reduce(n){let s=0;for(let i=0;i<n;i++){for(let j=0;j<17;j++){s+=f(i,j);}}return s;}',
+    'f(1,2);console.log(reduce(43));f=function(a,b){return a*b+4;};f(1,2);console.log(reduce(43));',
+    'f=function(a,b){effects++;return a*b+4;};console.log(reduce(43),effects);'
+  ].join('\n'), 2, 2);
+  compare('writes shared with a helper and rollback on late array miss', [
+    'let scale=0;function add(x,y){return x+y+scale;}',
+    'function go(a,k){let s=0;for(let i=0;i<19;i++)for(let j=0;j<23;j++){scale+=1;s+=add(i,j);a[i===18?k:0]=s;}console.log(s,scale,a.join(","));}',
+    'add(0,0);go([1,2],1);go([1,2],2);go([1,2],1);'
+  ].join('\n'), 2, 2);
+  compare('same helper with many distinct captured values', [
+    'function make(bias){function term(x,y){return x+y+bias;}term(1,2);',
+    'return function(){let s=0;for(let i=0;i<14;i++)for(let j=0;j<23;j++)s+=term(i,j);return s;}}',
+    'let sum=0;for(let k=0;k<30;k++)sum+=make(k*0.5)();console.log(sum);'
+  ].join('\n'), 30, 30);
+  compare('inline calls with branch-dependent counts', [
+    'function g(x){return ((x*0.25)|0)^13;}',
+    'function test(n){let s=0;for(let i=0;i<n;i++){for(let j=0;j<21;j++){if(j%2===1)s+=g(i);else s-=j;}}return s;}',
+    'g(0);console.log(test(30),test(49));'
+  ].join('\n'), 2, 2);
+  compare('inline helper with late guard failure', [
+    'function square(x){return x*x;}',
+    'function update(a,n,k){for(let i=0;i<n;i++){for(let j=0;j<20;j++){a[0]+=square(i+j);a[i===n-1?k:1]=j;}}console.log(a.join(","));}',
+    'square(0);update([0,0],29,1);update([0,0],29,2);update([0,0],29,1);'
+  ].join('\n'), 2, 2);
+  compare('helper reads an uninitialized local', [
+    'function f(x,y){var z;return z+x+y;}',
+    'function run(){let s=0;for(let i=0;i<23;i++){for(let j=0;j<21;j++)s+=f(i,j);}return s;}',
+    'f(1,2);console.log(run(),run());'
+  ].join('\n'), 0, 0);
   compare('dense read/write', [
     'let a=[2,3,5,7,11,13,17,19],b=[0,0,0,0,0,0,0,0],s=0;',
     'for(let i=0;i<10000;i++){let k=i&7;b[k]=(b[k]+a[k]*i)&65535;s+=b[k];}',
