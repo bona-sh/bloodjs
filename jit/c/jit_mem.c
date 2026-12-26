@@ -101,6 +101,13 @@ int64_t bjs_jit_call_i64_1(uint64_t fn_addr, int64_t a0) {
     return fn(a0);
 }
 
+// No pointer into a guest heap crosses this boundary. Both the entry
+// point and the live mapping belong to the calling compiler worker.
+typedef int64_t (*jit_loop_fn)(int64_t seed, int64_t start, int64_t stop);
+int64_t bjs_jit_call_loop(uint64_t fn_addr, int64_t seed, int64_t start, int64_t stop) {
+    return ((jit_loop_fn)(uintptr_t)fn_addr)(seed, start, stop);
+}
+
 // Native zero-overhead aligned buffer allocator for JIT state & TypedArray backing stores.
 uint64_t bjs_jit_buf_alloc(uint64_t bytes) {
     if (bytes == 0 || bytes > (256ULL * 1024ULL * 1024ULL)) return 0;
