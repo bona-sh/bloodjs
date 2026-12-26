@@ -88,7 +88,7 @@ function metadata(source) {
  * the parts it does have, and older ones left out on purpose. The second score leaves the tests that need them out.
  */
 const LEFT_OUT = new Set(`Temporal ShadowRealm decorators explicit-resource-management tail-call-optimization
-  Proxy new.target SharedArrayBuffer Atomics Atomics.waitAsync Atomics.pause WeakRef FinalizationRegistry
+  Proxy SharedArrayBuffer Atomics.pause WeakRef FinalizationRegistry
   cross-realm IsHTMLDDA host-gc-required proxy-missing-checks
   dynamic-import import.meta import-attributes import-defer import-text import-bytes json-modules source-phase-imports
   source-phase-imports-module-source top-level-await export-star-as-namespace-from-module

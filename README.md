@@ -378,10 +378,12 @@ BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020*
 
 Some newer functions work too: `toSorted`, `toReversed`, `toSpliced`, and `with` of arrays, the `Set` methods such as `union`, `Object.groupBy`, `Map.groupBy`, and `structuredClone`. Every host has the same built-ins: the command, an engine in your program, and the npm package. The code behind some of them loads when a script first uses it, and counts towards the memory limit from then on. To load it ahead of time, call `host.vm.install_library()`.
 
-**Not supported.** Using one of these gives an error:
+The VM supports `new.target` and subclasses of typed arrays, `Map`, `Set`, `WeakMap`, and `WeakSet`. On ordinary integer typed arrays, `Atomics` reads, writes, exchanges, and read-modify-write operations use the visible range of the view. The VM has no shared memory. On valid non-shared inputs `notify` returns zero and both wait methods throw a `TypeError`. As in Node 22, `isLockFree` checks the exact numeric width.
 
-- **Syntax:** `new.target`, `import`, and classes that extend a built-in other than the error types and `Iterator`
-- **Globals:** `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `SharedArrayBuffer`, `Atomics`, and `setTimeout`
+**Not supported**
+
+- `import` and some subclasses of built-ins, including `Array` and `Promise`
+- `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `SharedArrayBuffer`, and `setTimeout`
 - **Methods:** `Promise.withResolvers`, `Promise.try`, `Array.fromAsync`, and `Error.captureStackTrace`
 - **RegExp:** the `v` flag
 - **Left out for safety:** `eval`, `import()`, and making functions from text. `Function` exists for `instanceof`, `f.constructor`, and its prototype, but calling it, with or without `new`, throws an `EvalError`, as do the constructors of async functions and generators
