@@ -141,6 +141,41 @@ try {
     'function run(){let s=0;for(let i=0;i<23;i++){for(let j=0;j<21;j++)s+=f(i,j);}return s;}',
     'f(1,2);console.log(run(),run());'
   ].join('\n'), 0, 0);
+  compare('rectangular row indexing and changed widths', [
+    'function fold(a,b,n){for(let k=0;k<18;k++)for(let i=0;i<a.length;i++)for(let j=0;j<n;j++)b[i][j]=b[i][j]+a[i][j]*k;console.log(b.join("|"));}',
+    'fold([[1,2,3],[8,-.5,11]],[[0,0,0],[0,0,0]],3);fold([[1,2],[8,9]],[[0,0],[0,0]],2);',
+    'let row=[1,2];fold([row,row],[[0,0],[0,0]],2);fold([[2,3],[4,5]],[row,row],2);'
+  ].join('\n'), 3, 3);
+  compare('matrix rollback on column and row bounds', [
+    'function run(a,k,l){let s=0;for(let i=0;i<32;i++)for(let j=0;j<16;j++){a[0][1]=a[0][1]+1; s+=a[k][l];}console.log(s,a.join("|"));}',
+    'let a=[[1,2],[3,4]];run(a,1,0);run(a,0,2);run(a,1,-1);run(a,0,0);',
+    'try{run(a,2,0);}catch(e){console.log(e.name,a.join("|"));}'
+  ].join('\n'), 2, 2);
+  compare('observable rows and shared flat output', [
+    'function run(a,b){let s=0;for(let i=0;i<30;i++)for(let j=0;j<12;j++){b[0]=b[0]+1;s+=a[j&1][0];}console.log(s,b[0]);}',
+    'let v=[2,3],a=[v,[4,5]];run(a,v);run([[1],[2,3]],[0]);',
+    'let count=0; Object.defineProperty(v,"0",{get(){count++;return 1;}});run(a,[0]);console.log(count);'
+  ].join('\n'), 0, 0);
+  compare('captured loop counter and guarded row access', [
+    'function run(a){var i,j;function current(){return i+":"+j;}let s=0;',
+    'for(i=0;i<20;i++)for(j=0;j<16;j++)s+=a[i&1][j&1];console.log(s,current());}',
+    'run([[0,1],[2,3]]);'
+  ].join('\n'), 1, 1);
+  compare('late matrix misses replay earlier writes once', [
+    'function run(a,r,c){let s=0;for(let i=0;i<20;i++)for(let j=0;j<12;j++){a[1][0]+=1;',
+    'let y=i===19?r:0,x=j===11?c:0; s+=a[y][x];}console.log(s,a.join("|"));}',
+    'let a=[[0,1],[2,3]];run(a,0,1);run(a,0,2);run(a,1,-1);run(a,1,0.5);',
+    'try{run(a,-1,0);}catch(e){console.log(e.name,a.join("|"));}',
+    'try{run(a,.25,0);}catch(e){console.log(e.name,a.join("|"));}'
+  ].join('\n'), 1, 1);
+  compare('frozen matrix rows, row getters and uninitialized captures', [
+    'function bump(a){"use strict";for(let i=0;i<20;i++)for(let j=0;j<14;j++)a[i&1][j&1]+=1;}',
+    'let a=[[1,2],Object.freeze([3,4])];try{bump(a);}catch(e){console.log(e.name,a.join("|"));}',
+    'let count=0,row=[1,2],table=[row];Object.defineProperty(table,1,{get(){count++;return row;}});',
+    'bump(table);console.log(count,row.join(","));',
+    'function f(k){var x;function read(){return x;}for(let i=0;i<20;i++){if(i===k)x=i;for(let j=0;j<15;j++)x=x+1;}return read();}',
+    'console.log(f(30),f(8));'
+  ].join('\n'), 0);
   compare('dense read/write', [
     'let a=[2,3,5,7,11,13,17,19],b=[0,0,0,0,0,0,0,0],s=0;',
     'for(let i=0;i<10000;i++){let k=i&7;b[k]=(b[k]+a[k]*i)&65535;s+=b[k];}',
