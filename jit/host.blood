@@ -7,10 +7,23 @@ pub struct JitColumnBuf {
     pub col_idx: u64
     pub rows_buf: u64
     pub rows_len: u64
+    pub rows_bytes: u64
     pub transforms_buf: u64
     pub transforms_len: u64
+    pub transforms_bytes: u64
     pub cells_buf: u64
     pub cells_len: u64
+    pub cells_bytes: u64
+}
+
+const HMR_LRU_CAP: u64 = 4u64
+
+struct CachedKernel {
+    src_hash: u64
+    src: str
+    cols_gen: u64
+    kernel: JitKernel
+    last_used: u64
 }
 
 pub struct JitGameHost {
@@ -18,7 +31,9 @@ pub struct JitGameHost {
     pub entity_count: u64
     pub transforms_buf: u64
     pub transforms_len: u64
+    pub transforms_bytes: u64
     pub columns: Vec<JitColumnBuf>
+    pub columns_bytes: u64
     pub kernel: Option<JitKernel>
     pub jit_active: bool
     pub time: f64
@@ -26,9 +41,43 @@ pub struct JitGameHost {
     pub last_hud_score: f64
     pub last_compile_us: f64
     pub hmr_generation: u64
+    pub hmr_cache_hits: u64
+    pub hmr_cache_evictions: u64
     pub wide: bool           // for tests, see `compile_jit_kernel`
+    pub limits: JitLimits
     world: World             // what modules found in the interpreter at the start
+    world_stale: bool        // true if host columns were added before first load
+    vm_dirty: bool           // true if VM JS code ran since the last clean World.same check
+    columns_gen: u64         // incremented when host columns are registered/updated
+    last_src_hash: u64       // FNV-1a hash of the currently active JIT module source
+    last_src: str            // exact source of the currently active JIT module
+    last_cols_gen: u64       // columns_gen when `kernel` was compiled
+    kernel_cache: Vec<CachedKernel>
+    lru_clock: u64
+    fast_step_addr: u64      // cached active JIT entry point when step_budget == 0 && deadline_ms == 0
+    fast_step_state: u64     // cached active kernel state buffer pointer
     pub fallback_reason: str // why the last loaded module runs in the VM; empty when it was JIT compiled
+}
+
+@overflow(wrap)
+priv fn hash_src_fnv1a(s: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= 1099511628211u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn buf_bytes_for(count: u64, elem_size: u64) -> u64 {
+    let raw: u64 = sat_mul_u64(count, elem_size)
+    if raw < 64u64 { 64u64 } else { raw }
+}
+
+priv fn apply_vm_limits(mut h: JitGameHost) {
+    h.vm_host.vm.memory_limit = h.limits.memory_limit
+    h.vm_host.vm.step_budget = h.limits.step_budget
+    h.vm_host.vm.deadline_ms = h.limits.deadline_ms
 }
 
 /// The keys of an object and what they hold.
@@ -109,7 +158,8 @@ priv fn compile_error_text(r: Result<JitKernel, bloodjs.JsError>) -> str {
 pub fn JitGameHost.new(entity_count: u64) -> JitGameHost needs { JitMem } {
     let vm_host: bloodjs.GameHost = bloodjs.GameHost.new(entity_count)
     let tlen: u64 = vm_host.vm.f32_arrays[0].len()
-    let tbuf: u64 = JitMem.buf_alloc(if tlen * 4u64 < 64u64 { 64u64 } else { tlen * 4u64 })
+    let tbytes: u64 = buf_bytes_for(tlen, 4u64)
+    let tbuf: u64 = JitMem.buf_alloc(tbytes)
     if tbuf != 0u64 && tlen > 0u64 {
         JitMem.buf_copy_f32_in(tbuf, vm_host.vm.f32_arrays[0].view_of())
     }
@@ -119,7 +169,9 @@ pub fn JitGameHost.new(entity_count: u64) -> JitGameHost needs { JitMem } {
         entity_count,
         transforms_buf: tbuf,
         transforms_len: tlen,
+        transforms_bytes: if tbuf != 0u64 { tbytes } else { 0u64 },
         columns: [],
+        columns_bytes: 0u64,
         kernel: .None,
         jit_active: false,
         time: 0.0,
@@ -127,20 +179,207 @@ pub fn JitGameHost.new(entity_count: u64) -> JitGameHost needs { JitMem } {
         last_hud_score: 0.0,
         last_compile_us: 0.0,
         hmr_generation: 0u64,
+        hmr_cache_hits: 0u64,
+        hmr_cache_evictions: 0u64,
+        limits: JitLimits.default(),
         world,
+        world_stale: false,
+        vm_dirty: false,
+        columns_gen: 0u64,
+        last_src_hash: 0u64,
+        last_src: "",
+        last_cols_gen: 0u64,
+        kernel_cache: [],
+        lru_clock: 0u64,
+        fast_step_addr: 0u64,
+        fast_step_state: 0u64,
         fallback_reason: "",
         wide: false,
     }
 }
 
+priv fn JitGameHost.refresh_fast_step(mut h: JitGameHost) {
+    if h.jit_active && h.limits.step_budget == 0u64 && h.limits.deadline_ms == 0u64 {
+        if h.kernel is .Some(k) {
+            let addr: u64 = k.step_addr_for(h.transforms_len)
+            if addr != 0u64 {
+                h.fast_step_addr = addr
+                h.fast_step_state = k.state
+                return
+            }
+        }
+    }
+    h.fast_step_addr = 0u64
+    h.fast_step_state = 0u64
+}
+
+priv fn JitGameHost.cached_code_bytes(h: JitGameHost) -> u64 {
+    let total: u64 = 0u64
+    for e in h.kernel_cache {
+        total = sat_add_u64(total, e.kernel.code_alloc_bytes())
+    }
+    total
+}
+
+priv fn JitGameHost.cached_state_bytes(h: JitGameHost) -> u64 {
+    let total: u64 = 0u64
+    for e in h.kernel_cache {
+        total = sat_add_u64(total, e.kernel.state_bytes)
+    }
+    total
+}
+
+priv fn JitGameHost.evict_one_lru(mut h: JitGameHost) -> bool needs { JitMem } {
+    if h.kernel_cache.is_empty() { return false }
+    let victim: u64 = 0u64
+    let oldest: u64 = h.kernel_cache[0].last_used
+    for i in 1u64..h.kernel_cache.len() {
+        if h.kernel_cache[i].last_used < oldest {
+            oldest = h.kernel_cache[i].last_used
+            victim = i
+        }
+    }
+    let last_idx: u64 = h.kernel_cache.len() - 1u64
+    if victim != last_idx {
+        let tmp: CachedKernel = h.kernel_cache.pop() catch { NotFound { .. } => return false }
+        let evicted: CachedKernel = std.mem.replace(mut h.kernel_cache[victim], move tmp)
+        evicted.kernel.release()
+    } else {
+        let evicted: CachedKernel = h.kernel_cache.pop() catch { NotFound { .. } => return false }
+        evicted.kernel.release()
+    }
+    h.hmr_cache_evictions += 1u64
+    true
+}
+
+priv fn JitGameHost.clear_kernel_cache(mut h: JitGameHost) needs { JitMem } {
+    while !h.kernel_cache.is_empty() {
+        let .Ok(evicted) = (try h.kernel_cache.pop()) else { break }
+        evicted.kernel.release()
+        h.hmr_cache_evictions += 1u64
+    }
+}
+
+priv fn JitGameHost.evict_to_fit(mut h: JitGameHost, extra_mem: u64, extra_code: u64) needs { JitMem } {
+    while !h.kernel_cache.is_empty() {
+        let over_mem: bool = h.limits.memory_limit > 0u64 && (h.native_memory_used() > h.limits.memory_limit || extra_mem > h.limits.memory_limit - h.native_memory_used())
+        let over_code: bool = h.limits.max_code_bytes > 0u64 && (h.live_code_bytes() > h.limits.max_code_bytes || extra_code > h.limits.max_code_bytes - h.live_code_bytes())
+        if !over_mem && !over_code { break }
+        if !h.evict_one_lru() { break }
+    }
+}
+
+priv fn JitGameHost.cache_put(mut h: JitGameHost, src_hash: u64, move src: str, cols_gen: u64, move k: JitKernel) needs { JitMem } {
+    if src_hash == 0u64 || !k.can_fast_reset(k.compiled_score) {
+        k.release()
+        return
+    }
+    // Remove any duplicate entry for the same source + columns_gen
+    let i: u64 = 0u64
+    while i < h.kernel_cache.len() {
+        if h.kernel_cache[i].src_hash == src_hash && h.kernel_cache[i].cols_gen == cols_gen && h.kernel_cache[i].src == src {
+            let last_idx: u64 = h.kernel_cache.len() - 1u64
+            if i != last_idx {
+                let tmp: CachedKernel = h.kernel_cache.pop() catch { NotFound { .. } => break }
+                let old: CachedKernel = std.mem.replace(mut h.kernel_cache[i], move tmp)
+                old.kernel.release()
+            } else {
+                let old: CachedKernel = h.kernel_cache.pop() catch { NotFound { .. } => break }
+                old.kernel.release()
+            }
+            continue
+        }
+        i += 1u64
+    }
+    let need_mem: u64 = k.total_bytes()
+    let need_code: u64 = k.code_alloc_bytes()
+    while h.kernel_cache.len() >= HMR_LRU_CAP {
+        if !h.evict_one_lru() { break }
+    }
+    h.evict_to_fit(need_mem, need_code)
+    let over_mem: bool = h.limits.memory_limit > 0u64 && (h.native_memory_used() > h.limits.memory_limit || need_mem > h.limits.memory_limit - h.native_memory_used())
+    let over_code: bool = h.limits.max_code_bytes > 0u64 && (h.live_code_bytes() > h.limits.max_code_bytes || need_code > h.limits.max_code_bytes - h.live_code_bytes())
+    if over_mem || over_code {
+        k.release()
+        return
+    }
+    h.lru_clock += 1u64
+    h.kernel_cache.push(CachedKernel {
+        src_hash,
+        src: move src,
+        cols_gen,
+        kernel: move k,
+        last_used: h.lru_clock,
+    })
+}
+
+/// Create a confined `JitGameHost` with explicit memory, code-cache, step-budget, and deadline limits.
+pub fn JitGameHost.new_with_limits(entity_count: u64, limits: JitLimits) -> JitGameHost needs { JitMem } fails { bloodjs.JsError } {
+    if entity_count > bloodjs.MAX_HOST_ENTITIES {
+        fail bloodjs.js_runtime_err("more than ${bloodjs.MAX_HOST_ENTITIES} entities")
+    }
+    let tlen: u64 = entity_count * bloodjs.TRANSFORM_STRIDE
+    let tbytes: u64 = buf_bytes_for(tlen, 4u64)
+    check_mem_limit(limits.memory_limit, 0u64, tbytes)?
+    let h: JitGameHost = JitGameHost.new(entity_count)
+    errdefer h.release()
+    if h.transforms_buf == 0u64 {
+        fail bloodjs.JsError.MemoryLimitExceeded { limit: limits.memory_limit, requested: tbytes }
+    }
+    h.limits = limits
+    apply_vm_limits(mut h)
+    h.refresh_fast_step()
+    h
+}
+
+pub fn JitGameHost.live_code_bytes(h: JitGameHost) -> u64 {
+    let active: u64 = if h.kernel is .Some(k) { k.code_alloc_bytes() } else { 0u64 }
+    sat_add_u64(active, h.cached_code_bytes())
+}
+
+pub fn JitGameHost.live_state_bytes(h: JitGameHost) -> u64 {
+    let active: u64 = if h.kernel is .Some(k) { k.state_bytes } else { 0u64 }
+    sat_add_u64(active, h.cached_state_bytes())
+}
+
+pub fn JitGameHost.native_memory_used(h: JitGameHost) -> u64 {
+    let base: u64 = sat_add_u64(h.transforms_bytes, h.columns_bytes)
+    let kern: u64 = sat_add_u64(h.live_state_bytes(), h.live_code_bytes())
+    sat_add_u64(base, kern)
+}
+
+pub fn JitGameHost.set_limits(mut h: JitGameHost, limits: JitLimits) needs { JitMem } fails { bloodjs.JsError } {
+    let prev: JitLimits = h.limits
+    h.limits = limits
+    h.evict_to_fit(0u64, 0u64)
+    let ok_mem: Result<(), bloodjs.JsError> = try check_mem_limit(limits.memory_limit, 0u64, h.native_memory_used())
+    if ok_mem is .Err(e) {
+        h.limits = prev
+        fail e
+    }
+    let ok_code: Result<(), bloodjs.JsError> = try check_mem_limit(limits.max_code_bytes, 0u64, h.live_code_bytes())
+    if ok_code is .Err(e) {
+        h.limits = prev
+        fail e
+    }
+    apply_vm_limits(mut h)
+    h.refresh_fast_step()
+}
+
 pub fn JitGameHost.release(mut h: JitGameHost) needs { JitMem } {
+    h.clear_kernel_cache()
     if std.mem.replace(mut h.kernel, .None) is .Some(k) {
         k.release()
     }
     h.jit_active = false
+    h.fast_step_addr = 0u64
+    h.fast_step_state = 0u64
+    h.last_src_hash = 0u64
+    h.last_src = ""
     if h.transforms_buf != 0u64 {
         JitMem.buf_free(h.transforms_buf)
         h.transforms_buf = 0u64
+        h.transforms_bytes = 0u64
     }
     for c in h.columns {
         if c.rows_buf != 0u64 { JitMem.buf_free(c.rows_buf) }
@@ -148,6 +387,11 @@ pub fn JitGameHost.release(mut h: JitGameHost) needs { JitMem } {
         if c.cells_buf != 0u64 { JitMem.buf_free(c.cells_buf) }
     }
     h.columns.clear()
+    h.columns_bytes = 0u64
+}
+
+priv fn col_total_bytes(c: JitColumnBuf) -> u64 {
+    sat_add_u64(sat_add_u64(c.rows_bytes, c.transforms_bytes), c.cells_bytes)
 }
 
 /// Register a flat ECS component column table for `ctx.queryColumns(name)` with native JIT buffers.
@@ -156,26 +400,63 @@ pub fn JitGameHost.register_columns(mut h: JitGameHost, name: str, lane_names: V
     let rlen: u64 = rows.len()
     let tlen: u64 = transforms.len()
     let clen: u64 = cells.len()
-    let rbuf: u64 = JitMem.buf_alloc(if rlen * 4u64 < 64u64 { 64u64 } else { rlen * 4u64 })
-    let tbuf: u64 = JitMem.buf_alloc(if tlen * 4u64 < 64u64 { 64u64 } else { tlen * 4u64 })
-    let cbuf: u64 = JitMem.buf_alloc(if clen * 8u64 < 64u64 { 64u64 } else { clen * 8u64 })
+    let rbytes: u64 = buf_bytes_for(rlen, 4u64)
+    let tbytes: u64 = buf_bytes_for(tlen, 4u64)
+    let cbytes: u64 = buf_bytes_for(clen, 8u64)
+    let rbuf: u64 = JitMem.buf_alloc(rbytes)
+    let tbuf: u64 = JitMem.buf_alloc(tbytes)
+    let cbuf: u64 = JitMem.buf_alloc(cbytes)
     if rbuf != 0u64 && rlen > 0u64 { JitMem.buf_copy_i32_in(rbuf, rows.view_of()) }
     if tbuf != 0u64 && tlen > 0u64 { JitMem.buf_copy_i32_in(tbuf, transforms.view_of()) }
     if cbuf != 0u64 && clen > 0u64 { JitMem.buf_copy_f64_in(cbuf, cells.view_of()) }
     let col_idx: u64 = h.vm_host.register_columns(name.clone(), lane_names, move rows, move transforms, move cells)
+    let entry: JitColumnBuf = JitColumnBuf {
+        name: name.clone(),
+        col_idx,
+        rows_buf: rbuf,
+        rows_len: rlen,
+        rows_bytes: if rbuf != 0u64 { rbytes } else { 0u64 },
+        transforms_buf: tbuf,
+        transforms_len: tlen,
+        transforms_bytes: if tbuf != 0u64 { tbytes } else { 0u64 },
+        cells_buf: cbuf,
+        cells_len: clen,
+        cells_bytes: if cbuf != 0u64 { cbytes } else { 0u64 },
+    }
+    let added: u64 = col_total_bytes(entry)
     let hit: Option<u64> = for i in 0u64..h.columns.len() {
         if h.columns[i].name == name { break .Some(i) }
     } else { .None }
     if hit is .Some(i) {
+        let old_bytes: u64 = col_total_bytes(h.columns[i])
         if h.columns[i].rows_buf != 0u64 { JitMem.buf_free(h.columns[i].rows_buf) }
         if h.columns[i].transforms_buf != 0u64 { JitMem.buf_free(h.columns[i].transforms_buf) }
         if h.columns[i].cells_buf != 0u64 { JitMem.buf_free(h.columns[i].cells_buf) }
-        h.columns[i] = JitColumnBuf { name: name.clone(), col_idx, rows_buf: rbuf, rows_len: rlen, transforms_buf: tbuf, transforms_len: tlen, cells_buf: cbuf, cells_len: clen }
+        if h.columns_bytes >= old_bytes { h.columns_bytes -= old_bytes } else { h.columns_bytes = 0u64 }
+        h.columns[i] = move entry
     } else {
-        h.columns.push(JitColumnBuf { name: name.clone(), col_idx, rows_buf: rbuf, rows_len: rlen, transforms_buf: tbuf, transforms_len: tlen, cells_buf: cbuf, cells_len: clen })
+        h.columns.push(move entry)
     }
-    // Host-side column registration is part of the trusted engine world before/between modules
-    if h.hmr_generation == 0u64 { h.world = world_of(h.vm_host) }
+    h.columns_bytes = sat_add_u64(h.columns_bytes, added)
+    h.columns_gen += 1u64
+    h.clear_kernel_cache()
+    // Defer rebuilding `World` until the first module load to avoid redundant clones across multiple columns
+    if h.hmr_generation == 0u64 { h.world_stale = true }
+}
+
+/// Confined version of `register_columns` that enforces `h.limits.memory_limit` before allocating.
+pub fn JitGameHost.register_columns_checked(mut h: JitGameHost, name: str, lane_names: Vec<str>, move rows: Vec<i32>, move transforms: Vec<i32>, move cells: Vec<f64>) needs { JitMem } fails { bloodjs.JsError } {
+    let rbytes: u64 = buf_bytes_for(rows.len(), 4u64)
+    let tbytes: u64 = buf_bytes_for(transforms.len(), 4u64)
+    let cbytes: u64 = buf_bytes_for(cells.len(), 8u64)
+    let needed: u64 = sat_add_u64(sat_add_u64(rbytes, tbytes), cbytes)
+    let existing: u64 = for c in h.columns {
+        if c.name == name { break col_total_bytes(c) }
+    } else { 0u64 }
+    let cur: u64 = h.native_memory_used()
+    let base: u64 = if cur >= existing { cur - existing } else { 0u64 }
+    check_mem_limit(h.limits.memory_limit, base, needed)?
+    h.register_columns(name, lane_names, move rows, move transforms, move cells)
 }
 
 priv fn JitGameHost.bind_kernel_columns(h: JitGameHost, k: JitKernel) needs { JitMem } fails { bloodjs.JsError } {
@@ -235,16 +516,143 @@ pub fn JitGameHost.sync_columns_to_vm(mut h: JitGameHost) needs { JitMem } {
 /// interpreted otherwise. Returns whether it is compiled. If the module is not valid, this fails and
 /// the module loaded before keeps running.
 pub fn JitGameHost.load_module(mut h: JitGameHost, name: str, src: str) -> bool needs { JitMem } fails { bloodjs.JsError } {
+    if h.world_stale {
+        h.world = world_of(h.vm_host)
+        h.world_stale = false
+        h.vm_dirty = false
+    }
+    apply_vm_limits(mut h)
+    let src_hash: u64 = hash_src_fnv1a(src)
+    let base_mem: u64 = sat_add_u64(h.transforms_bytes, h.columns_bytes)
+
+    // Fast path 1: unchanged active module source -> reuse active compiled machine code & reset state
+    if h.jit_active && !h.vm_dirty && src_hash == h.last_src_hash && h.last_cols_gen == h.columns_gen && src == h.last_src {
+        if h.kernel is .Some(k) {
+            let limits_ok: bool = (h.limits.step_budget == 0u64 || (k.est_steps > 0u64 && k.est_steps <= h.limits.step_budget))
+                && (h.limits.deadline_ms == 0u64 || (k.est_steps > 0u64 && k.est_steps <= MAX_DEADLINE_JIT_STEPS))
+            if limits_ok && k.wide == h.wide && k.can_fast_reset(h.last_hud_score) {
+                check_mem_limit(h.limits.memory_limit, base_mem, k.total_bytes())?
+                check_mem_limit(h.limits.max_code_bytes, 0u64, k.code_alloc_bytes())?
+                let t0: u64 = std.perf.now_ns()
+                k.fast_reset_state(h.last_hud_score)
+                h.bind_kernel_columns(k)?
+                h.last_compile_us = (std.perf.now_ns() - t0).to_f64() / 1000.0
+                h.fallback_reason = ""
+                h.hmr_generation += 1u64
+                h.hmr_cache_hits += 1u64
+                h.refresh_fast_step()
+                return true
+            }
+        }
+    }
+
+    // Fast path 2: 4-entry LRU cache lookup for recently compiled HMR sources (e.g., undo/redo, alternating edits)
+    if !h.kernel_cache.is_empty() {
+        let world_ok: bool = if h.vm_dirty {
+            if h.world.same(h.vm_host) {
+                h.vm_dirty = false
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+        if world_ok {
+            let cur_score: f64 = if h.jit_active { h.last_hud_score } else { h.vm_host.hud_score() }
+            let undef_prev: bool = if h.kernel is .Some(ak) { ak.undef_score && cur_score.is_nan() } else { false }
+            if !undef_prev {
+                let hit_idx: Option<u64> = for i in 0u64..h.kernel_cache.len() {
+                    let e: CachedKernel = h.kernel_cache[i]
+                    if e.src_hash == src_hash && e.cols_gen == h.columns_gen && e.kernel.wide == h.wide && e.src.len() == src.len() && e.src == src {
+                        let limits_ok: bool = (h.limits.step_budget == 0u64 || (e.kernel.est_steps > 0u64 && e.kernel.est_steps <= h.limits.step_budget))
+                            && (h.limits.deadline_ms == 0u64 || (e.kernel.est_steps > 0u64 && e.kernel.est_steps <= MAX_DEADLINE_JIT_STEPS))
+                        if limits_ok && e.kernel.can_fast_reset(cur_score) {
+                            break .Some(i)
+                        }
+                    }
+                } else { .None }
+                if hit_idx is .Some(idx) {
+                    let t0: u64 = std.perf.now_ns()
+                    let last_i: u64 = h.kernel_cache.len() - 1u64
+                    let entry: CachedKernel = if idx != last_i {
+                        let tail: CachedKernel = h.kernel_cache.pop() catch { NotFound { .. } => fail bloodjs.js_runtime_err("JIT: cache pop failed") }
+                        std.mem.replace(mut h.kernel_cache[idx], move tail)
+                    } else {
+                        h.kernel_cache.pop() catch { NotFound { .. } => fail bloodjs.js_runtime_err("JIT: cache pop failed") }
+                    }
+                    let hit_k: JitKernel = move entry.kernel
+                    let ok_mem: Result<(), bloodjs.JsError> = try {
+                        check_mem_limit(h.limits.memory_limit, base_mem, hit_k.total_bytes())?
+                        check_mem_limit(h.limits.max_code_bytes, 0u64, hit_k.code_alloc_bytes())?
+                    }
+                    if ok_mem is .Err(me) {
+                        hit_k.release()
+                        fail me
+                    }
+                    if !h.jit_active {
+                        h.last_hud_score = cur_score
+                        h.sync_transforms_from_vm()
+                        h.sync_columns_from_vm()
+                    }
+                    hit_k.fast_reset_state(h.last_hud_score)
+                    let bind_ok: Result<(), bloodjs.JsError> = try h.bind_kernel_columns(hit_k)
+                    if bind_ok is .Err(_) {
+                        hit_k.release()
+                    } else {
+                        let prev_hash: u64 = h.last_src_hash
+                        let prev_src: str = std.mem.replace(mut h.last_src, move entry.src)
+                        let prev_cols: u64 = h.last_cols_gen
+                        let prev_k: Option<JitKernel> = std.mem.replace(mut h.kernel, .Some(move hit_k))
+                        h.jit_active = true
+                        h.last_src_hash = src_hash
+                        h.last_cols_gen = h.columns_gen
+                        h.evict_to_fit(0u64, 0u64)
+                        if prev_k is .Some(old_k) {
+                            h.cache_put(prev_hash, move prev_src, prev_cols, move old_k)
+                        }
+                        h.last_compile_us = (std.perf.now_ns() - t0).to_f64() / 1000.0
+                        h.fallback_reason = ""
+                        h.hmr_generation += 1u64
+                        h.hmr_cache_hits += 1u64
+                        h.refresh_fast_step()
+                        return true
+                    }
+                }
+            }
+        }
+    }
+
+    let deadline_ns: u64 = if h.limits.deadline_ms > 0u64 {
+        sat_add_u64(std.perf.now_ns(), sat_mul_u64(h.limits.deadline_ms, 1_000_000u64))
+    } else {
+        0u64
+    }
+    h.vm_host.vm.deadline_ns = deadline_ns
+    defer { h.vm_host.vm.deadline_ns = 0u64 }
+
     let r_jit: Result<JitKernel, bloodjs.JsError> = try {
         // Also while compiled code runs: a module that failed to load may have changed something first
-        if !h.world.same(h.vm_host) { fail bloodjs.js_runtime_err("JIT: an earlier module changed ctx, ctx.hud or a global variable") }
+        if h.vm_dirty {
+            if !h.world.same(h.vm_host) { fail bloodjs.js_runtime_err("JIT: an earlier module changed ctx, ctx.hud or a global variable") }
+            h.vm_dirty = false
+        }
         if h.kernel is .Some(k) {
             if k.undef_score && h.last_hud_score.is_nan() { fail bloodjs.js_runtime_err("JIT: the module before left ctx.hud.score undefined") }
         } else { h.last_hud_score = h.vm_host.hud_score() }
-        compile_jit_kernel(src, .Some(h.transforms_len), h.last_hud_score, h.wide, h.vm_host.column_specs())?
+        compile_jit_kernel(src, .Some(h.transforms_len), h.last_hud_score, h.wide, h.vm_host.column_specs(), h.limits, base_mem)?
+    }
+    // Never silently bypass explicit memory or code-cache limits by falling back to VM
+    if r_jit is .Err(bloodjs.JsError.MemoryLimitExceeded { limit, requested }) {
+        fail bloodjs.JsError.MemoryLimitExceeded { limit, requested }
     }
     let reason: str = compile_error_text(r_jit)
     if r_jit is .Ok(new_k) {
+        if deadline_ns > 0u64 && std.perf.now_ns() > deadline_ns {
+            let dead_k: JitKernel = new_k
+            dead_k.release()
+            fail bloodjs.JsError.TimeoutExceeded { limit_ms: h.limits.deadline_ms }
+        }
         if !h.jit_active {
             h.sync_transforms_from_vm()
             h.sync_columns_from_vm()
@@ -254,25 +662,49 @@ pub fn JitGameHost.load_module(mut h: JitGameHost, name: str, src: str) -> bool 
             let dead_k: JitKernel = new_k
             dead_k.release()
             if h.jit_active { h.sync_to_vm() }
+            h.vm_dirty = true
             let _ = h.vm_host.load_module(name, src)?
-            if std.mem.replace(mut h.kernel, .None) is .Some(old_k) { old_k.release() }
+            let prev_hash: u64 = h.last_src_hash
+            let prev_src: str = std.mem.replace(mut h.last_src, "")
+            let prev_cols: u64 = h.last_cols_gen
+            if std.mem.replace(mut h.kernel, .None) is .Some(old_k) {
+                h.cache_put(prev_hash, move prev_src, prev_cols, move old_k)
+            }
             h.jit_active = false
+            h.last_src_hash = 0u64
             h.fallback_reason = compile_error_text(.Err(be))
             h.hmr_generation += 1u64
+            h.refresh_fast_step()
             return false
         }
-        if std.mem.replace(mut h.kernel, .None) is .Some(old_k) { old_k.release() }
+        let prev_hash: u64 = h.last_src_hash
+        let prev_src: str = std.mem.replace(mut h.last_src, src.clone())
+        let prev_cols: u64 = h.last_cols_gen
         h.last_compile_us = new_k.compile_us
-        h.kernel = .Some(move new_k)
+        let prev_k: Option<JitKernel> = std.mem.replace(mut h.kernel, .Some(move new_k))
         h.jit_active = true
+        h.last_src_hash = src_hash
+        h.last_cols_gen = h.columns_gen
+        h.evict_to_fit(0u64, 0u64)
+        if prev_k is .Some(old_k) {
+            h.cache_put(prev_hash, move prev_src, prev_cols, move old_k)
+        }
     } else {
         if h.jit_active { h.sync_to_vm() }
+        h.vm_dirty = true
         let _ = h.vm_host.load_module(name, src)?
-        if std.mem.replace(mut h.kernel, .None) is .Some(old_k) { old_k.release() }
+        let prev_hash: u64 = h.last_src_hash
+        let prev_src: str = std.mem.replace(mut h.last_src, "")
+        let prev_cols: u64 = h.last_cols_gen
+        if std.mem.replace(mut h.kernel, .None) is .Some(old_k) {
+            h.cache_put(prev_hash, move prev_src, prev_cols, move old_k)
+        }
         h.jit_active = false
+        h.last_src_hash = 0u64
     }
     h.fallback_reason = reason
     h.hmr_generation += 1u64
+    h.refresh_fast_step()
     h.jit_active
 }
 
@@ -306,13 +738,13 @@ pub struct KernelRun {
     pub total_us: f64
 }
 
-/// Load `src` into a fresh host and step it `frames` times.
-pub fn run_kernel_module(src: str, entities: u64, frames: u64, dt: f64) -> KernelRun needs { JitMem } fails { bloodjs.JsError } {
+/// Load `src` into a fresh host with explicit confinement limits and step it `frames` times.
+pub fn run_kernel_module_with_limits(src: str, entities: u64, frames: u64, dt: f64, limits: JitLimits) -> KernelRun needs { JitMem } fails { bloodjs.JsError } {
     if entities > bloodjs.MAX_HOST_ENTITIES { fail bloodjs.js_runtime_err("more than ${bloodjs.MAX_HOST_ENTITIES} entities") }
     let n: u64 = if entities == 0u64 { 1u64 } else { entities }
     let fcount: u64 = if frames == 0u64 { 1u64 } else { frames }
     let step_dt: f64 = if dt.is_finite() { dt } else { 1.0 / 60.0 }
-    let h: JitGameHost = JitGameHost.new(n)
+    let h: JitGameHost = JitGameHost.new_with_limits(n, limits)?
     defer h.release()
     let used_jit: bool = h.load_module("kernel.js", src)?
     let t0: u64 = std.perf.now_ns()
@@ -322,15 +754,45 @@ pub fn run_kernel_module(src: str, entities: u64, frames: u64, dt: f64) -> Kerne
     KernelRun { score: sc, used_jit, fallback_reason: h.fallback_reason.clone(), compile_us: h.last_compile_us, total_us }
 }
 
+/// Load `src` into a fresh host and step it `frames` times.
+pub fn run_kernel_module(src: str, entities: u64, frames: u64, dt: f64) -> KernelRun needs { JitMem } fails { bloodjs.JsError } {
+    run_kernel_module_with_limits(src, entities, frames, dt, JitLimits.default())?
+}
+
 @overflow(wrap)
 pub fn JitGameHost.step(mut h: JitGameHost, dt: f64) -> f64 needs { JitMem } fails { bloodjs.JsError } {
     h.time += dt
     h.tick += 1i32
-    if h.jit_active && h.kernel is .Some(k) {
-        let sc: f64 = k.step(h.transforms_buf, h.transforms_len, dt, h.time, h.tick)?
+    if h.fast_step_addr != 0u64 {
+        let sc: f64 = JitMem.run_step(h.fast_step_addr, h.fast_step_state, h.transforms_buf, h.transforms_len, h.tick.to_i64(), dt, h.time)
         h.last_hud_score = sc
         return sc
     }
+    if h.jit_active && h.kernel is .Some(k) {
+        if h.limits.step_budget > 0u64 && k.est_steps > h.limits.step_budget {
+            fail bloodjs.JsError.StepBudgetExceeded { limit: h.limits.step_budget }
+        }
+        let deadline_ns: u64 = if h.limits.deadline_ms > 0u64 {
+            sat_add_u64(std.perf.now_ns(), sat_mul_u64(h.limits.deadline_ms, 1_000_000u64))
+        } else {
+            0u64
+        }
+        let sc: f64 = k.step(h.transforms_buf, h.transforms_len, dt, h.time, h.tick)?
+        if deadline_ns > 0u64 && std.perf.now_ns() > deadline_ns {
+            fail bloodjs.JsError.TimeoutExceeded { limit_ms: h.limits.deadline_ms }
+        }
+        h.last_hud_score = sc
+        return sc
+    }
+    apply_vm_limits(mut h)
+    let deadline_ns: u64 = if h.limits.deadline_ms > 0u64 {
+        sat_add_u64(std.perf.now_ns(), sat_mul_u64(h.limits.deadline_ms, 1_000_000u64))
+    } else {
+        0u64
+    }
+    h.vm_host.vm.deadline_ns = deadline_ns
+    defer { h.vm_host.vm.deadline_ns = 0u64 }
+    h.vm_dirty = true
     h.vm_host.step(dt)?
     h.last_hud_score = h.vm_host.hud_score()
     h.last_hud_score
