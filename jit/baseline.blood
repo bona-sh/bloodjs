@@ -1,0 +1,1252 @@
+namespace bloodjs_jit
+
+// Sparkplug / JSC Baseline-style 1-pass template JIT for BloodJS register bytecode.
+//
+// Pass 2 optimizations (still strictly 0 IR, O(N) single linear pass, < 0.05 ms compile):
+// 1. O(N) jump-target pre-scan (`is_target: Vec<bool>`) for basic-block boundaries.
+// 2. Per-basic-block `known_int: u64` bitmask (BBV-lite for regs 0..63): skips redundant
+//    `TAG_INT` guards whenever a source register was already proven `TAG_INT` in the block.
+// 3. 2-slot write-through unboxed `i32` register cache (`BL_C0 = x14/R8`, `BL_C1 = x15/R9`):
+//    eliminates redundant memory loads and tag guards in straight-line code while keeping
+//    `regs[]` in memory 100% up-to-date on every write (zero-metadata VM resume intact).
+// 4. Tight fused `OP_FOR_LT_INC*` / `OP_FOR_LE_INC*`, `OP_JMP_*_K` (inline `cmp_x_imm` for
+//    small constants), `OP_ADD_I32`/`OP_SUB_I32` (`add_x_imm`/`sub_x_imm`), and `OP_BIT_AND_I32`.
+// 5. Compact 2-instruction cold bailout & budget stubs sharing a single bail/budget epilogue.
+
+pub const BASELINE_EXIT_RET: u32 = 0u32
+pub const BASELINE_EXIT_BAIL: u32 = 1u32
+pub const BASELINE_EXIT_BUDGET: u32 = 2u32
+
+// Callee-saved ABI register assignments (valid on both ARM64 and x86-64 via FnAsm):
+//   19..24 -> ARM64 x19..x24, x86-64 RBX, RBP, R12..R15.
+const BL_R_REGS: u32 = 19u32
+const BL_R_CONSTS: u32 = 20u32
+const BL_R_STEPS: u32 = 21u32
+const BL_R_BUDGET: u32 = 22u32
+const BL_R_OUT: u32 = 23u32
+const BL_R_TAG_INT: u32 = 24u32
+
+// Caller-saved scratch registers (9..13 -> ARM64 x9..x13, x86-64 RAX..RDI; 16 -> x16/R10).
+const BL_T0: u32 = 9u32
+const BL_T1: u32 = 10u32
+const BL_T2: u32 = 11u32
+const BL_T3: u32 = 12u32
+const BL_T4: u32 = 13u32
+const BL_TMP: u32 = 16u32
+
+// 2-slot write-through unboxed i32 register cache (ARM64 x14/x15, x86-64 R8/R9).
+const BL_C0: u32 = 14u32
+const BL_C1: u32 = 15u32
+
+@derive(Copy)
+pub struct BaselineCode {
+    pub addr: u64
+    pub alloc_size: u64
+    pub code_bytes: u64
+    pub max_regs: u8
+    pub param_count: u8
+    pub const_count: u32
+    pub insn_count: u32
+    pub owned: bool
+}
+
+pub fn BaselineCode.release(mut bc: BaselineCode) needs { JitMem } {
+    if bc.owned && bc.addr != 0u64 {
+        JitMem.slab_free(bc.addr, bc.alloc_size)
+        bc.addr = 0u64
+        bc.alloc_size = 0u64
+        bc.code_bytes = 0u64
+        bc.owned = false
+    }
+}
+
+@derive(Copy, Eq)
+pub struct BaselineResult {
+    pub exit_code: u32
+    pub pc: u64
+    pub value: u64
+    pub steps: i64
+}
+
+@derive(Copy)
+priv struct BailStub {
+    pc: u64
+    lbl: u64
+}
+
+priv struct BaselineGen {
+    a: FnAsm
+    pc_labels: Vec<u64>
+    bail_stubs: Vec<BailStub>
+    budget_stubs: Vec<BailStub>
+    epilogue_lbl: u64
+    bail_epilogue_lbl: u64
+    budget_epilogue_lbl: u64
+    cur_pc: u64
+    cur_bail_lbl: Option<u64>
+    cur_budget_lbl: Option<u64>
+    // Per-basic-block BBV-lite state (reset at every jump target)
+    known_int: u64
+    c0_reg: i32
+    c0_sext: bool
+    c1_reg: i32
+    c1_sext: bool
+    c_next: u8
+}
+
+// ---------------------------------------------------------------------------
+// Low-level 64-bit load/store helpers over FnAsm (ARM64 + x86-64)
+// ---------------------------------------------------------------------------
+
+priv fn bl_ldr_x(mut a: FnAsm, d: u32, base: u32, byte_off: u32) {
+    if a.x64 {
+        a.x.op(O_MOV, fx(d), rm_mem(fx(base), byte_off.to_i64()))
+    } else {
+        a.a.ldr_x_imm(d, base, byte_off)
+    }
+}
+
+priv fn bl_str_x(mut a: FnAsm, s: u32, base: u32, byte_off: u32) {
+    if a.x64 {
+        a.x.op(O_PUT, fx(s), rm_mem(fx(base), byte_off.to_i64()))
+    } else {
+        a.a.str_x_imm(s, base, byte_off)
+    }
+}
+
+priv fn bl_load_reg(mut g: BaselineGen, dst: u32, reg_idx: u64) {
+    bl_ldr_x(mut g.a, dst, BL_R_REGS, (reg_idx * 8u64).to_u32())
+}
+
+priv fn bl_store_reg(mut g: BaselineGen, src: u32, reg_idx: u64) {
+    bl_str_x(mut g.a, src, BL_R_REGS, (reg_idx * 8u64).to_u32())
+}
+
+priv fn bl_bail_lbl(mut g: BaselineGen) -> u64 {
+    if g.cur_bail_lbl is .Some(lbl) {
+        return lbl
+    }
+    let lbl: u64 = g.a.new_label()
+    g.cur_bail_lbl = .Some(lbl)
+    g.bail_stubs.push(BailStub { pc: g.cur_pc, lbl })
+    lbl
+}
+
+priv fn bl_budget_lbl(mut g: BaselineGen) -> u64 {
+    if g.cur_budget_lbl is .Some(lbl) {
+        return lbl
+    }
+    let lbl: u64 = g.a.new_label()
+    g.cur_budget_lbl = .Some(lbl)
+    g.budget_stubs.push(BailStub { pc: g.cur_pc, lbl })
+    lbl
+}
+
+@overflow(wrap)
+priv fn i32_sext_u64(v: i32) -> u64 {
+    v.to_i64().to_u64()
+}
+
+@overflow(wrap)
+priv fn pack_exit(code: u32, pc: u64) -> u64 {
+    (code.to_u64() << 32u64) | (pc & 0xFFFF_FFFFu64)
+}
+
+priv fn const_as_i32(kv: u64) -> Option<i32> {
+    if bloodjs.is_int(kv) {
+        return .Some(bloodjs.as_i32_raw(kv))
+    }
+    if bloodjs.is_f64(kv) {
+        let w: u64 = bloodjs.val_whole(bloodjs.as_f64_raw(kv))
+        if bloodjs.is_int(w) {
+            return .Some(bloodjs.as_i32_raw(w))
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Per-Basic-Block Known-Int & 2-Slot Write-Through Cache Helpers
+// ---------------------------------------------------------------------------
+
+priv fn bl_reset_bb(mut g: BaselineGen) {
+    g.known_int = 0u64
+    g.c0_reg = -1i32
+    g.c1_reg = -1i32
+    g.c_next = 0u8
+}
+
+priv fn bl_is_known_int(g: BaselineGen, r: u64) -> bool {
+    r < 64u64 && ((g.known_int >> r) & 1u64) != 0u64
+}
+
+priv fn bl_mark_int(mut g: BaselineGen, r: u64) {
+    if r < 64u64 {
+        g.known_int = g.known_int | (1u64 << r)
+    }
+}
+
+priv fn bl_clear_int(mut g: BaselineGen, r: u64) {
+    if r < 64u64 {
+        g.known_int = g.known_int & ((1u64 << r) ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    }
+}
+
+priv fn bl_cache_invalidate(mut g: BaselineGen, r: u64) {
+    let ri: i32 = r.to_i32()
+    if g.c0_reg == ri { g.c0_reg = -1i32 }
+    if g.c1_reg == ri { g.c1_reg = -1i32 }
+}
+
+priv fn bl_cache_put(mut g: BaselineGen, r: u64, src_hw: u32, is_sext: bool) {
+    let ri: i32 = r.to_i32()
+    let slot: u8 = if g.c0_reg == ri {
+        0u8
+    } else if g.c1_reg == ri {
+        1u8
+    } else if g.c0_reg < 0i32 {
+        0u8
+    } else if g.c1_reg < 0i32 {
+        1u8
+    } else {
+        let s: u8 = g.c_next
+        g.c_next = s ^ 1u8
+        s
+    }
+    if slot == 0u8 {
+        g.a.mov_x(BL_C0, src_hw)
+        g.c0_reg = ri
+        g.c0_sext = is_sext
+        if g.c1_reg == ri { g.c1_reg = -1i32 }
+    } else {
+        g.a.mov_x(BL_C1, src_hw)
+        g.c1_reg = ri
+        g.c1_sext = is_sext
+        if g.c0_reg == ri { g.c0_reg = -1i32 }
+    }
+}
+
+priv fn bl_cache_find(g: BaselineGen, r: u64) -> Option<(u32, bool)> {
+    let ri: i32 = r.to_i32()
+    if g.c0_reg == ri { return .Some((BL_C0, g.c0_sext)) }
+    if g.c1_reg == ri { return .Some((BL_C1, g.c1_sext)) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Guards, unboxing, boxing, and budget helpers
+// ---------------------------------------------------------------------------
+
+/// Guard that `raw_reg` is TAG_INT; leaves zero-extended u32 payload in `out_u32`.
+priv fn bl_guard_int1(mut g: BaselineGen, raw_reg: u32, out_u32: u32) {
+    let bail: u64 = bl_bail_lbl(mut g)
+    g.a.eor_x(out_u32, raw_reg, BL_R_TAG_INT)
+    g.a.lsr_x_imm(BL_TMP, out_u32, 32u32)
+    g.a.cbnz_x(BL_TMP, bail)
+}
+
+/// Guard that both `raw_a` and `raw_b` are TAG_INT; leaves zero-extended u32 payloads in `out_a`, `out_b`.
+priv fn bl_guard_int2(mut g: BaselineGen, raw_a: u32, raw_b: u32, out_a: u32, out_b: u32) {
+    let bail: u64 = bl_bail_lbl(mut g)
+    g.a.eor_x(out_a, raw_a, BL_R_TAG_INT)
+    g.a.eor_x(out_b, raw_b, BL_R_TAG_INT)
+    g.a.orr_x(BL_TMP, out_a, out_b)
+    g.a.lsr_x_imm(BL_TMP, BL_TMP, 32u32)
+    g.a.cbnz_x(BL_TMP, bail)
+}
+
+/// Check that signed i64 in `val_reg` fits in signed i32; bail if not.
+priv fn bl_guard_i32_range(mut g: BaselineGen, val_reg: u32) {
+    let bail: u64 = bl_bail_lbl(mut g)
+    g.a.sxtw(BL_TMP, val_reg)
+    g.a.cmp_x(BL_TMP, val_reg)
+    g.a.b_cond(COND_NE, bail)
+}
+
+/// Read bytecode reg `r` as a sign-extended i64 into `dst` (or return a cached hw reg directly!).
+/// Uses 0 loads and 0 guards on cache hit; 1 load + 1 sxtw + 0 guards on known_int hit.
+priv fn bl_read_sext(mut g: BaselineGen, r: u64, dst: u32) -> u32 {
+    if bl_cache_find(g, r) is .Some(hit) {
+        if hit.1 {
+            return hit.0
+        }
+        g.a.sxtw(dst, hit.0)
+        return dst
+    }
+    if bl_is_known_int(g, r) {
+        bl_load_reg(mut g, dst, r)
+        g.a.sxtw(dst, dst)
+        return dst
+    }
+    bl_load_reg(mut g, BL_T0, r)
+    bl_guard_int1(mut g, BL_T0, dst)
+    g.a.sxtw(dst, dst)
+    bl_mark_int(mut g, r)
+    dst
+}
+
+/// Read bytecode reg `r` as a zero-extended u32 into `dst` (or return a cached u32 hw reg directly!).
+priv fn bl_read_u32(mut g: BaselineGen, r: u64, dst: u32) -> u32 {
+    if bl_cache_find(g, r) is .Some(hit) {
+        if !hit.1 {
+            return hit.0
+        }
+        g.a.lsl_x_imm(dst, hit.0, 32u32)
+        g.a.lsr_x_imm(dst, dst, 32u32)
+        return dst
+    }
+    if bl_is_known_int(g, r) {
+        bl_load_reg(mut g, dst, r)
+        g.a.lsl_x_imm(dst, dst, 32u32)
+        g.a.lsr_x_imm(dst, dst, 32u32)
+        return dst
+    }
+    bl_load_reg(mut g, BL_T0, r)
+    bl_guard_int1(mut g, BL_T0, dst)
+    bl_mark_int(mut g, r)
+    dst
+}
+
+/// Read bytecode reg `r` where only the low 32 bits matter (shifts, AND with u32 imm).
+/// Returns cached hw reg directly (0 insns), or 1 load on known_int hit!
+priv fn bl_read_low32(mut g: BaselineGen, r: u64, dst: u32) -> u32 {
+    if bl_cache_find(g, r) is .Some(hit) {
+        return hit.0
+    }
+    if bl_is_known_int(g, r) {
+        bl_load_reg(mut g, dst, r)
+        return dst
+    }
+    bl_load_reg(mut g, BL_T0, r)
+    bl_guard_int1(mut g, BL_T0, dst)
+    bl_mark_int(mut g, r)
+    dst
+}
+
+/// Read two bytecode regs as sign-extended i64s into `(reg_b, reg_c)`.
+/// Uses fused 5-insn dual guard when neither is known_int, else cache/known_int fast paths.
+priv fn bl_read_two_sext(mut g: BaselineGen, rb: u64, rc: u64, dst_b: u32, dst_c: u32) -> (u32, u32) {
+    if !bl_is_known_int(g, rb) && !bl_is_known_int(g, rc)
+        && bl_cache_find(g, rb).is_none() && bl_cache_find(g, rc).is_none()
+    {
+        bl_load_reg(mut g, BL_T0, rb)
+        bl_load_reg(mut g, BL_TMP, rc)
+        bl_guard_int2(mut g, BL_T0, BL_TMP, dst_b, dst_c)
+        g.a.sxtw(dst_b, dst_b)
+        g.a.sxtw(dst_c, dst_c)
+        bl_mark_int(mut g, rb)
+        bl_mark_int(mut g, rc)
+        return (dst_b, dst_c)
+    }
+    let hb: u32 = bl_read_sext(mut g, rb, dst_b)
+    let hc: u32 = bl_read_sext(mut g, rc, dst_c)
+    (hb, hc)
+}
+
+/// Read two bytecode regs as zero-extended u32s into `(reg_b, reg_c)`.
+priv fn bl_read_two_u32(mut g: BaselineGen, rb: u64, rc: u64, dst_b: u32, dst_c: u32) -> (u32, u32) {
+    if !bl_is_known_int(g, rb) && !bl_is_known_int(g, rc)
+        && bl_cache_find(g, rb).is_none() && bl_cache_find(g, rc).is_none()
+    {
+        bl_load_reg(mut g, BL_T0, rb)
+        bl_load_reg(mut g, BL_TMP, rc)
+        bl_guard_int2(mut g, BL_T0, BL_TMP, dst_b, dst_c)
+        bl_mark_int(mut g, rb)
+        bl_mark_int(mut g, rc)
+        return (dst_b, dst_c)
+    }
+    let hb: u32 = bl_read_u32(mut g, rb, dst_b)
+    let hc: u32 = bl_read_u32(mut g, rc, dst_c)
+    (hb, hc)
+}
+
+/// Read two bytecode regs where only low 32 bits matter (32-bit shifts).
+priv fn bl_read_two_low32(mut g: BaselineGen, rb: u64, rc: u64, dst_b: u32, dst_c: u32) -> (u32, u32) {
+    if !bl_is_known_int(g, rb) && !bl_is_known_int(g, rc)
+        && bl_cache_find(g, rb).is_none() && bl_cache_find(g, rc).is_none()
+    {
+        bl_load_reg(mut g, BL_T0, rb)
+        bl_load_reg(mut g, BL_TMP, rc)
+        bl_guard_int2(mut g, BL_T0, BL_TMP, dst_b, dst_c)
+        bl_mark_int(mut g, rb)
+        bl_mark_int(mut g, rc)
+        return (dst_b, dst_c)
+    }
+    let hb: u32 = bl_read_low32(mut g, rb, dst_b)
+    let hc: u32 = bl_read_low32(mut g, rc, dst_c)
+    (hb, hc)
+}
+
+/// Write-through store of a verified sign-extended i32 in `val_reg` to `regs[ra]`,
+/// preserving `val_reg` intact and caching `(ra, sext=true)`.
+priv fn bl_write_sext(mut g: BaselineGen, ra: u64, val_reg: u32) {
+    bl_cache_put(mut g, ra, val_reg, true)
+    g.a.lsl_x_imm(BL_T4, val_reg, 32u32)
+    g.a.lsr_x_imm(BL_T4, BL_T4, 32u32)
+    g.a.orr_x(BL_T4, BL_T4, BL_R_TAG_INT)
+    bl_store_reg(mut g, BL_T4, ra)
+    bl_mark_int(mut g, ra)
+}
+
+/// Write-through store of a zero-extended u32 in `val_reg` (bits 32..63 == 0) to `regs[ra]`,
+/// preserving `val_reg` intact and caching `(ra, sext=false)`. Only 1-insn boxing!
+priv fn bl_write_u32(mut g: BaselineGen, ra: u64, val_reg: u32) {
+    bl_cache_put(mut g, ra, val_reg, false)
+    g.a.orr_x(BL_T4, val_reg, BL_R_TAG_INT)
+    bl_store_reg(mut g, BL_T4, ra)
+    bl_mark_int(mut g, ra)
+}
+
+/// Emit step-budget check before a backward jump (`target_pc <= cur_pc`).
+priv fn bl_check_backedge_budget(mut g: BaselineGen) {
+    let budget_bail: u64 = bl_budget_lbl(mut g)
+    let ok_lbl: u64 = g.a.new_label()
+    g.a.add_x_imm(BL_R_STEPS, BL_R_STEPS, 1u32)
+    g.a.cbz_x(BL_R_BUDGET, ok_lbl)
+    g.a.cmp_x(BL_R_STEPS, BL_R_BUDGET)
+    g.a.b_cond(COND_GT, budget_bail)
+    g.a.bind(ok_lbl)
+}
+
+/// Jump to `target_pc`, charging a step if backward (`target_pc <= cur_pc`).
+priv fn bl_emit_jump(mut g: BaselineGen, target_pc: u64) {
+    if target_pc <= g.cur_pc {
+        bl_check_backedge_budget(mut g)
+    }
+    g.a.b(g.pc_labels[target_pc])
+}
+
+/// Conditional jump to `target_pc` when `cc` holds (charges step on backward edge only when taken).
+priv fn bl_emit_cond_jump(mut g: BaselineGen, cc: u32, target_pc: u64) {
+    if target_pc > g.cur_pc {
+        g.a.b_cond(cc, g.pc_labels[target_pc])
+        return
+    }
+    let skip_lbl: u64 = g.a.new_label()
+    let inv_cc: u32 = match cc {
+        COND_EQ => COND_NE,
+        COND_NE => COND_EQ,
+        COND_LT => COND_GE,
+        COND_GE => COND_LT,
+        COND_LE => COND_GT,
+        COND_GT => COND_LE,
+        COND_HS => COND_LO,
+        COND_LO => COND_HS,
+        _ => COND_NE,
+    }
+    g.a.b_cond(inv_cc, skip_lbl)
+    bl_check_backedge_budget(mut g)
+    g.a.b(g.pc_labels[target_pc])
+    g.a.bind(skip_lbl)
+}
+
+/// Store VAL_TRUE if `cc` holds else VAL_FALSE into `R[ra]`.
+priv fn bl_emit_store_bool(mut g: BaselineGen, cc: u32, ra: u64) {
+    let true_lbl: u64 = g.a.new_label()
+    let done_lbl: u64 = g.a.new_label()
+    g.a.b_cond(cc, true_lbl)
+    g.a.mov_imm64(BL_T0, bloodjs.VAL_FALSE)
+    g.a.b(done_lbl)
+    g.a.bind(true_lbl)
+    g.a.mov_imm64(BL_T0, bloodjs.VAL_TRUE)
+    g.a.bind(done_lbl)
+    bl_store_reg(mut g, BL_T0, ra)
+    bl_cache_invalidate(mut g, ra)
+    bl_clear_int(mut g, ra)
+}
+
+/// Compare signed i64 in `lhs` against compile-time `i32` constant `kv`.
+priv fn bl_cmp_sext_imm(mut g: BaselineGen, lhs: u32, kv: i32) {
+    if kv >= 0i32 && kv <= 4095i32 {
+        g.a.cmp_x_imm(lhs, kv.to_u32())
+    } else {
+        g.a.mov_imm64(BL_T2, i32_sext_u64(kv))
+        g.a.cmp_x(lhs, BL_T2)
+    }
+}
+
+/// Emit `R[ra] = R[rb] (op) imm_i32` for ADD/SUB/MUL with i32 overflow & -0 guards.
+priv fn bl_emit_arith_imm(mut g: BaselineGen, kind: u8, ra: u64, rb: u64, imm_i32: i32) {
+    let hb: u32 = bl_read_sext(mut g, rb, BL_T1)
+    if kind == bloodjs.OP_ADD {
+        if imm_i32 >= 0i32 && imm_i32 <= 4095i32 {
+            g.a.add_x_imm(BL_T3, hb, imm_i32.to_u32())
+        } else {
+            g.a.mov_imm64(BL_T2, i32_sext_u64(imm_i32))
+            g.a.add_x(BL_T3, hb, BL_T2)
+        }
+        bl_guard_i32_range(mut g, BL_T3)
+    } else if kind == bloodjs.OP_SUB {
+        if imm_i32 >= 0i32 && imm_i32 <= 4095i32 {
+            g.a.sub_x_imm(BL_T3, hb, imm_i32.to_u32())
+        } else {
+            g.a.mov_imm64(BL_T2, i32_sext_u64(imm_i32))
+            g.a.sub_x(BL_T3, hb, BL_T2)
+        }
+        bl_guard_i32_range(mut g, BL_T3)
+    } else {
+        // MUL: guard i32 range and -0 (product == 0 && (lhs | rhs) < 0)
+        g.a.mov_imm64(BL_T2, i32_sext_u64(imm_i32))
+        g.a.mul_x(BL_T3, hb, BL_T2)
+        bl_guard_i32_range(mut g, BL_T3)
+        let nz_lbl: u64 = g.a.new_label()
+        let bail: u64 = bl_bail_lbl(mut g)
+        g.a.cbnz_x(BL_T3, nz_lbl)
+        g.a.orr_x(BL_TMP, hb, BL_T2)
+        g.a.cmp_x_imm(BL_TMP, 0u32)
+        g.a.b_cond(COND_LT, bail)
+        g.a.bind(nz_lbl)
+    }
+    bl_write_sext(mut g, ra, BL_T3)
+}
+
+/// Classify truthiness of `BL_T0` into `truthy_lbl` / `falsy_lbl`, bailing on complex types.
+priv fn bl_emit_truthy_branch(mut g: BaselineGen, truthy_lbl: u64, falsy_lbl: u64) {
+    let bail: u64 = bl_bail_lbl(mut g)
+    g.a.mov_imm64(BL_T1, bloodjs.VAL_TRUE)
+    g.a.cmp_x(BL_T0, BL_T1)
+    g.a.b_cond(COND_EQ, truthy_lbl)
+    g.a.mov_imm64(BL_T1, bloodjs.VAL_FALSE)
+    g.a.cmp_x(BL_T0, BL_T1)
+    g.a.b_cond(COND_EQ, falsy_lbl)
+    g.a.mov_imm64(BL_T1, bloodjs.VAL_NULL)
+    g.a.cmp_x(BL_T0, BL_T1)
+    g.a.b_cond(COND_EQ, falsy_lbl)
+    g.a.mov_imm64(BL_T1, bloodjs.VAL_UNDEFINED)
+    g.a.cmp_x(BL_T0, BL_T1)
+    g.a.b_cond(COND_EQ, falsy_lbl)
+    // Check TAG_INT
+    g.a.eor_x(BL_T1, BL_T0, BL_R_TAG_INT)
+    g.a.lsr_x_imm(BL_TMP, BL_T1, 32u32)
+    g.a.cbnz_x(BL_TMP, bail)
+    g.a.cbz_x(BL_T1, falsy_lbl)
+    g.a.b(truthy_lbl)
+}
+
+// ---------------------------------------------------------------------------
+// 1-Pass Template Emitter (per bytecode instruction)
+// ---------------------------------------------------------------------------
+
+priv fn bl_emit_insn(mut g: BaselineGen, proto: bloodjs.RuntimeProto, ins: u64) {
+    let op: u8 = bloodjs.dec_op(ins)
+    let ra: u64 = bloodjs.dec_a(ins)
+    let rb: u64 = bloodjs.dec_b(ins)
+    let rc: u64 = bloodjs.dec_c(ins)
+    let imm: u32 = bloodjs.dec_imm(ins)
+    let imm_u64: u64 = imm.to_u64()
+
+    match op {
+        bloodjs.OP_NOP => {},
+
+        // --- Moves & Constants ---
+        bloodjs.OP_MOVE => {
+            if ra == rb { return }
+            if bl_cache_find(g, rb) is .Some(hit) {
+                if hit.1 {
+                    bl_write_sext(mut g, ra, hit.0)
+                } else {
+                    bl_write_u32(mut g, ra, hit.0)
+                }
+                return
+            }
+            bl_load_reg(mut g, BL_T0, rb)
+            bl_store_reg(mut g, BL_T0, ra)
+            bl_cache_invalidate(mut g, ra)
+            if bl_is_known_int(g, rb) {
+                bl_mark_int(mut g, ra)
+            } else {
+                bl_clear_int(mut g, ra)
+            }
+        },
+        bloodjs.OP_LOAD_K => {
+            if imm_u64 < proto.consts.len() {
+                let kv: u64 = proto.consts[imm_u64]
+                if bloodjs.is_int(kv) {
+                    let iv: i32 = bloodjs.as_i32_raw(kv)
+                    if iv >= 0i32 && iv <= 65535i32 {
+                        g.a.movz_x(BL_T1, iv.to_u32())
+                    } else {
+                        g.a.mov_imm64(BL_T1, i32_sext_u64(iv))
+                    }
+                    bl_cache_put(mut g, ra, BL_T1, true)
+                    g.a.mov_imm64(BL_T0, kv)
+                    bl_store_reg(mut g, BL_T0, ra)
+                    bl_mark_int(mut g, ra)
+                } else {
+                    g.a.mov_imm64(BL_T0, kv)
+                    bl_store_reg(mut g, BL_T0, ra)
+                    bl_cache_invalidate(mut g, ra)
+                    bl_clear_int(mut g, ra)
+                }
+            } else {
+                let bail: u64 = bl_bail_lbl(mut g)
+                g.a.b(bail)
+                bl_reset_bb(mut g)
+            }
+        },
+        bloodjs.OP_LOAD_INT => {
+            let iv: i32 = imm.to_i32()
+            if iv >= 0i32 && iv <= 65535i32 {
+                g.a.movz_x(BL_T1, iv.to_u32())
+                bl_write_u32(mut g, ra, BL_T1)
+            } else {
+                g.a.mov_imm64(BL_T1, i32_sext_u64(iv))
+                bl_cache_put(mut g, ra, BL_T1, true)
+                g.a.mov_imm64(BL_T0, bloodjs.TAG_INT | imm_u64)
+                bl_store_reg(mut g, BL_T0, ra)
+                bl_mark_int(mut g, ra)
+            }
+        },
+        bloodjs.OP_LOAD_PRIM => {
+            g.a.mov_imm64(BL_T0, bloodjs.TAG_PRIM | rb)
+            bl_store_reg(mut g, BL_T0, ra)
+            bl_cache_invalidate(mut g, ra)
+            bl_clear_int(mut g, ra)
+        },
+
+        // --- Fast-path i32 Arithmetic ---
+        bloodjs.OP_ADD => {
+            let (hb, hc) = bl_read_two_sext(mut g, rb, rc, BL_T1, BL_T2)
+            g.a.add_x(BL_T3, hb, hc)
+            bl_guard_i32_range(mut g, BL_T3)
+            bl_write_sext(mut g, ra, BL_T3)
+        },
+        bloodjs.OP_SUB => {
+            let (hb, hc) = bl_read_two_sext(mut g, rb, rc, BL_T1, BL_T2)
+            g.a.sub_x(BL_T3, hb, hc)
+            bl_guard_i32_range(mut g, BL_T3)
+            bl_write_sext(mut g, ra, BL_T3)
+        },
+        bloodjs.OP_MUL => {
+            let (hb, hc) = bl_read_two_sext(mut g, rb, rc, BL_T1, BL_T2)
+            g.a.mul_x(BL_T3, hb, hc)
+            bl_guard_i32_range(mut g, BL_T3)
+            let nz_lbl: u64 = g.a.new_label()
+            let bail: u64 = bl_bail_lbl(mut g)
+            g.a.cbnz_x(BL_T3, nz_lbl)
+            g.a.orr_x(BL_TMP, hb, hc)
+            g.a.cmp_x_imm(BL_TMP, 0u32)
+            g.a.b_cond(COND_LT, bail)
+            g.a.bind(nz_lbl)
+            bl_write_sext(mut g, ra, BL_T3)
+        },
+        bloodjs.OP_ADD_I32 => {
+            bl_emit_arith_imm(mut g, bloodjs.OP_ADD, ra, rb, imm.to_i32())
+        },
+        bloodjs.OP_SUB_I32 => {
+            bl_emit_arith_imm(mut g, bloodjs.OP_SUB, ra, rb, imm.to_i32())
+        },
+        bloodjs.OP_MUL_I32 => {
+            bl_emit_arith_imm(mut g, bloodjs.OP_MUL, ra, rb, imm.to_i32())
+        },
+        bloodjs.OP_ADD_RK | bloodjs.OP_SUB_RK | bloodjs.OP_MUL_RK => {
+            if imm_u64 < proto.consts.len() {
+                if const_as_i32(proto.consts[imm_u64]) is .Some(kv) {
+                    let kind: u8 = if op == bloodjs.OP_ADD_RK { bloodjs.OP_ADD }
+                        else if op == bloodjs.OP_SUB_RK { bloodjs.OP_SUB }
+                        else { bloodjs.OP_MUL }
+                    bl_emit_arith_imm(mut g, kind, ra, rb, kv)
+                    return
+                }
+            }
+            let bail: u64 = bl_bail_lbl(mut g)
+            g.a.b(bail)
+            bl_reset_bb(mut g)
+        },
+        bloodjs.OP_SUB_KR => {
+            if imm_u64 < proto.consts.len() {
+                if const_as_i32(proto.consts[imm_u64]) is .Some(kv) {
+                    let hb: u32 = bl_read_sext(mut g, rb, BL_T1)
+                    g.a.mov_imm64(BL_T2, i32_sext_u64(kv))
+                    g.a.sub_x(BL_T3, BL_T2, hb)
+                    bl_guard_i32_range(mut g, BL_T3)
+                    bl_write_sext(mut g, ra, BL_T3)
+                    return
+                }
+            }
+            let bail: u64 = bl_bail_lbl(mut g)
+            g.a.b(bail)
+            bl_reset_bb(mut g)
+        },
+        bloodjs.OP_INC_REG => {
+            let ha: u32 = bl_read_sext(mut g, ra, BL_T1)
+            g.a.add_x_imm(BL_T3, ha, 1u32)
+            bl_guard_i32_range(mut g, BL_T3)
+            bl_write_sext(mut g, ra, BL_T3)
+        },
+        bloodjs.OP_DEC_REG => {
+            let ha: u32 = bl_read_sext(mut g, ra, BL_T1)
+            g.a.sub_x_imm(BL_T3, ha, 1u32)
+            bl_guard_i32_range(mut g, BL_T3)
+            bl_write_sext(mut g, ra, BL_T3)
+        },
+        bloodjs.OP_NEG => {
+            let bail: u64 = bl_bail_lbl(mut g)
+            let hb: u32 = bl_read_sext(mut g, rb, BL_T1)
+            // -0 must become -0.0 (f64), so bail on 0
+            g.a.cbz_x(hb, bail)
+            g.a.mov_x(BL_T3, hb)
+            g.a.neg_x(BL_T3)
+            // -(-2147483648) overflows i32 -> bail
+            bl_guard_i32_range(mut g, BL_T3)
+            bl_write_sext(mut g, ra, BL_T3)
+        },
+
+        // --- Bitwise & Shifts ---
+        bloodjs.OP_BIT_AND => {
+            let (hb, hc) = bl_read_two_u32(mut g, rb, rc, BL_T1, BL_T2)
+            g.a.and_x(BL_T3, hb, hc)
+            bl_write_u32(mut g, ra, BL_T3)
+        },
+        bloodjs.OP_BIT_OR => {
+            let (hb, hc) = bl_read_two_u32(mut g, rb, rc, BL_T1, BL_T2)
+            g.a.orr_x(BL_T3, hb, hc)
+            bl_write_u32(mut g, ra, BL_T3)
+        },
+        bloodjs.OP_BIT_XOR => {
+            let (hb, hc) = bl_read_two_u32(mut g, rb, rc, BL_T1, BL_T2)
+            g.a.eor_x(BL_T3, hb, hc)
+            bl_write_u32(mut g, ra, BL_T3)
+        },
+        bloodjs.OP_BIT_NOT => {
+            let hb: u32 = bl_read_low32(mut g, rb, BL_T1)
+            g.a.mov_x(BL_T3, hb)
+            g.a.mvn_x(BL_T3)
+            g.a.lsl_x_imm(BL_T3, BL_T3, 32u32)
+            g.a.lsr_x_imm(BL_T3, BL_T3, 32u32)
+            bl_write_u32(mut g, ra, BL_T3)
+        },
+        bloodjs.OP_BIT_AND_I32 => {
+            let hb: u32 = bl_read_low32(mut g, rb, BL_T1)
+            if imm <= 65535u32 {
+                g.a.movz_x(BL_T2, imm)
+            } else {
+                g.a.mov_imm64(BL_T2, imm_u64)
+            }
+            g.a.and_x(BL_T3, hb, BL_T2)
+            bl_write_u32(mut g, ra, BL_T3)
+        },
+        bloodjs.OP_SHL => {
+            let (hb, hc) = bl_read_two_low32(mut g, rb, rc, BL_T1, BL_T2)
+            g.a.lslv_w(BL_T3, hb, hc)
+            bl_write_u32(mut g, ra, BL_T3)
+        },
+        bloodjs.OP_SHR => {
+            let (hb, hc) = bl_read_two_low32(mut g, rb, rc, BL_T1, BL_T2)
+            g.a.asrv_w(BL_T3, hb, hc)
+            bl_write_u32(mut g, ra, BL_T3)
+        },
+        bloodjs.OP_USHR => {
+            let bail: u64 = bl_bail_lbl(mut g)
+            let (hb, hc) = bl_read_two_low32(mut g, rb, rc, BL_T1, BL_T2)
+            g.a.lsrv_w(BL_T3, hb, hc)
+            // Unsigned result >= 2^31 does not fit signed TAG_INT -> bail to VM for f64
+            g.a.lsr_x_imm(BL_TMP, BL_T3, 31u32)
+            g.a.cbnz_x(BL_TMP, bail)
+            bl_write_u32(mut g, ra, BL_T3)
+        },
+        bloodjs.OP_USHR_I32 => {
+            let bail: u64 = bl_bail_lbl(mut g)
+            let hb: u32 = bl_read_low32(mut g, rb, BL_T1)
+            g.a.movz_x(BL_T2, imm & 31u32)
+            g.a.lsrv_w(BL_T3, hb, BL_T2)
+            g.a.lsr_x_imm(BL_TMP, BL_T3, 31u32)
+            g.a.cbnz_x(BL_TMP, bail)
+            bl_write_u32(mut g, ra, BL_T3)
+        },
+        bloodjs.OP_NOT => {
+            let truthy_lbl: u64 = g.a.new_label()
+            let falsy_lbl: u64 = g.a.new_label()
+            let done_lbl: u64 = g.a.new_label()
+            bl_load_reg(mut g, BL_T0, rb)
+            bl_emit_truthy_branch(mut g, truthy_lbl, falsy_lbl)
+            g.a.bind(truthy_lbl)
+            g.a.mov_imm64(BL_T0, bloodjs.VAL_FALSE)
+            g.a.b(done_lbl)
+            g.a.bind(falsy_lbl)
+            g.a.mov_imm64(BL_T0, bloodjs.VAL_TRUE)
+            g.a.bind(done_lbl)
+            bl_store_reg(mut g, BL_T0, ra)
+            bl_cache_invalidate(mut g, ra)
+            bl_clear_int(mut g, ra)
+        },
+
+        // --- Comparisons ---
+        bloodjs.OP_LT | bloodjs.OP_LE | bloodjs.OP_GT | bloodjs.OP_GE => {
+            let (hb, hc) = bl_read_two_sext(mut g, rb, rc, BL_T1, BL_T2)
+            g.a.cmp_x(hb, hc)
+            let cc: u32 = match op {
+                bloodjs.OP_LT => COND_LT,
+                bloodjs.OP_LE => COND_LE,
+                bloodjs.OP_GT => COND_GT,
+                _ => COND_GE,
+            }
+            bl_emit_store_bool(mut g, cc, ra)
+        },
+        bloodjs.OP_EQ | bloodjs.OP_NE | bloodjs.OP_SEQ | bloodjs.OP_SNE => {
+            let (hb, hc) = bl_read_two_sext(mut g, rb, rc, BL_T1, BL_T2)
+            g.a.cmp_x(hb, hc)
+            let cc: u32 = if op == bloodjs.OP_EQ || op == bloodjs.OP_SEQ { COND_EQ } else { COND_NE }
+            bl_emit_store_bool(mut g, cc, ra)
+        },
+
+        // --- Control Flow ---
+        bloodjs.OP_JMP => {
+            bl_emit_jump(mut g, imm_u64)
+            bl_reset_bb(mut g)
+        },
+        bloodjs.OP_JMP_FALSE => {
+            if bl_cache_find(g, ra) is .Some(hit) {
+                g.a.cmp_x_imm(hit.0, 0u32)
+                bl_emit_cond_jump(mut g, COND_EQ, imm_u64)
+                return
+            }
+            let taken_lbl: u64 = g.a.new_label()
+            let fall_lbl: u64 = g.a.new_label()
+            bl_load_reg(mut g, BL_T0, ra)
+            bl_emit_truthy_branch(mut g, fall_lbl, taken_lbl)
+            g.a.bind(taken_lbl)
+            bl_emit_jump(mut g, imm_u64)
+            g.a.bind(fall_lbl)
+        },
+        bloodjs.OP_JMP_TRUE => {
+            if bl_cache_find(g, ra) is .Some(hit) {
+                g.a.cmp_x_imm(hit.0, 0u32)
+                bl_emit_cond_jump(mut g, COND_NE, imm_u64)
+                return
+            }
+            let taken_lbl: u64 = g.a.new_label()
+            let fall_lbl: u64 = g.a.new_label()
+            bl_load_reg(mut g, BL_T0, ra)
+            bl_emit_truthy_branch(mut g, taken_lbl, fall_lbl)
+            g.a.bind(taken_lbl)
+            bl_emit_jump(mut g, imm_u64)
+            g.a.bind(fall_lbl)
+        },
+        bloodjs.OP_JMP_NULLISH => {
+            if bl_is_known_int(g, ra) {
+                // Known TAG_INT can never be null or undefined!
+                return
+            }
+            let taken_lbl: u64 = g.a.new_label()
+            let fall_lbl: u64 = g.a.new_label()
+            bl_load_reg(mut g, BL_T0, ra)
+            g.a.mov_imm64(BL_T1, bloodjs.VAL_UNDEFINED)
+            g.a.cmp_x(BL_T0, BL_T1)
+            g.a.b_cond(COND_EQ, taken_lbl)
+            g.a.mov_imm64(BL_T1, bloodjs.VAL_NULL)
+            g.a.cmp_x(BL_T0, BL_T1)
+            g.a.b_cond(COND_NE, fall_lbl)
+            g.a.bind(taken_lbl)
+            bl_emit_jump(mut g, imm_u64)
+            g.a.bind(fall_lbl)
+        },
+
+        // --- Fused Register-Register Compare-and-Jump ---
+        bloodjs.OP_JMP_LT | bloodjs.OP_JMP_GE | bloodjs.OP_JMP_LE | bloodjs.OP_JMP_GT => {
+            let (ha, hb) = bl_read_two_sext(mut g, ra, rb, BL_T1, BL_T2)
+            g.a.cmp_x(ha, hb)
+            let cc: u32 = match op {
+                bloodjs.OP_JMP_LT => COND_LT,
+                bloodjs.OP_JMP_GE => COND_GE,
+                bloodjs.OP_JMP_LE => COND_LE,
+                _ => COND_GT,
+            }
+            bl_emit_cond_jump(mut g, cc, imm_u64)
+        },
+        bloodjs.OP_JMP_SEQ | bloodjs.OP_JMP_SNE => {
+            let (ha, hb) = bl_read_two_sext(mut g, ra, rb, BL_T1, BL_T2)
+            g.a.cmp_x(ha, hb)
+            let cc: u32 = if op == bloodjs.OP_JMP_SEQ { COND_EQ } else { COND_NE }
+            bl_emit_cond_jump(mut g, cc, imm_u64)
+        },
+
+        // --- Fused Register-Const Compare-and-Jump ---
+        bloodjs.OP_JMP_LT_K | bloodjs.OP_JMP_GE_K | bloodjs.OP_JMP_LE_K | bloodjs.OP_JMP_GT_K
+        | bloodjs.OP_JMP_NLE_K | bloodjs.OP_JMP_NGE_K | bloodjs.OP_JMP_SEQ_K | bloodjs.OP_JMP_SNE_K => {
+            if rb < proto.consts.len() {
+                if const_as_i32(proto.consts[rb]) is .Some(kv) {
+                    let ha: u32 = bl_read_sext(mut g, ra, BL_T1)
+                    bl_cmp_sext_imm(mut g, ha, kv)
+                    let cc: u32 = match op {
+                        bloodjs.OP_JMP_LT_K | bloodjs.OP_JMP_NGE_K => COND_LT,
+                        bloodjs.OP_JMP_GE_K => COND_GE,
+                        bloodjs.OP_JMP_LE_K => COND_LE,
+                        bloodjs.OP_JMP_GT_K | bloodjs.OP_JMP_NLE_K => COND_GT,
+                        bloodjs.OP_JMP_SEQ_K => COND_EQ,
+                        _ => COND_NE,
+                    }
+                    bl_emit_cond_jump(mut g, cc, imm_u64)
+                    return
+                }
+            }
+            let bail: u64 = bl_bail_lbl(mut g)
+            g.a.b(bail)
+            bl_reset_bb(mut g)
+        },
+
+        // --- Ultra-tight Fused For-Loop Increment-and-Branch ---
+        bloodjs.OP_FOR_LT_INC | bloodjs.OP_FOR_LE_INC => {
+            // Guard both R[a] and R[b] are TAG_INT and R[a]+1 fits i32 BEFORE mutating R[a].
+            let (ha, hb) = bl_read_two_sext(mut g, ra, rb, BL_T1, BL_T2)
+            g.a.add_x_imm(BL_T3, ha, 1u32)
+            bl_guard_i32_range(mut g, BL_T3)
+            // Keep limit safe if hb was in a cache register that bl_write_sext might evict
+            let lim_reg: u32 = if hb == BL_C0 || hb == BL_C1 {
+                g.a.mov_x(BL_T2, hb)
+                BL_T2
+            } else {
+                hb
+            }
+            bl_write_sext(mut g, ra, BL_T3)
+            g.a.cmp_x(BL_T3, lim_reg)
+            let cc: u32 = if op == bloodjs.OP_FOR_LT_INC { COND_LT } else { COND_LE }
+            bl_emit_cond_jump(mut g, cc, imm_u64)
+        },
+        bloodjs.OP_FOR_LT_INC_K | bloodjs.OP_FOR_LE_INC_K => {
+            if rb < proto.consts.len() {
+                if const_as_i32(proto.consts[rb]) is .Some(kv) {
+                    let ha: u32 = bl_read_sext(mut g, ra, BL_T1)
+                    g.a.add_x_imm(BL_T3, ha, 1u32)
+                    bl_guard_i32_range(mut g, BL_T3)
+                    bl_write_sext(mut g, ra, BL_T3)
+                    bl_cmp_sext_imm(mut g, BL_T3, kv)
+                    let cc: u32 = if op == bloodjs.OP_FOR_LT_INC_K { COND_LT } else { COND_LE }
+                    bl_emit_cond_jump(mut g, cc, imm_u64)
+                    return
+                }
+            }
+            let bail: u64 = bl_bail_lbl(mut g)
+            g.a.b(bail)
+            bl_reset_bb(mut g)
+        },
+
+        // --- Returns ---
+        bloodjs.OP_RET => {
+            bl_load_reg(mut g, BL_T0, ra)
+            bl_str_x(mut g.a, BL_T0, BL_R_OUT, 8u32)
+            g.a.movz_x(0u32, g.cur_pc.to_u32())
+            g.a.b(g.epilogue_lbl)
+            bl_reset_bb(mut g)
+        },
+        bloodjs.OP_RET_UNDEF => {
+            g.a.mov_imm64(BL_T0, bloodjs.VAL_UNDEFINED)
+            bl_str_x(mut g.a, BL_T0, BL_R_OUT, 8u32)
+            g.a.movz_x(0u32, g.cur_pc.to_u32())
+            g.a.b(g.epilogue_lbl)
+            bl_reset_bb(mut g)
+        },
+
+        // --- Any other opcode: clean zero-metadata bailout at current pc ---
+        _ => {
+            let bail: u64 = bl_bail_lbl(mut g)
+            g.a.b(bail)
+            bl_reset_bb(mut g)
+        },
+    }
+}
+
+priv fn bl_emit_function(proto: bloodjs.RuntimeProto, cpu: i32) -> Option<FnAsm> {
+    let code_len: u64 = proto.code.len()
+    if cpu < 0i32 || code_len == 0u64 || code_len > 65535u64 || proto.max_regs == 0u8 {
+        return .None
+    }
+
+    // O(N) jump-target pre-scan (zero IR, zero CFG)
+    let is_target: Vec<bool> = std.Vec.filled(code_len, false)
+    for ins in proto.code {
+        let op: u8 = bloodjs.dec_op(ins)
+        if bloodjs.is_jump(op) {
+            let tgt: u64 = bloodjs.dec_imm(ins).to_u64()
+            if tgt < code_len {
+                is_target[tgt] = true
+            }
+        }
+    }
+
+    let a: FnAsm = FnAsm.new(cpu)
+    let pc_labels: Vec<u64> = Vec.with_capacity(code_len)
+    for _ in 0u64..code_len {
+        pc_labels.push(a.new_label())
+    }
+    let epilogue_lbl: u64 = a.new_label()
+    let bail_epilogue_lbl: u64 = a.new_label()
+    let budget_epilogue_lbl: u64 = a.new_label()
+
+    // Prologue: save callee-saved regs, pin ABI arguments into x19..x24
+    a.enter_min(false, false)
+    a.mov_x(BL_R_REGS, 0u32)
+    a.mov_x(BL_R_CONSTS, 1u32)
+    a.mov_x(BL_R_STEPS, 2u32)
+    a.mov_x(BL_R_BUDGET, 3u32)
+    a.mov_x(BL_R_OUT, 4u32)
+    a.mov_imm64(BL_R_TAG_INT, bloodjs.TAG_INT)
+
+    let g: BaselineGen = BaselineGen {
+        a: move a,
+        pc_labels: move pc_labels,
+        bail_stubs: [],
+        budget_stubs: [],
+        epilogue_lbl,
+        bail_epilogue_lbl,
+        budget_epilogue_lbl,
+        cur_pc: 0u64,
+        cur_bail_lbl: .None,
+        cur_budget_lbl: .None,
+        known_int: 0u64,
+        c0_reg: -1i32,
+        c0_sext: false,
+        c1_reg: -1i32,
+        c1_sext: false,
+        c_next: 0u8,
+    }
+
+    // Single linear pass over bytecode with basic-block tracking
+    for pc in 0u64..code_len {
+        if is_target[pc] {
+            bl_reset_bb(mut g)
+        }
+        g.cur_pc = pc
+        g.cur_bail_lbl = .None
+        g.cur_budget_lbl = .None
+        g.a.bind(g.pc_labels[pc])
+        bl_emit_insn(mut g, proto, proto.code[pc])
+    }
+
+    // Compact 2-insn cold bailout stubs (off the hot path)
+    for st in g.bail_stubs {
+        g.a.bind(st.lbl)
+        g.a.movz_x(0u32, st.pc.to_u32())
+        g.a.b(g.bail_epilogue_lbl)
+    }
+    for st in g.budget_stubs {
+        g.a.bind(st.lbl)
+        g.a.movz_x(0u32, st.pc.to_u32())
+        g.a.b(g.budget_epilogue_lbl)
+    }
+
+    // Shared budget exit epilogue
+    if !g.budget_stubs.is_empty() {
+        g.a.bind(g.budget_epilogue_lbl)
+        g.a.mov_imm64(BL_TMP, pack_exit(BASELINE_EXIT_BUDGET, 0u64))
+        g.a.orr_x(0u32, 0u32, BL_TMP)
+        g.a.b(g.epilogue_lbl)
+    }
+
+    // Shared bail exit epilogue (falls straight through to epilogue_lbl)
+    if !g.bail_stubs.is_empty() {
+        g.a.bind(g.bail_epilogue_lbl)
+        g.a.mov_imm64(BL_TMP, pack_exit(BASELINE_EXIT_BAIL, 0u64))
+        g.a.orr_x(0u32, 0u32, BL_TMP)
+    }
+
+    // Shared epilogue: store updated step count to out[0] and return r0
+    g.a.bind(g.epilogue_lbl)
+    bl_str_x(mut g.a, BL_R_STEPS, BL_R_OUT, 0u32)
+    g.a.leave_min(false, false)
+
+    .Some(move g.a)
+}
+
+/// 1-pass Sparkplug / JSC Baseline compiler for a `RuntimeProto`.
+/// Publishes into the thread-local W^X executable slab (zero mmap/munmap per compile).
+pub fn compile_baseline(proto: bloodjs.RuntimeProto) -> Option<BaselineCode> needs { JitMem } {
+    let cpu: i32 = JitMem.cpu()
+    let .Some(asm) = bl_emit_function(proto, cpu) else { return .None }
+    let .Ok(jc) = try asm.publish() else { return .None }
+    .Some(BaselineCode {
+        addr: jc.addr,
+        alloc_size: jc.alloc_size,
+        code_bytes: jc.code_bytes,
+        max_regs: proto.max_regs,
+        param_count: proto.param_count,
+        const_count: proto.consts.len().to_u32(),
+        insn_count: proto.code.len().to_u32(),
+        owned: true,
+    })
+}
+
+/// 1-pass Baseline compiler publishing directly into an explicit caller-owned `CodeSlab`.
+pub fn compile_baseline_in_slab(proto: bloodjs.RuntimeProto, slab: CodeSlab) -> Option<BaselineCode> needs { JitMem } {
+    let cpu: i32 = JitMem.cpu()
+    let .Some(asm) = bl_emit_function(proto, cpu) else { return .None }
+    let code_bytes: u64 = 0u64
+    let addr: u64 = if asm.x64 {
+        if (try asm.x.finish()) is .Err(_) { return .None }
+        code_bytes = asm.x.code.len()
+        let .Ok(a) = try slab.publish(asm.x.code) else { return .None }
+        a
+    } else {
+        if (try asm.a.resolve_fixups()) is .Err(_) { return .None }
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(asm.a.code.len() * 4u64)
+        for w in asm.a.code { bytes.push_u32_le(w) }
+        code_bytes = bytes.len()
+        let .Ok(a) = try slab.publish(bytes.view_of()) else { return .None }
+        a
+    }
+    let aligned: u64 = (code_bytes + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64
+    .Some(BaselineCode {
+        addr,
+        alloc_size: aligned,
+        code_bytes,
+        max_regs: proto.max_regs,
+        param_count: proto.param_count,
+        const_count: proto.consts.len().to_u32(),
+        insn_count: proto.code.len().to_u32(),
+        owned: false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Execution Engine & Seamless VM Frame Resume
+// ---------------------------------------------------------------------------
+
+/// Execute compiled baseline code directly against a NaN-boxed register file `regs`.
+/// Updates `regs` in-place so on `BASELINE_EXIT_BAIL` the caller / VM can resume at `res.pc`.
+@overflow(wrap)
+pub fn exec_baseline_raw(
+    code: BaselineCode,
+    mut regs: [u64],
+    consts: [u64],
+    steps: i64,
+    budget: i64,
+) -> BaselineResult needs { JitMem } {
+    let n_regs: u64 = regs.len()
+    let n_consts: u64 = consts.len()
+    let regs_bytes: u64 = ((n_regs * 8u64) + 63u64) & 0xFFFF_FFFF_FFFF_FFC0u64
+    let consts_bytes: u64 = ((n_consts * 8u64) + 63u64) & 0xFFFF_FFFF_FFFF_FFC0u64
+    let total_bytes: u64 = regs_bytes + consts_bytes + 64u64
+    let scratch: u64 = JitMem.fn_scratch(if total_bytes < 64u64 { 64u64 } else { total_bytes })
+    if scratch == 0u64 {
+        return BaselineResult { exit_code: BASELINE_EXIT_BAIL, pc: 0u64, value: bloodjs.VAL_UNDEFINED, steps }
+    }
+    let regs_addr: u64 = scratch
+    let consts_addr: u64 = scratch + regs_bytes
+    let out_addr: u64 = consts_addr + consts_bytes
+
+    // Stage regs into aligned native buffer (bit-exact via i32 pairs, zero FP conversion)
+    let reg_words: Vec<i32> = Vec.with_capacity(n_regs * 2u64)
+    for i in 0u64..n_regs {
+        let v: u64 = regs[i]
+        reg_words.push((v & 0xFFFF_FFFFu64).to_u32().to_i32())
+        reg_words.push((v >> 32u64).to_u32().to_i32())
+    }
+    if n_regs > 0u64 {
+        JitMem.buf_copy_i32_in(regs_addr, reg_words.view_of())
+    }
+    if n_consts > 0u64 {
+        let const_words: Vec<i32> = Vec.with_capacity(n_consts * 2u64)
+        for i in 0u64..n_consts {
+            let v: u64 = consts[i]
+            const_words.push((v & 0xFFFF_FFFFu64).to_u32().to_i32())
+            const_words.push((v >> 32u64).to_u32().to_i32())
+        }
+        JitMem.buf_copy_i32_in(consts_addr, const_words.view_of())
+    }
+
+    let raw_ret: i64 = JitMem.call_i64_6(
+        code.addr,
+        regs_addr.to_i64(),
+        consts_addr.to_i64(),
+        steps,
+        budget,
+        out_addr.to_i64(),
+        0i64,
+    )
+
+    // Copy registers back (100% up-to-date for VM bailout resume)
+    if n_regs > 0u64 {
+        JitMem.buf_copy_i32_out(mut reg_words.slice_mut(0u64, n_regs * 2u64), regs_addr)
+        for i in 0u64..n_regs {
+            let lo: u64 = reg_words[i * 2u64].to_u32().to_u64()
+            let hi: u64 = reg_words[i * 2u64 + 1u64].to_u32().to_u64()
+            regs[i] = lo | (hi << 32u64)
+        }
+    }
+
+    // Read 2-word output slot: out[0] = steps, out[1] = return value
+    let out_words: [i32; 4] = [0i32, 0i32, 0i32, 0i32]
+    JitMem.buf_copy_i32_out(mut out_words, out_addr)
+    let out_steps_u: u64 = out_words[0].to_u32().to_u64() | (out_words[1].to_u32().to_u64() << 32u64)
+    let out_val: u64 = out_words[2].to_u32().to_u64() | (out_words[3].to_u32().to_u64() << 32u64)
+
+    let raw_u: u64 = raw_ret.to_u64()
+    let exit_code: u32 = (raw_u >> 32u64).to_u32()
+    let pc: u64 = raw_u & 0xFFFF_FFFFu64
+
+    BaselineResult {
+        exit_code,
+        pc,
+        value: out_val,
+        steps: out_steps_u.to_i64(),
+    }
+}
+
+/// Run the top `CallFrame` of `vm` through compiled baseline code, seamlessly resuming
+/// in the VM interpreter on bailout (with `regs[]` and `pc` already synchronized) or
+/// raising `StepBudgetExceeded` on budget exhaustion.
+pub fn exec_baseline_vm_frame(
+    mut vm: bloodjs.Vm,
+    code: BaselineCode,
+    target_depth: u64,
+) -> u64 needs { JitMem } fails { bloodjs.JsError } {
+    if vm.frames.is_empty() {
+        return bloodjs.VAL_UNDEFINED
+    }
+    let fi: u64 = vm.frames.len() - 1u64
+    let fr: bloodjs.CallFrame = vm.frames[fi]
+    let base: u64 = fr.base
+    let max_regs: u64 = fr.max_regs.to_u64()
+    let end: u64 = base + max_regs
+    let pid: u64 = fr.proto_id.to_u64()
+
+    let res: BaselineResult = exec_baseline_raw(
+        code,
+        mut vm.regs.slice_mut(base, end),
+        vm.protos[pid].consts.view_of(),
+        vm.steps_used.to_i64(),
+        vm.step_budget.to_i64(),
+    )
+    if res.steps > 0i64 {
+        vm.steps_used = res.steps.to_u64()
+    }
+
+    if res.exit_code == BASELINE_EXIT_RET {
+        if vm.finish_jit_ret(target_depth, res.value)? is .Some(v) {
+            return v
+        }
+        return resume_vm_to_depth(mut vm, target_depth)?
+    }
+    if res.exit_code == BASELINE_EXIT_BUDGET {
+        fail bloodjs.JsError.StepBudgetExceeded { limit: vm.step_budget }
+    }
+
+    // BASELINE_EXIT_BAIL: regs[] are already up-to-date; point frame pc to bailing opcode and resume VM
+    vm.frames[fi].pc = res.pc
+    resume_vm_to_depth(mut vm, target_depth)?
+}
+
+priv fn resume_vm_to_depth(mut vm: bloodjs.Vm, target_depth: u64) -> u64 fails { bloodjs.JsError } {
+    loop {
+        match vm.exec_until_jit_event(target_depth, true)? {
+            .Done { val } => return val,
+            .JitEnter { .. } => {},
+        }
+    }
+}
+
+/// Push a call frame for `fn_val(args)` and execute it via compiled `BaselineCode`,
+/// seamlessly falling back to the VM interpreter if any opcode bails.
+pub fn run_baseline_call(
+    mut vm: bloodjs.Vm,
+    code: BaselineCode,
+    fn_val: u64,
+    this_val: u64,
+    args: [u64],
+) -> u64 needs { JitMem } fails { bloodjs.JsError } {
+    let target_depth: u64 = vm.frames.len()
+    if vm.prepare_call_val(fn_val, this_val, args)? is .Some(v) {
+        return v
+    }
+    exec_baseline_vm_frame(mut vm, code, target_depth)?
+}

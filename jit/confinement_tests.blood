@@ -1,0 +1,461 @@
+namespace bloodjs_jit
+
+// Confinement, memory/code-cache limits, step-budget/deadline guards, and HMR fast-path tests.
+
+test "jit confinement: memory_limit enforced on kernel state buffer" {
+    provide { JitMem } {
+        let big_state_src: str = """
+            const A = new Float64Array(1024);
+            export const systems = [{
+                run(ctx) {
+                    let s = 0;
+                    for (let i = 0; i < 1024; i++) {
+                        A[i] = i + ctx.tick;
+                        s += A[i];
+                    }
+                    ctx.hud.score = s;
+                }
+            }];
+        """
+        let tight: JitLimits = JitLimits {
+            memory_limit: 4096u64,
+            max_code_bytes: 1_048_576u64,
+            step_budget: 0u64,
+        }
+        // Direct kernel compile enforces memory_limit on lay.bytes
+        let r1: Result<JitKernel, bloodjs.JsError> = try compile_jit_kernel(big_state_src, .Some(24u64), 0.0, false, [], tight)
+        assert r1 is .Err(bloodjs.JsError.MemoryLimitExceeded { limit: 4096u64, .. })
+
+        // JitGameHost.load_module must NOT silently bypass memory_limit by falling back to VM
+        let h: JitGameHost = JitGameHost.new_with_limits(2u64, tight)?
+        defer h.release()
+        let r2: Result<bool, bloodjs.JsError> = try h.load_module("big.js", big_state_src)
+        assert r2 is .Err(bloodjs.JsError.MemoryLimitExceeded { limit: 4096u64, .. })
+
+        // With enough memory_limit, the exact same module compiles and runs on the JIT
+        let roomy: JitLimits = JitLimits {
+            memory_limit: 65_536u64,
+            max_code_bytes: 1_048_576u64,
+            step_budget: 0u64,
+        }
+        h.set_limits(roomy)?
+        assert h.load_module("big.js", big_state_src)?
+        assert h.native_memory_used() <= 65_536u64
+        let sc: f64 = h.step(1.0 / 60.0)?
+        assert sc == 524800.0
+    }
+}
+
+test "jit confinement: memory_limit enforced on transforms and columns" {
+    provide { JitMem } {
+        let tight: JitLimits = JitLimits {
+            memory_limit: 4096u64,
+            max_code_bytes: 1_048_576u64,
+            step_budget: 0u64,
+        }
+        // 1000 entities * 12 floats * 4 bytes = 48,000 bytes > 4096
+        let r_host: Result<JitGameHost, bloodjs.JsError> = try JitGameHost.new_with_limits(1000u64, tight)
+        assert r_host is .Err(bloodjs.JsError.MemoryLimitExceeded { limit: 4096u64, .. })
+
+        // Small host fits, but registering a large column table fails with MemoryLimitExceeded
+        let h: JitGameHost = JitGameHost.new_with_limits(2u64, tight)?
+        defer h.release()
+        let rows: Vec<i32> = std.Vec.filled(512u64, 0i32)
+        let tfs: Vec<i32> = std.Vec.filled(512u64, 0i32)
+        let cells: Vec<f64> = std.Vec.filled(512u64, 1.0)
+        let before_mem: u64 = h.native_memory_used()
+        let r_col: Result<(), bloodjs.JsError> = try h.register_columns_checked("BigCol", ["hp"], move rows, move tfs, move cells)
+        assert r_col is .Err(bloodjs.JsError.MemoryLimitExceeded { limit: 4096u64, .. })
+        assert h.native_memory_used() == before_mem
+    }
+}
+
+test "jit confinement: max_code_bytes enforced on live JitCode cache" {
+    provide { JitMem } {
+        let src: str = """
+            export const systems = [{
+                run(ctx) {
+                    const t = ctx.transforms;
+                    let s = 0;
+                    for (let i = 0; i < 16; i++) {
+                        t[i] += ctx.dt;
+                        s += t[i];
+                    }
+                    ctx.hud.score = s;
+                }
+            }];
+        """
+        let tiny_code: JitLimits = JitLimits {
+            memory_limit: 16_777_216u64,
+            max_code_bytes: 16u64,
+            step_budget: 0u64,
+        }
+        let r1: Result<JitKernel, bloodjs.JsError> = try compile_jit_kernel(src, .Some(24u64), 0.0, false, [], tiny_code)
+        assert r1 is .Err(bloodjs.JsError.MemoryLimitExceeded { limit: 16u64, .. })
+
+        let h: JitGameHost = JitGameHost.new_with_limits(2u64, tiny_code)?
+        defer h.release()
+        let r2: Result<bool, bloodjs.JsError> = try h.load_module("tiny.js", src)
+        assert r2 is .Err(bloodjs.JsError.MemoryLimitExceeded { limit: 16u64, .. })
+
+        // C-ABI confined export reports -3 for MemoryLimitExceeded
+        let src_bytes: Vec<u8> = std.bytes.of_str(src)
+        let info: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+        let rc: i32 = bjs_jit_run_kernel_confined(src_bytes.view_of(), 2u32, 1u32, 1.0 / 60.0, 0u64, 16_777_216u64, 16u64, 0u64, mut info.items.slice_mut(0u64, 4u64))
+        assert rc == -3i32
+    }
+}
+
+test "jit confinement: step_budget terminates infinite loops and allows bounded JIT kernels" {
+    provide { JitMem } {
+        let confined: JitLimits = JitLimits {
+            memory_limit: 16_777_216u64,
+            max_code_bytes: 1_048_576u64,
+            step_budget: 20_000u64,
+        }
+
+        // 1. Infinite while(true) in system -> routed to VM and terminated with StepBudgetExceeded
+        let inf_sys: str = """
+            export const systems = [{
+                run(ctx) {
+                    while (true) {}
+                }
+            }];
+        """
+        let h1: JitGameHost = JitGameHost.new_with_limits(2u64, confined)?
+        defer h1.release()
+        let jit1: bool = h1.load_module("inf.js", inf_sys)?
+        assert !jit1
+        let s1: Result<f64, bloodjs.JsError> = try h1.step(1.0 / 60.0)
+        assert s1 is .Err(bloodjs.JsError.StepBudgetExceeded { limit: 20_000u64 })
+
+        // 2. Non-advancing while loop in system -> terminated with StepBudgetExceeded
+        let stuck_loop: str = """
+            export const systems = [{
+                run(ctx) {
+                    let i = 0;
+                    let s = 0;
+                    while (i < 10) {
+                        s += 1;
+                    }
+                    ctx.hud.score = s;
+                }
+            }];
+        """
+        let h2: JitGameHost = JitGameHost.new_with_limits(2u64, confined)?
+        defer h2.release()
+        assert !h2.load_module("stuck.js", stuck_loop)?
+        let s2: Result<f64, bloodjs.JsError> = try h2.step(1.0 / 60.0)
+        assert s2 is .Err(bloodjs.JsError.StepBudgetExceeded { limit: 20_000u64 })
+
+        // 3. Infinite loop in top-level module init -> load_module terminates with StepBudgetExceeded
+        let inf_init: str = """
+            while (true) {}
+            export const systems = [{ run(ctx) { ctx.hud.score = 1; } }];
+        """
+        let h3: JitGameHost = JitGameHost.new_with_limits(2u64, confined)?
+        defer h3.release()
+        let r3: Result<bool, bloodjs.JsError> = try h3.load_module("inf_init.js", inf_init)
+        assert r3 is .Err(bloodjs.JsError.StepBudgetExceeded { limit: 20_000u64 })
+
+        // 4. Statically bounded loop that exceeds step_budget -> terminated with StepBudgetExceeded
+        let over_budget: str = """
+            export const systems = [{
+                run(ctx) {
+                    let s = 0;
+                    for (let i = 0; i < 100000; i++) {
+                        s += i;
+                    }
+                    ctx.hud.score = s;
+                }
+            }];
+        """
+        let h4: JitGameHost = JitGameHost.new_with_limits(2u64, confined)?
+        defer h4.release()
+        assert !h4.load_module("over.js", over_budget)?
+        let s4: Result<f64, bloodjs.JsError> = try h4.step(1.0 / 60.0)
+        assert s4 is .Err(bloodjs.JsError.StepBudgetExceeded { limit: 20_000u64 })
+
+        // 5. Statically bounded loop WITHIN step_budget -> compiles and runs on the JIT!
+        let bounded: str = """
+            export const systems = [{
+                run(ctx) {
+                    const t = ctx.transforms;
+                    let s = 0;
+                    for (let i = 0; i < 64; i++) {
+                        s += i * ctx.tick;
+                    }
+                    t[0] += ctx.dt;
+                    ctx.hud.score = s + t[0];
+                }
+            }];
+        """
+        let h5: JitGameHost = JitGameHost.new_with_limits(2u64, confined)?
+        defer h5.release()
+        assert h5.load_module("bounded.js", bounded)?
+        let vm5: bloodjs.GameHost = bloodjs.GameHost.new(2u64)
+        let _ = vm5.load_module("bounded.js", bounded)?
+        for _ in 0u64..5u64 {
+            let jsc: f64 = h5.step(1.0 / 60.0)?
+            vm5.step(1.0 / 60.0)?
+            assert same_f64(jsc, vm5.hud_score())
+        }
+
+        // 6. C-ABI confined export returns -4 for StepBudgetExceeded and 0 (used_jit=1.0) for bounded kernel
+        let inf_bytes: Vec<u8> = std.bytes.of_str(inf_sys)
+        let info: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+        let rc_inf: i32 = bjs_jit_run_kernel_confined(inf_bytes.view_of(), 2u32, 1u32, 1.0 / 60.0, 20_000u64, 16_777_216u64, 1_048_576u64, 0u64, mut info.items.slice_mut(0u64, 4u64))
+        assert rc_inf == -4i32
+
+        let bnd_bytes: Vec<u8> = std.bytes.of_str(bounded)
+        let rc_bnd: i32 = bjs_jit_run_kernel_confined(bnd_bytes.view_of(), 2u32, 3u32, 1.0 / 60.0, 20_000u64, 16_777_216u64, 1_048_576u64, 0u64, mut info.items.slice_mut(0u64, 4u64))
+        assert rc_bnd == 0i32
+        assert info[2] == 1.0
+    }
+}
+
+test "jit confinement: deadline_ms stops infinite loop cleanly" {
+    provide { JitMem } {
+        let dl_limits: JitLimits = JitLimits {
+            memory_limit: 16_777_216u64,
+            max_code_bytes: 1_048_576u64,
+            step_budget: 0u64,
+            deadline_ms: 25u64,
+        }
+        let inf_sys: str = """
+            export const systems = [{
+                run(ctx) {
+                    while (true) {}
+                }
+            }];
+        """
+        let h: JitGameHost = JitGameHost.new_with_limits(2u64, dl_limits)?
+        defer h.release()
+        assert !h.load_module("dl.js", inf_sys)?
+        let r: Result<f64, bloodjs.JsError> = try h.step(1.0 / 60.0)
+        assert r is .Err(bloodjs.JsError.TimeoutExceeded { limit_ms: 25u64 })
+    }
+}
+
+test "jit confinement: HMR source-hash fast path matches VM bit for bit and rolls back on limit error" {
+    provide { JitMem } {
+        // Score-independent module with mutable module state + typed array
+        let src_a: str = """
+            let count = 0;
+            const buf = new Float64Array(8);
+            buf[0] = 5.5;
+            export const systems = [{
+                run(ctx) {
+                    const t = ctx.transforms;
+                    count += 1;
+                    buf[0] += count * ctx.dt;
+                    t[0] += buf[0] * 0.25;
+                    ctx.hud.score = t[0] + buf[0] + ctx.tick;
+                }
+            }];
+        """
+        // Score-dependent module (reads ctx.hud.score)
+        let src_b: str = """
+            let step_n = 0;
+            export const systems = [{
+                run(ctx) {
+                    const t = ctx.transforms;
+                    step_n += 1;
+                    t[1] += step_n * ctx.dt;
+                    ctx.hud.score += t[1] + ctx.tick;
+                }
+            }];
+        """
+
+        let h: JitGameHost = JitGameHost.new(4u64)
+        defer h.release()
+        let vm: bloodjs.GameHost = bloodjs.GameHost.new(4u64)
+
+        // Initial load compiles fresh (0 cache hits)
+        assert h.load_module("game.js", src_a)?
+        let _ = vm.load_module("game.js", src_a)?
+        assert h.hmr_cache_hits == 0u64
+        assert h.hmr_generation == 1u64
+
+        for _ in 0u64..4u64 {
+            let jsc: f64 = h.step(0.1)?
+            vm.step(0.1)?
+            assert same_f64(jsc, vm.hud_score())
+        }
+
+        // Hot-reload with identical source hits source-hash fast path AND resets module state (`count`, `buf[0]`)
+        assert h.hot_reload_module("game.js", src_a)?
+        let _ = vm.hot_reload_module("game.js", src_a)?
+        assert h.hmr_cache_hits == 1u64
+        assert h.hmr_generation == 2u64
+
+        for _ in 0u64..4u64 {
+            let jsc: f64 = h.step(0.1)?
+            vm.step(0.1)?
+            assert same_f64(jsc, vm.hud_score())
+        }
+
+        // Second identical HMR reload hits cache again
+        assert h.hot_reload_module("game.js", src_a)?
+        let _ = vm.hot_reload_module("game.js", src_a)?
+        assert h.hmr_cache_hits == 2u64
+        assert h.hmr_generation == 3u64
+
+        for _ in 0u64..3u64 {
+            let jsc: f64 = h.step(0.1)?
+            vm.step(0.1)?
+            assert same_f64(jsc, vm.hud_score())
+        }
+
+        // Switch to score-dependent module and verify bit-for-bit parity across reloads
+        assert h.hot_reload_module("game.js", src_b)?
+        let _ = vm.hot_reload_module("game.js", src_b)?
+        for _ in 0u64..3u64 {
+            let jsc: f64 = h.step(0.1)?
+            vm.step(0.1)?
+            assert same_f64(jsc, vm.hud_score())
+        }
+        assert h.hot_reload_module("game.js", src_b)?
+        let _ = vm.hot_reload_module("game.js", src_b)?
+        for _ in 0u64..3u64 {
+            let jsc: f64 = h.step(0.1)?
+            vm.step(0.1)?
+            assert same_f64(jsc, vm.hud_score())
+        }
+
+        // Verify transforms match bit for bit
+        h.sync_transforms_to_vm()
+        for i in 0u64..h.transforms_len {
+            assert same_f32(h.vm_host.vm.f32_arrays[0][i], vm.vm.f32_arrays[0][i])
+        }
+
+        // Atomic rollback: failed reload due to MemoryLimitExceeded leaves active kernel intact
+        let before_gen: u64 = h.hmr_generation
+        h.set_limits(JitLimits { memory_limit: 16_384u64, max_code_bytes: 1_048_576u64, step_budget: 0u64 })?
+        let too_big: str = """
+            const huge = new Float64Array(4096);
+            export const systems = [{ run(ctx) { ctx.hud.score = huge[0]; } }];
+        """
+        assert (try h.hot_reload_module("game.js", too_big)) is .Err(bloodjs.JsError.MemoryLimitExceeded { .. })
+        assert h.hmr_generation == before_gen
+        assert h.jit_active
+        let sc_after: f64 = h.step(0.1)?
+        vm.step(0.1)?
+        assert same_f64(sc_after, vm.hud_score())
+    }
+}
+
+test "jit confinement: LRU HMR cache hits, zero-copy all-zero reset, source safety, and max_code_bytes eviction" {
+    provide { JitMem } {
+        // 1. All-zero state kernel uses zero-copy `init_all_zero` (no snapshot allocation)
+        let zero_a: str = """
+            let count = 0;
+            const arr = new Float64Array(64);
+            export const systems = [{
+                run(ctx) {
+                    const t = ctx.transforms;
+                    count += 1;
+                    arr[0] += count * ctx.dt;
+                    t[0] += arr[0];
+                    ctx.hud.score = t[0] + arr[0] + 1;
+                }
+            }];
+        """
+        // Same byte length as zero_a, different constant (tests exact source equality!)
+        let zero_b: str = """
+            let count = 0;
+            const arr = new Float64Array(64);
+            export const systems = [{
+                run(ctx) {
+                    const t = ctx.transforms;
+                    count += 1;
+                    arr[0] += count * ctx.dt;
+                    t[0] += arr[0];
+                    ctx.hud.score = t[0] + arr[0] + 2;
+                }
+            }];
+        """
+        let zero_c: str = """
+            let count = 0;
+            const arr = new Float64Array(64);
+            export const systems = [{
+                run(ctx) {
+                    const t = ctx.transforms;
+                    count += 1;
+                    arr[0] += count * ctx.dt;
+                    t[0] += arr[0];
+                    ctx.hud.score = t[0] + arr[0] + 3;
+                }
+            }];
+        """
+        assert zero_a.len() == zero_b.len()
+
+        let h: JitGameHost = JitGameHost.new(4u64)
+        defer h.release()
+        let vm: bloodjs.GameHost = bloodjs.GameHost.new(4u64)
+
+        // Load A (cold miss)
+        assert h.load_module("g.js", zero_a)?
+        let _ = vm.load_module("g.js", zero_a)?
+        assert h.hmr_cache_hits == 0u64
+        if h.kernel is .Some(k) { assert k.init_all_zero } else { assert false }
+        for _ in 0u64..3u64 {
+            assert same_f64(h.step(0.1)?, { vm.step(0.1)?; vm.hud_score() })
+        }
+
+        // Load B (cold miss; same length as A -> must NOT alias A!)
+        assert h.hot_reload_module("g.js", zero_b)?
+        let _ = vm.hot_reload_module("g.js", zero_b)?
+        assert h.hmr_cache_hits == 0u64
+        for _ in 0u64..3u64 {
+            assert same_f64(h.step(0.1)?, { vm.step(0.1)?; vm.hud_score() })
+        }
+
+        // Load C (cold miss)
+        assert h.hot_reload_module("g.js", zero_c)?
+        let _ = vm.hot_reload_module("g.js", zero_c)?
+        assert h.hmr_cache_hits == 0u64
+        for _ in 0u64..2u64 {
+            assert same_f64(h.step(0.1)?, { vm.step(0.1)?; vm.hud_score() })
+        }
+
+        // Alternating undo/redo A -> B -> C -> A: all 4 MUST hit the LRU cache!
+        for src in [zero_a.clone(), zero_b.clone(), zero_c.clone(), zero_a.clone()] {
+            let prev_hits: u64 = h.hmr_cache_hits
+            assert h.hot_reload_module("g.js", src)?
+            let _ = vm.hot_reload_module("g.js", src)?
+            assert h.hmr_cache_hits == prev_hits + 1u64
+            for _ in 0u64..3u64 {
+                assert same_f64(h.step(0.1)?, { vm.step(0.1)?; vm.hud_score() })
+            }
+        }
+        assert h.hmr_cache_hits == 4u64
+
+        // Verify transforms match VM bit for bit after all LRU swaps & zero-copy resets
+        h.sync_transforms_to_vm()
+        for i in 0u64..h.transforms_len {
+            assert same_f32(h.vm_host.vm.f32_arrays[0][i], vm.vm.f32_arrays[0][i])
+        }
+
+        // 2. max_code_bytes eviction: cap code bytes so at most 1 kernel fits -> LRU evicts cleanly
+        let one_code: u64 = if h.kernel is .Some(k) { k.code_alloc_bytes() } else { 0u64 }
+        assert one_code > 0u64
+        let tight_code: u64 = one_code + 16u64
+        let prev_evicts: u64 = h.hmr_cache_evictions
+        h.set_limits(JitLimits {
+            memory_limit: DEFAULT_JIT_MEMORY_LIMIT,
+            max_code_bytes: tight_code,
+            step_budget: 0u64,
+        })?
+        // Evicted all cached entries to satisfy tight_code
+        assert h.hmr_cache_evictions > prev_evicts
+        assert h.live_code_bytes() <= tight_code
+
+        // Loading another kernel still succeeds and never exceeds max_code_bytes
+        assert h.hot_reload_module("g.js", zero_b)?
+        assert h.live_code_bytes() <= tight_code
+        let _ = vm.hot_reload_module("g.js", zero_b)?
+        assert same_f64(h.step(0.1)?, { vm.step(0.1)?; vm.hud_score() })
+    }
+}
+
