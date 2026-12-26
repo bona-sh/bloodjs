@@ -177,6 +177,8 @@ The native `bloodjs` command starts scripts in the VM. On supported CPUs it auto
 
 When a native loop reads or changes captured numbers or dense arrays, it works on a private copy. The VM checks the actual function and array layout on entry. A guard failure discards the copy and resumes in the interpreter, retaining the script's step limit. Calls through getters, holes in arrays, and unsupported operations can keep a loop in the VM. The counters from `--jit-stats` distinguish successful native entries (`hits`) from iterations in loop kernels (`iterations`) and calls in recursive or inlined numeric regions (`calls`).
 
+The same checks cover rectangular arrays of numbers and loops that build a fresh array with `push(value)`. Each row and column has its own bounds check. A writable row cannot alias another input. The JIT tracks the length and return value of each append and charges the guest for the result before committing any writes. If the bounded output buffer fills or a memory check fails, the VM reruns the loop from the original state.
+
 The AOT and explicit kernel compilers can run independent iterations four at a time, in 64-bit floats.
 
 **`--aot` gives the VM's results bit for bit, or refuses to compile.** It accepts numbers, booleans, typed arrays, config objects, functions, and ordinary control flow. Anything else (strings, closures over changing variables, recursion, dynamic arrays, `Math.random`) is a compile error that says what to change. Random programs and a fixed set are checked against both the VM and Node ([`conformance/aot/`](conformance/aot/)).

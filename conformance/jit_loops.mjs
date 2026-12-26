@@ -99,6 +99,13 @@ try {
     'function rem' + i + '(x){let r=0;for(let i=0;i<10;i++)for(let j=0;j<9;j++)r=x%(' + m +
     ');return r;} for(const x of ' + inputs + '){const r=rem' + i + '(x);console.log(String(r),1/r);}');
   compare('remainder and signed zero', rem.join('\n'), rem.length);
+  compare('invariant and changing remainder divisors', [
+    'function rem(x,d){let r=0;for(let i=0;i<12;i++)for(let j=0;j<12;j++)r=x%d;return r;}',
+    'for(const d of [48,-7,1,3.5,11,8,1024,2,1.25,17,0,-0,NaN,Infinity]){',
+    'for(const x of [-0,0,0.25,-0.5,-48,49.25,1.9999999999999998,-2.9999999999999996,31.999999999999996,',
+    '2251799813685247.75,-2251799813685248,5e-324,1e50,1/0,0/0]){const r=rem(x,d);console.log(String(r),1/r);}}',
+    'function shift(){let r=0,d=5;for(let i=0;i<32;i++)for(let j=0;j<24;j++){r+=j%d;d+=0.125;}console.log(r);}shift();'
+  ].join('\n'), 6);
   compare('guard effects before a numeric region', [
     'let effects=0;const a={valueOf(){effects++;return 2}};',
     'function run(x){let s=0;for(let i=0;i<25;i++)for(let j=0;j<60;j++)s+=x*j;return s;}',
@@ -176,6 +183,47 @@ try {
     'function f(k){var x;function read(){return x;}for(let i=0;i<20;i++){if(i===k)x=i;for(let j=0;j<15;j++)x=x+1;}return read();}',
     'console.log(f(30),f(8));'
   ].join('\n'), 0);
+  compare('append to a fresh output and observe lengths', [
+    'function expand(row,n) {let out=[],sum=0;for(let i=0;i<n;i++)for(let k=0;k<row.length;k++){',
+    'if(i%3!==1)sum+=out.push(row[k]+i);sum+=out.length;}console.log(sum,out.length,out.join(","));}',
+    'expand([2,.1,0,42],40);expand([-1.5,NaN,Infinity,-Infinity],24);',
+    'function fill(n){let a=[];for(let i=0;i<n;i++)a.push(i*i+1);console.log(a.length,a[0],a[n-1]);}fill(3000);'
+  ].join('\n'), 3, 3);
+  // The interpreter must see the original heap and number of steps
+  // when the job finishes but the guest cannot afford its appends.
+  writeFileSync(file, 'function fill(n){let a=[];for(let i=0;i<n;i++)a.push(i*i+1);return a.length;}console.log(fill(3000));');
+  for (const [option,limit,kind] of [['--max-steps','5999','StepBudgetExceeded'],['--max-mem','40000','MemoryLimitExceeded']]) {
+    const errors = [true,false].map(jitless => {
+      const r = spawnSync(bin, [...(jitless ? ['--jitless'] : []),'--jit-stats',option,limit,file],
+        {encoding:'utf8', timeout:30000, env:{...process.env,BLOOD_THREADS:'1'}});
+      assert.equal(r.signal, null);
+      assert.notEqual(r.status, 0);
+      assert.equal(r.stdout, '');
+      const error = r.stderr.split('\n').find(line=>line.includes('JsError.'+kind));
+      assert(error, r.stderr);
+      if (!jitless) assert.match(r.stderr, /hits 0 iterations 0 bailouts 1 calls 0/);
+      return error;
+    });
+    assert.equal(errors[0],errors[1]);
+  }
+  compare('oversized append followed by smaller success', [
+    'function fill(n){let a=[];for(let i=0;i<n;i++)for(let j=0;j<n;j++)a.push(i-j);console.log(a.length,a.join(","));}',
+    'fill(65);fill(55);'
+  ].join('\n'), 1, 1);
+  compare('push preserves receiver guards', [
+    'function fill(a){for(let i=0;i<18;i++)for(let j=0;j<15;j++)a.push(i-j);console.log(a.length,a[1]);}',
+    'let count=0,a=[];a.push=function(k){count+=k;};fill(a);console.log(count);fill([42]);',
+    'try{fill(Object.freeze([]));}catch(e){console.log(e.name);}',
+    'let x=[];Object.defineProperty(x,"length",{writable:false});try{fill(x);}catch(e){console.log(e.name);}',
+    'let other=[];Array.prototype.push=function(v){count+=v;};fill(other);console.log(count);'
+  ].join('\n'), 0, 0);
+  compare('push late guard preserves mutations and aliases', [
+    'function run(a,b,row){let s=0;for(let i=0;i<24;i++)for(let j=0;j<12;j++){b[0]+=1;s+=a.push(row[i]);}',
+    'console.log(s,b[0],a.length,a.join(","));}let r=[];for(let i=0;i<24;i++)r.push(i);',
+    'run([],[0],r);r.pop();run([],[1],r);',
+    'function observe(a,b){let x=0;for(let i=0;i<20;i++)for(let j=0;j<30;j++){a.push(i+j);x+=b.length;}console.log(x,b.length);}',
+    'let out=[];observe(out,out);'
+  ].join('\n'), 1, 1);
   compare('dense read/write', [
     'let a=[2,3,5,7,11,13,17,19],b=[0,0,0,0,0,0,0,0],s=0;',
     'for(let i=0;i<10000;i++){let k=i&7;b[k]=(b[k]+a[k]*i)&65535;s+=b[k];}',
