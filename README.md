@@ -164,11 +164,11 @@ The slowest 1% of the game ticks took about 1.1 ms, garbage collection included.
 
 ## VM, AOT, and JIT
 
-The native `bloodjs` command starts scripts in the VM. On supported CPUs it automatically compiles eligible counted loops. Use `--jitless` to keep the interpreter or `--jit-stats` to see how much code ran natively. The npm Wasm package and the portable Blood library use the VM. AOT runs only on request.
+The native `bloodjs` command starts scripts in the VM. On supported CPUs it automatically compiles eligible counted loops and hot self-recursive integer functions. Use `--jitless` to keep the interpreter or `--jit-stats` to see how much code ran natively. The npm Wasm package and the portable Blood library use the VM. AOT runs only on request.
 
 | Tier | Use it for | How it works |
 |---|---|---|
-| **Native CLI** (`bloodjs`) | Scripts and files on ARM64 and x86-64 | The VM can enter native code for integer reductions, including small helpers and field updates. Guards check the values, method and property before each entry. |
+| **Native CLI** (`bloodjs`) | Scripts and files on ARM64 and x86-64 | Native code handles guarded reductions, small helpers, field updates, byte fills through typed array views, and pure integer recursion with up to four parameters. |
 | **VM** (`--jitless`) | Untrusted scripts, AI agents, plugins, general JS | Register VM with step and memory limits, `async`/`await`, and snapshots. It generates no machine code, so it also works where that's forbidden. |
 | **AOT** (`--aot`) | Shipping your own numeric kernels, including on iOS and Wasm | Turns a numeric JS module into Blood source, which you compile into your app with the Blood toolchain. Nothing is compiled at run time. |
 | **JIT** (`bloodjs-jit`) | Hot reload of your own numeric kernels on ARM64 (NEON) and x86-64 (AVX2) | Emits machine code in about 0.04 to 1 ms per kernel, with no compiler installed. Code it can't compile runs in the VM instead, and the result tells you which one ran. |

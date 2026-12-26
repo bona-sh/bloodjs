@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path';
 const bin = resolve(process.argv[2] ?? './bloodjs');
 const dir = mkdtempSync(join(tmpdir(), 'bloodjs-loops-'));
 const file = join(dir, 'program.js');
-const counters = /jit attempted (\d+) compiled (\d+) hits (\d+) iterations (\d+) bailouts (\d+)/;
+const counters = /jit attempted (\d+) compiled (\d+) hits (\d+) iterations (\d+) bailouts (\d+) calls (\d+)/;
 const probe = (name, command, args) => {
   const result = spawnSync(command, args, { encoding: 'utf8', timeout: 30000, env: {...process.env, BLOOD_THREADS: '1'} });
   if (result.error) throw result.error;
@@ -29,11 +29,11 @@ function compare(name, source, minHits, maxHits = Infinity, extraFlags = []) {
     assert.match(p.stderr, /steps \d+ memory \d+/, name);
   }
   assert.equal(native.stderr.match(/steps \d+/)[0], vm.stderr.match(/steps \d+/)[0], name + ' step drift');
-  assert.deepEqual(vm.stderr.match(counters).slice(1).map(Number), [0,0,0,0,0], name);
-  const [attempted, made, ran, iterations, bailouts] = native.stderr.match(counters).slice(1).map(Number);
+  assert.deepEqual(vm.stderr.match(counters).slice(1).map(Number), [0,0,0,0,0,0], name);
+  const [attempted, made, ran, iterations, bailouts, calls] = native.stderr.match(counters).slice(1).map(Number);
   assert(ran >= minHits && ran <= maxHits, name + ': ' + native.stderr);
   assert(attempted >= ran + bailouts && made <= attempted, name);
-  assert.equal(iterations > 0, ran > 0, name);
+  assert.equal(iterations + calls > 0, ran > 0, name);
   programs++;
   compiled += made;
   hits += ran;
@@ -62,6 +62,24 @@ try {
   for (let i=0; i<cases.length; i+=16) {
     compare('generated ' + i, cases.slice(i,i+16).join('\n'), 1);
   }
+  // A literal equal to the next bytecode PC must not be treated as a branch.
+  const shifted = Array.from({length:30}, (_, i) =>
+    '(()=>{const src=new Uint8Array(8196),dst=new Uint8Array(8192);const view=src.subarray(2,8194);' +
+    '0;'.repeat(i) + 'for(let i=0;i<view.length;i++)view[i]=i*17;console.log(view[8191],src[1],src[8194]);})();');
+  compare('offset byte stores at different PCs', shifted.join('\n'), shifted.length, shifted.length);
+  compare('recursive tree', 'function f(n){if(n<=1)return n;return f(n-1)+f(n-2);}console.log(f(21),f(18));', 2, 2);
+  compare('recursive branches', 'function g(x,y,z){return y>=x?z:g(g(x-1,y,z),g(y-1,z,x),g(z-1,x,y));}console.log(g(13,8,3));', 1, 1);
+  compare('recursive rebinding', 'function f(n){if(n<=1)return n;return f(n-1)+f(n-2);}const orig=f; console.log(f(19)); f=x=>12; console.log(orig(19));', 1, 1);
+  compare('signed arguments', [
+    'function choose(a,b){if(a<=b)return b;return choose(a-1,b)+choose(a-3,b);}',
+    'function four(a,b,c,d){if(a<=0)return b+c-d;return four(a-1,b,c,d)+four(a-2,b,c,d);}',
+    'console.log(choose(22,-3),four(16,-8,12,5));'
+  ].join('\n'), 2, 2);
+  compare('recursive arithmetic bailout', [
+    'function fact(n){if(n<=1)return 1;return fact(n-1)*n;}',
+    'function sign(n){if(n<=0)return 0;return sign(n-1)*(n-40);}',
+    'console.log(fact(35),1/sign(35));'
+  ].join('\n'), 0, 0);
   const repeat = 'function f(n){let x=3;for(let i=0;i<n;i++) x=(x+i)&65535;return x;} for(let k=0;k<20;k++) console.log(f(5000+k));';
   compare('warm reentry', repeat, 20, 20);
   compare('large sum', 'let x=0;for(let i=0;i<1000000;i++) x+=i; console.log(x);', 1, 1);

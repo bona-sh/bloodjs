@@ -46,11 +46,11 @@ try {
       const sorted = samples.slice().sort((a,b)=>a-b);
       row[key] = sorted[Math.floor(n/2)];
       if (key !== 'v8') {
-        const match = /jit attempted (\d+) compiled (\d+) hits (\d+) iterations (\d+) bailouts (\d+)/.exec(r.stderr);
+        const match = /jit attempted (\d+) compiled (\d+) hits (\d+) iterations (\d+) bailouts (\d+) calls (\d+)/.exec(r.stderr);
         assert(match, name + ' ' + r.stderr);
-        const [attempted, compiled, hits, iterations, bailouts] = match.slice(1).map(Number);
-        if (key === 'vm') assert.equal(attempted+compiled+hits+iterations+bailouts, 0);
-        else Object.assign(row, {attempted,compiled,hits,iterations,bailouts});
+        const [attempted, compiled, hits, iterations, bailouts, calls] = match.slice(1).map(Number);
+        if (key === 'vm') assert.equal(attempted+compiled+hits+iterations+bailouts+calls, 0);
+        else Object.assign(row, {attempted,compiled,hits,iterations,bailouts,calls});
       }
     }
     assert.equal(values.size, 1, name + ' result mismatch ' + [...values]);
