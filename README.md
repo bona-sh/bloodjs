@@ -6,6 +6,8 @@
 
 **A JavaScript runtime you can confine, pause, and resume, with an optional AOT compiler and a JIT (ARM64 and x86-64) for numeric kernels.**
 
+> **Work in progress.** BloodJS is under active development and not yet feature-complete — expect breaking changes and [language gaps](#language-support). On [Test262](conformance/README.md#test262), the native CLI currently passes **70.5%** of all 50,572 executed files (35,633 / 50,572), **76.5%** of language and built-ins (34,728 / 45,418), and **95.1%** of language and built-ins after feature filtering (33,841 / 35,582).
+
 BloodJS runs untrusted JavaScript with no ambient access: no filesystem, network, process, or timers. Scripts can only call the functions you hand them. A script waiting on one of those calls can be saved to a small file and resumed later, in another process or on another machine.
 
 The core is written entirely in [Blood](https://github.com/anomalyco/blood), with no dependencies and no C. (The optional JIT needs a small C shim for executable memory.) Run it natively, on Cloudflare Workers, or from npm:
