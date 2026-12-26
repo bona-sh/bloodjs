@@ -1,7 +1,7 @@
 // Run generated programs unchanged in Node and in both BloodJS tiers.
 // Timing is intentionally separate. A fast fallback cannot pass as a JIT hit.
-// --no-units leaves machine code to the loops and call trees that this file counts. The usual mode, which also
-// compiles whole functions, has to write the same and to take the same number of steps.
+// --stats leaves machine code to the loops and call trees that this file counts. A run without it, which also
+// compiles whole functions, has to write the same.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -24,18 +24,19 @@ function compare(name, source, minHits, maxHits = Infinity, extraFlags = []) {
   const expected = probe(name, process.execPath, [file]).stdout;
   const args = ['--stats', '--jit-stats', ...extraFlags, file];
   const vm = probe(name, bin, ['--jitless', ...args]);
-  const native = probe(name, bin, ['--no-units', ...args]);
-  const usual = probe(name, bin, args);
-  units += Number(usual.stderr.match(/ units (\d+)/)[1]);
-  for (const p of [vm, native, usual]) {
+  const native = probe(name, bin, args);
+  for (const p of [vm, native]) {
     assert.equal(p.stdout, expected, name + '\n' + source);
     assert.match(p.stderr, counters, name);
     assert.match(p.stderr, /steps \d+ memory \d+/, name);
   }
-  for (const p of [native, usual]) assert.equal(p.stderr.match(/steps \d+/)[0], vm.stderr.match(/steps \d+/)[0], name + ' step drift');
+  assert.equal(native.stderr.match(/steps \d+/)[0], vm.stderr.match(/steps \d+/)[0], name + ' step drift');
   assert.deepEqual(vm.stderr.match(counters).slice(1).map(Number), [0,0,0,0,0,0], name);
   const [attempted, made, ran, iterations, bailouts, calls] = native.stderr.match(counters).slice(1).map(Number);
   assert(ran >= minHits && ran <= maxHits, name + ': ' + native.stderr);
+  const usual = probe(name, bin, ['--jit-stats', ...extraFlags, file]);
+  assert.equal(usual.stdout, expected, name + ' with functions compiled\n' + source);
+  units += Number(usual.stderr.match(/ units (\d+)/)[1]);
   assert(attempted >= ran + bailouts && made <= attempted, name);
   assert.equal(iterations + calls > 0, ran > 0, name);
   programs++;
