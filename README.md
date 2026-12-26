@@ -230,7 +230,7 @@ Measured on 25 December 2026 with `bloodjs` 0.5.0 and QuickJS-NG 0.18, on rented
 | Pause → save → restore → resume | **0.09 ms**, 6 KB | Not built in |
 | Memory of a small script, whole process (macOS arm64) | 1.34 MB | **1.28 MB** |
 | Native command, stripped | 4.9 MB | **1.7 MB** |
-| Wasm module | 4.1 MB | **0.6 MB** (QuickJS-WASI 3.6.2) |
+| Wasm module (BloodJS from this checkout) | 2.78 MB (1.01 MB gzipped) | **0.6 MB** (QuickJS-WASI 3.6.2) |
 
 How much faster depends on the program. The first 19 are the ones that the engine was tuned on most. The [ordinary programs](benchmarks/README.md#ordinary-programs) are parsers, sorting, maps, classes and strings, and we have sped up slow spots in them too, so expect less on your own code. On Linux, BloodJS wins clearly on destructuring, building strings, exceptions and linked lists (2.4–5×). It's about as fast as QuickJS on classes, closures and matrix code on plain arrays, and slightly slower on `spectral_norm` (9% more time) and `tak`, which is all recursion (6%).
 
@@ -245,7 +245,12 @@ Start-up times are medians of five runs, and they depend on the machine: on a sl
 | **Written in** | Blood | C |
 | **Embed from** | [Blood](#embed-it-in-a-blood-program), JavaScript, and Wasm | C, and other languages through bindings |
 | **Maturity** | New, and few programs use it yet | In use since 2019 |
-| **[test262](conformance/README.md#test262)**, the official JavaScript tests | 76.3%, or 94.9% without the features it doesn't have | 86.8%, or 99.2% of the same tests |
+
+| [Test262](conformance/README.md#test262) on this checkout | BloodJS | QuickJS-NG 0.18.0 |
+|---|---:|---:|
+| All 50,572 files run | 70.5% | 80.8% |
+| Language and built-ins (45,418 files) | 76.5% | 86.6% |
+| Language and built-ins after feature filtering (35,582 files) | 95.1% | 99.1% |
 
 ## Embed it in a Blood program
 
@@ -344,14 +349,14 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **Contracts:** `requires`/`ensures` clauses guard the NaN-boxed value representation, so a number can't be mistaken for an object handle.
 - **Allocation budgets:** `@budget(max_heap_allocs: 0)` traps on any heap allocation in steady-state hot paths.
 - **Mutation testing:** a deliberately broken sandbox mutant must be caught, or the suite fails.
-- **AOT against the VM and Node:** 356 fixed programs and thousands of random ones must give the same results bit for bit, natively and as Wasm. Another 190 programs must be refused by the compiler.
+- **AOT against the VM and Node:** The fixed corpus has 356 programs that must compile and match the VM bit for bit, plus 190 that the compiler must refuse. The runner also checks against Node except for math functions whose last bit can differ. Random programs may be refused, but any that compile must match.
 - **JIT against the VM:** the same programs, and modules that call the `Math` functions on hard inputs, must give the same results bit for bit.
 - **Deep code:** the longest and deepest programs of 83 kinds that BloodJS accepts must run on a native stack of 512 KB, so nested code can't crash the host.
 - **Endless loops:** 18 programs that never finish must hang when compiled too, because an optimizer that drops such a loop returns a result JavaScript never gives.
 - **Conformance against Node:** [`conformance/`](conformance/) runs 3,084 snippets in BloodJS and Node and compares the results. BloodJS passes **3,064 (99.4%)**. The 20 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, so it can miss what we didn't think of.
-- **The official tests:** [test262](conformance/README.md#test262) has tens of thousands of small programs that check every detail of the JavaScript standard. BloodJS passes **76.3%** of those for the language and its built-ins, and **94.9%** without the features listed below as missing. None of the 50,572 programs crashed or timed out (0 crashes, 0 timeouts).
+- In [Test262](conformance/README.md#test262), the native CLI passes **35,633 of 50,572 files (70.5%)**. We skipped 3,539 sloppy-only or module files. Five tests hit the engine’s 10-second deadline and failed. No process crashed or reached the runner’s 20-second timeout. The higher **95.1%** score covers only language and built-in tests after filtering by feature tags.
 
-These run automatically in GitHub Actions CI across Linux x64, Linux arm64, and macOS arm64.
+CI runs the core and JIT suites on Linux x64, Linux arm64, and macOS arm64. The Test262 and Wasm/npm jobs run on Linux x64.
 
 ## Language support
 
@@ -376,7 +381,6 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - `return` is allowed at the top level. Without it, a script's result is its last expression statement. A value inside `if`, `try`, or a loop doesn't count.
 - Splitting an emoji by index (`"😀"[0]`) doesn't give the same half-character. Half of a surrogate pair on its own (`"\ud83d"`) is stored as U+FFFD, so two halves can't be joined back, and `isWellFormed` is always `true`.
 - Wrapper objects such as `new Number(1)` and `Object("a")` work, but `console.log` prints them like the plain value, and your program gets the plain value too.
-- Arrays never have holes: `delete arr[i]`, `new Array(3)`, `[1, , 3]`, and raising `length` all leave `undefined`, which `forEach` and the like then visit.
 - Plain calls can nest 10,000 deep. Calls that go through a built-in function, such as a callback of `map`, a getter, or `toString`, use the host's stack and nest far less: from about 20 deep on a small thread. Going over throws a `RangeError`, which a script can catch.
 - Deleting keys from an object with many of them is slow, because the keys keep their order: with 20,000 keys, a delete takes about 100 times as long as in a `Map`. After a delete, finding keys in an object with 500 to 4,000 of them is slower too. Without deletes, objects are as fast as a `Map`, and about 300,000 short keys with numbers fit in the default 32 MB.
 - Without the `u` flag, a RegExp still treats an emoji as one character: `.` matches all of it, and `[\uD800-\uDFFF]` matches nothing.
