@@ -123,6 +123,10 @@ export default {
       code: "const down = (n) => n ? 1 + down(n - 1) : 0; class Link { constructor(n) { this.next = n ? new Link(n - 1) : null; } } class Field { static left = 1500; next = Field.left-- > 0 ? new Field() : null; } const count = (l) => { let n = 0; for (; l; l = l.next) n++; return n; }; const even = (n) => n === 0 ? true : odd(n - 1), odd = (n) => n === 0 ? false : even(n - 1); function viaCall(n) { return n ? viaCall.call(this, n - 1) + 1 : 0; } function viaApply(n) { return n ? viaApply.apply(this, [n - 1]) + 1 : 0; } const tried = (n) => { try { return n ? tried(n - 1) : 0; } finally { tried.n = (tried.n || 0) + 1; } }; tried(3000); return [down(7000), count(new Link(3000)), count(new Field()), even(7001), viaCall(4000), viaApply(4000), tried.n];",
     },
     {
+      name: "stack_overflow_in_every_callback_of_an_array",
+      code: "const ms = ['some', 'every', 'find', 'findIndex', 'findLast', 'findLastIndex', 'map', 'filter', 'forEach', 'reduce', 'reduceRight', 'flatMap', 'sort']; class A {} class B extends A { constructor(m) { super(); go(m); } } function go(m) { [2, 1, 3][m](() => { new B(m); return 1; }); } const up = (m) => { [2, 1, 3][m](() => up(m)); }; return ms.map((m) => [go, up].map((f) => { try { f(m); return 'no error'; } catch (e) { return e.name; } }));",
+    },
+    {
       name: "stack_overflow_is_a_range_error",
       code: "const o = { toString: () => String(o) }, v = { valueOf: () => v * 1 }, j = { toJSON: () => JSON.stringify(j) }, g = { get x() { return this.x; } }; const ways = [function f() { return f(); }, function f() { return f() + 1; }, function f() { [2, 1].sort(() => f()); }, function f() { [1].forEach(f); }, function f() { 'a'.replace(/a/, f); }, function f() { return f.bind(null)(); }, function f() { return Reflect.apply(f, null, []); }, () => String(o), () => v * 1, () => JSON.stringify(j), () => g.x, function F() { new F(); }, function f() { return new Map([[1, 1]]).forEach(f); }]; return ways.map((f) => { try { f(); return 'no error'; } catch (e) { return [e.constructor === RangeError, e.name, e.message]; } });",
     },
