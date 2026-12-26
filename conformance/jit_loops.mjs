@@ -1,5 +1,7 @@
 // Run generated programs unchanged in Node and in both BloodJS tiers.
 // Timing is intentionally separate. A fast fallback cannot pass as a JIT hit.
+// --no-units leaves machine code to the loops and call trees that this file counts. The usual mode, which also
+// compiles whole functions, has to write the same and to take the same number of steps.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -16,19 +18,21 @@ const probe = (name, command, args) => {
   assert.equal(result.status, 0, name + ' ' + result.signal + '\n' + result.stderr);
   return result;
 };
-let programs = 0, compiled = 0, hits = 0;
+let programs = 0, compiled = 0, hits = 0, units = 0;
 function compare(name, source, minHits, maxHits = Infinity, extraFlags = []) {
   writeFileSync(file, source);
   const expected = probe(name, process.execPath, [file]).stdout;
   const args = ['--stats', '--jit-stats', ...extraFlags, file];
   const vm = probe(name, bin, ['--jitless', ...args]);
-  const native = probe(name, bin, args);
-  for (const p of [vm, native]) {
+  const native = probe(name, bin, ['--no-units', ...args]);
+  const usual = probe(name, bin, args);
+  units += Number(usual.stderr.match(/ units (\d+)/)[1]);
+  for (const p of [vm, native, usual]) {
     assert.equal(p.stdout, expected, name + '\n' + source);
     assert.match(p.stderr, counters, name);
     assert.match(p.stderr, /steps \d+ memory \d+/, name);
   }
-  assert.equal(native.stderr.match(/steps \d+/)[0], vm.stderr.match(/steps \d+/)[0], name + ' step drift');
+  for (const p of [native, usual]) assert.equal(p.stderr.match(/steps \d+/)[0], vm.stderr.match(/steps \d+/)[0], name + ' step drift');
   assert.deepEqual(vm.stderr.match(counters).slice(1).map(Number), [0,0,0,0,0,0], name);
   const [attempted, made, ran, iterations, bailouts, calls] = native.stderr.match(counters).slice(1).map(Number);
   assert(ran >= minHits && ran <= maxHits, name + ': ' + native.stderr);
@@ -193,18 +197,19 @@ try {
   // when the job finishes but the guest cannot afford its appends.
   writeFileSync(file, 'function fill(n){let a=[];for(let i=0;i<n;i++)a.push(i*i+1);return a.length;}console.log(fill(3000));');
   for (const [option,limit,kind] of [['--max-steps','5999','StepBudgetExceeded'],['--max-mem','40000','MemoryLimitExceeded']]) {
-    const errors = [true,false].map(jitless => {
-      const r = spawnSync(bin, [...(jitless ? ['--jitless'] : []),'--jit-stats',option,limit,file],
+    const errors = ['--jitless','--no-units',null].map(how => {
+      const r = spawnSync(bin, [...(how ? [how] : []),'--jit-stats',option,limit,file],
         {encoding:'utf8', timeout:30000, env:{...process.env,BLOOD_THREADS:'1'}});
       assert.equal(r.signal, null);
       assert.notEqual(r.status, 0);
       assert.equal(r.stdout, '');
       const error = r.stderr.split('\n').find(line=>line.includes('JsError.'+kind));
       assert(error, r.stderr);
-      if (!jitless) assert.match(r.stderr, /hits 0 iterations 0 bailouts 1 calls 0/);
+      if (how === '--no-units') assert.match(r.stderr, /hits 0 iterations 0 bailouts 1 calls 0/);
       return error;
     });
     assert.equal(errors[0],errors[1]);
+    assert.equal(errors[0],errors[2]);
   }
   compare('oversized append followed by smaller success', [
     'function fill(n){let a=[];for(let i=0;i<n;i++)for(let j=0;j<n;j++)a.push(i-j);console.log(a.length,a.join(","));}',
@@ -296,7 +301,7 @@ try {
   compare('overflow', 'let n=1;for(let i=1;i<10000;i++)n=n*i;console.log(n);', 0, 0);
   compare('deadline', repeat, 0, 0, ['--deadline-ms','20000']);
   compare('interpreter only', repeat, 0, 0, ['--no-fast-paths']);
-  console.log(programs + ' batches, ' + cases.length + ' generated loops, ' + hits + ' native hits, ' + compiled + ' compilations. Outputs and steps match.');
+  console.log(programs + ' batches, ' + cases.length + ' generated loops, ' + hits + ' native hits, ' + compiled + ' compilations, ' + units + ' functions and loops compiled as units. Outputs and steps match.');
 } finally {
   rmSync(dir, {recursive: true, force: true});
 }
