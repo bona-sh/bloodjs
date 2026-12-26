@@ -1,0 +1,207 @@
+namespace bloodjs_jit
+
+// A worker owns the executable mappings for one run. The VM submits
+// bounded, side-effect-free integer programs. An unavailable compiler,
+// unsupported CPU or arithmetic bailout leaves all guest state intact.
+const LOOP_CACHE_LIMIT: u64 = 32u64
+const LOOP_MAX_TERMS: u64 = 6u64
+const LOOP_MAX_COUNT: i64 = 16777216i64
+
+struct LoopCode {
+    terms: Vec<bloodjs.LoopTerm>
+    byte_output: bool
+    code: JitCode
+}
+
+linear struct LoopPort {
+    requests: std.sync.Sink<bloodjs.NativeJob>
+    replies: std.sync.Receiver<bloodjs.LoopReply>
+    stopped: bool = false
+}
+
+priv fn submit_loop(context: u64, move req: bloodjs.NativeJob) -> bloodjs.LoopReply {
+    let pending: Option<bloodjs.NativeJob> = .Some(move req)
+    let r: Option<bloodjs.LoopReply> = std.hot.try_with_box_mut<LoopPort, bloodjs.LoopReply>(context) { port =>
+        if port.stopped { return bloodjs.LoopReply {} }
+        let .Some(work) = std.mem.take(mut pending) else { return bloodjs.LoopReply {} }
+        if port.requests.try_send(move work) is .Err(_) { return bloodjs.LoopReply {} }
+        match port.replies.recv_timeout(500000000u64) {
+            .Ok(reply) => reply,
+            .Err(_) => {
+                // Never consume the reply to a timed out request at a later site.
+                port.stopped = true
+                port.requests.close()
+                bloodjs.LoopReply {}
+            },
+        }
+    }
+    r ?? bloodjs.LoopReply {}
+}
+
+priv fn serve_loops(req: std.sync.Channel<bloodjs.NativeJob>, rep: std.sync.Channel<bloodjs.LoopReply>) needs { JitMem } {
+    let cache: Vec<LoopCode> = []
+    defer { for c in mut cache { c.code.release() } }
+    let trees: Vec<TreeCode> = []
+    defer { for c in mut trees { c.code.release() } }
+    let regions: Vec<RegionCode> = []
+    defer { for c in mut regions { c.code.release() } }
+    defer std.sync.Channel.close(rep)
+    let cpu: i32 = JitMem.cpu()
+    while (try req.recv()) is .Ok(job) {
+        let result: bloodjs.LoopReply = match job {
+            .Loop { request } => execute_loop(mut cache, cpu, request),
+            .Tree { request } => execute_tree(mut trees, cpu, request),
+            .Region { request } => execute_region(mut regions, cpu, request),
+        }
+        if rep.send(move result) is .Err(_) { break }
+    }
+}
+
+priv fn release_port(move port: LoopPort) {
+    let LoopPort { requests: tx, replies: receiver, stopped: _ } = move port
+    std.sync.Sink.release(move tx)
+    std.sync.Receiver.release(move receiver)
+}
+
+/// Compile hot loops in the body, including code reached via nested guest
+/// calls. The host retains its counters after the code cache is released.
+pub fn run_with_jit<R>(mut h: bloodjs.SandboxHost, body: (mut bloodjs.SandboxHost) -> R from {}) -> R needs { std.tasks.Tasks, JitMem } {
+    if h.vm.loop_backend.is_some() || h.vm.no_fast_paths || h.vm.gc_stress { return body(mut h) }
+    let req: std.sync.Channel<bloodjs.NativeJob> = std.sync.Channel.new(1u64)
+    let rep: std.sync.Channel<bloodjs.LoopReply> = std.sync.Channel.new(1u64)
+    let rx: std.sync.Receiver<bloodjs.LoopReply> = rep.with_receiver { r => r.share() }
+    let port: LoopPort = LoopPort { requests: req.sink(), replies: move rx }
+    let key: u64 = match std.hot.try_box_new(move port) {
+        .Ok(id) => id,
+        .Err(p) => {
+            release_port(move p)
+            std.sync.Channel.release(move req)
+            std.sync.Channel.release(move rep)
+            return body(mut h)
+        },
+    }
+    let result: R = scope {
+        let worker = fork { serve_loops(req, rep) }
+        h.vm.set_loop_backend(.Some(bloodjs.LoopBackend { context: key, run: submit_loop }))
+        let out: R = body(mut h)
+        h.vm.set_loop_backend(.None)
+        release_port(std.hot.box_into_inner<LoopPort>(key))
+        std.sync.Channel.close(req)
+        std.tasks.Task.join_ok(move worker)
+        move out
+    }
+    std.sync.Channel.release(move req)
+    std.sync.Channel.release(move rep)
+    move result
+}
+
+priv fn execute_loop(mut cache: Vec<LoopCode>, cpu: i32, job: bloodjs.LoopRequest) -> bloodjs.LoopReply needs { JitMem } {
+    let n: i64 = job.stop.to_i64() - job.start.to_i64()
+    if cpu < 0i32 || n <= 0i64 || n > LOOP_MAX_COUNT || (!job.byte_output && job.terms.is_empty()) || job.terms.len() > LOOP_MAX_TERMS
+        || (job.byte_output && (n > 1048576i64 || job.start < 0i32))
+        || job.seed < -2147483648i64 || job.seed > 2147483647i64 { return bloodjs.LoopReply {} }
+    let addr: u64 = 0u64
+    for entry in cache { if entry.byte_output == job.byte_output && entry.terms == job.terms { addr = entry.code.addr; break } }
+    let made: bool = addr == 0u64
+    if made {
+        if cache.len() >= LOOP_CACHE_LIMIT { return bloodjs.LoopReply {} }
+        let .Ok(code) = try compile_loop(cpu, job.terms, job.byte_output) else { return bloodjs.LoopReply {} }
+        addr = code.addr
+        cache.push(LoopCode { terms: job.terms.clone(), code, byte_output: job.byte_output })
+    }
+    if job.byte_output {
+        let bytes: Vec<u8> = std.Vec.filled(n.to_u64(), 0u8)
+        let result: i64 = JitMem.call_fill(addr, mut bytes.slice_mut(0u64, n.to_u64()), job.start.to_i64())
+        if result != 0i64 { return bloodjs.LoopReply { compiled: made } }
+        return bloodjs.LoopReply { compiled: made, value: .Some(0i64), bytes: move bytes }
+    }
+    let v: i64 = JitMem.call_loop(addr, job.seed, job.start.to_i64(), job.stop.to_i64())
+    bloodjs.LoopReply { compiled: made, value: if v == JIT_FN_BAIL { .None } else { .Some(v) } }
+}
+
+// Physical registers 0, 5 and 6 are the running value, index and exclusive
+// bound. At most six constants are hoisted into the callee-saved registers.
+// The native path can neither call JS nor access guest memory. Overflow or
+// a negative zero reruns the same iterations in the interpreter.
+priv fn compile_loop(cpu: i32, terms: [bloodjs.LoopTerm], byte_output: bool) -> JitCode needs { JitMem } fails { bloodjs.JsError } {
+    let a: FnAsm = FnAsm.new(cpu)
+    let again: u64 = a.new_label()
+    let bail: u64 = a.new_label()
+    a.enter()
+    if byte_output {
+        // r3 and r4 are private to this template. Every store targets the
+        // next byte of the worker's zero-based result, independent of JS.
+        a.mov_x(3u32, 0u32)
+        a.mov_imm64(4u32, 0u64)
+        a.mov_x(5u32, 2u32)
+        a.mov_x(6u32, 1u32)
+    } else {
+        a.mov_x(5u32, 1u32)
+        a.mov_x(6u32, 2u32)
+    }
+    for i in 0u64..terms.len() {
+        if !terms[i].index { a.mov_imm64(19u32 + i.to_u32(), terms[i].immediate.to_i64().to_u64()) }
+    }
+    let bounded: bool = byte_output || narrows_word(terms[terms.len() - 1u64].op)
+    a.bind(again)
+    if byte_output { a.mov_x(0u32, 5u32) }
+    for i in 0u64..terms.len() {
+        let op: u8 = terms[i].op
+        let r: u32 = if terms[i].index { 5u32 } else { 19u32 + i.to_u32() }
+        if op == bloodjs.OP_LOAD_INT && byte_output {
+            a.mov_x(0u32, r)
+            bounded = true
+        } else if op == bloodjs.OP_ADD || op == bloodjs.OP_SUB {
+            if op == bloodjs.OP_ADD { a.add_x(0u32, 0u32, r) } else { a.sub_x(0u32, 0u32, r) }
+            // With a 32-bit result on every back edge, even six consecutive
+            // additions of signed words fit exactly in a JS number.
+            if !bounded { a.fit_or(0u32, bail) }
+        } else if op == bloodjs.OP_MUL {
+            // A byte store maps both signs of zero to the same byte.
+            // For a word-sized index times a small literal, the product
+            // fits exactly in a double. Other products must prove it.
+            if !byte_output {
+                a.cbz_x(0u32, bail)
+                a.cbz_x(r, bail)
+            }
+            if byte_output && i == 0u64 && !terms[i].index && terms[i].immediate.to_i64().abs() <= 4194304i64 {
+                a.mul_x(0u32, 0u32, r)
+            } else {
+                a.mul_or(0u32, r, bail)
+                a.fit_or(0u32, bail)
+            }
+            bounded = false
+        } else {
+            match op {
+                bloodjs.OP_BIT_AND => a.and_x(0u32, 0u32, r),
+                bloodjs.OP_BIT_OR => a.orr_x(0u32, 0u32, r),
+                bloodjs.OP_BIT_XOR => a.eor_x(0u32, 0u32, r),
+                bloodjs.OP_SHL => a.lslv_w(0u32, 0u32, r),
+                bloodjs.OP_SHR => a.asrv_w(0u32, 0u32, r),
+                bloodjs.OP_USHR => a.lsrv_w(0u32, 0u32, r),
+                _ => fail bloodjs.js_compile_err("unsupported numeric loop operation"),
+            }
+            if op != bloodjs.OP_USHR && !(op == bloodjs.OP_BIT_AND && !terms[i].index && terms[i].immediate >= 0i32) {
+                a.sxtw(0u32, 0u32)
+            }
+            bounded = true
+        }
+    }
+    a.add_x_imm(5u32, 5u32, 1u32)
+    if byte_output {
+        a.strb_reg(0u32, 3u32, 4u32)
+        a.add_x_imm(4u32, 4u32, 1u32)
+        a.cmp_x(4u32, 6u32)
+    } else { a.cmp_x(5u32, 6u32) }
+    a.b_cond(COND_LT, again)
+    if byte_output { a.mov_imm64(0u32, 0u64) }
+    a.leave()
+    a.bind(bail)
+    a.mov_imm64(0u32, JIT_FN_BAIL.to_u64())
+    a.leave()
+    a.publish()?
+}
+
+priv fn narrows_word(op: u8) -> bool {
+    op == bloodjs.OP_BIT_AND || op == bloodjs.OP_BIT_OR || op == bloodjs.OP_BIT_XOR || op == bloodjs.OP_SHL || op == bloodjs.OP_SHR || op == bloodjs.OP_USHR
+}

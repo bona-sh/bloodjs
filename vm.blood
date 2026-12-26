@@ -22,6 +22,10 @@ pub struct Vm {
     // report what it writes, so with `jit_enabled` every collection is a complete one.
     pub proto_hot: Vec<u32>
     pub proto_jit_state: Vec<u8>
+    // A native host may attach a loop compiler while executing regular VM
+    // frames. Neither its authority nor its generated code is serialized.
+    pub loop_backend: Option<LoopBackend> = .None
+    pub jit_stats: JitStats = JitStats {}
     pub jit_enabled: bool
     pub jit_threshold: u32
     pub jit_descs_dirty: bool         // arenas may have moved since the JIT last read their addresses
@@ -35,6 +39,7 @@ pub struct Vm {
     pub str_alive: Vec<bool>
     pub str_mark: Vec<u8>
     pub str_u16: Vec<u32>             // length in UTF-16 code units (== byte length iff ASCII)
+    text_position: TextPosition = TextPosition {}
     pub free_strings: Vec<u32>
     pub symbol_count: u64 = 0u64      // symbols made so far, which tells them apart
     pub key_count: u64 = 0u64         // strings for which `str_is_key` is true
@@ -71,6 +76,9 @@ pub struct Vm {
     pub active_root_pid: u32
     pub host_fn_names: std.SecureMap<u32, u64>
     pub host_fn_name_pool: Vec<str> = []
+    // Process-local authority. Never read from or written to a snapshot.
+    pub sync_dispatch: Option<fn(mut Vm, move SyncCall) -> Result<u64, JsError>> = .None
+    priv sync_state: u64 = 0u64
     pub closures: Vec<JsClosure>
     pub free_closures: Vec<u32>
     pub cells: Vec<u64>
@@ -136,6 +144,9 @@ pub struct Vm {
 
     pub gc_worklist: Vec<u64>
     pub gc_weak: Vec<u32>             // weak tables marked by this collection: see `gc_mark_weak`
+    pub gc_weak_refs: Vec<u32>        // WeakRef objects marked by this collection
+    pub gc_fin_regs: Vec<u32>         // FinalizationRegistry objects marked by this collection
+    pub kept_alive: Vec<u64>          // ES2025 [[KeptAlive]] targets kept until end of job/turn
     pub allocs_since_gc: u64
     pub gc_threshold: u64
     pub gc_runs: u64
@@ -204,6 +215,31 @@ pub struct Vm {
     pub re_match_shape: u32 = NO_PID
     pub num_loop_bytes: u64 = 0u64
     unhandled: JsSet                  // promises that were rejected and have no handler yet: see `Vm.take_unhandled_rejections`
+    pub promise_reject_cb: u64 = VAL_UNDEFINED
+    pub in_promise_reject_cb: bool = false
+    pub promise_hooks: [u64; 4] = [VAL_UNDEFINED; 4]
+    pub has_promise_hooks: bool = false
+    pub in_promise_hook: bool = false
+    pub pending_init_pid: u32 = NO_PID
+    pub continuation_data: u64 = VAL_UNDEFINED
+    pub in_prepare_stack_trace: bool = false
+    pub modules: Vec<EsModuleRecord> = []
+    pub dynamic_import_cb: u64 = VAL_UNDEFINED
+    pub init_meta_cb: u64 = VAL_UNDEFINED
+    pub vm_contexts: Vec<VmContextRecord> = []
+    pub vm_scripts: Vec<VmScriptRecord> = []
+    pub vm_ctx_sandbox: u64 = NO_OBJ
+    pub vm_ctx_intrinsics: u64 = NO_OBJ
+    pub vm_ctx_global: u64 = NO_OBJ
+    pub vm_ctx_sloppy_global: bool = false
+    pub vm_ctx_import_id: u64 = VAL_UNDEFINED
+    pub vm_ctx_id: u32 = NO_PID
+    pub disallow_code_gen: bool = false
+    pub expose_gc_in_contexts: bool = false
+    pub interrupt_fn: Option<fn(u64) -> bool> = .None
+    pub interrupt_arg: u64 = 0u64
+    pub interrupt_msg: str = "execution interrupted"
+    pub proto_import_ids: Vec<u64> = []
     pub gen_frames: Vec<GenFrame> = []
     pub iter_rec_shape: u32 = NO_PID
     pub gen_plain_proto: u32 = NO_PID
@@ -395,6 +431,20 @@ priv fn release_mem(mut vm: Vm, bytes: u64) {
     }
 }
 
+/// Install (or clear with `.None`) a cross-thread interrupt predicate checked periodically
+/// by the interpreter (every <= 4096 steps) and hot loops. When `check(arg)` returns `true`,
+/// execution fails immediately with an uncatchable `JsError.Runtime { msg }`.
+pub fn Vm.set_interrupt(mut vm: Vm, check: Option<fn(u64) -> bool>, arg: u64, msg: str) {
+    vm.interrupt_fn = check
+    vm.interrupt_arg = if check.is_some() { arg } else { 0u64 }
+    vm.interrupt_msg = msg.clone()
+}
+
+@inline(always)
+priv fn is_interrupted(vm: Vm) -> bool {
+    vm.interrupt_fn is .Some(check) && check(vm.interrupt_arg)
+}
+
 priv fn charge_steps(mut vm: Vm, count: u64) fails { JsError } {
     if vm.step_budget > 0u64 {
         vm.steps_used = sat_add_u64(vm.steps_used, count)
@@ -404,6 +454,9 @@ priv fn charge_steps(mut vm: Vm, count: u64) fails { JsError } {
     }
     if vm.deadline_ns > 0u64 && std.perf.now_ns() > vm.deadline_ns {
         fail JsError.TimeoutExceeded { limit_ms: vm.deadline_ms }
+    }
+    if is_interrupted(vm) {
+        fail js_runtime_err(vm.interrupt_msg)
     }
 }
 
@@ -1147,6 +1200,7 @@ pub fn Vm.alloc_closure_charged(mut vm: Vm, proto_id: u32, move upvals: Vec<u32>
         vm.closures[ci].proto_id = proto_id
         vm.closures[ci].upvals = upvals
         vm.closures[ci].props_oid = NO_PID
+        vm.closures[ci].vm_ctx_id = NO_PID
         vm.closures[ci].charged = charged
         vm.closures[ci].alive = true
         vm.closures[ci].mark = GC_NEW
@@ -1373,7 +1427,7 @@ pub fn Vm.obj_set_by_id_checked(mut vm: Vm, oid: u32, key_id: u32, val: u64) fai
     }
 }
 
-/// Give object `oid` a new slot. For `globalThis` that is not a variable but an attribute of one.
+/// Give object `oid` a new slot. Global slots describe properties defined by the script.
 priv fn add_slot(mut vm: Vm, oid: u32, key_id: u32, val: u64) fails { JsError } {
     let oi: u64 = oid.to_u64()
     let mark: u64 = vm.temp_roots.len()
@@ -1648,6 +1702,9 @@ pub fn Vm.new_with_key(sip_key: std.crypto.SipKey) -> Vm {
         global_this_oid: NO_PID,
         gc_worklist: [],
         gc_weak: [],
+        gc_weak_refs: [],
+        gc_fin_regs: [],
+        kept_alive: [],
         allocs_since_gc: 0u64,
         gc_threshold: GC_YOUNG_ALLOCS,
         gc_held: Vec.with_capacity(GC_HELD),
@@ -2044,6 +2101,21 @@ pub fn json_escape_into(mut out: std.bytes.Bytes, s: str) {
             }
             i += 1u64
             start = i
+        } else if c == 0xEFu8 && decode_js_esc_at(bytes, i) is .Some(esc_cp) {
+            if esc_cp >= 0xD800u32 && esc_cp <= 0xDFFFu32 {
+                if i > start {
+                    out.push_bytes(bytes[start..i])
+                }
+                out.push_str("\\u")
+                out.push_byte(hex_digit_lower(((esc_cp >> 12) & 0x0Fu32).to_u8()))
+                out.push_byte(hex_digit_lower(((esc_cp >> 8) & 0x0Fu32).to_u8()))
+                out.push_byte(hex_digit_lower(((esc_cp >> 4) & 0x0Fu32).to_u8()))
+                out.push_byte(hex_digit_lower((esc_cp & 0x0Fu32).to_u8()))
+                i += 6u64
+                start = i
+            } else {
+                i += 6u64
+            }
         } else {
             i += 1u64
         }
@@ -2179,7 +2251,7 @@ priv fn json_parse_str_escaped(src: str, data: [u8], start_after_quote: u64, fir
                         }
                     }
                     // A lone half is stored as U+FFFD, as in string literals
-                    utf8_encode_cp(u1, mut out)
+                    push_js_cp(u1, mut out)
                 },
                 _ => fail js_runtime_err("JSON.parse invalid escape"),
             }
@@ -2615,9 +2687,9 @@ pub fn json_cursor_to_val(mut vm: Vm, mut c: std.json.Cursor, depth: u64) -> u64
 // Module loading (source or precompiled .bjsb bytecode)
 // ---------------------------------------------------------------------------
 
-/// Add the functions of `m` to the VM; returns the one that runs the module. Nothing may start a collection
-/// between this and making a closure of it (`link_closure`).
-priv fn link_module_bytecode(mut vm: Vm, m: ModuleBytecode) -> u32 fails { JsError } {
+/// Add the functions of `m` to the VM; returns all installed prototype IDs. Nothing may start a collection
+/// between this and making closures of them.
+priv fn link_module_ids(mut vm: Vm, m: ModuleBytecode) -> Vec<u32> fails { JsError } {
     verify_module_bytecode(m)?
     if vm.protos.len() + m.protos.len() > 0xFFFF_FFFFu64 {
         fail JsError.BadBytecode { msg: "prototype table overflow" }
@@ -2659,15 +2731,19 @@ priv fn link_module_bytecode(mut vm: Vm, m: ModuleBytecode) -> u32 fails { JsErr
             own_tpls[i] = owned_shape(mut vm, LITERAL_OWNER, template_keys(m.obj_templates[uses[i].to_u64()], str_ids), OPEN, true)?
             own_shapes.push(own_tpls[i])
         }
+        let is_tree: bool = code_is_call_tree(code)
+        let arr_flag: u8 = if !is_tree && native_array_tree_info(code, p.consts, p.max_regs, p.param_count).is_some() { PFLAG_ARR_TREE } else { 0u8 }
         let rp: RuntimeProto = RuntimeProto {
             name: p.name.clone(),
+            source_url: m.name.clone(),
             param_count: p.param_count,
             js_length: p.js_length,
             max_regs: p.max_regs,
             is_async: p.is_async,
             gen: p.gen,
             has_rest: p.has_rest,
-            call_tree: code_is_call_tree(code),
+            call_tree: is_tree,
+            opt_flags: arr_flag,
             fast: [],
             code,
             consts: p.consts.clone(),
@@ -2684,7 +2760,11 @@ priv fn link_module_bytecode(mut vm: Vm, m: ModuleBytecode) -> u32 fails { JsErr
     note_kept(mut vm, bytes)
     vm.code_loaded += bytes
     for s in m.strings { vm.code_loaded += s.len() }
-    install_code(mut vm, move linked, m)
+    install_code_ids(mut vm, move linked, m)
+}
+
+priv fn link_module_bytecode(mut vm: Vm, m: ModuleBytecode) -> u32 fails { JsError } {
+    link_module_ids(mut vm, m)?[0]
 }
 
 /// Run a loaded module. Its exports replace the ones there were, unless it fails.
@@ -2727,7 +2807,7 @@ priv fn link_entry(mut vm: Vm, m: ModuleBytecode) -> u32 fails { JsError } {
 
 priv fn run_entry(mut vm: Vm, cid: u32) -> u64 fails { JsError } {
     let args: [u64; 0] = []
-    run_closure(mut vm, cid, val_obj(vm.global_this_oid), args, false, false)?
+    run_closure(mut vm, cid, val_obj(vm.global_this_oid), args, false, VAL_UNDEFINED)?
 }
 
 /// Compile and run `src`. The compiled module is gone before the script starts.
@@ -2746,7 +2826,7 @@ priv fn link_source(mut vm: Vm, name: str, src: str, is_async: bool) -> u32 fail
 
 /// Compile under the limits of `vm`.
 priv fn compile_within(vm: Vm, name: str, src: str, is_async: bool) -> ModuleBytecode fails { JsError } {
-    compile_source(name, src, vm.sip_key, is_async, CompileLimits { deadline_ns: vm.deadline_ns, deadline_ms: vm.deadline_ms, memory: vm.memory_limit, ..NO_COMPILE_LIMITS })?
+    compile_source_ex(name, src, vm.sip_key, is_async, CompileLimits { deadline_ns: vm.deadline_ns, deadline_ms: vm.deadline_ms, memory: vm.memory_limit, ..NO_COMPILE_LIMITS }, vm.dynamic_import_cb != VAL_UNDEFINED)?
 }
 
 pub fn Vm.eval(mut vm: Vm, name: str, src: str) -> u64 fails { JsError } {
@@ -2832,7 +2912,10 @@ priv fn call_native(mut vm: Vm, nat_id: u32, this_val: u64, arg_base: u64, argc:
             if argc == 1 && is_number(vm.regs[arg_base]) {
                 let nf: f64 = val_to_f64(vm.regs[arg_base])
                 if !(nf >= 0.0 && nf <= 4_294_967_295.0 && nf == nf.floor()) { fail vm_throw_range_err(mut vm, "Invalid array length") }
-                if nf > MAX_NEW_ELEMS.to_f64() { fail JsError.MemoryLimitExceeded { limit: vm.memory_limit, requested: 1_000_000_000u64 } }
+                if nf > MAX_NEW_ELEMS.to_f64() {
+                    if vm.memory_limit == 0u64 { fail vm_throw_range_err(mut vm, "Invalid array length") }
+                    fail JsError.MemoryLimitExceeded { limit: vm.memory_limit, requested: 1_000_000_000u64 }
+                }
                 let n: u64 = nf.to_u64()
                 let cost: u64 = 32u64 + n * 8u64
                 charge_steps(mut vm, n / 8u64)?
@@ -2901,7 +2984,7 @@ priv fn call_native(mut vm: Vm, nat_id: u32, this_val: u64, arg_base: u64, argc:
         NAT_ARRAY_FROM => {
             array_from(mut vm, this_val, arg_or_undef(vm, arg_base, argc, 0u64), arg_or_undef(vm, arg_base, argc, 1u64), arg_or_undef(vm, arg_base, argc, 2u64))?
         },
-        NAT_ARRAY_IS_ARRAY => val_bool(argc > 0 && is_arr(vm.regs[arg_base])),
+        NAT_ARRAY_IS_ARRAY => val_bool(argc > 0 && is_array_val(mut vm, vm.regs[arg_base])?),
         NAT_JSON_STRINGIFY => {
             let t: Option<str> = vm.json_text(arg_or_undef(vm, arg_base, argc, 0u64), arg_or_undef(vm, arg_base, argc, 1u64), arg_or_undef(vm, arg_base, argc, 2u64))?
             if t is .Some(s) { val_str(vm.alloc_dyn_str(s)?) } else { VAL_UNDEFINED }
@@ -2912,8 +2995,9 @@ priv fn call_native(mut vm: Vm, nat_id: u32, this_val: u64, arg_base: u64, argc:
             for i in 0u64..argc {
                 if out.len() > MAX_STR_BYTES { break }
                 if i > 0 { out.push_byte(' ') }
-                out.push_str(console_text(mut vm, vm.regs[arg_base + i])?)
-                if is_big(vm.regs[arg_base + i]) { out.push_byte('n') }
+                let av: u64 = vm.regs[arg_base + i]
+                if is_str(av) { out.push_str(vm.str_to_utf8_lossy(av)) } else { out.push_str(console_text(mut vm, av)?) }
+                if is_big(av) { out.push_byte('n') }
             }
             let line: str = out.to_str() ?? ""
             if vm.console_out.len() < vm.max_console_lines {
@@ -3118,6 +3202,18 @@ priv fn call_builtin_method(mut vm: Vm, recv: u64, key_id: u32, arg_base: u64, a
     if is_big(recv) {
         if call_bigint_method(mut vm, recv, vm.strings[key_id.to_u64()].clone(), arg_base, argc)? is .Some(r) { return .Some(r) }
     }
+    // Keep the two general method dispatch frames off the native
+    // stack across nested callbacks. Arrays with custom properties
+    // still go through the species and descriptor checks below.
+    if is_arr(recv) && (key_id == vm.wk.for_each || key_id == vm.wk.map || key_id == vm.wk.filter) {
+        let aid: u64 = as_id(recv).to_u64()
+        if aid < vm.arrays.len() && vm.arrays[aid].alive && vm.arrays[aid].props_oid == NO_PID {
+            let cb: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+            let this_arg: u64 = arg_or_undef(vm, arg_base, argc, 1u64)
+            let mode: u8 = if key_id == vm.wk.for_each { 0u8 } else if key_id == vm.wk.map { 1u8 } else { 2u8 }
+            return .Some(exec_array_cb_loop(mut vm, recv, aid, cb, this_arg, mode)?)
+        }
+    }
     if call_own_method(mut vm, recv, key_id, arg_base, argc)? is .Some(r) { return .Some(r) }
     call_inherited_method(mut vm, recv, key_id, arg_base, argc)?
 }
@@ -3128,10 +3224,17 @@ priv fn call_inherited_method(mut vm: Vm, recv: u64, key_id: u32, arg_base: u64,
     vm.enter_native(MID_STACK)?
     defer vm.native_used -= MID_STACK
     let name: str = vm.strings[key_id.to_u64()].clone()
-    if is_obj(recv) && vm.objects[as_id(recv).to_u64()].kind == OBJ_DATE {
-        if call_date_method(mut vm, recv, name, arg_base, argc)? is .Some(r) { return .Some(r) }
+    if is_obj(recv) {
+        let okind: u8 = vm.objects[as_id(recv).to_u64()].kind
+        if okind == OBJ_DATE {
+            if call_date_method(mut vm, recv, name, arg_base, argc)? is .Some(r) { return .Some(r) }
+        } else if okind == OBJ_WEAK_REF {
+            if call_weak_ref_method(mut vm, recv, name)? is .Some(r) { return .Some(r) }
+        } else if okind == OBJ_FIN_REG {
+            if call_fin_reg_method(mut vm, recv, name, arg_base, argc)? is .Some(r) { return .Some(r) }
+        }
     }
-    if is_fn(recv) || is_ctor_obj(vm, recv) {
+    if is_fn(recv) || is_ctor_obj(vm, recv) || is_proxy_callable(vm, recv) {
         if call_function_method(mut vm, recv, name, arg_base, argc)? is .Some(r) { return .Some(r) }
     }
     if is_obj(recv) && !inherits_builtins(mut vm, as_id(recv))? { return .None }
@@ -3140,11 +3243,11 @@ priv fn call_inherited_method(mut vm: Vm, recv: u64, key_id: u32, arg_base: u64,
     call_object_method(mut vm, recv, name, arg_base, argc)?
 }
 
-/// Which part of the ASCII string `sid` its method `charAt`, `at`, `slice` or `substring` gives, for whole numbers as
+/// Which UTF-16 range of the string `sid` its method `charAt`, `at`, `slice` or `substring` gives, for whole numbers as
 /// arguments. `.None` for everything else, and when `at` finds nothing.
-priv fn ascii_part(vm: Vm, sid: u64, key: u32, args: [u64]) -> Option<(u64, u64)> {
-    let n: i64 = vm.strings[sid].len().to_i64()
-    if vm.str_u16[sid].to_i64() != n || args.len() == 0u64 || args.len() > 2u64 { return .None }
+priv fn indexed_part(vm: Vm, sid: u64, key: u32, args: [u64]) -> Option<(u64, u64)> {
+    let n: i64 = vm.str_u16[sid].to_i64()
+    if args.len() == 0u64 || args.len() > 2u64 { return .None }
     let (first, second) = (as_whole(args[0]), if args.len() == 2u64 { as_whole(args[1]) } else { val_int(0i32) })
     if !is_int(first) || !is_int(second) { return .None }
     let a: i64 = as_i32_raw(first).to_i64()
@@ -3169,14 +3272,40 @@ priv fn ascii_part(vm: Vm, sid: u64, key: u32, args: [u64]) -> Option<(u64, u64)
 /// copying or scanning all of it.
 priv fn ascii_substr_method(mut vm: Vm, recv: u64, key_id: u32, arg_base: u64, argc: u64) -> Option<u64> fails { JsError } {
     let sid: u64 = as_id(recv).to_u64()
-    if key_id == vm.wk.char_code_at {
+    if key_id == vm.wk.char_code_at || key_id == vm.wk.code_point_at {
         let n: u64 = vm.strings[sid].len()
         if vm.str_u16[sid].to_u64() != n || argc == 0u64 || argc > 2u64 || !is_int(as_whole(vm.regs[arg_base])) { return .None }
         let i: i32 = as_i32_raw(as_whole(vm.regs[arg_base]))
-        return .Some(if i >= 0i32 && i.to_u64() < n { val_int(vm.strings[sid].byte(i.to_u64()).to_i32()) } else { val_f64(std.f64.NAN) })
+        return .Some(if i >= 0i32 && i.to_u64() < n { val_int(vm.strings[sid].byte(i.to_u64()).to_i32()) } else if key_id == vm.wk.code_point_at { VAL_UNDEFINED } else { val_f64(std.f64.NAN) })
     }
-    let .Some((lo, hi)) = ascii_part(vm, sid, key_id, vm.regs[arg_base..arg_base + argc]) else { return .None }
+    if vm.str_u16[sid].to_u64() != vm.strings[sid].len() { return .None }
+    let .Some((lo, hi)) = indexed_part(vm, sid, key_id, vm.regs[arg_base..arg_base + argc]) else { return .None }
     .Some(val_str(vm.alloc_dyn_str(vm.strings[sid][lo..hi].clone())?))
+}
+
+// Avoid cloning the source and repeatedly walking its entire prefix for
+// scanners that use adjacent charCodeAt and slice/substring operations.
+// Use the regular string method for a range splitting a surrogate pair.
+@inline(never)
+priv fn unicode_index_method(mut vm: Vm, sid: u64, key: u32, arg_base: u64, argc: u64) -> Option<u64> fails { JsError } {
+    if argc == 0u64 || argc > 2u64 || !is_int(as_whole(vm.regs[arg_base])) { return .None }
+    vm.enter_native(RUN_STACK)?
+    defer vm.native_used -= RUN_STACK
+    if key == vm.wk.char_code_at || key == vm.wk.code_point_at {
+        let i: i32 = as_i32_raw(as_whole(vm.regs[arg_base]))
+        let point: bool = key == vm.wk.code_point_at
+        if i < 0i32 { return .Some(if point { VAL_UNDEFINED } else { CANON_NAN }) }
+        return .Some(indexed_unit(mut vm, sid, i.to_u64(), point))
+    }
+    let .Some((lo, hi)) = indexed_part(vm, sid, key, vm.regs[arg_base..arg_base + argc]) else { return .None }
+    let units: u64 = vm.str_u16[sid].to_u64()
+    seek_text(mut vm.text_position, vm.strings[sid], sid, units, lo)
+    if vm.text_position.unit != lo { return .None }
+    let start: u64 = vm.text_position.byte
+    seek_text(mut vm.text_position, vm.strings[sid], sid, units, hi)
+    if vm.text_position.unit != hi { return .None }
+    let part: str = vm.strings[sid][start..vm.text_position.byte].clone()
+    .Some(val_str(vm.alloc_dyn_str(move part)?))
 }
 
 @inline(never)
@@ -3202,7 +3331,8 @@ priv fn array_join(mut vm: Vm, recv: u64, aid: u64, sep_v: u64) -> u64 fails { J
             fail JsError.MemoryLimitExceeded { limit: vm.memory_limit, requested: sat_add_u64(vm.memory_used, out.len()) }
         }
     }
-    let s: str = out.to_str() ?? ""
+    let s0: str = out.to_str() ?? ""
+    let s: str = if str_has_js_escape(s0) { str_from_utf16_units(str_to_utf16_vec(s0)) } else { move s0 }
     val_str(vm.alloc_dyn_str(move s)?)
 }
 
@@ -3252,11 +3382,15 @@ priv fn call_own_method(mut vm: Vm, recv: u64, key_id: u32, arg_base: u64, argc:
 
     if is_str(recv) {
         if ascii_substr_method(mut vm, recv, key_id, arg_base, argc)? is .Some(r) { return .Some(r) }
-        let s: str = vm.strings[as_id(recv).to_u64()].clone()
-        if key_id == vm.wk.to_string {
-            return .Some(recv)
-        }
+        if key_id == vm.wk.to_string { return .Some(recv) }
         charge_text(mut vm, recv)? // most methods scan the whole string
+        let sid: u64 = as_id(recv).to_u64()
+        if vm.str_u16[sid].to_u64() != vm.strings[sid].len()
+            && (key_id == vm.wk.char_code_at || key_id == vm.wk.code_point_at || key_id == vm.wk.slice
+                || key_id == vm.wk.substring || key_id == vm.wk.char_at || key_id == vm.wk.at) {
+            if unicode_index_method(mut vm, sid, key_id, arg_base, argc)? is .Some(r) { return .Some(r) }
+        }
+        let s: str = vm.strings[sid].clone()
         if key_id == vm.wk.replace || key_id == vm.wk.replace_all {
             return .Some(js_str_replace_impl(mut vm, recv, s, arg_or_undef(vm, arg_base, argc, 0u64), arg_or_undef(vm, arg_base, argc, 1u64), key_id == vm.wk.replace_all)?)
         }
@@ -3297,16 +3431,21 @@ priv fn place_args(mut vm: Vm, args: [u64], this_val: u64) -> u64 fails { JsErro
 }
 
 /// Promise of an async call whose frame is not in place yet: keeps its function, `this` and parameters alive.
+/// Uses `alloc_raw_promise` so no JS `init` hook runs before the frame is pushed onto `vm.frames` (otherwise
+/// the hook's frame would reuse `base` and overwrite the callee's registers).
 priv fn alloc_call_promise(mut vm: Vm, cid: u32, this_val: u64, base: u64, pcount: u64) -> u32 fails { JsError } {
     let mark: u64 = vm.temp_roots.len()
     vm.temp_roots.push(val_closure(cid))
     vm.temp_roots.push(this_val)
     for i in 0u64..pcount { vm.temp_roots.push(vm.regs[base + i]) }
     defer vm.temp_roots.truncate(mark)
-    vm.alloc_promise()?
+    alloc_raw_promise(mut vm)?
 }
 
 pub fn Vm.call_val(mut vm: Vm, fn_val: u64, this_val: u64, args: [u64]) -> u64 fails { JsError } {
+    if is_proxy_val(vm, fn_val) {
+        return proxy_apply(mut vm, fn_val, this_val, args)?
+    }
     if native_ctor_id(vm, fn_val) is .Some(nid) {
         // Built-in functions can call each other exponentially often without a script in between
         charge_steps(mut vm, 1u64)?
@@ -3388,6 +3527,9 @@ pub fn Vm.call_fn_1(mut vm: Vm, fn_val: u64, this_val: u64, arg0: u64) -> u64 fa
             vm.frames.truncate(target_depth)
             fail e
         }
+    }
+    if async_pid != NO_PID && vm.has_promise_hooks {
+        fire_promise_hook(mut vm, 0u64, val_promise(async_pid), VAL_UNDEFINED)
     }
     let exec_res: Result<u64, JsError> = try vm_exec(mut vm, target_depth)
     if target_depth == 0u64 { release_stack(mut vm) }
@@ -3482,19 +3624,28 @@ priv fn push_closure_entry(mut vm: Vm, cid: u32, this_val: u64, args: [u64], hol
             fail e
         }
     }
+    if async_pid != NO_PID && vm.has_promise_hooks {
+        fire_promise_hook(mut vm, 0u64, val_promise(async_pid), VAL_UNDEFINED)
+    }
     target_depth
 }
 
 pub fn Vm.call_closure(mut vm: Vm, cid: u32, this_val: u64, args: [u64]) -> u64 fails { JsError } {
-    run_closure(mut vm, cid, this_val, args, true, false)?
+    run_closure(mut vm, cid, this_val, args, true, VAL_UNDEFINED)?
 }
 
-priv fn run_closure(mut vm: Vm, cid: u32, this_val: u64, args: [u64], hold: bool, is_ctor: bool) -> u64 fails { JsError } {
+priv fn CallFrame.new_target(fr: CallFrame) -> u64 {
+    if !fr.is_ctor { return VAL_UNDEFINED }
+    if fr.target_override != VAL_UNDEFINED { fr.target_override } else { val_closure(fr.closure_id) }
+}
+
+priv fn run_closure(mut vm: Vm, cid: u32, this_val: u64, args: [u64], hold: bool, new_target: u64) -> u64 fails { JsError } {
     vm.enter_native(RUN_STACK)?
     defer vm.native_used -= RUN_STACK
     if !vm.frames.is_empty() { charge_slow(mut vm, CORE_OP)? }
     let target_depth: u64 = push_closure_entry(mut vm, cid, this_val, args, hold)?
-    vm.frames[target_depth].is_ctor = is_ctor
+    vm.frames[target_depth].is_ctor = new_target != VAL_UNDEFINED
+    vm.frames[target_depth].target_override = new_target
     let exec_res: Result<u64, JsError> = try vm_exec(mut vm, target_depth)
     if target_depth == 0u64 { release_stack(mut vm) }
     match exec_res {
@@ -3586,7 +3737,7 @@ priv fn op_get_elem_slow(vm: Vm, arr_v: u64, idx_v: u64, off: u32) -> u64 {
         }
         if !names_itself(vm, kid) { return VAL_TDZ }
         let oi: u64 = as_id(arr_v).to_u64()
-        if as_id(arr_v) == vm.global_this_oid || oi >= vm.objects.len() || !vm.objects[oi].alive { return VAL_TDZ }
+        if as_id(arr_v) == vm.global_this_oid || oi >= vm.objects.len() || !vm.objects[oi].alive || vm.objects[oi].kind == OBJ_PROXY || vm.objects[oi].kind == OBJ_MODULE_NS { return VAL_TDZ }
         let .Some(sl) = slot_of(vm, oi, kid) else { return VAL_TDZ }
         return vm.objects[oi].slots[sl.to_u64()]
     }
@@ -3740,27 +3891,27 @@ priv fn fast_get_elem_off(vm: Vm, tf: [f32], arr_v: u64, idx_v: u64, off: u32) -
     op_get_elem_other(vm, tf, arr_v, idx_v, off)
 }
 
-/// `arr_v[idx_v + off] = val` with memory accounting. Returns a setter still to be called, if one applies.
+/// `arr_v[idx_v + off] = val` with memory accounting. Returns `(SET_DONE, 0)`, `(SET_CALL, setter)`, or `(SET_PROXY, proxy)`.
 @cold
-priv fn op_set_elem_charged(mut vm: Vm, arr_v: u64, idx_v: u64, val: u64, off: u32) -> Option<u64> fails { JsError } {
+priv fn op_set_elem_charged(mut vm: Vm, arr_v: u64, idx_v: u64, val: u64, off: u32) -> (u8, u64) fails { JsError } {
     if arr_v == VAL_NULL || arr_v == VAL_UNDEFINED {
         let who: str = if arr_v == VAL_NULL { "null" } else { "undefined" }
         fail vm_throw_type_err(mut vm, "Cannot set properties of ${who} (setting '${shown_key(elem_key_shown(vm, idx_v, off))}')")
     }
-    if !is_obj(arr_v) && op_set_elem_slow(mut vm, arr_v, idx_v, val, off) { return .None }
+    if !is_obj(arr_v) && op_set_elem_slow(mut vm, arr_v, idx_v, val, off) { return (SET_DONE, 0u64) }
     if holds_bigs(vm, arr_v) {
         if elem_index(vm, idx_v, off) is .Some(idx) {
             let _ = view_set(mut vm, arr_v, idx, to_bigint(mut vm, val)?)
-            return .None
+            return (SET_DONE, 0u64)
         }
         if is_number(idx_v) || (is_str(idx_v) && names_element(vm.strings[as_id(idx_v).to_u64()])) {
             let _ = to_bigint(mut vm, val)?
-            return .None
+            return (SET_DONE, 0u64)
         }
     }
     if is_arr(arr_v) && elem_index(vm, idx_v, off) is .Some(idx) {
         let aid: u64 = as_id(arr_v).to_u64()
-        if aid >= vm.arrays.len() || !vm.arrays[aid].alive { return .None }
+        if aid >= vm.arrays.len() || !vm.arrays[aid].alive { return (SET_DONE, 0u64) }
         let len: u64 = vm.arrays[aid].elems.len()
         let is_hole: bool = idx >= len || (vm.arrays[aid].elems[idx] == VAL_TDZ && !arr_has_own_elem(vm, aid, idx))
         let oid: u32 = vm.arrays[aid].props_oid
@@ -3768,7 +3919,8 @@ priv fn op_set_elem_charged(mut vm: Vm, arr_v: u64, idx_v: u64, val: u64, off: u
             let shape: u32 = vm.objects[oid.to_u64()].shape_id
             if vm.str_intern.get_cloned("${idx}") is .Some(key) {
                 let h: PropHit = find_prop(mut vm, oid, key, true)?
-                if h.kind == PROP_ACCESSOR && h.val != VAL_UNDEFINED { return .Some(h.val) }
+                if h.kind == PROP_PROXY { return (SET_PROXY, h.val) }
+                if h.kind == PROP_ACCESSOR && h.val != VAL_UNDEFINED { return (SET_CALL, h.val) }
                 if h.kind == PROP_ACCESSOR || h.kind == PROP_HALF_ACCESSOR {
                     fail vm_throw_type_err(mut vm, "Cannot set property ${idx} of [object Array] which has only a getter")
                 }
@@ -3779,8 +3931,10 @@ priv fn op_set_elem_charged(mut vm: Vm, arr_v: u64, idx_v: u64, val: u64, off: u
         }
         if vm.fn_objs.proto_dirty && is_hole && !vm.lib_protos.is_empty() {
             if vm.str_intern.get_cloned("${idx}") is .Some(key) {
-                if inherited_setter(mut vm, vm.lib_protos[LIB_ARRAY], key, NO_PID)? is .Some(f) { return .Some(f) }
-                if inherited_setter(mut vm, vm.lib_protos[LIB_OBJECT], key, NO_PID)? is .Some(f) { return .Some(f) }
+                let (ak, av) = inherited_setter(mut vm, vm.lib_protos[LIB_ARRAY], key, NO_PID)?
+                if ak != SET_DONE { return (ak, av) }
+                let (ok, ov) = inherited_setter(mut vm, vm.lib_protos[LIB_OBJECT], key, NO_PID)?
+                if ok != SET_DONE { return (ok, ov) }
             }
         }
         if is_hole && vm.arrays[aid].level != OPEN { fail vm_throw_type_err(mut vm, "Cannot add property ${idx}, object is not extensible") }
@@ -3789,11 +3943,11 @@ priv fn op_set_elem_charged(mut vm: Vm, arr_v: u64, idx_v: u64, val: u64, off: u
         if idx == len {
             charge_arr_len(mut vm, aid, len + 1u64)?
             arr_push(mut vm, aid, val)
-            return .None
+            return (SET_DONE, 0u64)
         }
         if idx > len { grow_arr(mut vm, aid, idx + 1u64)? }
         vm.arrays[aid].elems[idx] = val; gc_wrote_arr(mut vm, aid, val)
-        return .None
+        return (SET_DONE, 0u64)
     }
     let raw_kid: u32 = as_id(idx_v)
     let kid: u32 = if is_str(idx_v) && off == 0u32 && is_permanent(vm, idx_v) && names_itself(vm, raw_kid) {
@@ -3804,8 +3958,8 @@ priv fn op_set_elem_charged(mut vm: Vm, arr_v: u64, idx_v: u64, val: u64, off: u
     op_set_named(mut vm, arr_v, kid, val)?
 }
 
-/// `v[key] = val` for the slot name `key`, which is no array index. Returns a setter still to be called.
-priv fn op_set_named(mut vm: Vm, v: u64, key: u32, val: u64) -> Option<u64> fails { JsError } {
+/// `v[key] = val` for the slot name `key`, which is no array index. Returns `(SET_DONE/CALL/PROXY, val)`.
+priv fn op_set_named(mut vm: Vm, v: u64, key: u32, val: u64) -> (u8, u64) fails { JsError } {
     // IC slot 255 is never cached
     op_set_prop_miss(mut vm, 0xFFFF_FFFFu64, 255u64, v, val, key)?
 }
@@ -4039,8 +4193,15 @@ priv fn str_elem(mut vm: Vm, str_v: u64, idx_v: u64, off: u32) -> u64 fails { Js
     } else {
         return tiny_str(mut vm, vm.strings[sid].byte(idx).to_u64())?
     }
-    let .Some(ch) = str_char_at_u16(vm.strings[sid], idx) else { return VAL_UNDEFINED }
-    val_str(vm.alloc_dyn_str(ch)?)
+    seek_text(mut vm.text_position, vm.strings[sid], sid, vm.str_u16[sid].to_u64(), idx)
+    let start: u64 = vm.text_position.byte
+    let (cp, size) = utf8_decode_at(vm.strings[sid], start)
+    if cp >= 0x10000u32 {
+        let v: u32 = cp - 0x10000u32
+        let unit: u32 = if vm.text_position.unit == idx { 0xD800u32 + (v >> 10) } else { 0xDC00u32 + (v & 0x3FFu32) }
+        return val_str(vm.alloc_dyn_str_units(lone_surrogate_str(unit), 1u64)?)
+    }
+    val_str(vm.alloc_dyn_str_units(vm.strings[sid][start..start + size].clone(), 1u64)?)
 }
 
 /// `a + b` for operands that are not both numbers.
@@ -4065,8 +4226,7 @@ priv fn op_add_str_slow(mut vm: Vm, lv: u64, rv: u64) -> u64 fails { JsError } {
             vm.charge_mem(req)?
             release_mem(mut vm, req)
         }
-        let out: str = vm.strings[li].clone()
-        out.push(vm.strings[ri])
+        let out: str = concat_js_str(vm.strings[li], vm.strings[ri])
         return val_str(vm.alloc_dyn_str_units(move out, vm.str_u16[li].to_u64() + vm.str_u16[ri].to_u64())?)
     }
     let ls: str = prim_text(mut vm, lv)?
@@ -4079,10 +4239,7 @@ priv fn op_add_str_slow(mut vm: Vm, lv: u64, rv: u64) -> u64 fails { JsError } {
             fail JsError.MemoryLimitExceeded { limit: vm.memory_limit, requested: sat_add_u64(vm.memory_used, req) }
         }
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
-    out.push_str(ls)
-    out.push_str(rs)
-    let res_s: str = out.to_str() ?? ""
+    let res_s: str = concat_js_str(ls, rs)
     val_str(vm.alloc_dyn_str(move res_s)?)
 }
 
@@ -4100,7 +4257,7 @@ priv fn op_typeof_slow(mut vm: Vm, v: u64) -> u64 {
         "string"
     } else if is_big(v) {
         "bigint"
-    } else if is_fn(v) || is_ctor_obj(vm, v) {
+    } else if is_fn(v) || is_ctor_obj(vm, v) || is_proxy_callable(vm, v) {
         "function"
     } else if is_symbol(v) {
         "symbol"
@@ -4121,7 +4278,7 @@ priv fn op_typeof_slow(mut vm: Vm, v: u64) -> u64 {
 priv fn get_own_cached(mut vm: Vm, cur_proto: u64, ic_slot: u64, obj_v: u64, key_id: u32) -> Option<u64> {
     if !is_obj(obj_v) || as_id(obj_v) == vm.global_this_oid { return .None }
     let oi: u64 = as_id(obj_v).to_u64()
-    if oi >= vm.objects.len() || !vm.objects[oi].alive { return .None }
+    if oi >= vm.objects.len() || !vm.objects[oi].alive || vm.objects[oi].kind == OBJ_PROXY || vm.objects[oi].kind == OBJ_MODULE_NS { return .None }
     let .Some(sl) = slot_of(vm, oi, key_id) else { return .None }
     set_ic(mut vm, cur_proto, ic_slot, vm.objects[oi].shape_id, sl)
     .Some(vm.objects[oi].slots[sl.to_u64()])
@@ -4148,20 +4305,20 @@ priv fn set_ic(mut vm: Vm, cur_proto: u64, ic_slot: u64, shape_id: u32, slot: u3
     }
 }
 
-/// Property write. Returns a setter still to be called, if one applies.
+/// Property write. Returns `(SET_DONE, 0)`, `(SET_CALL, setter)`, or `(SET_PROXY, proxy)`.
 @cold
-priv fn op_set_prop_miss(mut vm: Vm, cur_proto: u64, ic_slot: u64, obj_v: u64, val: u64, key_id: u32) -> Option<u64> fails { JsError } {
+priv fn op_set_prop_miss(mut vm: Vm, cur_proto: u64, ic_slot: u64, obj_v: u64, val: u64, key_id: u32) -> (u8, u64) fails { JsError } {
     vm.enter_native(MID_STACK)?
     defer vm.native_used -= MID_STACK
     if is_obj(obj_v) && as_id(obj_v) != vm.global_this_oid && !is_private_name(vm.strings[key_id.to_u64()]) {
         let oi: u64 = as_id(obj_v).to_u64()
-        if oi >= vm.objects.len() || !vm.objects[oi].alive { return .None }
+        if oi >= vm.objects.len() || !vm.objects[oi].alive { return (SET_DONE, 0u64) }
         let shape: u32 = vm.objects[oi].shape_id
-        if vm.shapes[shape.to_u64()].level == OPEN && vm.objects[oi].kind != OBJ_BUILTIN_PROTO && vm.objects[oi].kind != OBJ_LIB_PROTO && as_id(obj_v) != vm.fn_objs.buffer && as_id(obj_v) != vm.fn_objs.view {
+        if vm.shapes[shape.to_u64()].level == OPEN && vm.objects[oi].kind != OBJ_BUILTIN_PROTO && vm.objects[oi].kind != OBJ_LIB_PROTO && vm.objects[oi].kind != OBJ_PROXY && vm.objects[oi].kind != OBJ_MODULE_NS && as_id(obj_v) != vm.fn_objs.buffer && as_id(obj_v) != vm.fn_objs.sab && as_id(obj_v) != vm.fn_objs.view {
             if slot_of(vm, oi, key_id) is .Some(sl) && !is_readonly(vm, shape, key_id) {
                 set_ic(mut vm, cur_proto, ic_slot, shape, sl)
                 vm.objects[oi].slots[sl.to_u64()] = val; gc_wrote_obj(mut vm, oi, val)
-                return .None
+                return (SET_DONE, 0u64)
             }
             let own_text: bool = is_ctor_obj(vm, obj_v) && (key_id == vm.wk.name || key_id == vm.wk.length || (key_id == vm.wk.prototype && obj_v != vm.fn_objs.fn_proto) || in_names(FN_POISONED, vm.strings[key_id.to_u64()]))
             if !own_text && !vm.fn_objs.proto_dirty && vm.accessors.len() == 0u64 && !vm.shapes[shape.to_u64()].marked && vm.strings[key_id.to_u64()] != "__proto__" && !has_readonly_proto(mut vm, oi)? {
@@ -4173,7 +4330,7 @@ priv fn op_set_prop_miss(mut vm: Vm, cur_proto: u64, ic_slot: u64, obj_v: u64, v
                 vm.objects[oi].slots.push(val); gc_wrote_obj(mut vm, oi, val)
                 vm.objects[oi].charged += 8u64
                 set_ic(mut vm, cur_proto, ic_slot, next_s, sl)
-                return .None
+                return (SET_DONE, 0u64)
             }
         }
     }
@@ -4267,7 +4424,14 @@ priv fn make_closure(mut vm: Vm, protos: [RuntimeProto], cur_closure: u64, regs:
             upvals.push(vm.closures[cur_closure].upvals[desc.idx.to_u64()])
         }
     }
-    val_closure(vm.alloc_closure_charged(child.to_u32(), move upvals, cost))
+    let new_cid: u32 = vm.alloc_closure_charged(child.to_u32(), move upvals, cost)
+    let inherit_ctx: u32 = if cur_closure < vm.closures.len() && vm.closures[cur_closure].vm_ctx_id != NO_PID {
+        vm.closures[cur_closure].vm_ctx_id
+    } else {
+        vm.vm_ctx_id
+    }
+    vm.closures[new_cid.to_u64()].vm_ctx_id = inherit_ctx
+    val_closure(new_cid)
 }
 
 @inline(never)
@@ -4367,6 +4531,9 @@ priv fn op_push_js_frame(
             fail e
         }
     }
+    if async_pid != NO_PID && vm.has_promise_hooks {
+        vm.pending_init_pid = async_pid
+    }
     (vm.frames.len() - 1, pid.to_u64(), cid.to_u64(), new_base)
 }
 
@@ -4417,7 +4584,10 @@ priv fn get_prop_slow(mut vm: Vm, obj_v: u64, key_id: u32) -> u64 {
         let kname: str = vm.strings[key_id.to_u64()]
         if kname == "BYTES_PER_ELEMENT" { return val_int(ta_elem_bytes(elem_kind(vm, obj_v)).to_i32()) }
         if kname == "byteLength" { return val_int(ta_bytes(vm, obj_v).to_i32()) }
-        if kname == "byteOffset" { return val_int(store_of(vm, obj_v).1.to_i32()) }
+        if kname == "byteOffset" {
+            let (st, off) = store_of(vm, obj_v)
+            return val_int(if store_detached(vm, st) || ta_view_oob(vm, obj_v) { 0i32 } else { off.to_i32() })
+        }
         return VAL_UNDEFINED
     }
     if is_native_fn(obj_v) {
@@ -4504,7 +4674,10 @@ priv fn unwind(mut vm: Vm, mut protos: Vec<RuntimeProto>, target_depth: u64, err
             if vm.frames[i].async_pid != NO_PID { break true }
         } else { false }
         if has_async || vm.tries.len() > vm.frames[gfi].try_base {
-            return op_throw_cold(mut vm, gfi, err_v)?
+            vm.protos = std.mem.take(mut protos)
+            let r: Result<(u64, u64, u64, u64, u64, bool, u64), JsError> = try op_throw_cold(mut vm, gfi, err_v)
+            protos = std.mem.take(mut vm.protos)
+            return r?
         }
         let popped: CallFrame = vm.frames[gfi]
         vm.frames.truncate(gfi)
@@ -4522,7 +4695,10 @@ priv fn unwind(mut vm: Vm, mut protos: Vec<RuntimeProto>, target_depth: u64, err
         protos = std.mem.take(mut vm.protos)
         r?
     }
-    op_throw_cold(mut vm, target_depth, err_v)?
+    vm.protos = std.mem.take(mut protos)
+    let r: Result<(u64, u64, u64, u64, u64, bool, u64), JsError> = try op_throw_cold(mut vm, target_depth, err_v)
+    protos = std.mem.take(mut vm.protos)
+    r?
 }
 
 pub fn Vm.resume_async_cont(mut vm: Vm, cont_id: u32, is_reject: bool, val: u64) fails { JsError } {
@@ -4581,9 +4757,12 @@ priv const FRAME_EXIT_BUDGET: u8 = 1u8
 priv const FRAME_EXIT_BAD_BYTECODE: u8 = 2u8
 priv const FRAME_EXIT_SLOW_SET_ELEM: u8 = 3u8
 priv const FRAME_EXIT_TIMEOUT: u8 = 4u8
+priv const FRAME_EXIT_INTERRUPT: u8 = 10u8
 priv const FRAME_EXIT_RETURN: u8 = 5u8
 priv const FRAME_EXIT_TIER_UP: u8 = 6u8
 priv const FRAME_EXIT_FUSE: u8 = 7u8      // the function to run next has no `fast` code yet (`fuse_function`)
+priv const FRAME_EXIT_NATIVE: u8 = 8u8
+priv const FRAME_EXIT_REARM: u8 = 9u8
 
 /// Count a text or BigInt of `size` bytes that the loop makes. False when the code outside has to do it.
 priv fn count_in_loop(mut vm: Vm, size: u64) -> bool {
@@ -4734,6 +4913,9 @@ priv fn exec_array_cb_loop(mut vm: Vm, recv: u64, aid: u64, cb: u64, this_arg: u
                     if vm.deadline_ns > 0u64 && (i & 255u64) == 0u64 && std.perf.now_ns() > vm.deadline_ns {
                         fail JsError.TimeoutExceeded { limit_ms: vm.deadline_ms }
                     }
+                    if (i & 255u64) == 0u64 && is_interrupted(vm) {
+                        fail js_runtime_err(vm.interrupt_msg)
+                    }
                     if i >= vm.arrays[aid].elems.len() {
                         if vm.fn_objs.proto_dirty { fallback_from = i; bailed = true }
                         break
@@ -4785,6 +4967,9 @@ priv fn exec_array_cb_loop(mut vm: Vm, recv: u64, aid: u64, cb: u64, this_arg: u
                         if exit_code == FRAME_EXIT_TIMEOUT {
                             fail JsError.TimeoutExceeded { limit_ms: vm.deadline_ms }
                         }
+                        if exit_code == FRAME_EXIT_INTERRUPT {
+                            fail js_runtime_err(vm.interrupt_msg)
+                        }
                         if exit_code == FRAME_EXIT_BAD_BYTECODE {
                             fail JsError.BadBytecode { msg: "invalid bytecode state during execution" }
                         }
@@ -4793,6 +4978,11 @@ priv fn exec_array_cb_loop(mut vm: Vm, recv: u64, aid: u64, cb: u64, this_arg: u
                             let running: u64 = vm.frames.len() - 1u64
                             vm.frames[running].pc = if exit_code == FRAME_EXIT_FUSE { next_pc } else { next_pc - 1u64 }
                         }
+                        // This re-entry bypasses call_val. The interpreter,
+                        // array callback and method dispatch all stay on
+                        // the native stack across the nested invocation.
+                        vm.enter_native(SMALL_STACK)?
+                        defer vm.native_used -= SMALL_STACK
                         let v: u64 = vm_exec(mut vm, entry_depth)?
                         if cb_base + 256u64 > vm.regs.len() {
                             ensure_regs(mut vm, cb_base + 256u64)?
@@ -4850,19 +5040,20 @@ priv fn pad_mapped(mut vm: Vm, out_id: u32, len: u64) {
     while vm.arrays[out_id.to_u64()].elems.len() < len { vm.arrays[out_id.to_u64()].elems.push(VAL_TDZ) }
 }
 
-/// Steps after which the hot loops call `step_checkpoint`; 0 when neither a budget nor a deadline is set.
+/// Steps after which the hot loops call `step_checkpoint`; 0 when neither a budget, deadline, nor interrupt is set.
 priv fn step_limit(vm: Vm, steps: u64) -> u64 {
-    if vm.deadline_ns == 0u64 { return vm.step_budget }
+    if vm.deadline_ns == 0u64 && vm.interrupt_fn.is_none() { return vm.step_budget }
     let next: u64 = steps | 4095u64
     if vm.step_budget > 0u64 && vm.step_budget < next { vm.step_budget } else { next }
 }
 
-/// Check the step budget and the deadline. Returns the exit code (0 to go on) and the next limit.
+/// Check the step budget, deadline, and cross-thread interrupt predicate.
 @cold
 priv fn step_checkpoint(mut vm: Vm, steps: u64) -> (u8, u64) {
     vm.steps_used = steps
     if vm.step_budget > 0u64 && steps > vm.step_budget { return (FRAME_EXIT_BUDGET, 0u64) }
     if vm.deadline_ns > 0u64 && std.perf.now_ns() > vm.deadline_ns { return (FRAME_EXIT_TIMEOUT, 0u64) }
+    if is_interrupted(vm) { return (FRAME_EXIT_INTERRUPT, 0u64) }
     (0u8, step_limit(vm, steps))
 }
 
@@ -5041,6 +5232,12 @@ priv fn vm_exec_call_fast(
         return (FRAME_EXIT_BAD_BYTECODE, 0u64, 0u64)
     }
     let regs_limit: u64 = rlen - 256u64
+    // Save the initial arguments only for native hosts. On the first hot
+    // recursion sample we can replay a proven pure tree from this entry.
+    let tree_args: [u64; 4] = [VAL_UNDEFINED; 4]
+    if vm.loop_backend.is_some() {
+        for i in 0u64..4u64 { tree_args[i] = regs[start_base + i] }
+    }
     let stk_a: [u64; 128] = [0u64; 128]
     let stk_b: [u64; 128] = [0u64; 128]
     let sp: u64 = 0u64
@@ -5121,6 +5318,11 @@ priv fn vm_exec_call_fast(
                     }
                     look_in -= 1u32
                     if look_in == 0u32 {
+                        if look_next == 64u32 && vm.loop_backend.is_some() && cur_proto == start_proto && cur_closure == start_closure {
+                            if run_native_tree(mut vm, protos[start_proto], start_closure, tree_args, regs_limit - start_base, sp_lim) is .Some(result) {
+                                return (FRAME_EXIT_RETURN, result, 0u64)
+                            }
+                        }
                         look_in = look_next
                         look_next = if look_next < 0x4000_0000u32 { look_next * 2u32 } else { look_next }
                         if sp >= 8u64 && sp / 2u64 >= tree_below && !vm.no_fast_paths && vm.not_self_rec[cur_proto % 8u64].to_u64() != cur_proto { tree_below = sp / 2u64 + 1u64 }
@@ -5267,6 +5469,11 @@ priv fn vm_exec_call_fast(
                     if argc == cur_pcount && cur_pcount >= 1u64 && cur_pcount <= 4u64 {
                         look_in -= 1u32
                         if look_in == 0u32 {
+                            if look_next == 64u32 && vm.loop_backend.is_some() && cur_proto == start_proto && cur_closure == start_closure {
+                                if run_native_tree(mut vm, protos[start_proto], start_closure, tree_args, regs_limit - start_base, sp_lim) is .Some(result) {
+                                    return (FRAME_EXIT_RETURN, result, 0u64)
+                                }
+                            }
                             look_in = look_next
                             look_next = if look_next < 0x4000_0000u32 { look_next * 2u32 } else { look_next }
                             if sp >= 4u64 && sp / 2u64 >= tree_below && !vm.no_fast_paths && vm.not_self_rec[cur_proto % 8u64].to_u64() != cur_proto { tree_below = sp / 2u64 + 1u64 }
@@ -5763,6 +5970,7 @@ priv fn vm_exec_frame(
     // Frames above this one simply go back to their caller; this one is a generator, or the one that was called first
     let ret_floor: u64 = return_floor(vm, target_depth, inline_calls)
     let proto_clean: bool = !vm.fn_objs.proto_dirty
+    let register_count: u64 = all.len()
 
     // One pass for each function entered or returned to
     loop {
@@ -5778,6 +5986,11 @@ priv fn vm_exec_frame(
             if !enter_call(mut vm, protos, mut all, cur_proto, cur_closure, base, pc, dec_a(call_ins).to_u8(), call_fn, call_this, call_args, call_argc, call_ctor, call_has_ret) {
                 vm.steps_used = steps
                 return (FRAME_EXIT_DISPATCH, call_ins, pc)
+            }
+            if call_ctor && !call_has_ret {
+                let top: u64 = vm.frames.len() - 1u64
+                let r: u64 = dec_imm(call_ins).to_u64()
+                vm.frames[top].target_override = if r == 0u64 { vm.frames[top - 1u64].new_target() } else { all[base + r - 1u64] }
             }
             let callee: CallFrame = vm.frames[vm.frames.len() - 1u64]
             cur_proto = callee.proto_id.to_u64()
@@ -5831,6 +6044,10 @@ priv fn vm_exec_frame(
         vm.steps_used = steps
         return (FRAME_EXIT_BAD_BYTECODE, 0u64, pc)
     }
+    if pc == 0u64 && protos[cur_proto].native_retry >= 128u8 && vm.loop_backend.is_some() {
+        vm.steps_used = steps
+        return (FRAME_EXIT_REARM, 0u64, pc)
+    }
     let regs: [u64] = all.slice_mut(base, base + 256u64)
     let code: [u64] = protos[cur_proto].fast.view_of()
     let consts: [u64] = protos[cur_proto].consts.view_of()
@@ -5845,6 +6062,7 @@ priv fn vm_exec_frame(
 
         match op {
             OP_NOP => { if budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } } },
+            F_NATIVE_FOR | F_NATIVE_REGION => { vm.steps_used = steps; return (FRAME_EXIT_NATIVE, ins, pc) },
             OP_FOR_LT_INC_K => {
                 if budget > 0u64 {
                     steps += 1u64
@@ -6016,6 +6234,7 @@ priv fn vm_exec_frame(
                 return (FRAME_EXIT_DISPATCH, ins, pc)
             },
             OP_LOAD_THIS => { regs[dec_a(ins)] = this_val },
+            OP_NEW_TARGET => { regs[dec_a(ins)] = vm.frames[vm.frames.len() - 1u64].new_target() },
             OP_CHECK_NEW => { if !vm.frames[vm.frames.len() - 1u64].is_ctor { vm.steps_used = steps; return (FRAME_EXIT_DISPATCH, ins, pc) } },
             OP_PRIVATE_CHECK => { if regs[dec_b(ins)] != regs[dec_b(ins) + 1u64] { vm.steps_used = steps; return (FRAME_EXIT_DISPATCH, ins, pc) } },
             OP_PRIVATE_INIT => {
@@ -6049,6 +6268,14 @@ priv fn vm_exec_frame(
                 if inline_calls && is_obj(recv) {
                     let (hit, fn_v) = chain_get(mut vm, as_id(recv), protos[cur_proto].str_ids[dec_imm(ins).to_u64()])
                     if hit == CHAIN_DATA && is_fn(fn_v) && !is_native_fn(fn_v) {
+                        if (budget == 0u64 || steps < budget) && next_base + 256u64 <= register_count && dec_b(ins) + dec_c(ins) < 256u64 {
+                            let r: u64 = call_field_method(mut vm, protos, as_id(fn_v).to_u64(), as_id(recv).to_u64(), regs[dec_b(ins) + 1u64..dec_b(ins) + 1u64 + dec_c(ins)])
+                            if r != VAL_TDZ {
+                                if budget > 0u64 { steps += 1u64 }
+                                regs[dec_a(ins)] = r
+                                continue
+                            }
+                        }
                         act = ACT_CALL
                         call_ins = ins
                         call_fn = fn_v
@@ -6199,6 +6426,10 @@ priv fn vm_exec_frame(
                 pop_handlers(mut vm, vm.frames.len() - 1u64, dec_imm(ins))
             },
             OP_LOAD_GLOBAL => {
+                if cur_closure < vm.closures.len() && vm.closures[cur_closure].vm_ctx_id != NO_PID {
+                    vm.steps_used = steps
+                    return (FRAME_EXIT_DISPATCH, ins, pc)
+                }
                 let v: u64 = global_in_loop(mut vm, protos[cur_proto].str_ids[dec_imm(ins).to_u64()])
                 if v == VAL_TDZ { vm.steps_used = steps; return (FRAME_EXIT_DISPATCH, ins, pc) }
                 regs[dec_a(ins)] = v
@@ -7979,7 +8210,7 @@ priv fn op_delete_elem(mut vm: Vm, obj_v: u64, idx_v: u64) fails { JsError } {
     }
     // A name that nothing has needs no id
     let name: str = slot_text(mut vm, idx_v)?
-    if has_own(vm, obj_v, name) { delete_or_throw(mut vm, obj_v, vm.intern_checked(name)?)? }
+    if is_proxy_val(vm, obj_v) || has_own(vm, obj_v, name) { delete_or_throw(mut vm, obj_v, vm.intern_checked(name)?)? }
 }
 
 /// `delete v[key]` from `vm_exec`, which holds `protos`. A `name` is an interned string.
@@ -8001,10 +8232,13 @@ priv fn op_in_helper(mut vm: Vm, key_v: u64, obj_v: u64, slot: bool) -> u64 fail
     charge_keys(mut vm, obj_v)?
     let ks: str = if slot { vm.val_to_str(key_v) } else { slot_text(mut vm, key_v)? }
     if is_private_name(ks) { return val_bool(private_find(mut vm, obj_v, vm.intern_checked(ks)?, false)?.kind != PROP_NONE) }
+    if is_proxy_val(vm, obj_v) { return val_bool(proxy_has(mut vm, obj_v, vm.intern_checked(ks)?)?) }
     if has_own(vm, obj_v, ks) || ((ks == "name" || ks == "length" || in_names(FN_POISONED, ks)) && (is_fn(obj_v) || is_ctor_obj(vm, obj_v))) { return VAL_TRUE }
     if is_obj(obj_v) {
         let kid: u32 = vm.str_intern.get_cloned(ks) ?? NO_PID
-        if find_prop(mut vm, as_id(obj_v), kid, false)?.kind != PROP_NONE { return VAL_TRUE }
+        let h: PropHit = find_prop(mut vm, as_id(obj_v), kid, false)?
+        if h.kind == PROP_PROXY { return val_bool(proxy_has(mut vm, h.val, vm.intern_checked(ks)?)?) }
+        if h.kind != PROP_NONE { return VAL_TRUE }
         if ks.starts_with(KEY_SYMBOL) { return val_bool(symbol_prop(mut vm, obj_v, kid)? != VAL_UNDEFINED) }
         if kid == NO_PID && finds_char(vm, obj_v, ks) { return VAL_TRUE }
         if !inherits_builtins(mut vm, as_id(obj_v))? { return VAL_FALSE }
@@ -8020,6 +8254,7 @@ priv fn op_in_helper(mut vm: Vm, key_v: u64, obj_v: u64, slot: bool) -> u64 fail
     let kid: u32 = vm.str_intern.get_cloned(ks) ?? NO_PID
     let props: u32 = own_props(vm, obj_v)
     if props != NO_PID && kid != NO_PID && find_prop(mut vm, props, kid, false)?.kind != PROP_NONE { return VAL_TRUE }
+    if detached_storage(mut vm, obj_v)? { return VAL_FALSE }
     if is_fn(obj_v) && !is_native_fn(obj_v) && kid != NO_PID && inherited_static(vm, obj_v, kid) != VAL_UNDEFINED { return VAL_TRUE }
     let poid: u32 = if vm.fn_objs.proto_dirty { proto_oid_of(vm, obj_v) } else { NO_PID }
     if poid != NO_PID && kid != NO_PID && find_prop(mut vm, poid, kid, false)?.kind != PROP_NONE { return VAL_TRUE }
@@ -8075,9 +8310,21 @@ priv fn op_instanceof_helper(mut vm: Vm, protos: [RuntimeProto], lhs: u64, rhs: 
         fail vm_throw_type_err(mut vm, "Function has non-object prototype 'undefined' in instanceof check")
     }
     if inherits_built_in(mut vm, lhs, rhs)? { return VAL_TRUE }
+    let storage: u32 = native_props_link(vm, lhs)
+    if storage != NO_PID {
+        if rhs == vm.object_ctor_val { return val_bool(inherits_builtins(mut vm, storage)?) }
+        if rhs == vm.array_ctor_val || rhs == vm.promise_ctor_val || (is_native_fn(rhs) && (has_native_storage(as_id(rhs)) || as_id(rhs) == NAT_CTOR_TYPED_ARRAY)) {
+            let prototype: u64 = proto_of_ctor(mut vm, rhs)?
+            return val_bool(chain_has(mut vm, storage, as_id(prototype))?)
+        }
+    }
     if rhs == vm.array_ctor_val { return val_bool(is_arr(lhs)) }
     if rhs == vm.promise_ctor_val { return val_bool(is_promise(lhs)) }
-    if rhs == vm.date_ctor_val { return val_bool(vm.date_ms(lhs).is_some()) }
+    if rhs == vm.date_ctor_val {
+        if vm.date_ms(lhs).is_none() { return VAL_FALSE }
+        if vm.objects[as_id(lhs).to_u64()].proto == NO_PID { return VAL_TRUE }
+        return val_bool(chain_has(mut vm, as_id(lhs), as_id(proto_of_ctor(mut vm, rhs)?))?)
+    }
     if rhs == vm.object_ctor_val && is_obj(lhs) && !is_ctor_obj(vm, lhs) { return val_bool(inherits_builtins(mut vm, as_id(lhs))? && object_get_proto(mut vm, lhs)? != VAL_NULL) }
     if rhs == vm.object_ctor_val { return val_bool(is_obj(lhs) || is_arr(lhs) || is_fn(lhs) || is_ta(lhs)) }
     if is_native_fn(rhs) {
@@ -8088,7 +8335,8 @@ priv fn op_instanceof_helper(mut vm: Vm, protos: [RuntimeProto], lhs: u64, rhs: 
             return val_bool(is_obj(lhs) && chain_has(mut vm, as_id(lhs), root)?)
         }
         if nid == NAT_CTOR_DATA_VIEW { return val_bool(is_data_view(vm, lhs)) }
-        if nid == NAT_CTOR_ARRAY_BUFFER { return val_bool(buffer_store(vm, lhs).is_some()) }
+        if nid == NAT_CTOR_ARRAY_BUFFER { return val_bool(vm.is_array_buffer(lhs)) }
+        if nid == NAT_CTOR_SHARED_ARRAY_BUFFER { return val_bool(vm.is_shared_array_buffer(lhs)) }
         if is_ta(lhs) { return val_bool(ctor_of(vm, lhs) == rhs || (nid == NAT_CTOR_TYPED_ARRAY && is_num_ta(lhs))) }
         if nid == NAT_CTOR_FUNCTION { return val_bool((is_fn(lhs) || is_ctor_obj(vm, lhs)) && lhs != vm.fn_objs.fn_proto) }
         if is_fn(lhs) && nid > NAT_CTOR_FUNCTION && nid <= NAT_CTOR_ASYNC_GEN_FUNCTION { return val_bool(ctor_of_fn(vm, protos, lhs) == nid) }
@@ -8228,10 +8476,11 @@ priv fn compare_with(mut vm: Vm, mut protos: Vec<RuntimeProto>, op: u8, l: u64, 
     match op { OP_LT => vm_lt(vm, a, b), OP_LE => vm_le(vm, a, b), OP_GT => vm_gt(vm, a, b), _ => vm_ge(vm, a, b) }
 }
 
-/// Property read that may run a getter to completion.
+/// Property read that may run a getter or proxy trap to completion.
 priv fn get_prop_with(mut vm: Vm, mut protos: Vec<RuntimeProto>, obj_v: u64, key_id: u32) -> u64 fails { JsError } {
-    let (v, getter) = prop_get_raw(mut vm, protos.view_of(), obj_v, key_id)?
-    if !getter { return v }
+    let (v, kind) = prop_get_raw(mut vm, protos.view_of(), obj_v, key_id)?
+    if kind == GET_PROXY { return proxy_get_with(mut vm, mut protos, v, key_id, obj_v)? }
+    if kind != GET_CALL { return v }
     let none: [u64; 0] = []
     call_val_with(mut vm, mut protos, v, obj_v, none)?
 }
@@ -8259,11 +8508,16 @@ priv fn get_elem_with(mut vm: Vm, mut protos: Vec<RuntimeProto>, obj_v: u64, idx
     charge_keys(mut vm, obj_v)?
     let fast: u64 = op_get_elem_slow(vm, obj_v, idx_v, off)
     if fast != VAL_TDZ { return fast }
+    if is_proxy_val(vm, obj_v) {
+        let key: str = if off == 0u32 { slot_text(mut vm, idx_v)? } else { slot_name(elem_key_text(vm, idx_v, off)) }
+        let kid: u32 = vm.intern_checked(key)?
+        return proxy_get_with(mut vm, mut protos, obj_v, kid, obj_v)?
+    }
     let key: str = if off == 0u32 { slot_text(mut vm, idx_v)? } else { slot_name(elem_key_text(vm, idx_v, off)) }
     // Not the id of a text that only a Map or Set uses: a method value holds on to it
     let kid: u32 = if vm.str_intern.get_cloned(key) is .Some(k) && (!vm.str_is_key[k.to_u64()] || (is_arr(obj_v) && (vm.arrays[as_id(obj_v).to_u64()].props_oid != NO_PID || vm.fn_objs.proto_dirty))) { k }
         else if is_arr(obj_v) && !any_method(key) && vm.arrays[as_id(obj_v).to_u64()].props_oid == NO_PID && !vm.fn_objs.proto_dirty { return VAL_UNDEFINED }
-        else if !is_obj(obj_v) || any_method(key) || finds_char(vm, obj_v, key) { vm.intern_checked(key)? }
+        else if !is_obj(obj_v) || any_method(key) || finds_char(vm, obj_v, key) || vm.objects[as_id(obj_v).to_u64()].proto != NO_PID { vm.intern_checked(key)? }
         else { return VAL_UNDEFINED }
     get_prop_with(mut vm, mut protos, obj_v, kid)?
 }
@@ -8293,18 +8547,26 @@ priv fn set_elem_with(mut vm: Vm, mut protos: Vec<RuntimeProto>, obj_v: u64, idx
         if !is_big(val) { val = val_f64(vm_num(vm, val)) }
     }
     vm.temp_roots.push(val)
+    if is_proxy_val(vm, obj_v) {
+        let kid: u32 = vm.intern_checked(if is_symbol(idx_v) { slot_text(mut vm, idx_v)? } else { slot_name(elem_key_text(vm, idx_v, off)) })?
+        proxy_set_with(mut vm, mut protos, obj_v, kid, val, obj_v)?
+        return
+    }
     charge_keys(mut vm, obj_v)?
-    let setter: Option<u64> = if needs_prim(val) && (is_arr(obj_v) || is_regex(obj_v)) && elem_index(vm, idx_v, off).is_none() {
+    let (sk, sv) = if needs_prim(val) && (is_arr(obj_v) || is_regex(obj_v)) && elem_index(vm, idx_v, off).is_none() {
         vm.protos = std.mem.take(mut protos)
-        let r: Result<Option<u64>, JsError> = try op_set_elem_charged(mut vm, obj_v, idx_v, val, off)
+        let r: Result<(u8, u64), JsError> = try op_set_elem_charged(mut vm, obj_v, idx_v, val, off)
         protos = std.mem.take(mut vm.protos)
         r?
     } else {
         op_set_elem_charged(mut vm, obj_v, idx_v, val, off)?
     }
-    if setter is .Some(f) {
+    if sk == SET_PROXY {
+        let kid: u32 = vm.intern_checked(if is_symbol(idx_v) { slot_text(mut vm, idx_v)? } else { slot_name(elem_key_text(vm, idx_v, off)) })?
+        proxy_set_with(mut vm, mut protos, sv, kid, val, obj_v)?
+    } else if sk == SET_CALL {
         let args: [u64; 1] = [val]
-        let _ = call_val_with(mut vm, mut protos, f, obj_v, args)?
+        let _ = call_val_with(mut vm, mut protos, sv, obj_v, args)?
     }
 }
 
@@ -8366,11 +8628,16 @@ priv fn find_method(mut vm: Vm, mut protos: Vec<RuntimeProto>, recv: u64, key_id
     if is_obj(recv) {
         if has_date_method(mut vm, recv, key_id)? { return .None }
         let h: PropHit = if as_id(recv) == vm.global_this_oid { NO_PROP } else { find_prop(mut vm, as_id(recv), key_id, false)? }
-        if h.kind == PROP_DATA { return .Some(h.val) }
+        if h.kind == PROP_DATA {
+            if vm.objects[h.oid.to_u64()].kind == OBJ_MODULE_NS && is_cell(h.val) {
+                return .Some(read_module_ns_cell(mut vm, h.val, key_id)?)
+            }
+            return .Some(h.val)
+        }
         return .Some(get_prop_with(mut vm, mut protos, recv, key_id)?)
     }
     if is_fn(recv) { return .Some(get_prop_with(mut vm, mut protos, recv, key_id)?) }
-    if side_prop(vm, recv, key_id).kind != PROP_NONE { return .Some(get_prop_with(mut vm, mut protos, recv, key_id)?) }
+    if side_prop(vm, recv, key_id).kind != PROP_NONE || detached_storage(mut vm, recv)? { return .Some(get_prop_with(mut vm, mut protos, recv, key_id)?) }
     if vm.fn_objs.proto_dirty {
         let kname: str = vm.strings[key_id.to_u64()].clone()
         let poid: u32 = proto_oid_of(vm, recv)
@@ -8529,10 +8796,11 @@ priv fn suspend_frame(mut vm: Vm, fi: u64, pc: u64, dst_reg: u8, av: u64) -> u64
         saved_tries,
         dst_reg,
         promise_id: cur_fr.async_pid,
+        cont_data: vm.continuation_data,
         alive: true,
     }
     let cont_id: u32 = add_cont(mut vm, move cont)
-    let task: Microtask = Microtask { kind: 1u8, promise_id: NO_PID, fn_val: VAL_UNDEFINED, arg_val: av, child_pid: NO_PID, cont_id, is_reject: false, is_finally: false }
+    let task: Microtask = Microtask { kind: 1u8, promise_id: NO_PID, fn_val: VAL_UNDEFINED, arg_val: av, child_pid: NO_PID, cont_id, is_reject: false, is_finally: false, cont_data: vm.continuation_data }
     if is_promise(av) {
         let pi: u64 = as_id(av).to_u64()
         if vm.promises[pi].state == PROMISE_PENDING {
@@ -8572,12 +8840,13 @@ priv fn run_simple(mut vm: Vm, target_depth: u64) -> Option<u64> fails { JsError
         if vm.tries.len() > start.try_base { vm.tries.truncate(start.try_base) }
         return .Some(val)
     }
-    if code == FRAME_EXIT_BUDGET || code == FRAME_EXIT_TIMEOUT || code == FRAME_EXIT_BAD_BYTECODE {
+    if code == FRAME_EXIT_BUDGET || code == FRAME_EXIT_TIMEOUT || code == FRAME_EXIT_INTERRUPT || code == FRAME_EXIT_BAD_BYTECODE {
         vm.frames.truncate(target_depth)
         vm.tries.truncate(start.try_base)
         fail match code {
             FRAME_EXIT_BUDGET => JsError.StepBudgetExceeded { limit: vm.step_budget },
             FRAME_EXIT_TIMEOUT => JsError.TimeoutExceeded { limit_ms: vm.deadline_ms },
+            FRAME_EXIT_INTERRUPT => js_runtime_err(vm.interrupt_msg),
             _ => JsError.BadBytecode { msg: "invalid bytecode state during execution" },
         }
     }
@@ -8901,9 +9170,9 @@ priv fn run_data_op(mut vm: Vm, mut protos: Vec<RuntimeProto>, ins: u64, fi: u64
             let this_v: u64 = vm.regs[base + dec_c(ins)]
             let imm: u32 = dec_imm(ins)
             let kid: u32 = if imm >= SUPER_KEY_REG { prop_key_id(mut vm, mut protos, vm.regs[base + (imm - SUPER_KEY_REG).to_u64()])? } else { protos[cur_proto].str_ids[imm.to_u64()] }
-            let (v, getter) = prop_get_raw(mut vm, protos.view_of(), vm.regs[base + dec_b(ins)], kid)?
+            let (v, kind) = prop_get_raw(mut vm, protos.view_of(), vm.regs[base + dec_b(ins)], kid)?
             let none: [u64; 0] = []
-            vm.regs[base + dec_a(ins)] = if getter { call_val_with(mut vm, mut protos, v, this_v, none)? } else { v }
+            vm.regs[base + dec_a(ins)] = if kind == GET_PROXY { proxy_get_with(mut vm, mut protos, v, kid, this_v)? } else if kind == GET_CALL { call_val_with(mut vm, mut protos, v, this_v, none)? } else { v }
         },
         OP_SET_SUPER => {
             vm.frames[fi].pc = pc
@@ -8911,39 +9180,136 @@ priv fn run_data_op(mut vm: Vm, mut protos: Vec<RuntimeProto>, ins: u64, fi: u64
             let imm: u32 = dec_imm(ins)
             let kid: u32 = if imm >= SUPER_KEY_REG { prop_key_id(mut vm, mut protos, vm.regs[base + (imm - SUPER_KEY_REG).to_u64()])? } else { protos[cur_proto].str_ids[imm.to_u64()] }
             let val: u64 = vm.regs[base + dec_b(ins)]
-            let setter: Option<u64> = if is_arr(this_v) || is_num_ta(this_v) || is_regex(this_v) {
+            let (sk, sv) = if is_arr(this_v) || is_num_ta(this_v) || is_regex(this_v) {
                 vm.protos = std.mem.take(mut protos)
-                let r: Result<Option<u64>, JsError> = try super_setter(mut vm, vm.regs[base + dec_a(ins)], this_v, kid, val)
+                let r: Result<(u8, u64), JsError> = try super_setter(mut vm, vm.regs[base + dec_a(ins)], this_v, kid, val)
                 protos = std.mem.take(mut vm.protos)
                 r?
             } else {
                 super_setter(mut vm, vm.regs[base + dec_a(ins)], this_v, kid, val)?
             }
-            if setter is .Some(f) {
+            if sk == SET_PROXY {
+                proxy_set_with(mut vm, mut protos, sv, kid, val, this_v)?
+            } else if sk == SET_CALL {
                 let args: [u64; 1] = [val]
-                let _ = call_val_with(mut vm, mut protos, f, this_v, args)?
+                let _ = call_val_with(mut vm, mut protos, sv, this_v, args)?
             }
         },
         OP_LOAD_STR => { vm.regs[base + dec_a(ins)] = val_str(protos[cur_proto].str_ids[dec_imm(ins).to_u64()]) },
         OP_LOAD_GLOBAL => {
             let sid: u32 = protos[cur_proto].str_ids[dec_imm(ins).to_u64()]
             vm.frames[fi].pc = pc
+            let eff_ctx: u32 = active_vm_ctx(vm, cur_closure)
+            let (sbx, intr, gobj): (u64, u64, u64) = if eff_ctx != NO_PID && eff_ctx.to_u64() < vm.vm_contexts.len() {
+                let ci: u64 = eff_ctx.to_u64()
+                (vm.vm_contexts[ci].sandbox, vm.vm_contexts[ci].intrinsics, vm.vm_contexts[ci].global_obj)
+            } else {
+                (vm.vm_ctx_sandbox, vm.vm_ctx_intrinsics, vm.vm_ctx_global)
+            }
+            if eff_ctx != NO_PID && eff_ctx.to_u64() < vm.vm_contexts.len() && !vm.vm_contexts[eff_ctx.to_u64()].extensions.is_empty() {
+                let ci: u64 = eff_ctx.to_u64()
+                let ei: u64 = vm.vm_contexts[ci].extensions.len()
+                while ei > 0u64 {
+                    ei -= 1u64
+                    let ext: u64 = vm.vm_contexts[ci].extensions[ei]
+                    vm.protos = std.mem.take(mut protos)
+                    let eh_r: Result<u64, JsError> = try op_in_helper(mut vm, val_str(sid), ext, true)
+                    protos = std.mem.take(mut vm.protos)
+                    if eh_r? == VAL_TRUE {
+                        vm.regs[base + dec_a(ins)] = get_prop_with(mut vm, mut protos, ext, sid)?
+                        return pc
+                    }
+                }
+            }
+            if sbx != NO_OBJ {
+                if vm.strings[sid.to_u64()] == KEY_ESM_META_FN {
+                    vm.regs[base + dec_a(ins)] = val_native(NAT_ESM_IMPORT_META)
+                    return pc
+                }
+                if vm.strings[sid.to_u64()] == KEY_ESM_IMP_FN {
+                    vm.regs[base + dec_a(ins)] = val_native(NAT_ESM_DYNAMIC_IMPORT)
+                    return pc
+                }
+                vm.protos = std.mem.take(mut protos)
+                let has_r: Result<u64, JsError> = try op_in_helper(mut vm, val_str(sid), sbx, true)
+                protos = std.mem.take(mut vm.protos)
+                if has_r? == VAL_TRUE {
+                    vm.regs[base + dec_a(ins)] = get_prop_with(mut vm, mut protos, sbx, sid)?
+                    return pc
+                }
+                if intr != NO_OBJ && intr != sbx {
+                    vm.protos = std.mem.take(mut protos)
+                    let ih_r: Result<u64, JsError> = try op_in_helper(mut vm, val_str(sid), intr, true)
+                    protos = std.mem.take(mut vm.protos)
+                    if ih_r? == VAL_TRUE {
+                        vm.regs[base + dec_a(ins)] = get_prop_with(mut vm, mut protos, intr, sid)?
+                        return pc
+                    }
+                }
+                if vm.strings[sid.to_u64()] == "globalThis" && gobj != NO_OBJ {
+                    vm.regs[base + dec_a(ins)] = gobj
+                    return pc
+                }
+                if dec_b(ins) == 1u64 {
+                    vm.regs[base + dec_a(ins)] = VAL_UNDEFINED
+                    return pc
+                }
+                fail vm_throw_ref_err(mut vm, "${vm.strings[sid.to_u64()]} is not defined")
+            }
             vm.regs[base + dec_a(ins)] = if vm.globals.get_cloned(sid) is .Some(v) { v }
+                else if vm.strings[sid.to_u64()] == KEY_ESM_META_FN { val_native(NAT_ESM_IMPORT_META) }
+                else if vm.strings[sid.to_u64()] == KEY_ESM_IMP_FN { val_native(NAT_ESM_DYNAMIC_IMPORT) }
                 else if inherited_global(mut vm, mut protos, sid)? is .Some(v) { v }
                 else if dec_b(ins) == 1u64 { VAL_UNDEFINED }
                 else { fail vm_throw_ref_err(mut vm, "${vm.strings[sid.to_u64()]} is not defined") }
         },
         OP_STORE_GLOBAL => {
             let sid: u32 = protos[cur_proto].str_ids[dec_imm(ins).to_u64()]
+            let eff_ctx: u32 = active_vm_ctx(vm, cur_closure)
+            if eff_ctx != NO_PID && eff_ctx.to_u64() < vm.vm_contexts.len() && !vm.vm_contexts[eff_ctx.to_u64()].extensions.is_empty() {
+                vm.frames[fi].pc = pc
+                let ci: u64 = eff_ctx.to_u64()
+                let ei: u64 = vm.vm_contexts[ci].extensions.len()
+                while ei > 0u64 {
+                    ei -= 1u64
+                    let ext: u64 = vm.vm_contexts[ci].extensions[ei]
+                    vm.protos = std.mem.take(mut protos)
+                    let eh_r: Result<u64, JsError> = try op_in_helper(mut vm, val_str(sid), ext, true)
+                    protos = std.mem.take(mut vm.protos)
+                    if eh_r? == VAL_TRUE {
+                        set_prop_with(mut vm, mut protos, ext, sid, vm.regs[base + dec_a(ins)])?
+                        return pc
+                    }
+                }
+            }
+            let sbx: u64 = if eff_ctx != NO_PID && eff_ctx.to_u64() < vm.vm_contexts.len() {
+                vm.vm_contexts[eff_ctx.to_u64()].sandbox
+            } else {
+                vm.vm_ctx_sandbox
+            }
+            if sbx != NO_OBJ {
+                vm.frames[fi].pc = pc
+                set_prop_with(mut vm, mut protos, sbx, sid, vm.regs[base + dec_a(ins)])?
+                return pc
+            }
             // An inherited name counts as unknown here too, as in Node
             if !vm.globals.contains(sid) {
                 vm.frames[fi].pc = pc
+                if has_accessor_slot(vm, vm.global_this_oid, sid) {
+                    set_prop_with(mut vm, mut protos, val_obj(vm.global_this_oid), sid, vm.regs[base + dec_a(ins)])?
+                    return pc
+                }
+                if vm.vm_ctx_sloppy_global {
+                    vm.globals.insert(sid, vm.regs[base + dec_a(ins)])
+                    return pc
+                }
                 fail unknown_global_err(mut vm, sid)
             }
             if vm.global_is_readonly(sid) { fail readonly_err(mut vm, sid) }
             vm.globals.insert(sid, vm.regs[base + dec_a(ins)])
         },
         OP_LOAD_THIS => { vm.regs[base + dec_a(ins)] = vm.frames[fi].this_val },
+        OP_NEW_TARGET => { vm.regs[base + dec_a(ins)] = vm.frames[fi].new_target() },
         OP_CHECK_NEW => {
             if !vm.frames[fi].is_ctor { fail vm_throw_type_err(mut vm, "Class constructor ${protos[cur_proto].name} cannot be invoked without 'new'") }
         },
@@ -9029,9 +9395,11 @@ priv fn run_call_op(mut vm: Vm, mut protos: Vec<RuntimeProto>, ins: u64, fi: u64
             let args: Vec<u64> = built_in_items(mut vm, vm.regs[base + dec_c(ins)])?
             vm.frames[fi].pc = pc
             vm.protos = std.mem.take(mut protos)
-            let r: Result<(), JsError> = try op_super_call(mut vm, parent, args, vm.regs[base + dec_a(ins)])
+            let r: Result<u64, JsError> = try op_super_call(mut vm, parent, args, vm.regs[base + dec_a(ins)])
             protos = std.mem.take(mut vm.protos)
-            r?
+            let receiver: u64 = r?
+            vm.regs[base + dec_a(ins)] = receiver
+            if fr.is_ctor { vm.frames[fi].this_val = receiver }
         },
         OP_CALL_SPREAD => {
             charge_steps(mut vm, 1u64)?
@@ -9054,7 +9422,7 @@ priv fn run_call_op(mut vm: Vm, mut protos: Vec<RuntimeProto>, ins: u64, fi: u64
             for av in args { vm.temp_roots.push(av) }
             defer vm.temp_roots.truncate(amark)
             if find_method(mut vm, mut protos, recv, key_id)? is .Some(f) {
-                if !is_fn(f) && !is_ctor_obj(vm, f) { fail not_callable(mut vm, protos[cur_proto], pc, recv, key_id) }
+                if !is_callable(vm, f) { fail not_callable(mut vm, protos[cur_proto], pc, recv, key_id) }
                 vm.regs[base + dec_a(ins)] = call_val_with(mut vm, mut protos, f, recv, args.view_of())?
             } else {
                 let top: u64 = vm.native_top
@@ -9079,29 +9447,42 @@ priv fn run_call_op(mut vm: Vm, mut protos: Vec<RuntimeProto>, ins: u64, fi: u64
             vm.regs[base + dec_a(ins)] = r?
         },
         OP_INSTANCEOF => {
+            let lhs: u64 = vm.regs[base + dec_b(ins)]
             let rhs: u64 = vm.regs[base + dec_c(ins)]
-            if !is_constructor_fn(vm, protos.view_of(), rhs) {
+            if !is_constructor_fn(vm, protos.view_of(), rhs) && !is_proxy_val(vm, rhs) {
                 let bound_args: Vec<u64> = []
                 rhs = unwrap_bound(mut vm, rhs, mut bound_args)?
             }
-            if find_prop(mut vm, own_props(vm, rhs), vm.wk.sym_has_instance, false)?.kind != PROP_NONE {
+            let has_inst_hit: u8 = if is_proxy_val(vm, rhs) { PROP_PROXY } else { find_prop(mut vm, own_props(vm, rhs), vm.wk.sym_has_instance, false)?.kind }
+            if has_inst_hit != PROP_NONE {
                 vm.frames[fi].pc = pc
                 let hook: u64 = get_prop_with(mut vm, mut protos, rhs, vm.wk.sym_has_instance)?
                 if hook != VAL_UNDEFINED && hook != VAL_NULL {
                     if !is_callable(vm, hook) { fail vm_throw_type_err(mut vm, "${vm.brief(hook)} is not a function") }
-                    let args: [u64; 1] = [vm.regs[base + dec_b(ins)]]
+                    let args: [u64; 1] = [lhs]
                     let r: u64 = call_val_with(mut vm, mut protos, hook, rhs, args)?
                     vm.regs[base + dec_a(ins)] = val_bool(vm.is_truthy(r))
                     return pc
                 }
             }
-            if is_object_value(vm.regs[base + dec_b(ins)]) && !is_native_fn(rhs) && is_fn(rhs) && vm.accessors.len() > 0u64 && side_prop(vm, rhs, vm.wk.prototype).kind == PROP_ACCESSOR {
+            if is_proxy_val(vm, rhs) || (is_obj(lhs) && chain_has_proxy(vm, as_id(lhs))) {
+                if !is_callable(vm, rhs) { fail vm_throw_type_err(mut vm, "Right-hand side of 'instanceof' is not callable") }
+                if !is_object_value(lhs) {
+                    vm.regs[base + dec_a(ins)] = VAL_FALSE
+                } else {
+                    vm.frames[fi].pc = pc
+                    vm.protos = std.mem.take(mut protos)
+                    let r: Result<u64, JsError> = try instance_of_with_getter(mut vm, lhs, rhs)
+                    protos = std.mem.take(mut vm.protos)
+                    vm.regs[base + dec_a(ins)] = r?
+                }
+            } else if is_object_value(lhs) && !is_native_fn(rhs) && is_fn(rhs) && vm.accessors.len() > 0u64 && side_prop(vm, rhs, vm.wk.prototype).kind == PROP_ACCESSOR {
                 vm.protos = std.mem.take(mut protos)
-                let r: Result<u64, JsError> = try instance_of_with_getter(mut vm, vm.regs[base + dec_b(ins)], rhs)
+                let r: Result<u64, JsError> = try instance_of_with_getter(mut vm, lhs, rhs)
                 protos = std.mem.take(mut vm.protos)
                 vm.regs[base + dec_a(ins)] = r?
             } else {
-                vm.regs[base + dec_a(ins)] = instance_of(mut vm, protos.view_of(), vm.regs[base + dec_b(ins)], rhs)?
+                vm.regs[base + dec_a(ins)] = instance_of(mut vm, protos.view_of(), lhs, rhs)?
             }
         },
         OP_NEW_REGEX => {
@@ -9177,6 +9558,8 @@ priv fn op_spread_call(mut vm: Vm, protos: [RuntimeProto], ins: u64, fi: u64, pc
     let this_v: u64 = if is_super { vm.regs[base + dec_a(ins)] } else if dec_imm(ins) == std.u32.MAX { VAL_UNDEFINED } else { vm.regs[base + dec_imm(ins).to_u64()] }
     let at: (u64, u64, u64, u64) = push_spread_frame(mut vm, protos, fi, pc, vm.regs[base + dec_b(ins)], dec_a(ins).to_u8(), this_v, vm.regs[base + dec_c(ins)])?
     if is_super {
+        let r: u64 = dec_imm(ins).to_u64()
+        vm.frames[at.0].target_override = if r == 0u64 { vm.frames[fi].new_target() } else { vm.regs[base + r - 1u64] }
         vm.frames[at.0].is_ctor = true
         vm.frames[at.0].has_ret = false
     }
@@ -9213,6 +9596,95 @@ priv fn op_forwarded_call(mut vm: Vm, protos: [RuntimeProto], ins: u64, fi: u64,
     .None
 }
 
+priv fn is_fn_call_method(vm: Vm, v: u64) -> bool {
+    if !is_native_fn(v) { return false }
+    let nid: u32 = as_id(v)
+    if nid < NAT_METHOD_BASE || nid >= NAT_PROMISE_RES_BASE { return false }
+    let mid: u32 = nid - NAT_METHOD_BASE
+    if mid == vm.wk.call_fn { return true }
+    let (name, owner) = method_name(vm, mid)
+    name == "call" && (owner.is_empty() || owner == "Function")
+}
+
+priv fn is_fn_apply_method(vm: Vm, v: u64) -> bool {
+    if !is_native_fn(v) { return false }
+    let nid: u32 = as_id(v)
+    if nid < NAT_METHOD_BASE || nid >= NAT_PROMISE_RES_BASE { return false }
+    let mid: u32 = nid - NAT_METHOD_BASE
+    if mid == vm.wk.apply_fn { return true }
+    let (name, owner) = method_name(vm, mid)
+    name == "apply" && (owner.is_empty() || owner == "Function")
+}
+
+@inline(never)
+priv fn extract_apply_items(mut vm: Vm, mut protos: Vec<RuntimeProto>, list: u64, target: u64, this_v: u64) -> Vec<u64> fails { JsError } {
+    if is_arr(list) {
+        let ai: u64 = as_id(list).to_u64()
+        if ai < vm.arrays.len() && vm.arrays[ai].alive && vm.arrays[ai].props_oid == NO_PID {
+            return built_in_items(mut vm, list)?
+        }
+    }
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(target)
+    vm.temp_roots.push(this_v)
+    vm.temp_roots.push(list)
+    defer vm.temp_roots.truncate(mark)
+    vm.protos = std.mem.take(mut protos)
+    let r: Result<Vec<u64>, JsError> = try array_like_items(mut vm, list)
+    protos = std.mem.take(mut vm.protos)
+    r?
+}
+
+@inline(never)
+priv fn push_items_frame(mut vm: Vm, protos: [RuntimeProto], fi: u64, pc: u64, f: u64, ret_reg: u8, this_v: u64, items: [u64]) -> (u64, u64, u64, u64) fails { JsError } {
+    let (cur_proto, base) = (vm.frames[fi].proto_id.to_u64(), vm.frames[fi].base)
+    let arg_base: u64 = base + protos[cur_proto].max_regs.to_u64()
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(f)
+    vm.temp_roots.push(this_v)
+    for it in items { vm.temp_roots.push(it) }
+    defer vm.temp_roots.truncate(mark)
+    ensure_regs(mut vm, arg_base + items.len() + 4u64)?
+    for i in 0u64..items.len() { vm.regs[arg_base + i] = items[i] }
+    op_push_js_frame(mut vm, protos, fi, pc, base, cur_proto, as_id(f), ret_reg, this_v, arg_base, items.len(), false)?
+}
+
+/// Forward `Reflect.apply(target, thisArg, argsList)` directly onto the VM frame stack with zero native stack.
+/// Covers direct JS functions as well as `Function.prototype.call` / `Function.prototype.apply` (used by
+/// `Function.prototype.bind` and Node's `primordials.uncurryThis`).
+@inline(never)
+priv fn op_reflect_apply_forward(mut vm: Vm, mut protos: Vec<RuntimeProto>, fi: u64, pc: u64, ret_reg: u8, arg_base: u64, argc: u64) -> Option<(u64, u64, u64, u64)> fails { JsError } {
+    if argc < 3u64 { return .None }
+    let a0: u64 = vm.regs[arg_base]
+    let a1: u64 = vm.regs[arg_base + 1u64]
+    let a2: u64 = vm.regs[arg_base + 2u64]
+    if !is_object_value(a2) { return .None }
+    if is_fn(a0) && !is_native_fn(a0) {
+        let items: Vec<u64> = extract_apply_items(mut vm, mut protos, a2, a0, a1)?
+        return .Some(push_items_frame(mut vm, protos.view_of(), fi, pc, a0, ret_reg, a1, items.view_of())?)
+    }
+    if is_fn(a1) && !is_native_fn(a1) && is_fn_call_method(vm, a0) {
+        let items: Vec<u64> = extract_apply_items(mut vm, mut protos, a2, a1, a0)?
+        let inner_this: u64 = if items.len() > 0u64 { items[0u64] } else { VAL_UNDEFINED }
+        let rest: [u64] = if items.len() > 1u64 { items.slice(1u64, items.len()) } else { [] }
+        return .Some(push_items_frame(mut vm, protos.view_of(), fi, pc, a1, ret_reg, inner_this, rest)?)
+    }
+    if is_fn(a1) && !is_native_fn(a1) && is_fn_apply_method(vm, a0) {
+        let items: Vec<u64> = extract_apply_items(mut vm, mut protos, a2, a1, a0)?
+        let inner_this: u64 = if items.len() > 0u64 { items[0u64] } else { VAL_UNDEFINED }
+        let inner_list: u64 = if items.len() > 1u64 { items[1u64] } else { VAL_UNDEFINED }
+        if inner_list == VAL_UNDEFINED || inner_list == VAL_NULL {
+            let empty: [u64; 0] = []
+            return .Some(push_items_frame(mut vm, protos.view_of(), fi, pc, a1, ret_reg, inner_this, empty)?)
+        }
+        if is_object_value(inner_list) {
+            let inner_items: Vec<u64> = extract_apply_items(mut vm, mut protos, inner_list, a1, inner_this)?
+            return .Some(push_items_frame(mut vm, protos.view_of(), fi, pc, a1, ret_reg, inner_this, inner_items.view_of())?)
+        }
+    }
+    .None
+}
+
 /// `new`: the frame to go on in, or None when a built-in constructor did it all.
 @inline(never)
 @overflow(wrap)
@@ -9245,7 +9717,10 @@ priv fn op_new_call(mut vm: Vm, mut protos: Vec<RuntimeProto>, ins: u64, fi: u64
         ensure_regs(mut vm, arg_base + argc + 4u64)?
         for i in 0u64..argc { vm.regs[arg_base + i] = args[i] }
     }
-    if native_ctor_id(vm, ctor_v) is .Some(nid) {
+    if is_proxy_val(vm, ctor_v) {
+        if !is_proxy_constructable(vm, ctor_v) { fail bad_callee(mut vm, protos[cur_proto], pc, ctor_v, "constructor") }
+        vm.regs[base + ret_reg.to_u64()] = proxy_construct_with(mut vm, mut protos, ctor_v, arg_base, argc, ctor_v)?
+    } else if native_ctor_id(vm, ctor_v) is .Some(nid) {
         if op == OP_NEW_SPREAD { vm.native_top = arg_base + argc }
         check_native_ctor(mut vm, ctor_v, nid)?
         let mark: u64 = vm.temp_roots.len()
@@ -9299,6 +9774,13 @@ priv fn vm_exec_core(mut vm: Vm, target_depth: u64, jit: bool, resume_interprete
     }
 
     loop {
+        if vm.pending_init_pid != NO_PID {
+            let ipid: u32 = vm.pending_init_pid
+            vm.pending_init_pid = NO_PID
+            vm.protos = std.mem.take(mut protos)
+            fire_promise_hook(mut vm, 0u64, val_promise(ipid), VAL_UNDEFINED)
+            protos = std.mem.take(mut vm.protos)
+        }
         let hot_limit: u32 = 0u32
         if jit && vm.frames[fi].async_pid == NO_PID && !vm.frames[fi].is_ctor && cur_proto < vm.proto_jit_state.len() {
             let state: u8 = vm.proto_jit_state[cur_proto]
@@ -9333,6 +9815,38 @@ priv fn vm_exec_core(mut vm: Vm, target_depth: u64, jit: bool, resume_interprete
         cur_closure = vm.frames[fi].closure_id.to_u64()
         base = vm.frames[fi].base
         if has_tf { vm.f32_arrays[0] = move tf_vec }
+        if exit_code == FRAME_EXIT_REARM {
+            protos[cur_proto].native_retry = protos[cur_proto].native_retry & 127u8
+            let fast: Vec<u64> = std.mem.take(mut protos[cur_proto].fast)
+            patch_native_regions(mut fast, protos[cur_proto], native_loops_enabled(vm), vm.wk.push)
+            protos[cur_proto].fast = move fast
+            pc = next_pc
+            skip_check = true
+            continue
+        }
+        if exit_code == FRAME_EXIT_NATIVE {
+            let edge: u64 = next_pc - 1u64
+            if dec_op(ins) == F_NATIVE_REGION {
+                if run_native_region(mut vm, protos.view_of(), cur_proto, cur_closure, base, edge, ins) is .Some(next) {
+                    protos[cur_proto].native_retry = protos[cur_proto].native_retry & 128u8
+                    pc = next
+                } else {
+                    // Leave this invocation alone. Retry across calls, with
+                    // a cap for repeatedly unsupported values at cold sites.
+                    let misses: u8 = protos[cur_proto].native_retry & 127u8
+                    if edge != 0u64 && misses < 3u8 { protos[cur_proto].native_retry = 129u8 + misses }
+                    protos[cur_proto].fast[edge] = region_original(ins, protos[cur_proto].code[edge])
+                    pc = edge
+                }
+            } else if run_native_loop(mut vm, protos.view_of(), cur_proto, cur_closure, base, edge, true) is .Some(next) {
+                pc = next
+            } else {
+                protos[cur_proto].fast[edge] = protos[cur_proto].code[edge]
+                pc = edge
+            }
+            skip_check = true
+            continue
+        }
         if exit_code == FRAME_EXIT_TIER_UP {
             vm.frames[fi].pc = next_pc
             let cold: bool = vm.proto_jit_state[cur_proto] == JIT_STATE_COLD
@@ -9347,6 +9861,7 @@ priv fn vm_exec_core(mut vm: Vm, target_depth: u64, jit: bool, resume_interprete
         }
         if exit_code == FRAME_EXIT_BUDGET { fail JsError.StepBudgetExceeded { limit: vm.step_budget } }
         if exit_code == FRAME_EXIT_TIMEOUT { fail JsError.TimeoutExceeded { limit_ms: vm.deadline_ms } }
+        if exit_code == FRAME_EXIT_INTERRUPT { fail js_runtime_err(vm.interrupt_msg) }
         if exit_code == FRAME_EXIT_BAD_BYTECODE { fail JsError.BadBytecode { msg: "invalid bytecode state during execution" } }
         if exit_code == FRAME_EXIT_DISPATCH && dec_op(ins) == F_NUM_LOOP {
             pc = dispatch_num_loop(mut vm, mut protos, cur_proto, cur_closure, base, ins, next_pc, hot_limit)?
@@ -9380,14 +9895,17 @@ priv fn vm_exec_core(mut vm: Vm, target_depth: u64, jit: bool, resume_interprete
                     if own is .Some(v) {
                         vm.regs[base + dec_a(ins)] = v
                     } else {
-                        let (v, getter) = prop_get_raw(mut vm, protos.view_of(), obj_v, key_id)?
-                        if !getter {
+                        let (v, kind) = prop_get_raw(mut vm, protos.view_of(), obj_v, key_id)?
+                        if kind == GET_VAL {
                             vm.regs[base + dec_a(ins)] = v
+                        } else if kind == GET_PROXY {
+                            vm.frames[fi].pc = pc
+                            vm.regs[base + dec_a(ins)] = proxy_get_with(mut vm, mut protos, v, key_id, obj_v)?
                         } else if is_fn(v) && !is_native_fn(v) {
                             charge_steps(mut vm, 1u64)?
                             let (nfi, npid, ncid, nbase) = op_push_js_frame(mut vm, protos.view_of(), fi, pc, base, cur_proto, as_id(v), dec_a(ins).to_u8(), obj_v, base, 0u64, false)?
                             fi = nfi; cur_proto = npid; cur_closure = ncid; base = nbase; pc = 0u64
-                        } else if is_fn(v) {
+                        } else if is_callable(vm, v) {
                             vm.frames[fi].pc = pc
                             let none: [u64; 0] = []
                             vm.regs[base + dec_a(ins)] = call_val_with(mut vm, mut protos, v, obj_v, none)?
@@ -9403,29 +9921,38 @@ priv fn vm_exec_core(mut vm: Vm, target_depth: u64, jit: bool, resume_interprete
                     if needs_prim(val) && ((is_arr(obj_v) && key_id == vm.wk.length) || (is_regex(obj_v) && key_id == vm.wk.last_index)) {
                         vm.frames[fi].pc = pc
                         set_prop_with(mut vm, mut protos, obj_v, key_id, val)?
-                    } else if op_set_prop_miss(mut vm, cur_proto, dec_c(ins), obj_v, val, key_id)? is .Some(f) {
-                        if is_native_fn(f) || is_ctor_obj(vm, f) {
+                    } else {
+                        let (sk, sv) = op_set_prop_miss(mut vm, cur_proto, dec_c(ins), obj_v, val, key_id)?
+                        if sk == SET_PROXY {
                             vm.frames[fi].pc = pc
-                            let args: [u64; 1] = [val]
-                            let _ = call_val_with(mut vm, mut protos, f, obj_v, args)?
-                            continue
+                            proxy_set_with(mut vm, mut protos, sv, key_id, val, obj_v)?
+                        } else if sk == SET_CALL {
+                            if is_native_fn(sv) || is_ctor_obj(vm, sv) || is_proxy_val(vm, sv) {
+                                vm.frames[fi].pc = pc
+                                let args: [u64; 1] = [val]
+                                let _ = call_val_with(mut vm, mut protos, sv, obj_v, args)?
+                                continue
+                            }
+                            let arg_base: u64 = base + protos[cur_proto].max_regs.to_u64()
+                            ensure_regs(mut vm, arg_base + 16u64)?
+                            vm.regs[arg_base] = val
+                            if !is_fn(sv) { fail vm_throw_type_err(mut vm, "Setter is not a function") }
+                            charge_steps(mut vm, 1u64)?
+                            let (nfi, npid, ncid, nbase) = op_push_js_frame(mut vm, protos.view_of(), fi, pc, base, cur_proto, as_id(sv), 0u8, obj_v, arg_base, 1u64, false)?
+                            vm.frames[nfi].has_ret = false
+                            fi = nfi; cur_proto = npid; cur_closure = ncid; base = nbase; pc = 0u64
                         }
-                        let arg_base: u64 = base + protos[cur_proto].max_regs.to_u64()
-                        ensure_regs(mut vm, arg_base + 16u64)?
-                        vm.regs[arg_base] = val
-                        if !is_fn(f) { fail vm_throw_type_err(mut vm, "Setter is not a function") }
-                        charge_steps(mut vm, 1u64)?
-                        let (nfi, npid, ncid, nbase) = op_push_js_frame(mut vm, protos.view_of(), fi, pc, base, cur_proto, as_id(f), 0u8, obj_v, arg_base, 1u64, false)?
-                        vm.frames[nfi].has_ret = false
-                        fi = nfi; cur_proto = npid; cur_closure = ncid; base = nbase; pc = 0u64
                     }
                 },
                 OP_AWAIT | OP_GEN_START | OP_YIELD => {
                     charge_steps(mut vm, 1u64)?
                     let cur_fr: CallFrame = vm.frames[fi]
                     let av: u64 = vm.regs[base + dec_b(ins)]
-                    if op == OP_AWAIT && !is_promise(av) && has_then(mut vm, av)? {
-                        let pid: u32 = vm.alloc_promise()?
+                    if op == OP_AWAIT && ((!is_promise(av) && has_then(mut vm, av)?) || (is_promise(av) && is_foreign(mut vm, av)?)) {
+                        vm.protos = std.mem.take(mut protos)
+                        let pid_r: Result<u32, JsError> = try vm.alloc_promise()
+                        protos = std.mem.take(mut vm.protos)
+                        let pid: u32 = pid_r?
                         resolve_with(mut vm, mut protos, pid, av)?
                         av = val_promise(pid)
                     }
@@ -9434,7 +9961,12 @@ priv fn vm_exec_core(mut vm: Vm, target_depth: u64, jit: bool, resume_interprete
                         vm.regs[base + dec_a(ins)] = av
                     } else {
                         let left: u64 = match op {
-                            OP_AWAIT => suspend_frame(mut vm, fi, pc, dec_a(ins).to_u8(), av)?,
+                            OP_AWAIT => {
+                                vm.protos = std.mem.take(mut protos)
+                                let sr: Result<u64, JsError> = try suspend_frame(mut vm, fi, pc, dec_a(ins).to_u8(), av)
+                                protos = std.mem.take(mut vm.protos)
+                                sr?
+                            },
                             OP_YIELD => yield_value(mut vm, ins, fi, pc)?,
                             _ => start_generator(mut vm, ins, fi, pc)?,
                         }
@@ -9472,7 +10004,9 @@ priv fn vm_exec_core(mut vm: Vm, target_depth: u64, jit: bool, resume_interprete
                     let arg_base: u64 = base + protos[cur_proto].max_regs.to_u64()
                     if arg_base + 4u64 > vm.regs.len() { ensure_regs(mut vm, arg_base + 64u64)? }
                     vm.regs[arg_base] = arg0
-                    if native_ctor_id(vm, fn_v) is .Some(nid) {
+                    if is_proxy_val(vm, fn_v) {
+                        vm.regs[base + dec_a(ins)] = proxy_apply_with(mut vm, mut protos, fn_v, VAL_UNDEFINED, arg_base, 1u64)?
+                    } else if native_ctor_id(vm, fn_v) is .Some(nid) {
                         vm.regs[base + dec_a(ins)] = call_native_with(mut vm, mut protos, nid, VAL_UNDEFINED, arg_base, 1u64)?
                     } else if is_fn(fn_v) {
                         let (nfi, npid, ncid, nbase) = op_push_js_frame(mut vm, protos.view_of(), fi, pc, base, cur_proto, as_id(fn_v), dec_a(ins).to_u8(), VAL_UNDEFINED, arg_base, 1u64, false)?
@@ -9488,15 +10022,35 @@ priv fn vm_exec_core(mut vm: Vm, target_depth: u64, jit: bool, resume_interprete
                     let fn_v: u64 = vm.regs[base + dec_b(ins)]
                     let argc: u64 = dec_c(ins)
                     let arg_base: u64 = base + dec_imm(ins).to_u64()
-                    if is_native_fn(fn_v) || is_obj(fn_v) {
+                    if is_proxy_val(vm, fn_v) {
+                        vm.frames[fi].pc = pc
+                        vm.regs[base + ret_reg.to_u64()] = proxy_apply_with(mut vm, mut protos, fn_v, VAL_UNDEFINED, arg_base, argc)?
+                    } else if is_native_fn(fn_v) || is_obj(fn_v) {
                         let .Some(nid) = native_ctor_id(vm, fn_v) else { fail bad_callee(mut vm, protos[cur_proto], pc, fn_v, "function") }
                         vm.frames[fi].pc = pc
+                        if nid == NAT_REFLECT_APPLY {
+                            if op_reflect_apply_forward(mut vm, mut protos, fi, pc, ret_reg, arg_base, argc)? is .Some((nfi, npid, ncid, nbase)) {
+                                fi = nfi; cur_proto = npid; cur_closure = ncid; base = nbase; pc = 0u64
+                                tree_call = protos[npid].call_tree
+                                continue
+                            }
+                        }
                         vm.regs[base + ret_reg.to_u64()] = if needs_new(nid) {
                             plain_ctor_call(mut vm, nid)?
                         } else {
                             call_native_with(mut vm, mut protos, nid, VAL_UNDEFINED, arg_base, argc)?
                         }
                     } else if is_fn(fn_v) {
+                        let cid_u: u64 = as_id(fn_v).to_u64()
+                        if vm.loop_backend.is_some() && cid_u < vm.closures.len() && vm.closures[cid_u].alive {
+                            let pid_u: u64 = vm.closures[cid_u].proto_id.to_u64()
+                            if pid_u < protos.len() && (protos[pid_u].opt_flags & PFLAG_ARR_TREE) != 0u8 {
+                                if run_native_array_tree(mut vm, protos[pid_u], cid_u, arg_base, argc) is .Some(res) {
+                                    vm.regs[base + ret_reg.to_u64()] = res
+                                    continue
+                                }
+                            }
+                        }
                         let (nfi, npid, ncid, nbase) = op_push_js_frame(mut vm, protos.view_of(), fi, pc, base, cur_proto, as_id(fn_v), ret_reg, VAL_UNDEFINED, arg_base, argc, false)?
                         fi = nfi; cur_proto = npid; cur_closure = ncid; base = nbase; pc = 0u64
                         tree_call = protos[npid].call_tree
@@ -9517,7 +10071,35 @@ priv fn vm_exec_core(mut vm: Vm, target_depth: u64, jit: bool, resume_interprete
                     if op_forwarded_call(mut vm, protos.view_of(), ins, fi, pc, recv, key_id)? is .Some((nfi, npid, ncid, nbase)) {
                         fi = nfi; cur_proto = npid; cur_closure = ncid; base = nbase; pc = 0u64
                     } else if find_method(mut vm, mut protos, recv, key_id)? is .Some(f) {
-                        if native_ctor_id(vm, f) is .Some(nid) {
+                        if is_proxy_val(vm, f) {
+                            vm.regs[base + ret_reg.to_u64()] = proxy_apply_with(mut vm, mut protos, f, recv, arg_base, argc)?
+                        } else if native_ctor_id(vm, f) is .Some(nid) {
+                            if nid == NAT_REFLECT_APPLY {
+                                if op_reflect_apply_forward(mut vm, mut protos, fi, pc, ret_reg, arg_base, argc)? is .Some((nfi, npid, ncid, nbase)) {
+                                    fi = nfi; cur_proto = npid; cur_closure = ncid; base = nbase; pc = 0u64
+                                    continue
+                                }
+                            } else if is_fn(recv) && !is_native_fn(recv) && is_fn_call_method(vm, f) {
+                                let this_v: u64 = if argc > 0u64 { vm.regs[arg_base] } else { VAL_UNDEFINED }
+                                let given: u64 = if argc > 0u64 { argc - 1u64 } else { 0u64 }
+                                let (nfi, npid, ncid, nbase) = op_push_js_frame(mut vm, protos.view_of(), fi, pc, base, cur_proto, as_id(recv), ret_reg, this_v, arg_base + 1u64, given, false)?
+                                fi = nfi; cur_proto = npid; cur_closure = ncid; base = nbase; pc = 0u64
+                                continue
+                            } else if is_fn(recv) && !is_native_fn(recv) && is_fn_apply_method(vm, f) {
+                                let this_v: u64 = if argc > 0u64 { vm.regs[arg_base] } else { VAL_UNDEFINED }
+                                let list_v: u64 = if argc > 1u64 { vm.regs[arg_base + 1u64] } else { VAL_UNDEFINED }
+                                if list_v == VAL_UNDEFINED || list_v == VAL_NULL {
+                                    let (nfi, npid, ncid, nbase) = op_push_js_frame(mut vm, protos.view_of(), fi, pc, base, cur_proto, as_id(recv), ret_reg, this_v, arg_base, 0u64, false)?
+                                    fi = nfi; cur_proto = npid; cur_closure = ncid; base = nbase; pc = 0u64
+                                    continue
+                                }
+                                if is_object_value(list_v) {
+                                    let items: Vec<u64> = extract_apply_items(mut vm, mut protos, list_v, recv, this_v)?
+                                    let (nfi, npid, ncid, nbase) = push_items_frame(mut vm, protos.view_of(), fi, pc, recv, ret_reg, this_v, items.view_of())?
+                                    fi = nfi; cur_proto = npid; cur_closure = ncid; base = nbase; pc = 0u64
+                                    continue
+                                }
+                            }
                             vm.regs[base + ret_reg.to_u64()] = call_native_with(mut vm, mut protos, nid, recv, arg_base, argc)?
                         } else if is_fn(f) {
                             let (nfi, npid, ncid, nbase) = op_push_js_frame(mut vm, protos.view_of(), fi, pc, base, cur_proto, as_id(f), ret_reg, recv, arg_base, argc, false)?
@@ -9565,6 +10147,7 @@ priv fn vm_exec_core(mut vm: Vm, target_depth: u64, jit: bool, resume_interprete
                 vm.regs = move rvec
                 if fc_exit == FRAME_EXIT_BUDGET { fail JsError.StepBudgetExceeded { limit: vm.step_budget } }
                 if fc_exit == FRAME_EXIT_TIMEOUT { fail JsError.TimeoutExceeded { limit_ms: vm.deadline_ms } }
+                if fc_exit == FRAME_EXIT_INTERRUPT { fail js_runtime_err(vm.interrupt_msg) }
                 if fc_exit == FRAME_EXIT_BAD_BYTECODE { fail JsError.BadBytecode { msg: "invalid bytecode state during execution" } }
                 if fc_exit == FRAME_EXIT_RETURN {
                     returning = true
@@ -9684,7 +10267,7 @@ priv fn math_native(op: u8) -> u32 {
 }
 
 priv fn needs_new(nid: u32) -> bool {
-    nid == NAT_CTOR_DATE || nid == NAT_CTOR_PROMISE || nid == NAT_CTOR_SET || nid == NAT_CTOR_MAP || (nid >= NAT_CTOR_F32 && nid < NAT_CTOR_ARRAY) || (nid >= NAT_CTOR_I16 && nid <= NAT_CTOR_WEAK_SET) || nid == NAT_CTOR_I8 || nid == NAT_CTOR_U8C || nid == NAT_CTOR_BIG_I64 || nid == NAT_CTOR_BIG_U64 || nid == NAT_CTOR_ITERATOR
+    nid == NAT_CTOR_DATE || nid == NAT_CTOR_PROMISE || nid == NAT_CTOR_SET || nid == NAT_CTOR_MAP || (nid >= NAT_CTOR_F32 && nid < NAT_CTOR_ARRAY) || (nid >= NAT_CTOR_I16 && nid <= NAT_CTOR_WEAK_SET) || nid == NAT_CTOR_I8 || nid == NAT_CTOR_U8C || nid == NAT_CTOR_BIG_I64 || nid == NAT_CTOR_BIG_U64 || nid == NAT_CTOR_ITERATOR || nid == NAT_CTOR_PROXY || nid == NAT_CTOR_WEAK_REF || nid == NAT_CTOR_FIN_REG || nid == NAT_CTOR_SHARED_ARRAY_BUFFER
 }
 
 /// A constructor called without `new`.
@@ -9701,7 +10284,7 @@ priv fn is_wrapper_id(nid: u32) -> bool { nid == NAT_CTOR_STRING || nid == NAT_C
 /// Can the native function `nid` follow `new`, and gives an object?
 priv fn is_constructor_id(nid: u32) -> bool {
     (nid >= NAT_CTOR_F32 && nid <= NAT_CTOR_MAP) || (nid >= NAT_CTOR_SET && nid <= NAT_CTOR_DATE) || err_index_of_ctor(nid).is_some() || nid == NAT_CTOR_OBJECT
-        || (nid >= NAT_CTOR_I16 && nid <= NAT_CTOR_WEAK_SET) || nid == NAT_CTOR_I8 || nid == NAT_CTOR_U8C || nid == NAT_CTOR_BIG_I64 || nid == NAT_CTOR_BIG_U64 || nid == NAT_CTOR_ITERATOR || (nid >= NAT_CTOR_FUNCTION && nid <= NAT_CTOR_TYPED_ARRAY)
+        || (nid >= NAT_CTOR_I16 && nid <= NAT_CTOR_WEAK_SET) || nid == NAT_CTOR_I8 || nid == NAT_CTOR_U8C || nid == NAT_CTOR_BIG_I64 || nid == NAT_CTOR_BIG_U64 || nid == NAT_CTOR_ITERATOR || nid == NAT_CTOR_PROXY || nid == NAT_CTOR_WEAK_REF || nid == NAT_CTOR_FIN_REG || nid == NAT_CTOR_SHARED_ARRAY_BUFFER || (nid >= NAT_CTOR_FUNCTION && nid <= NAT_CTOR_TYPED_ARRAY)
 }
 
 

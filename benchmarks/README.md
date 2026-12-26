@@ -1,6 +1,6 @@
 # BloodJS benchmarks
 
-Everything here was measured on 25 December 2026 with `bloodjs` 0.5.0 and `bloodjs-jit` 0.4.0, on rented Linux x86-64 machines (4 cores of an AMD EPYC). Every table has a script that reproduces it. Times are in **µs**, lower is faster. A ratio below 1 means BloodJS was slower.
+The published tables below were measured on 25 December 2026 with `bloodjs` 0.5.0 and `bloodjs-jit` 0.4.0, on rented Linux x86-64 machines (4 cores of an AMD EPYC). Every table has a script that reproduces it. Times are in **µs**, lower is faster. A ratio below 1 means BloodJS was slower.
 
 The machines are shared, so ratios move with what else runs on them. For table 1, a second run gave 3.14× against QuickJS instead of 3.45×. A run while the machine was busy gave 5.36×, which we don't use.
 
@@ -9,6 +9,8 @@ The [Benchmarks workflow](../.github/workflows/bench.yml) runs on GitHub's own s
 | Script | What it measures |
 |---|---|
 | `node benchmarks/run_compare.mjs --passes 6` | Tables 1 to 3. Writes [`results.json`](results.json). |
+| `node benchmarks/call_tiers.mjs VM,./bloodjs,--jitless,--jit-stats Native,./bloodjs,--jit-stats` | One million method calls. Rotate fresh processes, time the guest, and check the result and tier counters on every run. Includes compilation during the measured loop. |
+| `node benchmarks/general_tiers.mjs ./bloodjs` | All 28 ordinary programs against Node and the interpreter. Reports medians, the geometric mean of time ratios and per-program JIT coverage. Includes fallbacks. |
 | `node benchmarks/run_general.mjs` | [Ordinary programs](#ordinary-programs), against QuickJS-NG. |
 | `node benchmarks/run_big_program.mjs` | [A big program](#a-big-program) of many small functions, against QuickJS-NG. |
 | `bloodjs --max-steps 2000000000 benchmarks/game_tick.js`, and the same file in `qjs` | [A whole game tick](#a-whole-game-tick), against QuickJS-NG. |
@@ -18,6 +20,14 @@ The [Benchmarks workflow](../.github/workflows/bench.yml) runs on GitHub's own s
 | `bloodjs --quick --suite sandbox` | `Promise.all` fan-out and snapshot round trip. |
 
 These are small synthetic loops written for this project, not an industry benchmark. Measure your own workload before you choose an engine.
+
+### Comparing the script tiers
+
+`node benchmarks/general_tiers.mjs ./bloodjs` runs the same scripts in Node, the interpreter and the native CLI. The default is 20 warmups followed by 21 timed calls per program and engine. The runner checks every return value, including warmup, against Node. It records each program's median in milliseconds and prints a JSON summary with the number of calls checked, the time ratios and the JIT counters.
+
+Use `WARMUPS` and `SAMPLES` to change the interval counts. With `BATCH=8`, each interval includes eight calls and the stores of their results. The reported time is per call. Keep the single-call and batched numbers separate because batching changes the warmup and what the timer covers.
+
+An optional second path supplies a different script suite. For example, run `node benchmarks/general_tiers.mjs ./bloodjs ./embedded.js` with the output of Pulse's embedded-module exporter. The suite defines `now()`, `say()` and `T.name = ...` for each zero-argument workload returning a primitive value. It must skip its own driver when `ONLY` is `"__none__"`. Loading the program is outside the timed intervals.
 
 ## How the engines are compared
 

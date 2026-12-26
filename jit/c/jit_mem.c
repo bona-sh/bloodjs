@@ -101,6 +101,20 @@ int64_t bjs_jit_call_i64_1(uint64_t fn_addr, int64_t a0) {
     return fn(a0);
 }
 
+// No pointer into a guest heap crosses this boundary. Both the entry
+// point and the live mapping belong to the calling compiler worker.
+typedef int64_t (*jit_loop_fn)(int64_t seed, int64_t start, int64_t stop);
+int64_t bjs_jit_call_loop(uint64_t fn_addr, int64_t seed, int64_t start, int64_t stop) {
+    return ((jit_loop_fn)(uintptr_t)fn_addr)(seed, start, stop);
+}
+
+// Only a worker-owned, bounded output slice is writable by this kernel.
+// The VM commits its contents after checking both status and exact size.
+typedef int64_t (*jit_fill_fn)(uint8_t *dst, int64_t count, int64_t start);
+int64_t bjs_jit_call_fill(uint64_t fn_addr, uint8_t *dst, size_t len, int64_t start) {
+    return ((jit_fill_fn)(uintptr_t)fn_addr)(dst, (int64_t)len, start);
+}
+
 // Native zero-overhead aligned buffer allocator for JIT state & TypedArray backing stores.
 uint64_t bjs_jit_buf_alloc(uint64_t bytes) {
     if (bytes == 0 || bytes > (256ULL * 1024ULL * 1024ULL)) return 0;

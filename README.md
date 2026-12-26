@@ -4,13 +4,13 @@
 
 # BloodJS
 
-**A JavaScript runtime you can confine, pause, and resume, with an optional AOT compiler and a JIT (ARM64 and x86-64) for numeric kernels.**
+**A JavaScript runtime you can confine, pause, and resume, with automatic native compilation for hot JavaScript loops on ARM64 and x86-64, and an optional AOT compiler.**
 
 > **Work in progress.** BloodJS is under active development and not yet feature-complete — expect breaking changes and [language gaps](#language-support). On [Test262](conformance/README.md#test262), the native CLI currently passes **70.5%** of all 50,572 executed files (35,633 / 50,572), **76.5%** of language and built-ins (34,728 / 45,418), and **95.1%** of language and built-ins after feature filtering (33,841 / 35,582).
 
 BloodJS runs untrusted JavaScript with no ambient access: no filesystem, network, process, or timers. Scripts can only call the functions you hand them. A script waiting on one of those calls can be saved to a small file and resumed later, in another process or on another machine.
 
-The core is written entirely in [Blood](https://github.com/anomalyco/blood), with no dependencies and no C. (The optional JIT needs a small C shim for executable memory.) Run it natively, on Cloudflare Workers, or from npm:
+The core is written entirely in [Blood](https://github.com/anomalyco/blood), with no dependencies and no C. The native command links a small C shim for executable memory. Run it natively, on Cloudflare Workers, or from npm:
 
 ```sh
 npm install bloodjs       # Confined VM + snapshots (universal Wasm)
@@ -166,17 +166,22 @@ The slowest 1% of the game ticks took about 1.1 ms, garbage collection included.
 
 ## VM, AOT, and JIT
 
-BloodJS has three ways to run code:
+The native `bloodjs` command starts scripts in the VM. On supported CPUs it automatically compiles eligible numeric loops, including nested loops with branches and calls to small arithmetic functions. It can also compile hot self-recursive integer functions. Use `--jitless` to keep the interpreter or `--jit-stats` to see how much code ran natively. The npm Wasm package and the portable Blood library use the VM. AOT runs only on request.
 
 | Tier | Use it for | How it works |
 |---|---|---|
-| **VM** *(default)* | Untrusted scripts, AI agents, plugins, general JS | Register VM with step and memory limits, `async`/`await`, and snapshots. It generates no machine code, so it also works where that's forbidden. |
+| **Native CLI** (`bloodjs`) | Scripts and files on ARM64 and x86-64 | Native code handles numeric loops over dense arrays, small arithmetic helpers with captured numbers, field updates, byte fills through typed array views, and pure integer recursion with up to four parameters. |
+| **VM** (`--jitless`) | Untrusted scripts, AI agents, plugins, general JS | Register VM with step and memory limits, `async`/`await`, and snapshots. It generates no machine code, so it also works where that's forbidden. |
 | **AOT** (`--aot`) | Shipping your own numeric kernels, including on iOS and Wasm | Turns a numeric JS module into Blood source, which you compile into your app with the Blood toolchain. Nothing is compiled at run time. |
 | **JIT** (`bloodjs-jit`) | Hot reload of your own numeric kernels on ARM64 (NEON) and x86-64 (AVX2) | Emits machine code in about 0.04 to 1 ms per kernel, with no compiler installed. Code it can't compile runs in the VM instead, and the result tells you which one ran. |
 
 `--aot` is part of the native `bloodjs` command, which you [download](https://github.com/bona-sh/bloodjs/releases) or [build from source](#build-from-source). It isn't in the npm packages.
 
-AOT and the JIT both run loops whose iterations don't depend on each other four at a time, in 64-bit floats.
+When a native loop reads or changes captured numbers or dense arrays, it works on a private copy. The VM checks the actual function and array layout on entry. A guard failure discards the copy and resumes in the interpreter, retaining the script's step limit. Calls through getters, holes in arrays, and unsupported operations can keep a loop in the VM. The counters from `--jit-stats` distinguish successful native entries (`hits`) from iterations in loop kernels (`iterations`) and calls in recursive or inlined numeric regions (`calls`).
+
+The same checks cover rectangular arrays of numbers and loops that build a fresh array with `push(value)`. Each row and column has its own bounds check. A writable row cannot alias another input. The JIT tracks the length and return value of each append and charges the guest for the result before committing any writes. If the bounded output buffer fills or a memory check fails, the VM reruns the loop from the original state.
+
+The AOT and explicit kernel compilers can run independent iterations four at a time, in 64-bit floats.
 
 **`--aot` gives the VM's results bit for bit, or refuses to compile.** It accepts numbers, booleans, typed arrays, config objects, functions, and ordinary control flow. Anything else (strings, closures over changing variables, recursion, dynamic arrays, `Math.random`) is a compile error that says what to change. Random programs and a fixed set are checked against both the VM and Node ([`conformance/aot/`](conformance/aot/)).
 
@@ -192,7 +197,9 @@ AOT and the JIT both run loops whose iterations don't depend on each other four 
 
 **`Math.sin` and similar functions can differ from Node's in the last digit.** BloodJS has its own implementation of them. The VM, `--aot`, and the JIT all give the same result.
 
-**Use only trusted code with AOT and the JIT.** Array accesses are bounds-checked, but compiled code has no step or memory limit, so an endless loop hangs your program, just as it would in Node.
+**Use the portable VM for untrusted code.** Explicit kernel and AOT code has no VM step or memory limit. The automatic tier guards each native region, charges the interpreter step budget and falls back on overflow. A deadline, GC stress mode or `--no-fast-paths` disables automatic compilation. Executable pages and worker memory are host allocations outside the guest heap limit.
+
+Native Blood embedders can wrap a script or a longer session in `bloodjs_jit.run_with_jit(mut host) { h => try h.eval_sync(name, source) }`. The root provides `std.tasks.PoolTasks` and `bloodjs_jit.JitMem`. See [the native entry point](native/main.blood) and its [dependency declaration](native/package.blood). Each scope owns a bounded code cache. Its worker receives numbers and operations, never VM pointers. The host retains `vm.jit_stats` when the scope ends. Snapshots contain neither the executable mappings nor their counters.
 
 ## Benchmarks
 
@@ -304,6 +311,20 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, bloodjs.JsError }
 
 A limit that is reached comes back as an error, such as `JsError.StepBudgetExceeded`. If you register more than one function, `call.fn_id` is the number you gave it (`1` above).
 
+**Return binary data synchronously.** Register a trusted host function with `host.register_global_sync_fn("copy", 1u32)?` and bind the handler with `host.set_sync_dispatch(dispatch)`. JavaScript gets a fresh `Uint8Array` immediately.
+
+```blood
+priv fn dispatch(mut vm: bloodjs.Vm, move call: bloodjs.SyncCall) -> Result<u64, bloodjs.JsError> {
+    if call.fn_id != 1u32 { return .Err(bloodjs.js_runtime_err("Unknown operation")) }
+    try {
+        let bytes: Vec<u8> = vm.copy_view_bytes(call.arg(vm, 0u64))?
+        vm.make_uint8_array(move bytes)?
+    }
+}
+```
+
+`copy_view_bytes` accepts an `ArrayBuffer`, a typed array or a `DataView`. It copies the visible range as raw bytes, including the offset of a subarray. A DataView from an older snapshot without private bounds is rejected. The host owns the copy. Both calls check step and memory limits. The VM roots arguments until the handler returns. Pin values you plan to keep. A restored sandbox has no handler, so check its registrations before binding one.
+
 **Save a waiting script** and go on in another process:
 
 ```blood
@@ -366,10 +387,12 @@ BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020*
 
 Some newer functions work too: `toSorted`, `toReversed`, `toSpliced`, and `with` of arrays, the `Set` methods such as `union`, `Object.groupBy`, `Map.groupBy`, and `structuredClone`. Every host has the same built-ins: the command, an engine in your program, and the npm package. The code behind some of them loads when a script first uses it, and counts towards the memory limit from then on. To load it ahead of time, call `host.vm.install_library()`.
 
-**Not supported.** Using one of these gives an error:
+The VM supports `new.target` and subclasses of typed arrays, `Map`, `Set`, `WeakMap`, and `WeakSet`. On ordinary integer typed arrays, `Atomics` reads, writes, exchanges, and read-modify-write operations use the visible range of the view. The VM has no shared memory. On valid non-shared inputs `notify` returns zero and both wait methods throw a `TypeError`. As in Node 22, `isLockFree` checks the exact numeric width.
 
-- **Syntax:** `new.target`, `import`, and classes that extend a built-in other than the error types and `Iterator`
-- **Globals:** `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `SharedArrayBuffer`, `Atomics`, and `setTimeout`
+**Not supported**
+
+- `import` and some subclasses of built-ins, including `Array` and `Promise`
+- `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `SharedArrayBuffer`, and `setTimeout`
 - **Methods:** `Promise.withResolvers`, `Promise.try`, `Array.fromAsync`, and `Error.captureStackTrace`
 - **RegExp:** the `v` flag
 - **Left out for safety:** `eval`, `import()`, and making functions from text. `Function` exists for `instanceof`, `f.constructor`, and its prototype, but calling it, with or without `new`, throws an `EvalError`, as do the constructors of async functions and generators
@@ -423,9 +446,15 @@ Requires the [Blood toolchain](https://github.com/anomalyco/blood) `v0.0.19`.
 ```sh
 blood pkg fetch   # once, in a fresh clone
 blood check && blood test
-blood build bloodjs.main --opt 3 --lto thin -o ./bloodjs
+blood build bloodjs_native.main --opt 3 --lto thin -o ./bloodjs
 
-# Run code in the confined VM
+# The native command automatically compiles eligible loops.
+./bloodjs --jit-stats -e 'let s=0; for(let i=0;i<100000;i++) s=(s+i)&65535; s;'
+./bloodjs --jitless -e 'let s=0; for(let i=0;i<100000;i++) s=(s+i)&65535; s;'
+
+# To build without any executable-memory dependency
+blood build bloodjs.main --opt 3 --lto thin -o ./bloodjs-vm
+
 ./bloodjs -e '[1, 2, 3].map(n => n * 2).join(",")'
 ./bloodjs --async -e 'return await Promise.all([1, 2])'
 ./bloodjs --max-steps 1000 -e 'while (true) {}'   # StepBudgetExceeded

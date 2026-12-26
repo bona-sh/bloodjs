@@ -58,7 +58,7 @@ try {
     return { us: Number(ms) * 1000, result: result.join(" ") };
   };
   const want = run(process.execPath).result;
-  const engines = { "BloodJS VM": [process.env.BLOODJS_BIN ?? join(here, "../bloodjs"), "--unlimited"], "QuickJS-NG": [process.env.QJS_BIN ?? "qjs"] };
+  const engines = { "BloodJS VM": [process.env.BLOODJS_BIN ?? join(here, "../bloodjs"), "--jitless", "--unlimited"], "QuickJS-NG": [process.env.QJS_BIN ?? "qjs"] };
   const best = { "BloodJS VM": Infinity, "QuickJS-NG": Infinity };
   for (let p = 0; p < passes; p++) {
     for (const [name, command] of Object.entries(engines)) {

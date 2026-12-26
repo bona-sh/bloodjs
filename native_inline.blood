@@ -1,0 +1,295 @@
+namespace bloodjs
+
+// Turn a small side-effect-free call into ordinary numeric instructions.
+// The call target, captured numbers and limits are checked at every entry.
+// No function, cell or guest pointer is passed to the native worker.
+// Captured numbers occupy registers at the other end of the scratch
+// file. Resolve identity here, including aliases between a helper and its
+// caller, so a change of value does not require another code generation.
+struct RegionCells {
+    ids: Vec<u64> = []
+    floor: u64
+    stores: u64 = 0u64
+    entry: bool = true
+}
+
+priv fn region_cell(vm: Vm, mut cells: RegionCells, mut words: Vec<u64>, cell: u64, reg: u64, store: bool) -> bool {
+    if cell >= vm.cells.len() || !vm.cell_alive[cell] || reg >= cells.floor { return false }
+    let slot: u64 = 0u64
+    while slot < cells.ids.len() && cells.ids[slot] != cell { slot += 1u64 }
+    if slot == cells.ids.len() {
+        // A captured var may be initialized in the body of this loop.
+        // It must be overwritten before any conditional or first read.
+        if !is_number(vm.cells[cell]) && !(store && cells.entry && vm.cells[cell] == VAL_UNDEFINED) { return false }
+        if cells.floor + slot >= REGION_REGISTERS { return false }
+        cells.ids.push(cell)
+    }
+    let index: u64 = REGION_REGISTERS - 1u64 - slot
+    if store { cells.stores = cells.stores | (1u64 << slot) }
+    let a: u64 = if store { index } else { reg }
+    let b: u64 = if store { reg } else { index }
+    words.push(enc_op(OP_MOVE, a.to_u8(), b.to_u8(), 0u8, 0u32))
+    true
+}
+
+priv fn region_constant_op(op: u8) -> bool {
+    match op {
+        OP_LOAD_K | OP_ADD_RK | OP_SUB_RK | OP_MUL_RK | OP_DIV_RK | OP_SUB_KR | OP_DIV_KR
+        | OP_FMADD_RK | OP_FMADD_K | OP_FMSUB_K | OP_FMA_RKK => true,
+        _ => false,
+    }
+}
+
+// Scratch registers start past the caller's frame. Require every operand
+// to be defined on this straight-line path before its first read. Locals
+// from another iteration, including an implicit undefined, cannot leak in.
+priv fn inline_numeric_body(vm: Vm, callee: RuntimeProto, cid: u64, first: u64, dst: u64,
+    mut words: Vec<u64>, mut pool: Vec<u64>, mut cells: RegionCells) -> bool {
+    let size: u64 = callee.max_regs.to_u64()
+    if first + size > REGION_REGISTERS || callee.code.len() > 32u64 || pool.len() + callee.consts.len() > 256u64 { return false }
+    cells.floor = std.num.max(cells.floor, first + size)
+    if cells.floor + cells.ids.len() > REGION_REGISTERS { return false }
+    let offset: u64 = pool.len()
+    for v in callee.consts { pool.push(if is_number(v) { v } else { VAL_UNDEFINED }) }
+    let defined: u64 = (1u64 << callee.param_count.to_u64()) - 1u64
+    for word in callee.code {
+        let op: u8 = dec_op(word)
+        let a: u64 = dec_a(word)
+        if a >= size { return false }
+        if op == OP_RET {
+            if (defined & (1u64 << a)) == 0u64 { return false }
+            words.push(enc_op(OP_MOVE, dst.to_u8(), (first + a).to_u8(), 0u8, 0u32))
+            return true
+        }
+        let b: u64 = dec_b(word)
+        if op == OP_GET_UPVAL {
+            let .Ok(id) = try upval_cell(vm, cid, b) else { return false }
+            if !region_cell(vm, mut cells, mut words, id, first + a, false) { return false }
+            defined = defined | (1u64 << a)
+            continue
+        }
+        if !region_op(op) || region_store(op) || region_load(op) || is_jump(op) || is_cmp_op(op) { return false }
+        let (reads, written) = ins_rw(word)
+        if written != a || (reads.w0 & defined) != reads.w0 || reads.w1 != 0u64 || reads.w2 != 0u64 || reads.w3 != 0u64 { return false }
+        let k: u64 = dec_imm(word).to_u64()
+        let c: u64 = dec_c(word)
+        let new_k: u64 = k
+        let new_c: u64 = first + c
+        if region_constant_op(op) {
+            if k >= callee.consts.len() { return false }
+            new_k = offset + k
+            if op == OP_FMA_RKK {
+                if c >= callee.consts.len() { return false }
+                new_c = offset + c
+            }
+        } else if op == OP_FMADD || op == OP_FMADD_L {
+            if k >= size { return false }
+            new_k = first + k
+        }
+        words.push(enc_op(op, (first + a).to_u8(), (first + b).to_u8(), new_c.to_u8(), new_k.to_u32()))
+        defined = defined | (1u64 << a)
+    }
+    false
+}
+
+priv fn region_call(vm: Vm, protos: [RuntimeProto], target: u64, first: u64, base: u64, call: u64,
+    mut words: Vec<u64>, mut pool: Vec<u64>, mut cells: RegionCells) -> bool {
+    let id: u64 = reduction_callee(vm, protos, target)
+    if id >= protos.len() || base + first + 256u64 > vm.regs.len() || vm.frames.len() >= vm.max_call_depth { return false }
+    let argc: u64 = protos[id].param_count.to_u64()
+    if argc > 4u64 || first + protos[id].max_regs.to_u64() > REGION_REGISTERS { return false }
+    // A zero word in prepared code is the original call's step. A raw
+    // OP_NOP in the guest body is never eligible for this translation.
+    words.push(0u64)
+    if dec_op(call) == OP_CALL_UV1 {
+        if argc != 1u64 || dec_c(call) >= first { return false }
+        let op: u8 = if dec_imm(call) == 0u32 { OP_MOVE } else { OP_ADD_I32 }
+        words.push(enc_op(op, first.to_u8(), dec_c(call).to_u8(), 0u8, dec_imm(call)))
+    } else {
+        let args: u64 = dec_imm(call).to_u64()
+        if argc != dec_c(call) || args + argc > first { return false }
+        for j in 0u64..argc {
+            words.push(enc_op(OP_MOVE, (first + j).to_u8(), (args + j).to_u8(), 0u8, 0u32))
+        }
+    }
+    inline_numeric_body(vm, protos[id], as_id(target).to_u64(), first, dec_a(call), mut words, mut pool, mut cells)
+}
+
+priv fn region_invariant(code: [u64], head: u64, edge: u64, reg: u64) -> bool {
+    for pc in head..edge + 1u64 {
+        let (_, w) = ins_rw(code[pc])
+        if w == reg { return false }
+    }
+    true
+}
+
+// Check the complete load/argument/call sequence before eliding the
+// function register. No branch may bypass the binding or argument moves.
+priv fn region_call_pc(code: [u64], live: [RegSet], head: u64, edge: u64, start: u64, reg: u64) -> u64 {
+    let pc: u64 = start + 1u64
+    while pc < edge && dec_op(code[pc]) != OP_CALL {
+        let op: u8 = dec_op(code[pc])
+        if !region_op(op) || is_jump(op) || region_store(op) { return edge }
+        let (reads, dst) = ins_rw(code[pc])
+        if dst == reg || rs_has(reads, reg) { return edge }
+        pc += 1u64
+    }
+    let call: u64 = code[pc]
+    if dec_op(call) != OP_CALL || dec_b(call) != reg || (dec_a(call) != reg && rs_has(live[pc + 1u64], reg)) { return edge }
+    let args: u64 = dec_imm(call).to_u64()
+    if reg >= args && reg < args + dec_c(call) { return edge }
+    for i in head..edge + 1u64 {
+        if !is_jump(dec_op(code[i])) { continue }
+        let t: u64 = dec_imm(code[i]).to_u64()
+        if t > start && t <= pc { return edge }
+    }
+    pc
+}
+
+// Expand in caller order, then relocate all branch targets together.
+// Captures are resolved once, with numeric writes kept private until success.
+priv fn prepare_region(vm: Vm, protos: [RuntimeProto], pid: u64, cid: u64, base: u64, head: u64, edge: u64,
+    live: [RegSet], mut words: Vec<u64>, mut pool: Vec<u64>, mut cells: RegionCells) -> bool {
+    let code: [u64] = protos[pid].code.view_of()
+    let first: u64 = protos[pid].max_regs.to_u64()
+    let positions: Vec<u64> = []
+    let pending: u64 = edge
+    let target: u64 = VAL_TDZ
+    for pc in head..edge + 1u64 {
+        positions.push(words.len())
+        let word: u64 = code[pc]
+        let op: u8 = dec_op(word)
+        if is_jump(op) { cells.entry = false }
+        let b: u64 = dec_b(word)
+        if op == OP_GET_UPVAL || op == OP_GET_CELL || op == OP_SET_CELL || op == OP_SET_UPVAL {
+            let store: bool = op == OP_SET_CELL || op == OP_SET_UPVAL
+            let src: u64 = if store { dec_a(word) } else { b }
+            let cell: u64 = 0u64
+            if op == OP_GET_UPVAL || op == OP_SET_UPVAL {
+                let .Ok(id) = try upval_cell(vm, cid, src) else { return false }
+                cell = id
+            } else {
+                if !region_invariant(code, head, edge, src) || !is_cell(vm.regs[base + src]) { return false }
+                cell = as_id(vm.regs[base + src]).to_u64()
+                if cell >= vm.cells.len() || !vm.cell_alive[cell] { return false }
+            }
+            let value: u64 = vm.cells[cell]
+            if !store && is_fn(value) {
+                pending = region_call_pc(code, live, head, edge, pc, dec_a(word))
+                if pending == edge { return false }
+                target = value
+            } else {
+                let reg: u64 = if store { b } else { dec_a(word) }
+                if reg >= first || !region_cell(vm, mut cells, mut words, cell, reg, store) { return false }
+            }
+        } else if op == OP_RET || op == OP_RET_UNDEF {
+            words.push(enc_op(OP_JMP, 0u8, 0u8, 0u8, (edge + 1u64).to_u32()))
+        } else if op == OP_CALL_METHOD {
+            if !region_push_site(protos[pid], word, vm.wk.push)
+                || !prepare_region_push(code, live, head, edge, pc, positions, mut words) { return false }
+        } else if op == OP_CALL || op == OP_CALL_UV1 {
+            if op == OP_CALL_UV1 {
+                let .Ok(id) = try upval_cell(vm, cid, b) else { return false }
+                target = vm.cells[id]
+            } else if pc != pending {
+                if !region_invariant(code, head, edge, b) { return false }
+                target = vm.regs[base + b]
+            }
+            if !region_call(vm, protos, target, first, base, word, mut words, mut pool, mut cells) { return false }
+        } else {
+            if !region_op(op) { return false }
+            if op == OP_GET_PROP {
+                let key: u64 = dec_imm(word).to_u64()
+                if key >= protos[pid].str_ids.len() || protos[pid].str_ids[key] != vm.wk.length { return false }
+            }
+            words.push(word)
+        }
+        if words.len() > REGION_MAX_CODE { return false }
+    }
+    positions.push(words.len())
+    combine_region_rows(code, live, head, edge, positions, mut words)
+    for i in 0u64..words.len() {
+        if !is_jump(dec_op(words[i])) { continue }
+        let t: u64 = dec_imm(words[i]).to_u64()
+        if t < head || t > edge + 1u64 { return false }
+        words[i] = with_imm(words[i], positions[t - head].to_u32())
+    }
+    true
+}
+
+// The compiler saves the receiver before evaluating a method argument.
+// Allow branches inside the argument, but no path may skip the save,
+// observe the temporary or escape without consuming it at the call.
+priv fn prepare_region_push(code: [u64], live: [RegSet], head: u64, edge: u64, pc: u64, positions: [u64], mut words: Vec<u64>) -> bool {
+    let call: u64 = code[pc]
+    let recv: u64 = dec_b(call)
+    let dst: u64 = dec_a(call)
+    if recv + 1u64 >= REGION_REGISTERS || dst >= REGION_REGISTERS { return false }
+    let root: u64 = recv
+    if !region_invariant(code, head, edge, recv) {
+        if recv != dst && rs_has(live[pc + 1u64], recv) { return false }
+        let save: u64 = pc
+        while save > head {
+            save -= 1u64
+            let (reads, w) = ins_rw(code[save])
+            if w == recv { break }
+            if rs_has(reads, recv) || dec_op(code[save]) == OP_RET || dec_op(code[save]) == OP_RET_UNDEF { return false }
+        }
+        if dec_op(code[save]) != OP_MOVE || dec_a(code[save]) != recv { return false }
+        root = dec_b(code[save])
+        if !region_invariant(code, head, edge, root) { return false }
+        for i in head..edge + 1u64 {
+            if !is_jump(dec_op(code[i])) { continue }
+            let t: u64 = dec_imm(code[i]).to_u64()
+            if (i > save && i < pc) != (t > save && t <= pc) { return false }
+        }
+        words[positions[save - head]] = enc_op(OP_LOAD_INT, recv.to_u8(), 0u8, 0u8, 0u32)
+    }
+    // Use the same guest step and call counter as an inlined function.
+    words.push(0u64)
+    words.push(enc_op(REGION_PUSH, dst.to_u8(), root.to_u8(), (recv + 1u64).to_u8(), 0u32))
+    true
+}
+
+// Look through one temporary holding a row. The row object must be
+// consumed by exactly one indexed operation on a straight-line path.
+// An intervening calculation (for example a captured column index) is
+// allowed, but neither the row object nor an alias of it can escape.
+priv fn combine_region_rows(code: [u64], live: [RegSet], head: u64, edge: u64, positions: [u64], mut words: Vec<u64>) {
+    for pc in head..edge {
+        let load: u64 = code[pc]
+        if dec_op(load) != OP_GET_ELEM || dec_op(words[positions[pc - head]]) != OP_GET_ELEM { continue }
+        let row: u64 = dec_a(load)
+        let root: u64 = dec_b(load)
+        if row == root || row >= REGION_REGISTERS || root >= REGION_REGISTERS { continue }
+        let end: u64 = pc + 1u64
+        while end < edge {
+            let op: u8 = dec_op(code[end])
+            if is_jump(op) || op == OP_RET || op == OP_RET_UNDEF || op == OP_CALL || op == OP_CALL_UV1 { break }
+            let (reads, written) = ins_rw(code[end])
+            if written == root || written == row || rs_has(reads, row) { break }
+            end += 1u64
+        }
+        let consumer: u64 = code[end]
+        let add_to: bool = dec_op(consumer) == OP_GET_ELEM_ADD_TO && dec_imm(consumer) == 0u32 && dec_a(consumer) != row
+        let update: bool = dec_op(consumer) == OP_ADD_ELEM_OFF && dec_imm(consumer) == 0u32
+        let read: bool = (dec_op(consumer) == OP_GET_ELEM || add_to) && dec_b(consumer) == row && dec_c(consumer) != row
+        let store: bool = (dec_op(consumer) == OP_SET_ELEM || update) && dec_a(consumer) == row && dec_b(consumer) != row && dec_c(consumer) != row
+        if !read && !store { continue }
+        if (!read || dec_a(consumer) != row) && rs_has(live[end + 1u64], row) { continue }
+        let single: bool = for i in head..edge + 1u64 {
+            if !is_jump(dec_op(code[i])) { continue }
+            let t: u64 = dec_imm(code[i]).to_u64()
+            if t > pc && t <= end { break false }
+        } else { true }
+        if !single { continue }
+        // Keep the first index in the former row temporary, including
+        // when its original register changes before the second access.
+        words[positions[pc - head]] = enc_op(OP_MOVE, row.to_u8(), dec_c(load).to_u8(), 0u8, 0u32)
+        words[positions[end - head]] = if read {
+            enc_op(if add_to { REGION_GET_ADD_2D } else { REGION_GET_2D }, dec_a(consumer).to_u8(), root.to_u8(), dec_c(consumer).to_u8(), row.to_u32())
+        } else {
+            enc_op(if update { REGION_ADD_2D } else { REGION_SET_2D }, root.to_u8(), dec_b(consumer).to_u8(), dec_c(consumer).to_u8(), row.to_u32())
+        }
+    }
+}

@@ -1,0 +1,397 @@
+namespace bloodjs
+
+// Portable boundary for a native host. Each bounded job carries only
+// arithmetic instructions and numeric data, never VM or heap pointers.
+@derive(Copy, Eq)
+pub struct JitStats {
+    pub attempted: u64 = 0u64
+    pub compiled: u64 = 0u64
+    pub hits: u64 = 0u64
+    pub iterations: u64 = 0u64
+    pub bailouts: u64 = 0u64
+    pub calls: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+pub struct LoopTerm {
+    pub op: u8
+    pub index: bool
+    pub immediate: i32
+}
+
+pub struct LoopRequest {
+    pub start: i32
+    pub stop: i32
+    pub seed: i64
+    pub terms: Vec<LoopTerm>
+    pub byte_output: bool = false
+}
+
+pub enum NativeJob {
+    Loop { request: LoopRequest },
+    Tree { request: NativeTree },
+    Region { request: NativeRegion },
+}
+
+pub struct LoopReply {
+    pub values: Vec<f64> = []
+    pub ints: Vec<i32> = []
+    pub steps: u64 = 0u64
+    pub calls: u64 = 0u64
+    pub bytes: Vec<u8> = []
+    pub value: Option<i64> = .None
+    pub compiled: bool = false
+}
+
+@derive(Copy)
+pub struct LoopBackend {
+    pub context: u64
+    pub run: fn(u64, move NativeJob) -> LoopReply
+}
+
+// Register 256 is outside every register window, and names no live value.
+priv const NO_LOOP_REG: u64 = 256u64
+priv const MIN_NATIVE_TRIPS: i64 = 4096i64
+priv const MAX_NATIVE_TRIPS: i64 = 16777216i64
+
+struct Reduction {
+    terms: Vec<LoopTerm> = []
+    object: u32 = NO_PID
+    slot: u64 = NO_LOOP_REG
+    call: bool = false
+    bytes: u32 = NO_PID
+}
+
+priv fn counted_backedge(op: u8) -> bool {
+    op == OP_FOR_LT_INC || op == OP_FOR_LE_INC || op == OP_FOR_LT_INC_K || op == OP_FOR_LE_INC_K
+}
+
+// Keep the interpreter's normal loop opcodes on cold / unsupported sites.
+// Existing NumLoop headers use their own entry point below.
+priv fn patch_loop_sites(mut fast: Vec<u64>, proto: RuntimeProto, enabled: bool, push: u32) {
+    let code: [u64] = proto.code.view_of()
+    patch_native_regions(mut fast, proto, enabled, push)
+    for pc in 0u64..fast.len() {
+        let ins: u64 = code[pc]
+        if !counted_backedge(dec_op(ins)) && !(dec_op(ins) == OP_JMP_LT && pc >= 3u64
+            && dec_op(code[pc - 1u64]) == OP_GET_PROP && dec_op(code[pc - 2u64]) == OP_INC_REG) { continue }
+        let header: u64 = dec_imm(ins).to_u64()
+        if header >= pc || pc - header > 10u64 { continue }
+        if !enabled {
+            if dec_op(fast[pc]) == F_NATIVE_FOR { fast[pc] = ins }
+        } else if fast[pc] == ins && dec_op(fast[header]) != F_NUM_LOOP {
+            fast[pc] = with_op(ins, F_NATIVE_FOR)
+        }
+    }
+}
+
+/// Reuse already fused functions on subsequent entries to a native host.
+/// The original bytecode and all serialized state stay independent of it.
+pub fn Vm.set_loop_backend(mut vm: Vm, backend: Option<LoopBackend>) {
+    vm.loop_backend = backend
+    let enabled: bool = native_loops_enabled(vm)
+    let push: u32 = vm.wk.push
+    for p in mut vm.protos {
+        p.native_retry = 0u8
+        if !p.fast.is_empty() {
+            let fast: Vec<u64> = std.mem.take(mut p.fast)
+            patch_loop_sites(mut fast, p, enabled, push)
+            p.fast = move fast
+        }
+    }
+}
+
+priv fn native_loops_enabled(vm: Vm) -> bool {
+    vm.loop_backend.is_some() && !vm.jit_enabled && !vm.gc_stress && !vm.no_fast_paths && vm.deadline_ns == 0u64
+}
+
+// Lower only a single dataflow chain. A temporary must be overwritten
+// before use. The induction variable, receiver and bound are invariant.
+// Everything else, including calls to coercion hooks, remains in the VM.
+priv fn reduction_ops(mut plan: Reduction, code: [u64], from_pc: u64, end: u64, initial: u64, index: u64, limit: u64, receiver: u64) -> u64 {
+    let cur: u64 = initial
+    if end <= from_pc || end - from_pc > 6u64 || end > code.len() { return NO_LOOP_REG }
+    for pc in from_pc..end {
+        let ins: u64 = code[pc]
+        let dst: u64 = dec_a(ins)
+        if dst == index || dst == limit || dst == receiver { return NO_LOOP_REG }
+        let op: u8 = dec_op(ins)
+        if op == OP_INC_REG || op == OP_DEC_REG {
+            if cur != dst { return NO_LOOP_REG }
+            plan.terms.push(LoopTerm { op: if op == OP_INC_REG { OP_ADD } else { OP_SUB }, index: false, immediate: 1i32 })
+            continue
+        }
+        if dec_b(ins) != cur { return NO_LOOP_REG }
+        cur = dst
+        match op {
+            OP_ADD | OP_SUB | OP_MUL | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SHL | OP_SHR | OP_USHR => {
+                if dec_c(ins) != index { return NO_LOOP_REG }
+                plan.terms.push(LoopTerm { op, index: true, immediate: 0i32 })
+            },
+            OP_ADD_I32 | OP_SUB_I32 | OP_MUL_I32 | OP_BIT_AND_I32 | OP_USHR_I32 => {
+                let lowered: u8 = match op {
+                    OP_ADD_I32 => OP_ADD,
+                    OP_SUB_I32 => OP_SUB,
+                    OP_MUL_I32 => OP_MUL,
+                    OP_BIT_AND_I32 => OP_BIT_AND,
+                    _ => OP_USHR,
+                }
+                plan.terms.push(LoopTerm { op: lowered, index: false, immediate: dec_imm(ins).to_i32() })
+            },
+            _ => return NO_LOOP_REG,
+        }
+    }
+    cur
+}
+
+// Both inline caches must name the same writable own data property on
+// this exact shape. Recheck the key too, including for mutable shapes.
+priv fn reduction_field(vm: Vm, mut plan: Reduction, oid: u32, pid: u64, read: u64, write: u64, key: u32) -> bool {
+    let oi: u64 = oid.to_u64()
+    if oi >= vm.objects.len() || !vm.objects[oi].alive || vm.objects[oi].kind != OBJ_PLAIN || pid >= vm.proto_ics.len() { return false }
+    let ic: [IcEntry] = vm.proto_ics[pid].view_of()
+    if read >= ic.len() || write >= ic.len() || read == write || ic[read] != ic[write] || vm.objects[oi].shape_id != ic[read].shape_id { return false }
+    let shape: u64 = ic[read].shape_id.to_u64()
+    let slot: u64 = ic[read].slot.to_u64()
+    if shape >= vm.shapes.len() || vm.shapes[shape].level == FROZEN || vm.shapes[shape].marked
+        || slot >= vm.objects[oi].slots.len() || slot >= vm.shapes[shape].keys.len() || vm.shapes[shape].keys[slot] != key { return false }
+    plan.object = oid
+    plan.slot = slot
+    true
+}
+
+priv fn reduction_callee(vm: Vm, protos: [RuntimeProto], fn_val: u64) -> u64 {
+    if !is_fn(fn_val) || is_native_fn(fn_val) || vm.frames.len() >= vm.frame_limit { return protos.len() }
+    let cid: u64 = as_id(fn_val).to_u64()
+    if cid >= vm.closures.len() || !vm.closures[cid].alive { return protos.len() }
+    let pid: u64 = vm.closures[cid].proto_id.to_u64()
+    if pid >= protos.len() || (protos[pid].opt_flags & PFLAG_PLAIN) == 0u8 || protos[pid].gen != GEN_NONE || protos[pid].call_tree { return protos.len() }
+    pid
+}
+
+// A method called on an invariant receiver with either the induction
+// variable or no argument. Validate the whole call sequence and inline
+// the actual method currently found on the receiver's prototype chain.
+priv fn method_reduction(mut vm: Vm, protos: [RuntimeProto], mut plan: Reduction, pid: u64, base: u64, head: u64, end: u64, iv: u64, limit: u64) -> bool {
+    let code: [u64] = protos[pid].code.view_of()
+    let call: u64 = code[end - 1u64]
+    let args: u64 = dec_c(call)
+    let r: u64 = dec_b(call)
+    if args > 1u64 || end - head != 2u64 + args || r + args >= 256u64 || dec_imm(call).to_u64() >= protos[pid].str_ids.len() { return false }
+    let get: u64 = code[head]
+    let obj: u64 = dec_b(get)
+    if dec_op(get) != OP_MOVE || dec_a(get) != r || obj == iv { return false }
+    if args == 1u64 {
+        let arg: u64 = code[head + 1u64]
+        if dec_op(arg) != OP_MOVE || dec_a(arg) != r + 1u64 || dec_b(arg) != iv { return false }
+    }
+    for pc in head..end {
+        let dst: u64 = dec_a(code[pc])
+        if dst == obj || dst == iv || dst == limit { return false }
+    }
+    let recv: u64 = vm.regs[base + obj]
+    if !is_obj(recv) { return false }
+    let key: u32 = protos[pid].str_ids[dec_imm(call).to_u64()]
+    let (hit, target) = chain_get(mut vm, as_id(recv), key)
+    if hit != CHAIN_DATA { return false }
+    let callee: u64 = reduction_callee(vm, protos, target)
+    if callee >= protos.len() { return false }
+    let .Some(m) = protos[callee].field_method else { return false }
+    if !m.stores || m.first == 0u8 { return false }
+    let body: [u64] = protos[callee].code.view_of()
+    let field: u64 = body[m.first.to_u64() - 1u64]
+    let prop: u32 = protos[callee].str_ids[dec_imm(field).to_u64()]
+    if prop == key || !reduction_field(vm, mut plan, as_id(recv), callee, m.read.to_u64(), m.write.to_u64(), prop) { return false }
+    plan.call = true
+    let index: u64 = if args == 0u64 { NO_LOOP_REG } else { 0u64 }
+    reduction_ops(mut plan, body, m.first.to_u64(), m.end.to_u64(), dec_a(field), index, NO_LOOP_REG, NO_LOOP_REG) != NO_LOOP_REG
+}
+
+// Inline a plain binary helper returning the new accumulator. If the
+// binding is captured, resolve the cell here, on every entry. No heap
+// identity or code address survives this request.
+priv fn call_reduction(vm: Vm, protos: [RuntimeProto], mut plan: Reduction, pid: u64, cid: u64, base: u64, head: u64, end: u64, iv: u64, limit: u64) -> bool {
+    let code: [u64] = protos[pid].code.view_of()
+    let call: u64 = code[end - 1u64]
+    let acc: u64 = dec_a(call)
+    let fn_reg: u64 = dec_b(call)
+    let args: u64 = dec_imm(call).to_u64()
+    if dec_c(call) != 2u64 || args >= 255u64 || acc == iv || acc == limit || acc == fn_reg || fn_reg == iv { return false }
+    if end - head != 3u64 && end - head != 4u64 { return false }
+    for j in 0u64..2u64 {
+        let ins: u64 = code[end - 3u64 + j]
+        let dst: u64 = args + j
+        if dec_op(ins) != OP_MOVE || dec_a(ins) != dst || dec_b(ins) != (if j == 0u64 { acc } else { iv })
+            || dst == acc || dst == iv || dst == limit || dst == fn_reg { return false }
+    }
+    let target: u64 = vm.regs[base + fn_reg]
+    if end - head == 4u64 {
+        let load: u64 = code[head]
+        if dec_a(load) != fn_reg || fn_reg == limit { return false }
+        let b: u64 = dec_b(load)
+        let cell: u64 = if dec_op(load) == OP_GET_UPVAL {
+            if cid >= vm.closures.len() || b >= vm.closures[cid].upvals.len() { return false }
+            vm.closures[cid].upvals[b].to_u64()
+        } else if dec_op(load) == OP_GET_CELL {
+            if b == fn_reg || b == args || b == args + 1u64 || b == acc || b == iv || !is_cell(vm.regs[base + b]) { return false }
+            as_id(vm.regs[base + b]).to_u64()
+        } else { return false }
+        if cell >= vm.cells.len() || !vm.cell_alive[cell] { return false }
+        target = vm.cells[cell]
+    }
+    let callee: u64 = reduction_callee(vm, protos, target)
+    if callee >= protos.len() || protos[callee].param_count != 2u8 { return false }
+    let body: [u64] = protos[callee].code.view_of()
+    if body.len() < 2u64 || body.len() > 8u64 { return false }
+    let ret: u64 = if dec_op(body[body.len() - 1u64]) == OP_RET_UNDEF { body.len() - 2u64 } else { body.len() - 1u64 }
+    if dec_op(body[ret]) != OP_RET { return false }
+    plan.call = true
+    plan.slot = acc
+    reduction_ops(mut plan, body, 0u64, ret, 0u64, 1u64, NO_LOOP_REG, NO_LOOP_REG) == dec_a(body[ret])
+}
+
+priv fn plan_reduction(mut vm: Vm, protos: [RuntimeProto], mut plan: Reduction, pid: u64, cid: u64, base: u64, head: u64, end: u64, iv: u64, limit: u64) -> bool {
+    let code: [u64] = protos[pid].code.view_of()
+    let first: u64 = code[head]
+    let last: u64 = code[end - 1u64]
+    if dec_op(last) == OP_CALL_METHOD || dec_op(last) == OP_CALL {
+        if base + protos[pid].max_regs.to_u64() + 256u64 > vm.regs.len() { return false }
+        if dec_op(last) == OP_CALL_METHOD { return method_reduction(mut vm, protos, mut plan, pid, base, head, end, iv, limit) }
+        return call_reduction(vm, protos, mut plan, pid, cid, base, head, end, iv, limit)
+    }
+    if dec_op(first) == OP_GET_PROP && dec_op(last) == OP_SET_PROP {
+        let obj: u64 = dec_b(first)
+        let temp: u64 = dec_a(first)
+        if obj == iv || temp == obj || temp == iv || temp == limit || dec_a(last) != obj || dec_imm(last) != dec_imm(first)
+            || dec_imm(first).to_u64() >= protos[pid].str_ids.len() { return false }
+        let recv: u64 = vm.regs[base + obj]
+        let key: u32 = protos[pid].str_ids[dec_imm(first).to_u64()]
+        if !is_obj(recv) || !reduction_field(vm, mut plan, as_id(recv), pid, dec_c(first), dec_c(last), key) { return false }
+        return reduction_ops(mut plan, code, head + 1u64, end - 1u64, temp, iv, limit, obj) == dec_b(last)
+    }
+    let acc: u64 = dec_a(last)
+    if acc == iv || acc == limit { return false }
+    plan.slot = acc
+    reduction_ops(mut plan, code, head, end, acc, iv, limit, NO_LOOP_REG) == acc
+}
+
+// A non-escaping byte transform writes a contiguous range of a Uint8Array
+// or Int8Array. The worker receives only index values and arithmetic.
+// Its scratch result is discarded in full if any check fails.
+priv fn byte_transform(vm: Vm, code: [u64], mut plan: Reduction, base: u64, head: u64, end: u64, iv: u64, limit: u64, start: i64, stop: i64) -> bool {
+    if start < 0i64 || stop - start > 1048576i64 { return false }
+    let put: u64 = code[end - 1u64]
+    let dest: u64 = dec_a(put)
+    if dest == iv || dest == limit || dec_b(put) != iv { return false }
+    let target: u64 = vm.regs[base + dest]
+    if !is_num_ta(target) { return false }
+    let kind: u64 = elem_kind(vm, target)
+    if (kind != TA_U8 && kind != ELEM_I8) || stop.to_u64() > ta_len(vm, target) { return false }
+    let (store, off) = store_of(vm, target)
+    let id: u64 = as_id(store).to_u64()
+    if as_ta_kind(store) != TA_U8 || id >= vm.u8_arrays.len() || !vm.u8_alive[id]
+        || off + stop.to_u64() > vm.u8_arrays[id].len() { return false }
+    let out: u64 = dec_c(put)
+    if end == head + 1u64 {
+        if out != iv { return false }
+    } else if end == head + 2u64 && dec_op(code[head]) == OP_LOAD_INT {
+        if dec_a(code[head]) != out || out == dest || out == iv || out == limit { return false }
+        plan.terms.push(LoopTerm { op: OP_LOAD_INT, index: false, immediate: dec_imm(code[head]).to_i32() })
+    } else if reduction_ops(mut plan, code, head, end - 1u64, iv, iv, limit, dest) != out {
+        return false
+    }
+    plan.bytes = id.to_u32()
+    plan.slot = off + start.to_u64()
+    true
+}
+
+// Enter either on the first back edge or from a numeric-loop header.
+// Leave the final iteration to the VM so its temporaries and every
+// register live at the exit are reconstructed by the original bytecode.
+@inline(never)
+priv fn run_native_loop(mut vm: Vm, protos: [RuntimeProto], pid: u64, cid: u64, base: u64, edge: u64, at_edge: bool) -> Option<u64> {
+    if !native_loops_enabled(vm) || edge >= protos[pid].code.len() || base + 256u64 > vm.regs.len() { return .None }
+    let .Some(backend) = vm.loop_backend else { return .None }
+    let ins: u64 = protos[pid].code[edge]
+    let op: u8 = dec_op(ins)
+    let head: u64 = dec_imm(ins).to_u64()
+    let by_length: bool = op == OP_JMP_LT
+    if (!counted_backedge(op) && !by_length) || head >= edge || edge - head > 10u64 { return .None }
+    let iv: u64 = dec_a(ins)
+    let limit: u64 = if by_length || op == OP_FOR_LT_INC || op == OP_FOR_LE_INC { dec_b(ins) } else { NO_LOOP_REG }
+    if iv == limit { return .None }
+    let body_end: u64 = if by_length { if edge - head < 3u64 { return .None }; edge - 2u64 } else { edge }
+    let bound: u64 = if by_length {
+        // A loop with an explicit increment followed by a fresh .length
+        // test can skip those reads only for an unmodified intrinsic.
+        let inc: u64 = protos[pid].code[edge - 2u64]
+        let get: u64 = protos[pid].code[edge - 1u64]
+        if dec_op(inc) != OP_INC_REG || dec_a(inc) != iv || dec_op(get) != OP_GET_PROP || dec_a(get) != limit
+            || dec_b(get) == limit || dec_b(get) == iv || dec_imm(get).to_u64() >= protos[pid].str_ids.len()
+            || protos[pid].str_ids[dec_imm(get).to_u64()] != vm.wk.length { return .None }
+        let store: u64 = protos[pid].code[body_end - 1u64]
+        if dec_op(store) != OP_SET_ELEM || dec_a(store) != dec_b(get) { return .None }
+        let ta: u64 = vm.regs[base + dec_b(get)]
+        if !is_num_ta(ta) || !intrinsic_typed_length(vm, ta) { return .None }
+        let length: u64 = ta_len(vm, ta)
+        if length > 2147483647u64 { return .None }
+        let len: u64 = val_int(length.to_i32())
+        if at_edge && vm.regs[base + limit] != len { return .None }
+        len
+    } else if limit < NO_LOOP_REG {
+        vm.regs[base + limit]
+    } else {
+        if dec_b(ins) >= protos[pid].consts.len() { return .None }
+        protos[pid].consts[dec_b(ins)]
+    }
+    let current: u64 = vm.regs[base + iv]
+    // Numeric function arguments and decimal literals may be tagged as
+    // doubles even when exactly integral. Reject fractions and negative zero.
+    let (index_ok, index_value) = const_exact_i32(current)
+    let (bound_ok, bound_value) = const_exact_i32(bound)
+    if !index_ok || !bound_ok { return .None }
+    let int_index: bool = is_int(current) && is_int(bound)
+    let offset: i64 = if at_edge { 1i64 } else { 0i64 }
+    let start: i64 = index_value.to_i64() + (if by_length { 0i64 } else { offset })
+    let stop: i64 = bound_value.to_i64() - (if by_length || op == OP_FOR_LT_INC || op == OP_FOR_LT_INC_K { 1i64 } else { 0i64 })
+    if at_edge && start > stop && start <= 2147483647i64 {
+        if by_length { return .Some(edge + 1u64) }
+        if vm.step_budget > 0u64 {
+            if vm.steps_used >= vm.step_budget { return .None }
+            vm.steps_used += 1u64
+        }
+        vm.regs[base + iv] = if int_index { val_int(start.to_i32()) } else { val_f64(start.to_f64()) }
+        return .Some(edge + 1u64)
+    }
+    let count: i64 = stop - start
+    if count < MIN_NATIVE_TRIPS || count > MAX_NATIVE_TRIPS { return .None }
+    vm.jit_stats.attempted += 1u64
+    let plan: Reduction = Reduction {}
+    if dec_op(protos[pid].code[body_end - 1u64]) == OP_SET_ELEM {
+        if !byte_transform(vm, protos[pid].code.view_of(), mut plan, base, head, body_end, iv, limit, start, stop) { return .None }
+    } else if !plan_reduction(mut vm, protos, mut plan, pid, cid, base, head, body_end, iv, limit) { return .None }
+    let seed: u64 = if plan.bytes != NO_PID { val_int(0i32) } else if plan.object == NO_PID { vm.regs[base + plan.slot] } else { vm.objects[plan.object.to_u64()].slots[plan.slot] }
+    let (seed_ok, seed_value) = const_exact_i32(seed)
+    if !seed_ok { return .None }
+    let cost: u64 = offset.to_u64() + count.to_u64() * (if plan.call { 2u64 } else { 1u64 })
+    if vm.step_budget > 0u64 && (cost > vm.step_budget || vm.steps_used > vm.step_budget - cost) { return .None }
+    let run: fn(u64, move NativeJob) -> LoopReply = backend.run
+    let reply: LoopReply = run(backend.context, NativeJob.Loop { request: LoopRequest { start: start.to_i32(), stop: stop.to_i32(), seed: seed_value.to_i64(), terms: move plan.terms, byte_output: plan.bytes != NO_PID } })
+    if reply.compiled { vm.jit_stats.compiled += 1u64 }
+    let .Some(v) = reply.value else {
+        vm.jit_stats.bailouts += 1u64
+        return .None
+    }
+    let value: u64 = if v >= -2147483648i64 && v <= 2147483647i64 { val_int(v.to_i32()) } else { val_f64(v.to_f64()) }
+    // Commit only after all guards and the native call succeeded. Both
+    // stores are numbers and cannot introduce new heap edges.
+    if plan.bytes != NO_PID {
+        if reply.bytes.len() != count.to_u64() { vm.jit_stats.bailouts += 1u64; return .None }
+        vm.u8_arrays[plan.bytes.to_u64()].items.copy_from_slice(plan.slot, reply.bytes, 0u64, count.to_u64())
+    } else if plan.object == NO_PID { vm.regs[base + plan.slot] = value } else { vm.objects[plan.object.to_u64()].slots[plan.slot] = value }
+    vm.regs[base + iv] = if int_index { val_int(stop.to_i32()) } else { val_f64(stop.to_f64()) }
+    if vm.step_budget > 0u64 { vm.steps_used += cost }
+    vm.jit_stats.hits += 1u64
+    vm.jit_stats.iterations += count.to_u64()
+    .Some(head)
+}
