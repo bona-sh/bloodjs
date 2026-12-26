@@ -21,6 +21,14 @@ The [Benchmarks workflow](../.github/workflows/bench.yml) runs on GitHub's own s
 
 These are small synthetic loops written for this project, not an industry benchmark. Measure your own workload before you choose an engine.
 
+### Comparing the script tiers
+
+`node benchmarks/general_tiers.mjs ./bloodjs` runs the same scripts in Node, the interpreter and the native CLI. The default is 20 warmups followed by 21 timed calls per program and engine. The runner checks every return value, including warmup, against Node. It records each program's median in milliseconds and prints a JSON summary with the number of calls checked, the time ratios and the JIT counters.
+
+Use `WARMUPS` and `SAMPLES` to change the interval counts. With `BATCH=8`, each interval includes eight calls and the stores of their results. The reported time is per call. Keep the single-call and batched numbers separate because batching changes the warmup and what the timer covers.
+
+An optional second path supplies a different script suite. For example, run `node benchmarks/general_tiers.mjs ./bloodjs ./embedded.js` with the output of Pulse's embedded-module exporter. The suite defines `now()`, `say()` and `T.name = ...` for each zero-argument workload returning a primitive value. It must skip its own driver when `ONLY` is `"__none__"`. Loading the program is outside the timed intervals.
+
 ## How the engines are compared
 
 The BloodJS VM and all other engines run the same file, [`zomi_workloads.js`](zomi_workloads.js), unchanged. The JIT and `--aot` rows come from benchmark programs of their own, which run the same kernels from the same start. The engines take turns for several passes (six for the tables below), and each row keeps its fastest pass, which filters out other load on the machine.
