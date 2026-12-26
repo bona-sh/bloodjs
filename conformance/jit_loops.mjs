@@ -96,6 +96,29 @@ try {
     'function run(x){let s=0;for(let i=0;i<25;i++)for(let j=0;j<60;j++)s+=x*j;return s;}',
     'console.log(run(2),run(a),effects);'
   ].join('\n'), 1, 1);
+  compare('dense read/write', [
+    'let a=[2,3,5,7,11,13,17,19],b=[0,0,0,0,0,0,0,0],s=0;',
+    'for(let i=0;i<10000;i++){let k=i&7;b[k]=(b[k]+a[k]*i)&65535;s+=b[k];}',
+    'console.log(s,b.join(","));'
+  ].join('\n'), 1, 1);
+  compare('array rollback and cache guard', [
+    'function run(a,b,k){let s=0;for(let i=0;i<8000;i++){a[0]=a[0]+1;s+=b[i===7999?k:0];}console.log(s,a[0]);}',
+    'const a=[3,4],b=[5,6];run(a,b,1);run(a,b,2);run(a,b,1);run(a,a,1);',
+    'let count=0; Object.defineProperty(b,"0",{get(){count++;return 10;}});run(a,b,1);console.log(count);'
+  ].join('\n'), 2, 2);
+  compare('masked indices and changed length', [
+    'function scan(a){let s=-1;for(let i=0;i<12000;i++){let x=(s^(i*13))&7; s=a[x]^(s>>>5);} return s;}',
+    'let t=[-1,0,3,7,32,0xffffffff,-11,0x80000000]; console.log(scan(t)); t.pop();console.log(scan(t));',
+    't.push(29);console.log(scan(t));'
+  ].join('\n'), 2, 2);
+  compare('nonintegral and disallowed array writes', [
+    '"use strict";function run(a,x){for(let i=0;i<6000;i++){a[0]=a[0]+1; a[x]=i; a[1]=a[1]+1;} console.log(a[0],a[1],a[x]);}',
+    'run([1,2,3],0.5);run([1,2,3],-1);try{run(Object.freeze([1,2,3]),0);}catch(e){console.log(e.name);}'
+  ].join('\n'), 0, 0);
+  compare('transient numeric miss', [
+    'function rem(x){let r=1;for(let i=0;i<32;i++)for(let j=0;j<16;j++)r=x%8;return 1/r;}',
+    'let a=rem(1e308);let total=0;for(let k=0;k<10;k++)total+=rem(4); console.log(a,total);'
+  ].join('\n'), 10, 10);
   const repeat = 'function f(n){let x=3;for(let i=0;i<n;i++) x=(x+i)&65535;return x;} for(let k=0;k<20;k++) console.log(f(5000+k));';
   compare('warm reentry', repeat, 20, 20);
   compare('large sum', 'let x=0;for(let i=0;i<1000000;i++) x+=i; console.log(x);', 1, 1);
