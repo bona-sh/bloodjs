@@ -1,0 +1,1177 @@
+namespace bloodjs
+
+// ECMAScript Module (ESM) engine: source-text modules, synthetic modules, live Cell bindings,
+// cyclic graph instantiation/evaluation, top-level await, ModuleNamespace exotic objects,
+// `import.meta`, and dynamic `import()`.
+//
+// Matches the V8 / Node.js ModuleWrap status values and host contract used by Pulse:
+//   0 = kUninstantiated, 1 = kInstantiating, 2 = kInstantiated,
+//   3 = kEvaluating, 4 = kEvaluated, 5 = kErrored.
+
+pub const ESM_UNINSTANTIATED: i32 = 0i32
+pub const ESM_INSTANTIATING: i32 = 1i32
+pub const ESM_INSTANTIATED: i32 = 2i32
+pub const ESM_EVALUATING: i32 = 3i32
+pub const ESM_EVALUATED: i32 = 4i32
+pub const ESM_ERRORED: i32 = 5i32
+
+pub struct EsModuleRecord {
+    pub status: i32
+    pub is_synthetic: bool
+    pub wrapper: u64
+    pub url: str
+    pub host_id: u64
+    pub requests: Vec<ModuleRequest>
+    pub imports: Vec<ImportEntry>
+    pub exports: Vec<ExportEntry>
+    pub links: Vec<u32>
+    pub has_links: bool
+    pub env_names: Vec<str>
+    pub env_is_var: Vec<bool>
+    pub env_cells: Vec<u32>
+    pub env_arr: u64
+    pub synth_names: Vec<str>
+    pub synth_cells: Vec<u32>
+    pub synth_steps: u64
+    pub body_closure: u64
+    pub hoist_closure: u64
+    pub has_top_level_await: bool
+    pub ns_obj: u64
+    pub error: u64
+    pub eval_promise: u64
+    pub meta_obj: u64
+}
+
+@derive(Copy, Eq)
+priv enum ResolveResult {
+    NotFound
+    Ambiguous
+    Cell { cid: u32 }
+    Namespace { target_mid: u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Module Namespace Exotic Object (`OBJ_MODULE_NS`) helpers
+// ---------------------------------------------------------------------------
+
+/// True if `v` is an ES Module Namespace exotic object (`import * as ns` / `module.namespace()`).
+@inline(always)
+pub fn Vm.is_module_namespace(vm: Vm, v: u64) -> bool {
+    if !is_obj(v) { return false }
+    let oi: u64 = as_id(v).to_u64()
+    oi < vm.objects.len() && vm.objects[oi].alive && vm.objects[oi].kind == OBJ_MODULE_NS
+}
+
+/// Dereference a live cell slot stored on an `OBJ_MODULE_NS` object, throwing ReferenceError on TDZ.
+priv fn read_module_ns_cell(mut vm: Vm, cell_v: u64, key_id: u32) -> u64 fails { JsError } {
+    if !is_cell(cell_v) { return cell_v }
+    let ci: u64 = as_id(cell_v).to_u64()
+    if ci >= vm.cells.len() || !vm.cell_alive[ci] { return VAL_UNDEFINED }
+    let v: u64 = vm.cells[ci]
+    if v == VAL_TDZ {
+        let kname: str = if key_id.to_u64() < vm.strings.len() { vm.strings[key_id.to_u64()].clone() } else { "?" }
+        fail vm_throw_ref_err(mut vm, "Cannot access '${kname}' before initialization")
+    }
+    v
+}
+
+/// Throw a JS Error object with `.code = code` (e.g. `ERR_VM_MODULE_LINK_FAILURE`).
+priv fn esm_code_err(mut vm: Vm, code: str, msg: str) -> JsError {
+    let r: Result<u64, JsError> = try {
+        let ev: u64 = vm_make_error(mut vm, "Error", msg)?
+        let mark: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(ev)
+        defer vm.temp_roots.truncate(mark)
+        let cv: u64 = val_str(vm.alloc_dyn_str(code.clone())?)
+        vm.temp_roots.push(cv)
+        let ck: u32 = vm.intern_checked("code")?
+        vm.obj_set_by_id_checked(as_id(ev), ck, cv)?
+        ev
+    }
+    match r {
+        .Ok(ev) => JsError.JsThrow { val: ev },
+        .Err(_) => js_runtime_err("${code}: ${msg}"),
+    }
+}
+
+/// ES2025 §10.4.6.4 `[[GetOwnProperty]]` for a Module Namespace exotic object.
+priv fn esm_ns_own_property(mut vm: Vm, v: u64, key: u32) -> Option<OwnProp> fails { JsError } {
+    let oid: u32 = as_id(v)
+    if !has_slot(vm, oid, key) { return .None }
+    if key == vm.wk.sym_to_string_tag {
+        return .Some(OwnProp {
+            accessor: false,
+            value: vm.obj_get_by_id(oid, key),
+            get: VAL_UNDEFINED,
+            set: VAL_UNDEFINED,
+            writable: false,
+            enumerable: false,
+            configurable: false,
+        })
+    }
+    let raw: u64 = vm.obj_get_by_id(oid, key)
+    let val: u64 = read_module_ns_cell(mut vm, raw, key)?
+    .Some(OwnProp {
+        accessor: false,
+        value: val,
+        get: VAL_UNDEFINED,
+        set: VAL_UNDEFINED,
+        writable: true,
+        enumerable: true,
+        configurable: false,
+    })
+}
+
+/// ES2025 §10.4.6.6 `[[DefineOwnProperty]]` for a Module Namespace exotic object.
+priv fn esm_ns_define_own(mut vm: Vm, v: u64, key: u32, d: PropDesc) -> bool fails { JsError } {
+    let .Some(cur) = esm_ns_own_property(mut vm, v, key)? else { return false }
+    if d.has[DESC_CONFIGURABLE] && d.vals[DESC_CONFIGURABLE] == VAL_TRUE { return false }
+    if d.has[DESC_GET] || d.has[DESC_SET] { return false }
+    if key == vm.wk.sym_to_string_tag {
+        if d.has[DESC_ENUMERABLE] && d.vals[DESC_ENUMERABLE] == VAL_TRUE { return false }
+        if d.has[DESC_WRITABLE] && d.vals[DESC_WRITABLE] == VAL_TRUE { return false }
+        if d.has[DESC_VALUE] && !vm_same_value(vm, d.vals[DESC_VALUE], cur.value) { return false }
+        return true
+    }
+    if d.has[DESC_ENUMERABLE] && d.vals[DESC_ENUMERABLE] == VAL_FALSE { return false }
+    if d.has[DESC_WRITABLE] && d.vals[DESC_WRITABLE] == VAL_FALSE { return false }
+    if d.has[DESC_VALUE] && !vm_same_value(vm, d.vals[DESC_VALUE], cur.value) { return false }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Public VM ESM API
+// ---------------------------------------------------------------------------
+
+/// Register host callbacks for dynamic `import(specifier, options?)` and `import.meta` initialization.
+pub fn Vm.set_module_callbacks(mut vm: Vm, on_dynamic_import: u64, on_init_meta: u64) {
+    if is_callable(vm, on_dynamic_import) { vm.dynamic_import_cb = on_dynamic_import }
+    if is_callable(vm, on_init_meta) { vm.init_meta_cb = on_init_meta }
+}
+
+/// Compile an ES source-text module. Returns its module ID.
+pub fn Vm.compile_source_module(mut vm: Vm, wrapper: u64, url: str, source: str, host_id: u64) -> u32 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(wrapper)
+    vm.temp_roots.push(host_id)
+    defer vm.temp_roots.truncate(mark)
+
+    let limits: CompileLimits = host_limits(mut vm)
+    let compiled: CompiledEsModule = compile_es_module_source(url, source, vm.sip_key, limits)?
+    let ids: Vec<u32> = link_module_ids(mut vm, compiled.bytecode)?
+    let body_pid: u32 = ids[0]
+    let body_cid: u32 = vm.alloc_closure_charged(body_pid, [], 48u64)
+    let body_closure: u64 = val_closure(body_cid)
+    vm.temp_roots.push(body_closure)
+
+    let hoist_closure: u64 = if compiled.hoist_proto_idx != NO_PID {
+        let hpid: u32 = ids[compiled.hoist_proto_idx.to_u64()]
+        let hcid: u32 = vm.alloc_closure_charged(hpid, [], 48u64)
+        let hc: u64 = val_closure(hcid)
+        vm.temp_roots.push(hc)
+        hc
+    } else {
+        VAL_UNDEFINED
+    }
+
+    let mid: u32 = vm.modules.len().to_u32()
+    vm.modules.push(EsModuleRecord {
+        status: ESM_UNINSTANTIATED,
+        is_synthetic: false,
+        wrapper,
+        url: url.clone(),
+        host_id,
+        requests: compiled.requests,
+        imports: compiled.imports,
+        exports: compiled.exports,
+        links: [],
+        has_links: false,
+        env_names: compiled.env_names,
+        env_is_var: compiled.env_is_var,
+        env_cells: [],
+        env_arr: VAL_UNDEFINED,
+        synth_names: [],
+        synth_cells: [],
+        synth_steps: VAL_UNDEFINED,
+        body_closure,
+        hoist_closure,
+        has_top_level_await: compiled.has_top_level_await,
+        ns_obj: VAL_UNDEFINED,
+        error: VAL_UNDEFINED,
+        eval_promise: VAL_UNDEFINED,
+        meta_obj: VAL_UNDEFINED,
+    })
+    mid
+}
+
+/// Compile a synthetic module (for CJS/builtin/JSON interop with ESM). Returns its module ID.
+pub fn Vm.compile_synthetic_module(mut vm: Vm, wrapper: u64, url: str, names: [str], steps: u64) -> u32 fails { JsError } {
+    if !is_callable(vm, steps) {
+        fail vm_throw_type_err(mut vm, "Synthetic module evaluation steps must be a function")
+    }
+    let s_names: Vec<str> = Vec.with_capacity(names.len())
+    for n in names { s_names.push(n.clone()) }
+    let mid: u32 = vm.modules.len().to_u32()
+    vm.modules.push(EsModuleRecord {
+        status: ESM_UNINSTANTIATED,
+        is_synthetic: true,
+        wrapper,
+        url: url.clone(),
+        host_id: VAL_UNDEFINED,
+        requests: [],
+        imports: [],
+        exports: [],
+        links: [],
+        has_links: true,
+        env_names: [],
+        env_is_var: [],
+        env_cells: [],
+        env_arr: VAL_UNDEFINED,
+        synth_names: s_names,
+        synth_cells: [],
+        synth_steps: steps,
+        body_closure: VAL_UNDEFINED,
+        hoist_closure: VAL_UNDEFINED,
+        has_top_level_await: false,
+        ns_obj: VAL_UNDEFINED,
+        error: VAL_UNDEFINED,
+        eval_promise: VAL_UNDEFINED,
+        meta_obj: VAL_UNDEFINED,
+    })
+    mid
+}
+
+/// Return current module status (`0..=5`), or `-1` if `mid` is invalid.
+pub fn Vm.module_status(vm: Vm, mid: u32) -> i32 {
+    let i: u64 = mid.to_u64()
+    if i >= vm.modules.len() { return -1i32 }
+    vm.modules[i].status
+}
+
+/// Return a JS Array of `{ specifier: string, attributes: { __proto__: null, ... } }` in exact request order.
+pub fn Vm.module_requests(mut vm: Vm, mid: u32) -> u64 fails { JsError } {
+    let i: u64 = mid.to_u64()
+    if i >= vm.modules.len() || vm.modules[i].is_synthetic {
+        fail esm_code_err(mut vm, "ERR_VM_MODULE_STATUS", "Invalid module state or operation")
+    }
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    let req_n: u64 = vm.modules[i].requests.len()
+    let items: Vec<u64> = Vec.with_capacity(req_n)
+    let k_spec: u32 = vm.intern_checked("specifier")?
+    let k_attrs: u32 = vm.intern_checked("attributes")?
+    for r_idx in 0u64..req_n {
+        let spec_s: str = vm.modules[i].requests[r_idx].specifier.clone()
+        let attrs_copy: Vec<(str, str)> = vm.modules[i].requests[r_idx].attributes.clone()
+        vm.charge_mem(64u64)?
+        let attr_oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+        vm.objects[attr_oid.to_u64()].kind = OBJ_NULL_PROTO
+        vm.objects[attr_oid.to_u64()].proto = NO_PID
+        vm.temp_roots.push(val_obj(attr_oid))
+        for kv in attrs_copy {
+            let ak: u32 = vm.intern_checked(kv.0)?
+            let av: u64 = val_str(vm.alloc_dyn_str(kv.1.clone())?)
+            vm.temp_roots.push(av)
+            vm.obj_set_by_id_checked(attr_oid, ak, av)?
+        }
+        let spec_v: u64 = val_str(vm.alloc_dyn_str(move spec_s)?)
+        vm.temp_roots.push(spec_v)
+        vm.charge_mem(64u64)?
+        let item_oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+        vm.temp_roots.push(val_obj(item_oid))
+        vm.obj_set_by_id_checked(item_oid, k_spec, spec_v)?
+        vm.obj_set_by_id_checked(item_oid, k_attrs, val_obj(attr_oid))?
+        items.push(val_obj(item_oid))
+    }
+    vm.new_array_of(items)?
+}
+
+/// Bind linked child module IDs (matching `module_requests` order and length) to an uninstantiated module.
+pub fn Vm.module_link(mut vm: Vm, mid: u32, links: [u32]) fails { JsError } {
+    let i: u64 = mid.to_u64()
+    if i >= vm.modules.len() || vm.modules[i].status != ESM_UNINSTANTIATED {
+        fail esm_code_err(mut vm, "ERR_VM_MODULE_STATUS", "Invalid module state or operation")
+    }
+    let copied: Vec<u32> = Vec.with_capacity(links.len())
+    for cid in links {
+        if cid.to_u64() >= vm.modules.len() {
+            fail esm_code_err(mut vm, "ERR_VM_MODULE_LINK_FAILURE", "Invalid linked child module")
+        }
+        copied.push(cid)
+    }
+    vm.modules[i].links = move copied
+    vm.modules[i].has_links = true
+}
+
+/// Set a live export binding on an instantiated/evaluating/evaluated synthetic module.
+pub fn Vm.module_set_export(mut vm: Vm, mid: u32, name: str, val: u64) fails { JsError } {
+    let i: u64 = mid.to_u64()
+    if i >= vm.modules.len() || !vm.modules[i].is_synthetic || vm.modules[i].status < ESM_INSTANTIATED {
+        fail esm_code_err(mut vm, "ERR_VM_MODULE_STATUS", "Invalid module state or operation")
+    }
+    for j in 0u64..vm.modules[i].synth_names.len() {
+        if vm.modules[i].synth_names[j] == name {
+            let ci: u64 = vm.modules[i].synth_cells[j].to_u64()
+            vm.cells[ci] = val
+            gc_wrote_cell(mut vm, ci, val)
+            return
+        }
+    }
+    fail vm_throw_ref_err(mut vm, "Synthetic module does not declare export '${name}'")
+}
+
+/// Return the thrown exception value of an errored module.
+pub fn Vm.module_error(vm: Vm, mid: u32) -> u64 {
+    let i: u64 = mid.to_u64()
+    if i >= vm.modules.len() || vm.modules[i].status != ESM_ERRORED { return VAL_UNDEFINED }
+    vm.modules[i].error
+}
+
+// ---------------------------------------------------------------------------
+// Instantiation, Export Resolution & Module Namespace Construction
+// ---------------------------------------------------------------------------
+
+priv fn collect_uninstantiated_graph(vm: Vm, mid: u32, mut seen: Vec<u32>, mut order: Vec<u32>) fails { JsError } {
+    if seen.contains(mid) { return }
+    let i: u64 = mid.to_u64()
+    if i >= vm.modules.len() { fail js_runtime_err("invalid module id") }
+    if vm.modules[i].status != ESM_UNINSTANTIATED { return }
+    seen.push(mid)
+    if !vm.modules[i].is_synthetic {
+        let req_n: u64 = vm.modules[i].requests.len()
+        if !vm.modules[i].has_links || vm.modules[i].links.len() != req_n {
+            fail js_runtime_err("Module dependency is not linked")
+        }
+        let child_links: Vec<u32> = vm.modules[i].links.clone()
+        for c in child_links {
+            collect_uninstantiated_graph(vm, c, mut seen, mut order)?
+        }
+    }
+    order.push(mid)
+}
+
+priv fn alloc_esm_cell(mut vm: Vm, init_val: u64) -> u32 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(init_val)
+    defer vm.temp_roots.truncate(mark)
+    vm.alloc_cell(init_val)?
+}
+
+priv fn find_local_env_cell(vm: Vm, mid: u32, local_name: str) -> Option<u32> {
+    let i: u64 = mid.to_u64()
+    let imp_n: u64 = vm.modules[i].imports.len()
+    // Local bindings start at index 1 + imp_n (index 0 is VAR_ESM_MID)
+    for k in (1u64 + imp_n)..vm.modules[i].env_names.len() {
+        if vm.modules[i].env_names[k] == local_name {
+            return .Some(vm.modules[i].env_cells[k])
+        }
+    }
+    .None
+}
+
+priv fn find_import_by_local(vm: Vm, mid: u32, local_name: str) -> Option<u64> {
+    let i: u64 = mid.to_u64()
+    for j in 0u64..vm.modules[i].imports.len() {
+        if vm.modules[i].imports[j].local_name == local_name { return .Some(j) }
+    }
+    .None
+}
+
+priv fn has_visit(visited: [(u32, str)], mid: u32, name: str) -> bool {
+    for v in visited {
+        if v.0 == mid && v.1 == name { return true }
+    }
+    false
+}
+
+/// ES2025 §16.2.1.6.3 `ResolveExport(exportName, resolveSet)`.
+priv fn resolve_export(vm: Vm, mid: u32, export_name: str, mut visited: Vec<(u32, str)>) -> ResolveResult {
+    if has_visit(visited.view_of(), mid, export_name) { return .NotFound }
+    visited.push((mid, export_name.clone()))
+    let i: u64 = mid.to_u64()
+    if vm.modules[i].is_synthetic {
+        for j in 0u64..vm.modules[i].synth_names.len() {
+            if vm.modules[i].synth_names[j] == export_name {
+                return .Cell { cid: vm.modules[i].synth_cells[j] }
+            }
+        }
+        return .NotFound
+    }
+    // 1. Direct local, indirect, or `export * as ns` exports
+    for e_idx in 0u64..vm.modules[i].exports.len() {
+        let kind: u8 = vm.modules[i].exports[e_idx].kind
+        if kind == EXPORT_STAR { continue }
+        if vm.modules[i].exports[e_idx].export_name != export_name { continue }
+        if kind == EXPORT_LOCAL {
+            let lname: str = vm.modules[i].exports[e_idx].local_name.clone()
+            if find_local_env_cell(vm, mid, lname) is .Some(cid) {
+                return .Cell { cid }
+            }
+            if find_import_by_local(vm, mid, lname) is .Some(imp_j) {
+                let req_idx: u32 = vm.modules[i].imports[imp_j].request_idx
+                let child_mid: u32 = vm.modules[i].links[req_idx.to_u64()]
+                if vm.modules[i].imports[imp_j].kind == IMPORT_NAMESPACE {
+                    return .Namespace { target_mid: child_mid }
+                }
+                let iname: str = vm.modules[i].imports[imp_j].import_name.clone()
+                return resolve_export(vm, child_mid, iname, mut visited)
+            }
+            return .NotFound
+        }
+        if kind == EXPORT_INDIRECT {
+            let req_idx: u32 = vm.modules[i].exports[e_idx].request_idx
+            let child_mid: u32 = vm.modules[i].links[req_idx.to_u64()]
+            let iname: str = vm.modules[i].exports[e_idx].import_name.clone()
+            return resolve_export(vm, child_mid, iname, mut visited)
+        }
+        if kind == EXPORT_STAR_AS {
+            let req_idx: u32 = vm.modules[i].exports[e_idx].request_idx
+            return .Namespace { target_mid: vm.modules[i].links[req_idx.to_u64()] }
+        }
+    }
+    // 2. `default` is never re-exported by `export *`
+    if export_name == "default" { return .NotFound }
+    // 3. Star exports
+    let star_res: ResolveResult = .NotFound
+    for e_idx in 0u64..vm.modules[i].exports.len() {
+        if vm.modules[i].exports[e_idx].kind != EXPORT_STAR { continue }
+        let req_idx: u32 = vm.modules[i].exports[e_idx].request_idx
+        let child_mid: u32 = vm.modules[i].links[req_idx.to_u64()]
+        let sub_vis: Vec<(u32, str)> = visited.clone()
+        let res: ResolveResult = resolve_export(vm, child_mid, export_name, mut sub_vis)
+        match res {
+            .NotFound => {},
+            .Ambiguous => return .Ambiguous,
+            .Cell { .. } | .Namespace { .. } => {
+                if star_res == .NotFound {
+                    star_res = res
+                } else if star_res != res {
+                    return .Ambiguous
+                }
+            },
+        }
+    }
+    star_res
+}
+
+priv fn collect_exported_names(vm: Vm, mid: u32, mut seen: Vec<u32>, mut out: Vec<str>) {
+    if seen.contains(mid) { return }
+    seen.push(mid)
+    let i: u64 = mid.to_u64()
+    if vm.modules[i].is_synthetic {
+        for n in vm.modules[i].synth_names { out.push(n.clone()) }
+        return
+    }
+    for e in vm.modules[i].exports {
+        if e.kind != EXPORT_STAR {
+            out.push(e.export_name.clone())
+        }
+    }
+    for e in vm.modules[i].exports {
+        if e.kind == EXPORT_STAR {
+            let child_mid: u32 = vm.modules[i].links[e.request_idx.to_u64()]
+            let sub: Vec<str> = []
+            collect_exported_names(vm, child_mid, mut seen, mut sub)
+            for n in sub {
+                if n != "default" { out.push(n.clone()) }
+            }
+        }
+    }
+}
+
+/// Build or return the cached ES Module Namespace exotic object (`OBJ_MODULE_NS`) for `mid`.
+pub fn Vm.module_namespace(mut vm: Vm, mid: u32) -> u64 fails { JsError } {
+    let i: u64 = mid.to_u64()
+    if i >= vm.modules.len() || vm.modules[i].status < ESM_INSTANTIATING {
+        fail esm_code_err(mut vm, "ERR_VM_MODULE_STATUS", "Invalid module state or operation")
+    }
+    if vm.modules[i].ns_obj != VAL_UNDEFINED {
+        return vm.modules[i].ns_obj
+    }
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+
+    let raw_names: Vec<str> = []
+    let seen: Vec<u32> = []
+    collect_exported_names(vm, mid, mut seen, mut raw_names)
+
+    // Deduplicate and drop ambiguous star exports per ES2025 §16.2.1.10
+    let names: Vec<str> = []
+    let resolved: Vec<ResolveResult> = []
+    for n in raw_names {
+        let dup: bool = for existing in names { if existing == n { break true } } else { false }
+        if dup { continue }
+        let vis: Vec<(u32, str)> = []
+        let r: ResolveResult = resolve_export(vm, mid, n, mut vis)
+        if r == .NotFound || r == .Ambiguous { continue }
+        names.push(n.clone())
+        resolved.push(r)
+    }
+
+    // Sort export names in UTF-16 code unit order (insertion sort)
+    let count: u64 = names.len()
+    let idxs: Vec<u64> = Vec.with_capacity(count)
+    for k in 0u64..count { idxs.push(k) }
+    for a in 1u64..count {
+        let key_idx: u64 = idxs[a]
+        let b: u64 = a
+        while b > 0u64 && js_utf16_cmp(names[idxs[b - 1u64]], names[key_idx]) > 0i32 {
+            idxs[b] = idxs[b - 1u64]
+            b -= 1u64
+        }
+        idxs[b] = key_idx
+    }
+
+    // Allocate the namespace object early so cyclic `export * as ns` finds it
+    vm.charge_mem(64u64)?
+    let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+    vm.objects[oid.to_u64()].kind = OBJ_MODULE_NS
+    vm.objects[oid.to_u64()].proto = NO_PID
+    let ns_v: u64 = val_obj(oid)
+    vm.temp_roots.push(ns_v)
+    vm.modules[i].ns_obj = ns_v
+
+    for k in 0u64..count {
+        let idx: u64 = idxs[k]
+        let ename: str = names[idx].clone()
+        let kid: u32 = vm.intern_checked(ename)?
+        let cell_v: u64 = match resolved[idx] {
+            .Cell { cid } => val_cell(cid),
+            .Namespace { target_mid } => {
+                let child_ns: u64 = vm.module_namespace(target_mid)?
+                let ncid: u32 = alloc_esm_cell(mut vm, child_ns)?
+                val_cell(ncid)
+            },
+            _ => VAL_UNDEFINED,
+        }
+        vm.temp_roots.push(cell_v)
+        vm.obj_set_by_id_checked(oid, kid, cell_v)?
+    }
+
+    // [Symbol.toStringTag] = "Module" (non-writable, non-enumerable, non-configurable)
+    let tag_v: u64 = val_str(vm.intern("Module"))
+    vm.obj_set_by_id_checked(oid, vm.wk.sym_to_string_tag, tag_v)?
+    set_attr(mut vm, oid, ATTR_HIDDEN, attr_ids(vm, vm.wk.sym_to_string_tag).hidden, vm.wk.sym_to_string_tag, true)?
+    set_attr(mut vm, oid, ATTR_READONLY, attr_ids(vm, vm.wk.sym_to_string_tag).readonly, vm.wk.sym_to_string_tag, true)?
+    set_attr(mut vm, oid, ATTR_FIXED, attr_ids(vm, vm.wk.sym_to_string_tag).fixed, vm.wk.sym_to_string_tag, true)?
+
+    // Non-extensible
+    vm.objects[oid.to_u64()].shape_id = vm.closed_shape(oid, vm.objects[oid.to_u64()].shape_id, CLOSED)?
+    ns_v
+}
+
+/// Instantiate module `mid` and its linked dependency graph (ES2025 `Link`).
+pub fn Vm.module_instantiate(mut vm: Vm, mid: u32) fails { JsError } {
+    let i: u64 = mid.to_u64()
+    if i >= vm.modules.len() || vm.modules[i].status != ESM_UNINSTANTIATED {
+        fail esm_code_err(mut vm, "ERR_VM_MODULE_STATUS", "Invalid module state or operation")
+    }
+    let seen: Vec<u32> = []
+    let order: Vec<u32> = []
+    collect_uninstantiated_graph(vm, mid, mut seen, mut order) catch {
+        JsError.Runtime { msg } => fail esm_code_err(mut vm, "ERR_VM_MODULE_LINK_FAILURE", msg),
+        _ => ?,
+    }
+
+    // Revert any partially instantiating modules back to uninstantiated on failure.
+    errdefer {
+        for idx in 0u64..order.len() {
+            let mi: u64 = order[idx].to_u64()
+            if mi < vm.modules.len() && vm.modules[mi].status == ESM_INSTANTIATING {
+                vm.modules[mi].status = ESM_UNINSTANTIATED
+                vm.modules[mi].env_cells.clear()
+                vm.modules[mi].env_arr = VAL_UNDEFINED
+                vm.modules[mi].synth_cells.clear()
+                vm.modules[mi].ns_obj = VAL_UNDEFINED
+            }
+        }
+    }
+
+    // Pass 1: mark kInstantiating and allocate local cells for every module in the graph.
+    for m in order {
+        let mi: u64 = m.to_u64()
+        vm.modules[mi].status = ESM_INSTANTIATING
+        if vm.modules[mi].is_synthetic {
+            let n: u64 = vm.modules[mi].synth_names.len()
+            let cells: Vec<u32> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                cells.push(alloc_esm_cell(mut vm, VAL_UNDEFINED)?)
+            }
+            vm.modules[mi].synth_cells = move cells
+        } else {
+            let env_n: u64 = vm.modules[mi].env_names.len()
+            let imp_n: u64 = vm.modules[mi].imports.len()
+            let cells: Vec<u32> = std.Vec.filled(env_n, NO_PID)
+            // Slot 0 = VAR_ESM_MID
+            cells[0] = alloc_esm_cell(mut vm, val_int(m.to_i32()))?
+            // Slots (1 + imp_n)..env_n = local module bindings
+            for k in (1u64 + imp_n)..env_n {
+                let init_v: u64 = if vm.modules[mi].env_is_var[k] { VAL_UNDEFINED } else { VAL_TDZ }
+                cells[k] = alloc_esm_cell(mut vm, init_v)?
+            }
+            vm.modules[mi].env_cells = move cells
+        }
+    }
+
+    // Pass 2: validate indirect exports and resolve all imports into shared live Cells.
+    for m in order {
+        let mi: u64 = m.to_u64()
+        if vm.modules[mi].is_synthetic { continue }
+        let exp_n: u64 = vm.modules[mi].exports.len()
+        for e_idx in 0u64..exp_n {
+            if vm.modules[mi].exports[e_idx].kind != EXPORT_INDIRECT { continue }
+            let req_idx: u32 = vm.modules[mi].exports[e_idx].request_idx
+            let child_mid: u32 = vm.modules[mi].links[req_idx.to_u64()]
+            let iname: str = vm.modules[mi].exports[e_idx].import_name.clone()
+            let vis: Vec<(u32, str)> = []
+            let res: ResolveResult = resolve_export(vm, child_mid, iname, mut vis)
+            if res == .NotFound {
+                let curl: str = vm.modules[child_mid.to_u64()].url.clone()
+                fail vm_throw_syntax_err(mut vm, "The requested module '${curl}' does not provide an export named '${iname}'")
+            }
+            if res == .Ambiguous {
+                let curl: str = vm.modules[child_mid.to_u64()].url.clone()
+                fail vm_throw_syntax_err(mut vm, "The requested module '${curl}' contains conflicting star exports for name '${iname}'")
+            }
+        }
+        let imp_n: u64 = vm.modules[mi].imports.len()
+        for j in 0u64..imp_n {
+            let req_idx: u32 = vm.modules[mi].imports[j].request_idx
+            let child_mid: u32 = vm.modules[mi].links[req_idx.to_u64()]
+            let ikind: u8 = vm.modules[mi].imports[j].kind
+            if ikind == IMPORT_NAMESPACE {
+                let ns_v: u64 = vm.module_namespace(child_mid)?
+                vm.modules[mi].env_cells[1u64 + j] = alloc_esm_cell(mut vm, ns_v)?
+            } else {
+                let iname: str = vm.modules[mi].imports[j].import_name.clone()
+                let vis: Vec<(u32, str)> = []
+                let res: ResolveResult = resolve_export(vm, child_mid, iname, mut vis)
+                match res {
+                    .Cell { cid } => vm.modules[mi].env_cells[1u64 + j] = cid,
+                    .Namespace { target_mid } => {
+                        let ns_v: u64 = vm.module_namespace(target_mid)?
+                        vm.modules[mi].env_cells[1u64 + j] = alloc_esm_cell(mut vm, ns_v)?
+                    },
+                    .NotFound => {
+                        let curl: str = vm.modules[child_mid.to_u64()].url.clone()
+                        fail vm_throw_syntax_err(mut vm, "The requested module '${curl}' does not provide an export named '${iname}'")
+                    },
+                    .Ambiguous => {
+                        let curl: str = vm.modules[child_mid.to_u64()].url.clone()
+                        fail vm_throw_syntax_err(mut vm, "The requested module '${curl}' contains conflicting star exports for name '${iname}'")
+                    },
+                }
+            }
+        }
+        // Build the runtime JsArray of val_cell(cid) passed to hoist_closure and body_closure
+        let env_vals: Vec<u64> = Vec.with_capacity(vm.modules[mi].env_cells.len())
+        for cid in vm.modules[mi].env_cells { env_vals.push(val_cell(cid)) }
+        vm.modules[mi].env_arr = vm.new_array_of(env_vals)?
+    }
+
+    // Pass 3: mark kInstantiated and run top-level hoisted function initializers.
+    for m in order {
+        let mi: u64 = m.to_u64()
+        vm.modules[mi].status = ESM_INSTANTIATED
+        if !vm.modules[mi].is_synthetic && vm.modules[mi].hoist_closure != VAL_UNDEFINED {
+            let hfn: u64 = vm.modules[mi].hoist_closure
+            let env_arr: u64 = vm.modules[mi].env_arr
+            let hargs: [u64; 1] = [env_arr]
+            let _ = vm.call_val(hfn, VAL_UNDEFINED, hargs)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Module Evaluation (DFS post-order, cycles, synthetic modules, top-level await)
+// ---------------------------------------------------------------------------
+
+/// Convert a catchable `JsError` into a JS exception value; re-fail VM resource/limit errors.
+priv fn esm_err_to_val(mut vm: Vm, move e: JsError) -> u64 fails { JsError } {
+    match e {
+        .JsThrow { val } => val,
+        .TypeErr { msg } => vm_make_error(mut vm, "TypeError", msg)?,
+        .Syntax { msg, .. } | .Compile { msg } => vm_make_error(mut vm, "SyntaxError", msg)?,
+        .Runtime { msg } => vm_make_error(mut vm, "Error", msg)?,
+        .StepBudgetExceeded { .. } | .TimeoutExceeded { .. } | .MemoryLimitExceeded { .. }
+            | .StackOverflow { .. } | .BadBytecode { .. } => fail move e,
+    }
+}
+
+priv fn bind_esm_cb(mut vm: Vm, nat_id: u32, mid: u32, is_reject: bool) -> u64 fails { JsError } {
+    let bind_fn: u64 = js_helper(mut vm, JS_BIND)?
+    let bargs: [u64; 4] = [val_native(nat_id), VAL_UNDEFINED, val_int(mid.to_i32()), val_bool(is_reject)]
+    vm.call_val(bind_fn, VAL_UNDEFINED, bargs)?
+}
+
+priv fn esm_fail_module(mut vm: Vm, mid: u32, err_val: u64) {
+    let mi: u64 = mid.to_u64()
+    if vm.modules[mi].status == ESM_ERRORED || vm.modules[mi].status == ESM_EVALUATED { return }
+    vm.modules[mi].status = ESM_ERRORED
+    vm.modules[mi].error = err_val
+    let ep: u64 = vm.modules[mi].eval_promise
+    if is_promise(ep) { vm.promise_reject_val(as_id(ep), err_val) }
+}
+
+priv fn esm_succeed_module(mut vm: Vm, mid: u32) fails { JsError } {
+    let mi: u64 = mid.to_u64()
+    if vm.modules[mi].status == ESM_ERRORED || vm.modules[mi].status == ESM_EVALUATED { return }
+    vm.modules[mi].status = ESM_EVALUATED
+    let ep: u64 = vm.modules[mi].eval_promise
+    if is_promise(ep) { vm.promise_resolve_val(as_id(ep), VAL_UNDEFINED)? }
+}
+
+priv fn esm_run_body(mut vm: Vm, mid: u32) fails { JsError } {
+    let mi: u64 = mid.to_u64()
+    if vm.modules[mi].status != ESM_EVALUATING { return }
+    let bfn: u64 = vm.modules[mi].body_closure
+    let env_arr: u64 = vm.modules[mi].env_arr
+    let has_tla: bool = vm.modules[mi].has_top_level_await
+    let bargs: [u64; 1] = [env_arr]
+    let prev_draining: bool = vm.draining
+    vm.draining = true
+    let r: Result<u64, JsError> = try vm.call_val(bfn, VAL_UNDEFINED, bargs)
+    vm.draining = prev_draining
+    match r {
+        .Err(e) => {
+            let ev: u64 = esm_err_to_val(mut vm, move e)?
+            esm_fail_module(mut vm, mid, ev)
+        },
+        .Ok(res_v) => {
+            if !has_tla || !is_promise(res_v) {
+                esm_succeed_module(mut vm, mid)?
+                return
+            }
+            let rpid: u32 = as_id(res_v)
+            let st: u8 = vm.promises[rpid.to_u64()].state
+            if st == PROMISE_FULFILLED {
+                esm_succeed_module(mut vm, mid)?
+                return
+            }
+            if st == PROMISE_REJECTED {
+                now_handled(mut vm, rpid)
+                let rv: u64 = vm.promises[rpid.to_u64()].value
+                esm_fail_module(mut vm, mid, rv)
+                return
+            }
+            let mark: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(res_v)
+            defer vm.temp_roots.truncate(mark)
+            let on_ok: u64 = bind_esm_cb(mut vm, NAT_ESM_EVAL_SETTLE, mid, false)?
+            vm.temp_roots.push(on_ok)
+            let on_err: u64 = bind_esm_cb(mut vm, NAT_ESM_EVAL_SETTLE, mid, true)?
+            vm.temp_roots.push(on_err)
+            let sink: u32 = vm.alloc_promise()?
+            add_promise_react(mut vm, rpid, PromiseReaction { on_fulfill: on_ok, on_reject: on_err, child_pid: sink, is_finally: false })
+        },
+    }
+}
+
+priv fn esm_eval_dfs(mut vm: Vm, mid: u32, mut stack: Vec<u32>) -> u64 fails { JsError } {
+    let mi: u64 = mid.to_u64()
+    let st: i32 = vm.modules[mi].status
+    if st == ESM_EVALUATED || st == ESM_ERRORED || st == ESM_EVALUATING {
+        return vm.modules[mi].eval_promise
+    }
+    if st != ESM_INSTANTIATED {
+        fail esm_code_err(mut vm, "ERR_VM_MODULE_STATUS", "Invalid module state or operation")
+    }
+    let pid: u32 = vm.alloc_promise()?
+    let pv: u64 = val_promise(pid)
+    vm.modules[mi].eval_promise = pv
+    vm.modules[mi].status = ESM_EVALUATING
+
+    if vm.modules[mi].is_synthetic {
+        let steps: u64 = vm.modules[mi].synth_steps
+        let wrap: u64 = vm.modules[mi].wrapper
+        let empty_a: [u64; 0] = []
+        let prev_draining: bool = vm.draining
+        vm.draining = true
+        let r: Result<u64, JsError> = try vm.call_val(steps, wrap, empty_a)
+        vm.draining = prev_draining
+        match r {
+            .Ok(_) => esm_succeed_module(mut vm, mid)?,
+            .Err(e) => {
+                let ev: u64 = esm_err_to_val(mut vm, move e)?
+                esm_fail_module(mut vm, mid, ev)
+            },
+        }
+        return pv
+    }
+
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(pv)
+    defer vm.temp_roots.truncate(mark)
+
+    stack.push(mid)
+    let links: Vec<u32> = vm.modules[mi].links.clone()
+    let pending: Vec<u64> = []
+    let failed_err: Option<u64> = .None
+    for child_mid in links {
+        if child_mid == mid || stack.contains(child_mid) { continue }
+        let cp: u64 = esm_eval_dfs(mut vm, child_mid, mut stack)?
+        if !is_promise(cp) { continue }
+        let cpid: u32 = as_id(cp)
+        let cst: u8 = vm.promises[cpid.to_u64()].state
+        if cst == PROMISE_REJECTED {
+            if failed_err.is_none() { failed_err = .Some(vm.promises[cpid.to_u64()].value) }
+        } else if cst == PROMISE_PENDING {
+            vm.temp_roots.push(cp)
+            pending.push(cp)
+        }
+    }
+    let _ = stack.pop() catch { std.NotFound { .. } => 0u32 }
+
+    if failed_err is .Some(ev) {
+        esm_fail_module(mut vm, mid, ev)
+        return pv
+    }
+    if pending.is_empty() {
+        esm_run_body(mut vm, mid)?
+        return pv
+    }
+
+    // Wait for pending async dependencies before running this module's body
+    let wait_p: u64 = if pending.len() == 1u64 {
+        pending[0]
+    } else {
+        let parr: u64 = vm.new_array_of(pending)?
+        vm.temp_roots.push(parr)
+        let aargs: [u64; 1] = [parr]
+        let all_p: u64 = vm.call_val(val_native(NAT_PROMISE_ALL), vm.promise_ctor_val, aargs)?
+        vm.temp_roots.push(all_p)
+        all_p
+    }
+    let on_ok: u64 = bind_esm_cb(mut vm, NAT_ESM_EVAL_DEP_DONE, mid, false)?
+    vm.temp_roots.push(on_ok)
+    let on_err: u64 = bind_esm_cb(mut vm, NAT_ESM_EVAL_DEP_DONE, mid, true)?
+    vm.temp_roots.push(on_err)
+    let sink: u32 = vm.alloc_promise()?
+    add_promise_react(mut vm, as_id(wait_p), PromiseReaction { on_fulfill: on_ok, on_reject: on_err, child_pid: sink, is_finally: false })
+    pv
+}
+
+/// Evaluate an instantiated (or already evaluated/errored) module, returning a JS Promise.
+pub fn Vm.module_evaluate(mut vm: Vm, mid: u32) -> u64 fails { JsError } {
+    let i: u64 = mid.to_u64()
+    if i >= vm.modules.len() {
+        fail esm_code_err(mut vm, "ERR_VM_MODULE_STATUS", "Invalid module state or operation")
+    }
+    let st: i32 = vm.modules[i].status
+    if st == ESM_EVALUATED || st == ESM_ERRORED {
+        return vm.modules[i].eval_promise
+    }
+    if st != ESM_INSTANTIATED {
+        fail esm_code_err(mut vm, "ERR_VM_MODULE_STATUS", "Invalid module state or operation")
+    }
+    let stack: Vec<u32> = []
+    esm_eval_dfs(mut vm, mid, mut stack)?
+}
+
+// ---------------------------------------------------------------------------
+// Native callbacks for `import.meta`, dynamic `import()`, and async eval steps
+// ---------------------------------------------------------------------------
+
+priv fn esm_reject_promise(mut vm: Vm, err_val: u64) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(err_val)
+    defer vm.temp_roots.truncate(mark)
+    let pid: u32 = vm.alloc_promise()?
+    vm.promise_reject_val(pid, err_val)
+    val_promise(pid)
+}
+
+priv fn esm_dynamic_import_impl(mut vm: Vm, mid_v: u64, spec_v: u64, opts_v: u64, ref_v: u64) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(spec_v)
+    vm.temp_roots.push(opts_v)
+    vm.temp_roots.push(ref_v)
+    defer vm.temp_roots.truncate(mark)
+
+    let cb: u64 = vm.dynamic_import_cb
+    if cb == VAL_UNDEFINED || !is_callable(vm, cb) {
+        let ev: u64 = vm_make_error(mut vm, "Error", "No dynamic import handler")?
+        return esm_reject_promise(mut vm, ev)?
+    }
+
+    let spec_s: str = vm.to_js_str(spec_v)?
+    let spec_js: u64 = val_str(vm.alloc_dyn_str(move spec_s)?)
+    vm.temp_roots.push(spec_js)
+
+    // Build null-prototype attributes object from `options.with` (or `options.assert`)
+    vm.charge_mem(64u64)?
+    let attr_oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+    vm.objects[attr_oid.to_u64()].kind = OBJ_NULL_PROTO
+    vm.objects[attr_oid.to_u64()].proto = NO_PID
+    let attr_v: u64 = val_obj(attr_oid)
+    vm.temp_roots.push(attr_v)
+
+    if opts_v != VAL_UNDEFINED {
+        if !is_object_value(opts_v) {
+            fail vm_throw_type_err(mut vm, "The second argument to import() must be an object")
+        }
+        let with_k: u32 = vm.intern_checked("with")?
+        let with_v: u64 = vm.get_prop(opts_v, with_k)?
+        let bag: u64 = if with_v != VAL_UNDEFINED {
+            with_v
+        } else {
+            let assert_k: u32 = vm.intern_checked("assert")?
+            vm.get_prop(opts_v, assert_k)?
+        }
+        if bag != VAL_UNDEFINED {
+            if !is_object_value(bag) {
+                fail vm_throw_type_err(mut vm, "Import attributes must be an object")
+            }
+            vm.temp_roots.push(bag)
+            let keys: Vec<u64> = own_enumerable_string_keys(mut vm, bag)?
+            for kv in keys { vm.temp_roots.push(kv) }
+            for kv in keys {
+                let kid: u32 = as_id(kv)
+                let av: u64 = vm.get_prop(bag, kid)?
+                if !is_str(av) {
+                    fail vm_throw_type_err(mut vm, "Import attribute value must be a string")
+                }
+                vm.obj_set_by_id_checked(attr_oid, kid, av)?
+            }
+        }
+    }
+
+    let host_id: u64 = if is_int(mid_v) && as_i32_raw(mid_v) >= 0i32 && as_i32_raw(mid_v).to_u64() < vm.modules.len() {
+        vm.modules[as_i32_raw(mid_v).to_u64()].host_id
+    } else {
+        VAL_UNDEFINED
+    }
+    let referrer: u64 = if is_int(mid_v) && as_i32_raw(mid_v) >= 0i32 && as_i32_raw(mid_v).to_u64() < vm.modules.len() {
+        let u: str = vm.modules[as_i32_raw(mid_v).to_u64()].url.clone()
+        val_str(vm.alloc_dyn_str(move u)?)
+    } else if is_str(ref_v) && !vm.strings[as_id(ref_v).to_u64()].is_empty() {
+        ref_v
+    } else {
+        VAL_UNDEFINED
+    }
+    vm.temp_roots.push(host_id)
+    vm.temp_roots.push(referrer)
+
+    let cargs: [u64; 4] = [host_id, spec_js, attr_v, referrer]
+    let res: u64 = vm.call_val(cb, VAL_UNDEFINED, cargs)?
+    vm.temp_roots.push(res)
+
+    let out_pid: u32 = vm.alloc_promise()?
+    vm.temp_roots.push(val_promise(out_pid))
+    vm.promise_resolve_val(out_pid, res)?
+    val_promise(out_pid)
+}
+
+priv fn own_enumerable_string_keys(mut vm: Vm, v: u64) -> Vec<u64> fails { JsError } {
+    let raw: Vec<u64> = own_slot_names(mut vm, v)?
+    let out: Vec<u64> = []
+    for k in raw {
+        if !is_str(k) { continue }
+        if own_property(mut vm, v, as_id(k))? is .Some(p) && p.enumerable {
+            out.push(k)
+        }
+    }
+    out
+}
+
+priv const KEY_ESM_HANDLE: str = "\x01esm_h"
+pub const KEY_ESM_META_FN: str = "\x01esm_meta"
+pub const KEY_ESM_IMP_FN: str = "\x01esm_imp"
+
+/// Install the 3 V8/Pulse-compatible ESM engine host globals:
+/// `compile(wrapper, url, global, sourceOrNames, lineOrSteps, column, cache, id) -> handle`,
+/// `op(handle, opName, arg2?, arg3?)`, and `callbacks(onDynamicImport, onInitMeta)`.
+pub fn Vm.install_module_host_fns(mut vm: Vm, compile_name: str, op_name: str, callbacks_name: str) {
+    vm.set_global(compile_name, val_native(NAT_ESM_HOST_COMPILE))
+    vm.set_global(op_name, val_native(NAT_ESM_HOST_OP))
+    vm.set_global(callbacks_name, val_native(NAT_ESM_HOST_CALLBACKS))
+}
+
+priv fn make_esm_handle(mut vm: Vm, mid: u32) -> u64 fails { JsError } {
+    vm.charge_mem(64u64)?
+    let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(val_obj(oid))
+    defer vm.temp_roots.truncate(mark)
+    let k: u32 = vm.intern_checked(KEY_ESM_HANDLE)?
+    vm.obj_set_by_id_checked(oid, k, val_int(mid.to_i32()))?
+    val_obj(oid)
+}
+
+priv fn read_esm_handle(vm: Vm, h: u64) -> Option<u32> {
+    if !is_obj(h) { return .None }
+    let oid: u32 = as_id(h)
+    let oi: u64 = oid.to_u64()
+    if oi >= vm.objects.len() || !vm.objects[oi].alive { return .None }
+    let .Some(k) = vm.str_intern.get_cloned(KEY_ESM_HANDLE) else { return .None }
+    let .Some(sl) = slot_of(vm, oi, k) else { return .None }
+    let v: u64 = vm.objects[oi].slots[sl.to_u64()]
+    if !is_int(v) { return .None }
+    let id: i32 = as_i32_raw(v)
+    if id < 0i32 || id.to_u64() >= vm.modules.len() { return .None }
+    .Some(id.to_u32())
+}
+
+priv fn esm_host_compile(mut vm: Vm, arg_base: u64, argc: u64) -> u64 fails { JsError } {
+    let wrap: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+    let url_v: u64 = arg_or_undef(vm, arg_base, argc, 1u64)
+    let src_or_names: u64 = arg_or_undef(vm, arg_base, argc, 3u64)
+    let line_or_steps: u64 = arg_or_undef(vm, arg_base, argc, 4u64)
+    let host_id: u64 = arg_or_undef(vm, arg_base, argc, 7u64)
+    if !is_object_value(wrap) || !is_str(url_v) {
+        fail esm_code_err(mut vm, "ERR_VM_MODULE_STATUS", "Invalid module descriptor")
+    }
+    let url: str = vm.val_to_str(url_v)
+    if is_str(src_or_names) {
+        let src: str = vm.val_to_str(src_or_names)
+        let mid: u32 = vm.compile_source_module(wrap, url, src, host_id)?
+        return make_esm_handle(mut vm, mid)?
+    }
+    if is_arr(src_or_names) && is_callable(vm, line_or_steps) {
+        let aid: u64 = as_id(src_or_names).to_u64()
+        let len: u64 = vm.arrays[aid].elems.len()
+        let names: Vec<str> = Vec.with_capacity(len)
+        for i in 0u64..len {
+            let ev: u64 = arr_elem_at(mut vm, src_or_names, aid, i)?
+            if !is_str(ev) {
+                fail esm_code_err(mut vm, "ERR_VM_MODULE_STATUS", "Invalid synthetic module export")
+            }
+            names.push(vm.val_to_str(ev))
+        }
+        let mid: u32 = vm.compile_synthetic_module(wrap, url, names.view_of(), line_or_steps)?
+        return make_esm_handle(mut vm, mid)?
+    }
+    fail esm_code_err(mut vm, "ERR_VM_MODULE_STATUS", "Expected module source or synthetic exports")
+}
+
+priv fn esm_host_op(mut vm: Vm, arg_base: u64, argc: u64) -> u64 fails { JsError } {
+    let h: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+    let op_v: u64 = arg_or_undef(vm, arg_base, argc, 1u64)
+    let a2: u64 = arg_or_undef(vm, arg_base, argc, 2u64)
+    let a3: u64 = arg_or_undef(vm, arg_base, argc, 3u64)
+    let .Some(mid) = read_esm_handle(vm, h) else {
+        fail esm_code_err(mut vm, "ERR_VM_MODULE_STATUS", "Invalid module handle")
+    }
+    if !is_str(op_v) {
+        fail esm_code_err(mut vm, "ERR_VM_MODULE_STATUS", "Invalid module operation")
+    }
+    let op: str = vm.val_to_str(op_v)
+    let st: i32 = vm.module_status(mid)
+    if op == "status" { return val_int(st) }
+    if op == "error" && st == ESM_ERRORED { return vm.module_error(mid) }
+    if op == "namespace" && st >= ESM_INSTANTIATED { return vm.module_namespace(mid)? }
+    if op == "evaluate" && (st == ESM_INSTANTIATED || st == ESM_EVALUATED || st == ESM_ERRORED) {
+        return vm.module_evaluate(mid)?
+    }
+    if op == "link" && is_arr(a2) && st == ESM_UNINSTANTIATED {
+        let aid: u64 = as_id(a2).to_u64()
+        let len: u64 = vm.arrays[aid].elems.len()
+        let links: Vec<u32> = Vec.with_capacity(len)
+        for i in 0u64..len {
+            let ch: u64 = arr_elem_at(mut vm, a2, aid, i)?
+            let .Some(cmid) = read_esm_handle(vm, ch) else {
+                fail esm_code_err(mut vm, "ERR_VM_MODULE_LINK_FAILURE", "Module dependency is not linked")
+            }
+            links.push(cmid)
+        }
+        vm.module_link(mid, links.view_of())?
+        return VAL_UNDEFINED
+    }
+    if op == "instantiate" && st == ESM_UNINSTANTIATED {
+        vm.module_instantiate(mid)?
+        return VAL_UNDEFINED
+    }
+    if op == "setExport" && is_str(a2) && st >= ESM_INSTANTIATED {
+        vm.module_set_export(mid, vm.val_to_str(a2), a3)?
+        return VAL_UNDEFINED
+    }
+    if op == "requests" {
+        return vm.module_requests(mid)?
+    }
+    if op == "cache" && !vm.modules[mid.to_u64()].is_synthetic && st <= ESM_INSTANTIATED {
+        return new_ta(mut vm, TA_U8, 0u64)?
+    }
+    fail esm_code_err(mut vm, "ERR_VM_MODULE_STATUS", "Invalid module state or operation")
+}
+
+priv fn call_esm_native(mut vm: Vm, nat_id: u32, arg_base: u64, argc: u64) -> Option<u64> fails { JsError } {
+    match nat_id {
+        NAT_ESM_HOST_COMPILE => .Some(esm_host_compile(mut vm, arg_base, argc)?),
+        NAT_ESM_HOST_OP => .Some(esm_host_op(mut vm, arg_base, argc)?),
+        NAT_ESM_HOST_CALLBACKS => {
+            let a0: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+            let a1: u64 = arg_or_undef(vm, arg_base, argc, 1u64)
+            vm.set_module_callbacks(a0, a1)
+            .Some(VAL_UNDEFINED)
+        },
+        NAT_ESM_IMPORT_META => {
+            let mid_v: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+            if !is_int(mid_v) || as_i32_raw(mid_v) < 0i32 || as_i32_raw(mid_v).to_u64() >= vm.modules.len() {
+                fail vm_throw_type_err(mut vm, "Invalid module for import.meta")
+            }
+            let mi: u64 = as_i32_raw(mid_v).to_u64()
+            if vm.modules[mi].meta_obj != VAL_UNDEFINED {
+                return .Some(vm.modules[mi].meta_obj)
+            }
+            vm.charge_mem(64u64)?
+            let moid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+            vm.objects[moid.to_u64()].kind = OBJ_NULL_PROTO
+            vm.objects[moid.to_u64()].proto = NO_PID
+            let meta_v: u64 = val_obj(moid)
+            vm.modules[mi].meta_obj = meta_v
+            let cb: u64 = vm.init_meta_cb
+            if cb != VAL_UNDEFINED && is_callable(vm, cb) {
+                let mark: u64 = vm.temp_roots.len()
+                vm.temp_roots.push(meta_v)
+                defer vm.temp_roots.truncate(mark)
+                let wrap: u64 = vm.modules[mi].wrapper
+                let iargs: [u64; 2] = [wrap, meta_v]
+                let _ = vm.call_val(cb, VAL_UNDEFINED, iargs)?
+            }
+            .Some(meta_v)
+        },
+        NAT_ESM_DYNAMIC_IMPORT => {
+            let mid_v: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+            let spec_v: u64 = arg_or_undef(vm, arg_base, argc, 1u64)
+            let opts_v: u64 = arg_or_undef(vm, arg_base, argc, 2u64)
+            let ref_v: u64 = arg_or_undef(vm, arg_base, argc, 3u64)
+            let r: Result<u64, JsError> = try esm_dynamic_import_impl(mut vm, mid_v, spec_v, opts_v, ref_v)
+            match r {
+                .Ok(pv) => .Some(pv),
+                .Err(e) => {
+                    let ev: u64 = esm_err_to_val(mut vm, move e)?
+                    .Some(esm_reject_promise(mut vm, ev)?)
+                },
+            }
+        },
+        NAT_ESM_EVAL_SETTLE => {
+            let mid_v: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+            let rej_v: u64 = arg_or_undef(vm, arg_base, argc, 1u64)
+            let val_v: u64 = arg_or_undef(vm, arg_base, argc, 2u64)
+            if is_int(mid_v) && as_i32_raw(mid_v) >= 0i32 && as_i32_raw(mid_v).to_u64() < vm.modules.len() {
+                let mid: u32 = as_i32_raw(mid_v).to_u32()
+                if rej_v == VAL_TRUE {
+                    esm_fail_module(mut vm, mid, val_v)
+                } else {
+                    esm_succeed_module(mut vm, mid)?
+                }
+            }
+            .Some(VAL_UNDEFINED)
+        },
+        NAT_ESM_EVAL_DEP_DONE => {
+            let mid_v: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+            let rej_v: u64 = arg_or_undef(vm, arg_base, argc, 1u64)
+            let val_v: u64 = arg_or_undef(vm, arg_base, argc, 2u64)
+            if is_int(mid_v) && as_i32_raw(mid_v) >= 0i32 && as_i32_raw(mid_v).to_u64() < vm.modules.len() {
+                let mid: u32 = as_i32_raw(mid_v).to_u32()
+                if rej_v == VAL_TRUE {
+                    esm_fail_module(mut vm, mid, val_v)
+                } else {
+                    esm_run_body(mut vm, mid)?
+                }
+            }
+            .Some(VAL_UNDEFINED)
+        },
+        _ => .None,
+    }
+}
