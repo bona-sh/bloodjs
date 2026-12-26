@@ -585,7 +585,6 @@ uint64_t bjs_jit_entropy(void) {
 uint64_t bjs_jit_addr_of(uint64_t *p, size_t n) { (void)n; return (uint64_t)(uintptr_t)p; }
 uint64_t bjs_jit_get64(uint64_t a) { return *(uint64_t *)(uintptr_t)a; }
 void bjs_jit_put64(uint64_t a, uint64_t v) { *(uint64_t *)(uintptr_t)a = v; }
-uint64_t bjs_jit_addr_word(uint64_t *p) { return (uint64_t)(uintptr_t)p; }
 uint64_t bjs_jit_addr_bytes(uint8_t *p, size_t n) { (void)n; return (uint64_t)(uintptr_t)p; }
 #include <stdio.h>
 int32_t bjs_jit_trace(void) { return getenv("JIT_TRACE") != NULL; }
