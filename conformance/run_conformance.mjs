@@ -988,7 +988,7 @@ async function main() {
 
   if (!fs.existsSync(opts.bin)) {
     console.error(`BloodJS binary not found: ${opts.bin}`);
-    console.error(`Build it with: blood build bloodjs.main --opt 3 --lto thin -o ./bloodjs`);
+    console.error(`Build it with: blood build bloodjs_native.main --opt 3 --lto thin -o ./bloodjs`);
     console.error(`Or pass --bin <path> / set BLOODJS_BIN.`);
     process.exit(2);
   }

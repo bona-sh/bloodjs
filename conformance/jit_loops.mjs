@@ -1,0 +1,98 @@
+// Run generated programs unchanged in Node and in both BloodJS tiers.
+// Timing is intentionally separate. A fast fallback cannot pass as a JIT hit.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+const bin = resolve(process.argv[2] ?? './bloodjs');
+const dir = mkdtempSync(join(tmpdir(), 'bloodjs-loops-'));
+const file = join(dir, 'program.js');
+const counters = /jit attempted (\d+) compiled (\d+) hits (\d+) iterations (\d+) bailouts (\d+)/;
+const probe = (name, command, args) => {
+  const result = spawnSync(command, args, { encoding: 'utf8', timeout: 30000, env: {...process.env, BLOOD_THREADS: '1'} });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, name + ' ' + result.signal + '\n' + result.stderr);
+  return result;
+};
+let programs = 0, compiled = 0, hits = 0;
+function compare(name, source, minHits, maxHits = Infinity, extraFlags = []) {
+  writeFileSync(file, source);
+  const expected = probe(name, process.execPath, [file]).stdout;
+  const args = ['--stats', '--jit-stats', ...extraFlags, file];
+  const vm = probe(name, bin, ['--jitless', ...args]);
+  const native = probe(name, bin, args);
+  for (const p of [vm, native]) {
+    assert.equal(p.stdout, expected, name + '\n' + source);
+    assert.match(p.stderr, counters, name);
+    assert.match(p.stderr, /steps \d+ memory \d+/, name);
+  }
+  assert.equal(native.stderr.match(/steps \d+/)[0], vm.stderr.match(/steps \d+/)[0], name + ' step drift');
+  assert.deepEqual(vm.stderr.match(counters).slice(1).map(Number), [0,0,0,0,0], name);
+  const [attempted, made, ran, iterations, bailouts] = native.stderr.match(counters).slice(1).map(Number);
+  assert(ran >= minHits && ran <= maxHits, name + ': ' + native.stderr);
+  assert(attempted >= ran + bailouts && made <= attempted, name);
+  assert.equal(iterations > 0, ran > 0, name);
+  programs++;
+  compiled += made;
+  hits += ran;
+}
+
+try {
+  const expressions = ['x+i', 'x-i', 'x^i', 'x&i', 'x|i', '(x+i)&1023', '(x-i)&65535',
+    '(x^i)>>>3', '(x+i)>>>0', 'x<<i', 'x>>i', 'x>>>i', 'x+i-3', '((x^i)+13)&4095'];
+  const cases = [];
+  for (let k = 0; k < expressions.length; ++k) {
+    const x = [0, 17, -700, -2147483648, 2147483647][k%5];
+    const start = k%2 ? -43 : 1;
+    const end = 9001 + k * 37;
+    const op = k%3 ? '<' : '<=';
+    const loop = 'for(let i=' + start + '; i' + op + 'n; ++i)';
+    const expr = expressions[k];
+    const field = expr.replaceAll('x', 'obj.total');
+    const method = expr.replaceAll('x', 'this.value');
+    const pre = '(function (n) {';
+    const post = '})(' + end + ');';
+    cases.push(pre + 'let x=' + x + ';' + loop + 'x=' + expr + ';console.log(x);' + post);
+    cases.push(pre + 'const obj={total:' + x + '};' + loop + 'obj.total=' + field + ';console.log(obj.total);' + post);
+    cases.push(pre + 'class C{constructor(){this.value=' + x + ';} apply(i){this.value=' + method + ';}} const o=new C();' + loop + 'o.apply(i);console.log(o.value);' + post);
+    cases.push(pre + 'function f(x,i){return ' + expr + ';} let x=' + x + ';' + loop + 'x=f(x,i);console.log(x);' + post);
+  }
+  for (let i=0; i<cases.length; i+=16) {
+    compare('generated ' + i, cases.slice(i,i+16).join('\n'), 1);
+  }
+  const repeat = 'function f(n){let x=3;for(let i=0;i<n;i++) x=(x+i)&65535;return x;} for(let k=0;k<20;k++) console.log(f(5000+k));';
+  compare('warm reentry', repeat, 20, 20);
+  compare('large sum', 'let x=0;for(let i=0;i<1000000;i++) x+=i; console.log(x);', 1, 1);
+  compare('call result', 'function shift(x,i){return (x-i)&65535;} function fold(n){let x=56; for(let j=0;j<n;j++) x=shift(x,j); return x;} console.log(fold(42000));', 1, 1);
+  compare('method replacement', [
+    'class T {constructor(){this.k=0;} move(i){this.k+=i;}}',
+    'function run(o,n){for(let i=0;i<n;i++) o.move(i); console.log(o.k);}',
+    'const t=new T(); run(t,12345); t.other=1; run(t,12345);',
+    'T.prototype.move=function(i){this.k-=i;}; run(t,12345);',
+    'let seen=0; t.move=function(i){seen++;this.k+=i;}; run(t,12345); console.log(seen);'
+  ].join('\n'), 2, 3);
+  compare('accessors', [
+    'let reads=0,writes=0,value=3;',
+    'const t={get k(){reads++;return value;},set k(v){writes++;value=v;},add(i){this.k+=i;}};',
+    'for(let i=0;i<9123;i++)t.add(i); console.log(value,reads,writes);'
+  ].join('\n'), 0, 0);
+  compare('side effects', [
+    'let seen=0;function f(s,i){if(i%3===0)seen++;return (s+i)&1023;}',
+    'let a=4;for(let i=0;i<15000;i++)a=f(a,i);console.log(a,seen);'
+  ].join('\n'), 0, 0);
+  compare('unsupported operands', [
+    'let n=0; const a={v:"x",add(i){this.v=(this.v+i)&7;}};',
+    'for(let i=0;i<8042;i++) a.add(i);',
+    'const o={v:7,valueOf(){n++;return 3;}}; let s=0;',
+    'for(let i=0;i<5010;i++)s+=o;console.log(a.v,s,n);'
+  ].join('\n'), 0, 1);
+  compare('dynamic bound', 'let n=20010; for(let k=0;k<n;k++)n-=1; console.log(n);', 0, 0);
+  compare('overflow', 'let n=1;for(let i=1;i<10000;i++)n=n*i;console.log(n);', 0, 0);
+  compare('deadline', repeat, 0, 0, ['--deadline-ms','20000']);
+  compare('interpreter only', repeat, 0, 0, ['--no-fast-paths']);
+  console.log(programs + ' batches, ' + cases.length + ' generated loops, ' + hits + ' native hits, ' + compiled + ' compilations. Outputs and steps match.');
+} finally {
+  rmSync(dir, {recursive: true, force: true});
+}

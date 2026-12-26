@@ -29,7 +29,7 @@ try {
     }
   };
   for (let p = 0; p < passes; p++) {
-    keep("bloodjs", run(process.env.BLOODJS_BIN ?? join(here, "../bloodjs"), "--unlimited"));
+    keep("bloodjs", run(process.env.BLOODJS_BIN ?? join(here, "../bloodjs"), "--jitless", "--unlimited"));
     keep("quickjs", run(process.env.QJS_BIN ?? "qjs"));
   }
   console.log("| Program | BloodJS VM | QuickJS-NG | vs QuickJS |\n|---|---:|---:|---:|");

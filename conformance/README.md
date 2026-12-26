@@ -121,7 +121,7 @@ Requires **Node.js 20+** and a compiled `bloodjs` binary:
 ```sh
 # 1. Build BloodJS
 blood pkg fetch   # once, in a fresh clone
-blood build bloodjs.main --opt 3 --lto thin -o ./bloodjs
+blood build bloodjs_native.main --opt 3 --lto thin -o ./bloodjs
 
 # 2. Run the full differential conformance suite
 node conformance/run_conformance.mjs

@@ -40,7 +40,7 @@ function find(...candidates) {
 
 const jsc = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc";
 const engines = {
-  bloodjs_vm: { bin: find(bloodjs), args: ["--unlimited"] },
+  bloodjs_vm: { bin: find(bloodjs), args: ["--jitless", "--unlimited"] },
   quickjs_ng: { bin: find("qjs"), args: [] },
   hermes: { bin: find(process.env.HERMES_BIN, "/tmp/hermes-cli/hermes"), args: ["-O"] },
   jsc_nojit: { bin: find(jsc), args: ["--useJIT=false"] },
