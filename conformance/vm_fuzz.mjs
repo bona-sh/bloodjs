@@ -1,8 +1,9 @@
 // node conformance/vm_fuzz.mjs [--bin PATH] [--base PATH] [--seed N] [--count N] [--kind loops|arrays|callbacks|calls|generators|ints|objects|regex|text] [--gc-stress]
 //
 // Random programs for the interpreter's fast paths (num_loop, call_fast, cb_fast, the regular expression engine).
-// Each runs three times: normally, with `--no-fast-paths`, and in Node. The results must be the same, and the
-// first two must also take the same steps and hold the same memory. `--base` compares with an older build too,
+// Each runs four times: with `--stats`, which leaves whole functions to the interpreter, also with `--no-fast-paths`,
+// as usual with machine code, and in Node. The results must be the same, and the first two must also take the same
+// steps and hold the same memory. `--base` compares with an older build too,
 // `--gc-stress` with a run that collects garbage all the time.
 import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -610,10 +611,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const one = async (i) => {
     const src = generate(i, kind), file = join(dir, `seed${i}.js`), truth = nodeOutput(src);
     writeFileSync(file, src);
-    const [fast, slow, old, gc] = await Promise.all([run(bin, ['--stats', file]), run(bin, ['--stats', '--no-fast-paths', file]), base ? run(base, [file]) : null, process.argv.includes('--gc-stress') ? run(bin, ['--gc-stress', file]) : null]);
+    const [fast, slow, old, gc, units] = await Promise.all([run(bin, ['--stats', file]), run(bin, ['--stats', '--no-fast-paths', file]), base ? run(base, [file]) : null, process.argv.includes('--gc-stress') ? run(bin, ['--gc-stress', file]) : null, run(bin, [file])]);
     const say = [];
     if (fast.bad !== slow.bad) say.push(`fast: ${fast.bad || 'ok'}, plain: ${slow.bad || 'ok'}`);
     if (fast.out !== slow.out) say.push('the fast paths change the result');
+    // --stats leaves whole functions to the interpreter, because machine code counts less; without it they are compiled
+    if (units.out !== fast.out && !(units.bad || fast.bad)) say.push('machine code changes the result');
+    if (!units.bad !== !fast.bad) say.push(`machine code: ${units.bad || 'ok'}, fast: ${fast.bad || 'ok'}`);
     if (fast.steps !== slow.steps && !fast.bad && !slow.bad) say.push(`steps ${fast.steps}, plain ${slow.steps}`);
     // Where a recursion leaves the fast path decides how far the register stack grows
     const slack = src.startsWith('// calls') ? 512 : 0;
