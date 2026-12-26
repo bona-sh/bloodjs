@@ -23,30 +23,36 @@ Intentionally out of scope for the confined sandbox: `eval`, `new Function`, dyn
 [test262](https://github.com/tc39/test262) is the official test suite of JavaScript. `test262.mjs` runs it, in about a minute on a recent Mac and ten on a small Linux machine:
 
 ```sh
-node conformance/test262.mjs                 # fetches the suite the first time (270 MB on disk)
+node conformance/test262.mjs --check         # fetches the suite the first time (270 MB on disk)
 node conformance/test262.mjs --filter built-ins/Array --json failures.json
 node conformance/test262.mjs --engine qjs    # the same tests in QuickJS-NG
+node conformance/test262.mjs --check --update  # refresh after a successful check
 ```
 
-Measured on 25 December 2026 with BloodJS and QuickJS-NG 0.18, on Linux x86-64:
+These results use the native BloodJS CLI from this checkout and QuickJS-NG 0.18.0 on Linux x86-64. Both ran the [same Test262 revision](https://github.com/tc39/test262/tree/3bdf15a6e251c469fea90cc613486b84272785a7) with this repository’s runner.
 
-| | BloodJS | QuickJS-NG |
+| Files counted | BloodJS | QuickJS-NG |
 |---|---:|---:|
-| `language` | 19,979 of 21,622 (92.4%) | 21,118 (97.7%) |
-| `built-ins` | 14,682 of 23,796 (61.7%) | 18,305 (76.9%) |
-| **Both** | **34,661 of 45,418 (76.3%)** | **39,423 (86.8%)** |
-| Both, without tests that need a feature BloodJS doesn't have | 33,776 of 35,582 (94.9%) | 35,335 (99.2%) |
-| `annexB`, old browser features | 79 of 284 | 230 |
-| `staging`, tests not yet sorted in | 630 of 1,317 | 1,143 |
-| `intl402`, for `Intl` | 24 of 3,436 | 23 |
+| **All files run** | 35,633 of 50,572 (70.5%) | 40,848 of 50,572 (80.8%) |
+| Language and built-ins | 34,728 of 45,418 (76.5%) | 39,340 of 45,418 (86.6%) |
+| Language and built-ins after feature filtering | 33,841 of 35,582 (95.1%) | 35,276 of 35,582 (99.1%) |
+| `language` | 19,977 of 21,622 (92.4%) | 21,063 of 21,622 (97.4%) |
+| `built-ins` | 14,751 of 23,796 (62.0%) | 18,277 of 23,796 (76.8%) |
+| `annexB` | 83 of 284 (29.2%) | 230 of 284 (81.0%) |
+| `staging` | 687 of 1,317 (52.2%) | 1,141 of 1,317 (86.6%) |
+| `intl402` | 25 of 3,436 (0.7%) | 23 of 3,436 (0.7%) |
+| `harness` | 110 of 117 (94.0%) | 114 of 117 (97.4%) |
 
-- **Counted:** each test runs once, in strict mode, because BloodJS has no other. That leaves out 2,692 tests of sloppy mode, and 847 of modules.
-- **Absent features** are the ones in `LEFT_OUT` in the script, such as `Temporal`, `Proxy`, `SharedArrayBuffer`, and `import()`. Tests that need `eval` or dynamic `new Function("code")` have no label, so they count as failures in every row.
-- **No program crashed or timed out BloodJS** (0 crashes, 0 timeouts across all 50,572 tests).
+The first row counts every executed file once. The next two rows show overlapping subsets. The last six rows break down the first row by directory.
 
-[`test262.json`](test262.json) records how many tests pass in each folder. `--check` fails if one gets worse, and `--update` writes the file again.
+- Of **54,111 non-fixture files**, the runner skipped 2,692 marked `noStrict` and 847 marked `module`. It runs one strict script per remaining file and leaves `raw` sources unchanged. It does not run a separate sloppy variant.
+- Both engines use the same **35,582 files** after excluding 9,836 language and built-in tests with a tag in [`LEFT_OUT`](test262.mjs). This is a metadata filter. Untagged uses of `eval` and dynamic function construction still count.
+- Positive tests must **exit successfully**, even if they already printed a completion marker. This counts some unhandled promise rejections as failures in both CLIs. Negative tests must report the expected error. Results depend on the runner and host environment.
+- BloodJS had **no crashes** and no processes reached the runner’s 20-second timeout. Five tests (four for Map and one for Set) hit the engine’s 10-second deadline and count as failures. QuickJS-NG received `SIGKILL` on `staging/sm/String/replace-math.js`, counted as a failed staging test. It had no timeouts.
 
-## Suite layout (39 files, 2,938 tests)
+[`test262.json`](test262.json) records folder totals, a digest of the sorted file paths, and one pass bit per executed file. `--check` fails if the file list changes, a previously passing file fails, or a process crashes or reaches the runner’s timeout. `--check --update` checks the old baseline before writing the new one. Use `--json` for per-file results.
+
+## Differential suite layout (41 files, 3,084 tests)
 
 | Suite | Spec Coverage | Tests |
 |---|---|---:|
@@ -60,13 +66,13 @@ Measured on 25 December 2026 with BloodJS and QuickJS-NG 0.18, on Linux x86-64:
 | `08_collections_json_math.js` | `Map`, `Set`, `JSON.parse`/`JSON.stringify` (cycles, escapes, trailing garbage, `toJSON`), `Number.*`, `Math.*`, `parseInt`/`parseFloat`, `encodeURIComponent`/`decodeURIComponent` | 37 |
 | `09_promises_async.js` | `Promise.resolve`/`reject`/`all`/`race`/`allSettled`, `.then`/`.catch`/`.finally`, `async`/`await`, microtask ordering | 28 |
 | `10_sandbox_errors.js` | Runtime `TypeError`/`ReferenceError`/`RangeError`, `Error` hierarchy, isolated `SyntaxError` checks, step budget, memory limit, stack overflow, ReDoS bounds | 30 |
-| `11_regressions.js` | Short snippets from an audit that compared BloodJS with Node: number formatting, collections, closures, `finally`, classes, dates, unsupported features, and invalid programs that must be refused | 750 |
+| `11_regressions.js` | Short snippets from an audit that compared BloodJS with Node: number formatting, collections, closures, `finally`, classes, dates, unsupported features, and invalid programs that must be refused | 795 |
 | `12_strings_regex_deep.js` | Strings and `RegExp` in depth: Unicode, `replace` and `split` edge cases, `lastIndex`, invalid patterns, conversions, step and memory accounting | 146 |
 | `13_objects_classes_deep.js` | Objects and classes in depth: `super`, fields, accessors, `__proto__`, property order, conversions, errors, nested `JSON` | 216 |
 | `14_functions_control_deep.js` | Evaluation order, TDZ, destructuring, `finally`, `switch`, parameter scopes, `bind`, large functions | 126 |
 | `15_arrays_typed_deep.js` | Arrays, typed arrays, `Map` and `Set` in depth: changes during callbacks, out-of-range indexes, conversions on write, limits | 123 |
 | `16_numbers_math_date.js` | Number parsing and formatting, `Math`, bitwise operators, `Date` | 133 |
-| `17_early_errors.js` | Programs JavaScript refuses before running them, next to valid ones that look almost the same | 172 |
+| `17_early_errors.js` | Programs JavaScript refuses before running them, next to valid ones that look almost the same | 208 |
 | `18_objects_calls_promises.js` | Property descriptors, `freeze`/`seal`, deep recursion, catchable stack overflow, promise jobs, `Promise.any` | 31 |
 | `19_symbols.js` | `Symbol`, the registry, well-known symbols, symbol keys | 21 |
 | `20_iteration.js` | Iterables in `for..of`, spread and destructuring, closing iterators, built-in iterators | 27 |
@@ -89,7 +95,8 @@ Measured on 25 December 2026 with BloodJS and QuickJS-NG 0.18, on Linux x86-64:
 | `37_captures_and_dates.js` | Closures that capture names from every kind of scope, and `Date` methods | 9 |
 | `38_library_and_own_properties.js` | Newer built-ins on objects with properties of their own, and after a script replaced built-in names | 12 |
 | `39_prototypes_and_thenables.js` | Functions that inherit from functions, built-in values and promises with a `then` of their own, conversions with own `join`, `toISOString`, `source`, additions to `Object.prototype`, enumerable globals, `structuredClone` of errors and views | 33 |
-| `41_wrapper_objects.js` | `new String(x)`, `Object(x)` and the like with every operator, property function and built-in, `isWellFormed`, the old HTML methods of strings | 39 |
+| `40_promise_steps.js` | Promise combinators, thenable calls, and callback order | 27 |
+| `41_wrapper_objects.js` | `new String(x)`, `Object(x)` and the like with every operator, property function and built-in, `isWellFormed`, the old HTML methods of strings | 38 |
 
 `vm_fuzz.mjs` runs random programs for the interpreter's fast paths: compiled loops, direct calls, inlined callbacks and the regular expression engine. Each runs normally, with `--no-fast-paths`, and in Node. The results must be the same, and the first two must also take the same steps, need the same `--max-steps`, and hold the same memory (`--stats` prints both numbers).
 
@@ -102,10 +109,10 @@ Measured on 25 December 2026 with BloodJS and QuickJS-NG 0.18, on Linux x86-64:
 ## How Differential Verification Works
 
 1. **Batched Harness Execution**: For each suite, all synchronous tests are bundled into a single pure-ES5 harness script (and async tests into a single `--async` / ESM harness script), wrapping each test in `try/catch` and encoding values with a canonical serializer that distinguishes `undefined`, `null`, `NaN`, `-0`, `+0`, `Infinity`, and `-Infinity` (avoiding `JSON.stringify`'s lossy encoding).
-2. **V8 Oracle Ground Truth**: Every test runs on **Node.js (V8)** first. Any unexpected throw or failure on Node is treated as a fatal **oracle error** (exit code `2`), ensuring the test suite itself is always spec-valid.
+2. **Node.js reference**. A failure of the reference harness is an oracle error (exit code `2`). Agreement with V8 alone cannot establish compliance with the standard.
 3. **Automatic Binary-Split Isolation**: If BloodJS fails to parse, compile, or execute a batched suite (e.g., due to unsupported syntax or an uncaught fatal VM error), the runner automatically binary-splits the batch (`O(k log N)`) to isolate the exact failing test(s) without losing coverage on the remaining tests in the suite.
 4. **Process-Isolated Tests**: Syntax-error tests (`mode: "syntax_error"`) verify that both `node --check` (ESM mode) and BloodJS reject invalid syntax, before running any of it. Sandbox confinement tests (`mode: "bloodjs_limit"`) verify that BloodJS enforces `--max-steps`, `--max-mem`, stack-depth, and ReDoS bounds cleanly without hanging or crashing. Whole programs (`mode: "exit_code"`) must print the same and end with the same exit code.
-5. **Concurrent Execution**: Suites execute in parallel across CPU cores, completing all 2,938 tests in a few seconds.
+5. **Concurrent Execution**: Suites execute in parallel across CPU cores.
 
 ## Running Locally
 
