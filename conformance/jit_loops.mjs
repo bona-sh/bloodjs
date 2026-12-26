@@ -67,6 +67,14 @@ try {
     '(()=>{const src=new Uint8Array(8196),dst=new Uint8Array(8192);const view=src.subarray(2,8194);' +
     '0;'.repeat(i) + 'for(let i=0;i<view.length;i++)view[i]=i*17;console.log(view[8191],src[1],src[8194]);})();');
   compare('offset byte stores at different PCs', shifted.join('\n'), shifted.length, shifted.length);
+  // Grow the frame pool first. This keeps array callbacks on their fast
+  // dispatch path, including when the callback has to re-enter the VM.
+  compare('nested array callbacks after deep recursion', [
+    'const results=[];function warm(){warm()}function each(){[1].forEach(each)}',
+    'function mapped(){[1].map(mapped)}function filtered(){[1].filter(filtered)}',
+    'for(const f of [warm,each,mapped,filtered,each]){try{f();results.push(false)}catch(e){results.push(e instanceof RangeError)}}',
+    'console.log(results.join(","),[1,2,3].map(x=>x+1).join(","));'
+  ].join('\n'), 0, 0, ['--max-steps','10000000']);
   compare('recursive tree', 'function f(n){if(n<=1)return n;return f(n-1)+f(n-2);}console.log(f(21),f(18));', 2, 2);
   compare('recursive branches', 'function g(x,y,z){return y>=x?z:g(g(x-1,y,z),g(y-1,z,x),g(z-1,x,y));}console.log(g(13,8,3));', 1, 1);
   compare('recursive rebinding', 'function f(n){if(n<=1)return n;return f(n-1)+f(n-2);}const orig=f; console.log(f(19)); f=x=>12; console.log(orig(19));', 1, 1);
