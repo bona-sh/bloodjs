@@ -224,6 +224,25 @@ try {
     'function observe(a,b){let x=0;for(let i=0;i<20;i++)for(let j=0;j<30;j++){a.push(i+j);x+=b.length;}console.log(x,b.length);}',
     'let out=[];observe(out,out);'
   ].join('\n'), 1, 1);
+  compare('loop return restores the live result register', [
+    'function find(a,n){let i=0,s=0;for(;;){for(let j=0;j<a.length;j++){s+=a[j];if(s>=n)return i*10000+j;}i++;}}',
+    'console.log(find([1,2,3,4,5],310),find([7,-2,8,11],810));'
+  ].join('\n'), 2, 2);
+  compare('break and conditional backedges publish state once', [
+    'function step(a,n){let i=0,s=0;for(;;){for(let k=0;k<8;k++){a[k]+=i;s+=a[k];}i++;if(i>=n)break;}',
+    'return s+":"+a.join(",");}console.log(step([0,1,2,3,4,5,6,7],28));',
+    'function loop(a,n){let i=1,sum=0;while(i<=n){for(let k=0;k<a.length;k++)sum+=a[k]+i;i++;}return sum;}',
+    'console.log(loop([4,9,12,3.5],200));'
+  ].join('\n'), 2, 2);
+  compare('data-dependent exits with invalid indexed reads', [
+    'function find(a,k){let i=0,s=0;for(;;){for(let j=0;j<8;j++){a[0]+=1;s+=a[j];if(i>=k)return s;}i++;}}',
+    'let a=[0,1,2,3,4,5,6];console.log(find(a,40),a.join(","));'
+  ].join('\n'), 0, 0);
+  compare('multiple return sites keep their own continuations', [
+    'function test(a,n){let i=0;for(;;){for(let j=0;j<a.length;j++)a[j]+=1;',
+    'if(i===n)return a[1];if(i>7)return a[2];i++;}}',
+    'console.log(test([1,2,3],4),test([1,2,3],20));'
+  ].join('\n'), 0, 0);
   compare('dense read/write', [
     'let a=[2,3,5,7,11,13,17,19],b=[0,0,0,0,0,0,0,0],s=0;',
     'for(let i=0;i<10000;i++){let k=i&7;b[k]=(b[k]+a[k]*i)&65535;s+=b[k];}',
