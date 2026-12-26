@@ -1,0 +1,376 @@
+namespace bloodjs_jit
+
+struct RegionCode {
+    code: JitCode
+    words: Vec<u64>
+    constants: Vec<u64>
+}
+
+priv fn execute_region(mut cache: Vec<RegionCode>, cpu: i32, job: bloodjs.NativeRegion) -> bloodjs.LoopReply needs { JitMem } {
+    if cpu < 0i32 || job.budget == 0u64 || job.budget > bloodjs.REGION_MAX_STEPS || job.values.len() != bloodjs.REGION_REGISTERS { return bloodjs.LoopReply {} }
+    let addr: u64 = 0u64
+    for c in cache {
+        if c.words == job.code && c.constants == job.constants { addr = c.code.addr; break }
+    }
+    let made: bool = addr == 0u64
+    if made {
+        if cache.len() >= 16u64 || bloodjs.region_access(job.code, job.constants).is_none() { return bloodjs.LoopReply {} }
+        let .Ok(code) = try compile_region(cpu, job) else { return bloodjs.LoopReply {} }
+        addr = code.addr
+        cache.push(RegionCode { code, words: job.code.clone(), constants: job.constants.clone() })
+    }
+    let scratch: u64 = JitMem.buf_alloc(bloodjs.REGION_REGISTERS * 8u64)
+    if scratch == 0u64 { return bloodjs.LoopReply { compiled: made } }
+    defer JitMem.buf_free(scratch)
+    JitMem.buf_copy_f64_in(scratch, job.values.view_of())
+    let cost: f64 = JitMem.run_step(addr, scratch, 0u64, job.budget, 0i64, 0.0, 0.0)
+    if !(cost >= 1.0 && cost <= job.budget.to_f64()) { return bloodjs.LoopReply { compiled: made } }
+    let values: Vec<f64> = std.Vec.filled(bloodjs.REGION_REGISTERS, 0.0)
+    JitMem.buf_copy_f64_out(mut values.slice_mut(0u64, bloodjs.REGION_REGISTERS), scratch)
+    bloodjs.LoopReply { compiled: made, values: move values, steps: cost.to_u64() }
+}
+
+// One SSA environment per basic block. The additional integer is the
+// number of guest steps consumed on this path, including nested loops.
+struct RegionEnv {
+    regs: [u32; 32] = [NONE; 32]
+    steps: u32 = NONE
+}
+
+struct RegionBlock {
+    id: u32 = NONE
+    env: RegionEnv = RegionEnv {}
+}
+
+priv fn connect_region(mut f: Ir, target: RegionBlock, vals: RegionEnv, second: bool) {
+    let b: u64 = f.cur.to_u64()
+    if second { f.blks[b].s2 = target.id } else { f.blks[b].s1 = target.id }
+    f.blks[target.id.to_u64()].preds.push(f.cur)
+    let si: u64 = f.at(target.env.steps).c.to_u64()
+    f.args[si].push(vals.steps)
+    for i in 0u64..bloodjs.REGION_REGISTERS {
+        let p: u32 = target.env.regs[i]
+        if p != NONE {
+            let idx: u64 = f.at(p).c.to_u64()
+            f.args[idx].push(vals.regs[i])
+        }
+    }
+}
+
+priv fn region_guard(mut f: Ir, term: Term, cc: u32, left: u32, right: u32, abort: u32) {
+    let b: u64 = f.cur.to_u64()
+    let ok: u32 = f.new_blk()
+    f.blks[b].t = term
+    f.blks[b].cc = cc
+    f.blks[b].a = left
+    f.blks[b].b = right
+    f.blks[b].s1 = ok
+    f.blks[b].s2 = abort
+    f.blks[ok.to_u64()].preds.push(f.cur)
+    f.blks[abort.to_u64()].preds.push(f.cur)
+    f.cur = ok
+}
+
+// Bound every cycle, even when no step limit was requested. This guard
+// dominates the branch back into a loop. On failure the VM's original
+// register file and step count are still intact.
+priv fn region_step(mut f: Ir, mut env: RegionEnv, limit: u32, abort: u32) fails { bloodjs.JsError } {
+    region_guard(mut f, .BrI, CC_LO, env.steps, limit, abort)
+    let one: u32 = f.const_i(1i64)?
+    env.steps = f.bin(.Add, .I, env.steps, one)?
+}
+
+priv fn region_cc(op: u8) -> u32 {
+    // ARM floating comparisons report unordered differently from signed
+    // integer comparisons. Inverting the branch has to invert NaN too.
+    match op {
+        bloodjs.OP_JMP_TRUE | bloodjs.OP_GT => CC_GT,
+        bloodjs.OP_JMP_FALSE => CC_GT ^ 1u32,
+        bloodjs.OP_LT => CC_MI,
+        bloodjs.OP_GE => CC_GE,
+        bloodjs.OP_LE => CC_LS,
+        bloodjs.OP_SEQ => CC_EQ,
+        bloodjs.OP_JMP_LT | bloodjs.OP_JMP_LT_K | bloodjs.OP_FOR_LT_INC | bloodjs.OP_FOR_LT_INC_K => CC_MI,
+        bloodjs.OP_JMP_GE | bloodjs.OP_JMP_GE_K => CC_PL,
+        bloodjs.OP_JMP_GT | bloodjs.OP_JMP_GT_K => CC_GT,
+        bloodjs.OP_JMP_LE | bloodjs.OP_JMP_LE_K => CC_GT ^ 1u32,
+        bloodjs.OP_JMP_NLE_K => CC_LS ^ 1u32,
+        bloodjs.OP_JMP_NGE_K => CC_GE ^ 1u32,
+        bloodjs.OP_FOR_LE_INC | bloodjs.OP_FOR_LE_INC_K => CC_LS,
+        bloodjs.OP_JMP_SEQ | bloodjs.OP_JMP_SEQ_K => CC_EQ,
+        _ => CC_NE,
+    }
+}
+
+priv fn region_uses_k(op: u8) -> bool {
+    match op {
+        bloodjs.OP_JMP_LT_K | bloodjs.OP_JMP_GT_K | bloodjs.OP_JMP_LE_K | bloodjs.OP_JMP_GE_K
+        | bloodjs.OP_JMP_NLE_K | bloodjs.OP_JMP_NGE_K | bloodjs.OP_JMP_SEQ_K | bloodjs.OP_JMP_SNE_K
+        | bloodjs.OP_FOR_LT_INC_K | bloodjs.OP_FOR_LE_INC_K => true,
+        _ => false,
+    }
+}
+
+priv fn region_branch(mut f: Ir, mut env: RegionEnv, blocks: [RegionBlock], job: bloodjs.NativeRegion, pc: u64, limit: u32, abort: u32) fails { bloodjs.JsError } {
+    let word: u64 = job.code[pc]
+    let op: u8 = bloodjs.dec_op(word)
+    let a: u64 = bloodjs.dec_a(word)
+    let b: u64 = bloodjs.dec_b(word)
+    let k: u64 = bloodjs.dec_imm(word).to_u64()
+    if op == bloodjs.OP_JMP {
+        if k <= pc + 1u64 { region_step(mut f, mut env, limit, abort)? }
+        f.blks[f.cur.to_u64()].t = .Jump
+        connect_region(mut f, blocks[k], env, false)
+        return
+    }
+    let truth: bool = op == bloodjs.OP_JMP_TRUE || op == bloodjs.OP_JMP_FALSE
+    let right: u32 = if truth { f.const_f(0.0)? } else if region_uses_k(op) { f.const_f(bloodjs.val_to_f64(job.constants[b]))? } else { env.regs[b] }
+    let counted: bool = op == bloodjs.OP_FOR_LT_INC || op == bloodjs.OP_FOR_LE_INC
+        || op == bloodjs.OP_FOR_LT_INC_K || op == bloodjs.OP_FOR_LE_INC_K
+    if counted {
+        region_step(mut f, mut env, limit, abort)?
+        let one: u32 = f.const_f(1.0)?
+        env.regs[a] = f.bin(.FAdd, .F, env.regs[a], one)?
+    }
+    let bi: u64 = f.cur.to_u64()
+    f.blks[bi].t = .BrF
+    f.blks[bi].cc = region_cc(op)
+    let left: u32 = if truth { f.un(.FAbs, .F, env.regs[a])? } else { env.regs[a] }
+    f.blks[bi].a = left
+    f.blks[bi].b = right
+    if !counted && k <= pc + 1u64 {
+        // A conditional jump only incurs the backedge cost when taken.
+        let taken: u32 = f.new_blk()
+        f.blks[bi].s1 = taken
+        f.blks[taken.to_u64()].preds.push(f.cur)
+        connect_region(mut f, blocks[pc + 1u64], env, true)
+        f.cur = taken
+        region_step(mut f, mut env, limit, abort)?
+        f.blks[f.cur.to_u64()].t = .Jump
+        connect_region(mut f, blocks[k], env, false)
+    } else {
+        connect_region(mut f, blocks[k], env, false)
+        connect_region(mut f, blocks[pc + 1u64], env, true)
+    }
+}
+
+// For finite powers of two >= 1, scaling the quotient is exact except
+// when it underflows to a value whose truncation is zero either way.
+// Subtraction is exact by Sterbenz's lemma. Preserve JS's signed zero.
+priv fn region_mod(mut f: Ir, x: u32, y: u32, abort: u32) -> u32 fails { bloodjs.JsError } {
+    // The VM adds variable work for extreme exponent differences. Keep
+    // those cases on its exact mod_cost path, including dynamic operands.
+    let upper: f64 = 9223372036854775808.0
+    let lower: f64 = 1.0842021724855044e-19
+    let ax: u32 = f.un(.FAbs, .F, x)?
+    let high: u32 = f.const_f(upper)?
+    region_guard(mut f, .BrF, CC_GT ^ 1u32, ax, high, abort)
+    let rhs: Ins = f.at(y)
+    if rhs.op != .ConstF || f64_of_bits(rhs.imm).abs() < lower {
+        let ay: u32 = f.un(.FAbs, .F, y)?
+        let low: u32 = f.const_f(lower)?
+        region_guard(mut f, .BrF, CC_PL, ay, low, abort)
+    }
+    if rhs.op == .ConstF && f64_of_bits(rhs.imm).abs() >= 1.0 && exact_pow2_inv(rhs.imm).is_some() {
+        let q: u32 = f.bin(.FDiv, .F, x, y)?
+        let integer: u32 = f.un(.FTrunc, .F, q)?
+        let multiple: u32 = f.bin(.FMul, .F, integer, y)?
+        let rem: u32 = f.bin(.FSub, .F, x, multiple)?
+        let zero: u32 = f.const_f(0.0)?
+        let signed_zero: u32 = f.bin(.FMul, .F, x, zero)?
+        return f.sel(.SelF, .F, CC_EQ, rem, zero, signed_zero, rem)?
+    }
+    f.call(H_FMOD, [x, y])?
+}
+
+priv fn region_bit(mut f: Ir, env: RegionEnv, op: u8, x: u32, c: u64, k: u64) -> u32 fails { bloodjs.JsError } {
+    let a: u32 = f.un(.ToI32, .I, x)?
+    let b: u32 = if op == bloodjs.OP_BIT_AND_I32 || op == bloodjs.OP_USHR_I32 {
+        f.const_i(k.to_i32().to_i64())?
+    } else if op == bloodjs.OP_BIT_NOT { NONE } else { f.un(.ToI32, .I, env.regs[c])? }
+    let r: u32 = match op {
+        bloodjs.OP_BIT_AND | bloodjs.OP_BIT_AND_I32 => f.bin(.And, .I, a, b)?,
+        bloodjs.OP_BIT_OR => f.bin(.Or, .I, a, b)?,
+        bloodjs.OP_BIT_XOR => f.bin(.Xor, .I, a, b)?,
+        bloodjs.OP_BIT_NOT => f.un(.Not, .I, a)?,
+        _ => {
+            let mask: u32 = f.const_i(31i64)?
+            let shift: u32 = f.bin(.And, .I, b, mask)?
+            if op == bloodjs.OP_SHL {
+                let wide: u32 = f.bin(.Lsl, .I, a, shift)?
+                f.un(.Sxtw, .I, wide)?
+            } else if op == bloodjs.OP_SHR { f.bin(.Asr, .I, a, shift)? }
+            else {
+                let word: u32 = f.un(.Uxtw, .I, a)?
+                f.bin(.Lsr, .I, word, shift)?
+            }
+        },
+    }
+    f.un(.I2F, .F, r)?
+}
+
+priv fn region_math(mut f: Ir, env: RegionEnv, constants: [u64], word: u64, abort: u32) -> u32 fails { bloodjs.JsError } {
+    let op: u8 = bloodjs.dec_op(word)
+    let a: u64 = bloodjs.dec_a(word)
+    let b: u64 = bloodjs.dec_b(word)
+    let c: u64 = bloodjs.dec_c(word)
+    let k: u64 = bloodjs.dec_imm(word).to_u64()
+    match op {
+        bloodjs.OP_LOAD_INT => return f.const_f(k.to_i32().to_f64())?,
+        bloodjs.OP_LOAD_K => return f.const_f(bloodjs.val_to_f64(constants[k]))?,
+        bloodjs.OP_INC_REG | bloodjs.OP_DEC_REG => {
+            let one: u32 = f.const_f(1.0)?
+            return f.bin(if op == bloodjs.OP_INC_REG { .FAdd } else { .FSub }, .F, env.regs[a], one)?
+        },
+        _ => {},
+    }
+    let x: u32 = env.regs[b]
+    match op {
+        bloodjs.OP_MOVE | bloodjs.OP_POS => x,
+        bloodjs.OP_BIT_AND | bloodjs.OP_BIT_OR | bloodjs.OP_BIT_XOR | bloodjs.OP_BIT_NOT
+        | bloodjs.OP_BIT_AND_I32 | bloodjs.OP_USHR_I32 | bloodjs.OP_SHL | bloodjs.OP_SHR | bloodjs.OP_USHR => region_bit(mut f, env, op, x, c, k)?,
+        bloodjs.OP_LT | bloodjs.OP_LE | bloodjs.OP_GT | bloodjs.OP_GE | bloodjs.OP_SEQ | bloodjs.OP_SNE => {
+            let flag: u32 = f.set_cc(.SetF, region_cc(op), x, env.regs[c])?
+            f.un(.I2F, .F, flag)?
+        },
+        bloodjs.OP_MATH_SQRT => f.un(.FSqrt, .F, x)?,
+        bloodjs.OP_MATH_ABS => f.un(.FAbs, .F, x)?,
+        bloodjs.OP_MATH_CEIL => f.un(.FCeil, .F, x)?,
+        bloodjs.OP_MATH_FLOOR => f.un(.FFloor, .F, x)?,
+
+        bloodjs.OP_NEG => f.un(.FNeg, .F, x)?,
+        bloodjs.OP_ADD => f.bin(.FAdd, .F, x, env.regs[c])?,
+        bloodjs.OP_SUB => f.bin(.FSub, .F, x, env.regs[c])?,
+        bloodjs.OP_MUL => f.bin(.FMul, .F, x, env.regs[c])?,
+        bloodjs.OP_DIV => f.bin(.FDiv, .F, x, env.regs[c])?,
+        bloodjs.OP_MOD => region_mod(mut f, x, env.regs[c], abort)?,
+        bloodjs.OP_ADD_I32 | bloodjs.OP_SUB_I32 | bloodjs.OP_MUL_I32 => {
+            let y: u32 = f.const_f(k.to_i32().to_f64())?
+            let kind: JOp = if op == bloodjs.OP_ADD_I32 { .FAdd } else if op == bloodjs.OP_SUB_I32 { .FSub } else { .FMul }
+            f.bin(kind, .F, x, y)?
+        },
+        bloodjs.OP_ADD_RK | bloodjs.OP_SUB_RK | bloodjs.OP_MUL_RK | bloodjs.OP_DIV_RK | bloodjs.OP_SUB_KR | bloodjs.OP_DIV_KR => {
+            let y: u32 = f.const_f(bloodjs.val_to_f64(constants[k]))?
+            match op {
+                bloodjs.OP_ADD_RK => f.bin(.FAdd, .F, x, y)?,
+                bloodjs.OP_SUB_RK => f.bin(.FSub, .F, x, y)?,
+                bloodjs.OP_MUL_RK => f.bin(.FMul, .F, x, y)?,
+                bloodjs.OP_DIV_RK => f.bin(.FDiv, .F, x, y)?,
+                bloodjs.OP_SUB_KR => f.bin(.FSub, .F, y, x)?,
+                _ => f.bin(.FDiv, .F, y, x)?,
+            }
+        },
+        bloodjs.OP_FMADD | bloodjs.OP_FMADD_L | bloodjs.OP_FMADD_RK | bloodjs.OP_FMADD_K | bloodjs.OP_FMSUB_K | bloodjs.OP_FMA_RKK => {
+            // The product and the sum are separate IEEE-754 operations.
+            let y: u32 = if op == bloodjs.OP_FMA_RKK { f.const_f(bloodjs.val_to_f64(constants[c]))? }
+                else if op == bloodjs.OP_FMADD_RK { f.const_f(bloodjs.val_to_f64(constants[k]))? }
+                else { env.regs[c] }
+            let z: u32 = if op == bloodjs.OP_FMADD || op == bloodjs.OP_FMADD_L { env.regs[k] }
+                else if op == bloodjs.OP_FMADD_RK { env.regs[c] }
+                else { f.const_f(bloodjs.val_to_f64(constants[k]))? }
+            let product: u32 = f.bin(.FMul, .F, x, y)?
+            if op == bloodjs.OP_FMSUB_K { f.bin(.FSub, .F, z, product)? } else { f.bin(.FAdd, .F, product, z)? }
+        },
+        _ => fail bloodjs.js_compile_err("unsupported numeric instruction"),
+    }
+}
+
+priv fn lower_region(cpu: i32, job: bloodjs.NativeRegion) -> Ir fails { bloodjs.JsError } {
+    let .Some(access) = bloodjs.region_access(job.code, job.constants) else { fail bloodjs.js_compile_err("invalid numeric region") }
+    let (used, written) = access
+    let f: Ir = Ir.new()
+    f.x64 = cpu == CPU_X64
+    f.has_jscvt = cpu == CPU_ARM64_JS
+    let arg: Ins = ins(.ParI, .I)
+    let mem: u32 = f.append(0u32, arg)?
+    arg.imm = 2i64
+    let limit: u32 = f.append(0u32, arg)?
+    let env: RegionEnv = RegionEnv {}
+    env.steps = f.const_i(0i64)?
+    for i in 0u64..bloodjs.REGION_REGISTERS {
+        if (used & (1u64 << i)) == 0u64 { continue }
+        let read: Ins = ins(.Load, .F)
+        read.cc = MK_F64
+        read.a = mem
+        read.imm = (8u64 * i).to_i64()
+        env.regs[i] = f.append(0u32, read)?
+    }
+    // Build joins before translating either predecessor, so forward and
+    // backward edges feed exactly the same set of phi instructions.
+    let n: u64 = job.code.len()
+    let leaders: Vec<bool> = std.Vec.filled(n + 1u64, false)
+    leaders[0] = true
+    leaders[n] = true
+    for pc in 0u64..n {
+        if bloodjs.is_jump(bloodjs.dec_op(job.code[pc])) {
+            leaders[bloodjs.dec_imm(job.code[pc]).to_u64()] = true
+            leaders[pc + 1u64] = true
+        }
+    }
+    let blocks: Vec<RegionBlock> = []
+    for pc in 0u64..n + 1u64 {
+        if !leaders[pc] { blocks.push(RegionBlock {}); continue }
+        let id: u32 = f.new_blk()
+        let incoming: RegionEnv = RegionEnv {}
+        incoming.steps = f.phi(id, .I, [])?
+        for i in 0u64..bloodjs.REGION_REGISTERS {
+            if (used & (1u64 << i)) != 0u64 { incoming.regs[i] = f.phi(id, .F, [])? }
+        }
+        blocks.push(RegionBlock { id, env: move incoming })
+    }
+    let abort: u32 = f.new_blk()
+    f.blks[0].t = .Jump
+    connect_region(mut f, blocks[0], env, false)
+    for pc in 0u64..n {
+        if leaders[pc] {
+            f.cur = blocks[pc].id
+            env = RegionEnv { regs: blocks[pc].env.regs, steps: blocks[pc].env.steps }
+            f.push_scope()
+        }
+        let word: u64 = job.code[pc]
+        if bloodjs.is_jump(bloodjs.dec_op(word)) {
+            region_branch(mut f, mut env, blocks, job, pc, limit, abort)?
+        } else {
+            let value: u32 = region_math(mut f, env, job.constants, word, abort)?
+            env.regs[bloodjs.dec_a(word)] = value
+            if leaders[pc + 1u64] {
+                f.blks[f.cur.to_u64()].t = .Jump
+                connect_region(mut f, blocks[pc + 1u64], env, false)
+            }
+        }
+        if leaders[pc + 1u64] { f.pop_scope(false) }
+    }
+    for i in 1u64..f.blks.len() {
+        if f.blks[i].preds.is_empty() { fail bloodjs.js_compile_err("unreachable numeric block") }
+    }
+    f.cur = abort
+    let bad: u32 = f.const_f(-1.0)?
+    f.blks[abort.to_u64()].a = bad
+    f.blks[abort.to_u64()].t = .Ret
+    f.blks[abort.to_u64()].cold = true
+    f.cur = blocks[n].id
+    env = RegionEnv { regs: blocks[n].env.regs, steps: blocks[n].env.steps }
+    for i in 0u64..bloodjs.REGION_REGISTERS {
+        if (written & (1u64 << i)) == 0u64 { continue }
+        let out: Ins = ins(.Store, .No)
+        out.a = mem
+        out.b = env.regs[i]
+        out.cc = MK_F64
+        out.imm = (i * 8u64).to_i64()
+        let _ = f.append(f.cur, out)?
+    }
+    let cost: u32 = f.un(.I2F, .F, env.steps)?
+    f.blks[f.cur.to_u64()].a = cost
+    f.blks[f.cur.to_u64()].t = .Ret
+    f.clean()
+    f.fold_addresses()
+    move f
+}
+
+priv fn compile_region(cpu: i32, job: bloodjs.NativeRegion) -> JitCode needs { JitMem } fails { bloodjs.JsError } {
+    let f: Ir = lower_region(cpu, job)?
+    let al: Alloc = allocate(f)?
+    let helpers: Vec<u64> = math_addrs()
+    if f.x64 { return publish_code(emit_x64(f, al, helpers)?)? }
+    JitCode.publish(emit_code(f, al, helpers)?)?
+}

@@ -80,6 +80,22 @@ try {
     'function sign(n){if(n<=0)return 0;return sign(n-1)*(n-40);}',
     'console.log(fact(35),1/sign(35));'
   ].join('\n'), 0, 0);
+  const comparisons = ['<','>=','<=','>','===','!=='];
+  const branchCases = comparisons.map(op =>
+    '(function(x){let s=0; for(let i=0;i<35;i++) for(let j=0;j<32;j++) {' +
+    'if(x' + op + 'j) s+=j; else s-=i; if(x' + op + '0)s+=1;else s+=2;' +
+    '} console.log(s);})(0/0);');
+  compare('unordered numeric branches', branchCases.join('\n'), comparisons.length);
+  const inputs = '[0,-0,1.5,-2,3,7.25,-15,1/0,-1/0,0/0,5e-324,1e308,4294967297]';
+  const rem = [1, 2, 8, 3, -4, 0.5, 0].map((m,i) =>
+    'function rem' + i + '(x){let r=0;for(let i=0;i<10;i++)for(let j=0;j<9;j++)r=x%(' + m +
+    ');return r;} for(const x of ' + inputs + '){const r=rem' + i + '(x);console.log(String(r),1/r);}');
+  compare('remainder and signed zero', rem.join('\n'), rem.length);
+  compare('guard effects before a numeric region', [
+    'let effects=0;const a={valueOf(){effects++;return 2}};',
+    'function run(x){let s=0;for(let i=0;i<25;i++)for(let j=0;j<60;j++)s+=x*j;return s;}',
+    'console.log(run(2),run(a),effects);'
+  ].join('\n'), 1, 1);
   const repeat = 'function f(n){let x=3;for(let i=0;i<n;i++) x=(x+i)&65535;return x;} for(let k=0;k<20;k++) console.log(f(5000+k));';
   compare('warm reentry', repeat, 20, 20);
   compare('large sum', 'let x=0;for(let i=0;i<1000000;i++) x+=i; console.log(x);', 1, 1);
