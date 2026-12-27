@@ -1,0 +1,49 @@
+// Blood 0.0.25 also lints the public library interface. These exports
+// are entry points for embedders. Keep the check specific to each
+// declaration so any new unwired export or other diagnostic fails CI.
+import { spawnSync } from 'node:child_process';
+
+const expected = new Set([
+  'warning unwired_export bloodjs.SandboxHost.eval_deferred_cached',
+  'warning unwired_export bloodjs.Vm.ask_for_jobs',
+  'warning unwired_export bloodjs.Vm.set_stack_formatter',
+  'warning unwired_export bloodjs_jit.CodeSlab.new',
+  'warning unwired_export bloodjs_jit.CodeSlab.release',
+  'warning unwired_export bloodjs_jit.CodeSlab.reset',
+  'warning unwired_export bloodjs_jit.Driver.call',
+  'warning unwired_export bloodjs_jit.JitGameHost.register_columns_checked',
+  'warning unwired_export bloodjs_jit.JitGameHost.set_limits',
+  'warning unwired_export bloodjs_jit.compile_baseline_in_slab',
+  'warning unwired_export bloodjs_jit.eval_deferred',
+  // Preserve the existing public signatures and value semantics.
+  'advice bool_param_flag bloodjs.Vm.push_materialized_jit_frame',
+  'advice bool_param_flag bloodjs_jit.FnAsm.enter_min',
+  'advice bool_param_flag bloodjs_jit.FnAsm.leave_min',
+  'advice large_copy_struct bloodjs_jit.Lay',
+]);
+
+const files = process.argv.slice(2);
+if (!files.length) throw new Error('Pass the Blood source files to check');
+const result = spawnSync('blood', ['lint', '--json', ...files], {
+  encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 16 * 1024 * 1024,
+});
+if (result.error) throw result.error;
+const report = JSON.parse(result.stdout);
+if (report.schema_version !== 1 || !Array.isArray(report.findings) ||
+    report.count !== report.findings.length || report.errors !== 0 ||
+    report.warnings + report.advice !== report.count ||
+    result.status !== (report.warnings > 0 ? 1 : 0)) {
+  console.error(result.stdout);
+  throw new Error('Blood lint failed or returned an unexpected report');
+}
+
+let added = 0;
+for (const finding of report.findings) {
+  const {severity, rule, def_name, span, message} = finding;
+  // A duplicate on a previously reviewed declaration is new, too.
+  if (expected.delete(`${severity} ${rule} ${def_name}`)) continue;
+  console.error(`${span.file}:${span.line}:${span.col} ${severity} [${rule}] ${def_name} — ${message}`);
+  added++;
+}
+console.log(`Blood lint found ${added} new and ${report.count - added} known public API findings`);
+if (added) process.exitCode = 1;
