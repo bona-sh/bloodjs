@@ -195,6 +195,7 @@ priv const STEP_GEN_DONE: u8 = 2u8
 priv const YIELD_LOOP_BAIL: u8 = 0u8
 priv const YIELD_LOOP_YIELDED: u8 = 1u8
 priv const YIELD_LOOP_PUSHED: u8 = 2u8
+priv const YIELD_LOOP_HOT: u8 = 3u8
 
 /// Allocate or recycle an `AsyncCont` slot, preserving its preallocated `saved_regs`/`saved_tries` buffers.
 @inline(always)
@@ -471,6 +472,52 @@ priv fn step_star_chain(
     (STEP_GEN_PUSHED, g_cl, g_pr, to, g_this, g_pc)
 }
 
+/// Run a straight, effect-free prefix of the consumer in its own register
+/// window. Each operation commits once. On a call, coercion, check or branch
+/// the VM resumes at that very instruction, with the generator suspended.
+/// Reaching the original iterator step needs no suspension or chain walk.
+@inline(never)
+priv fn consume_yield(code: [u64], mut regs: [u64], start: u64, end: u64, step: u64) -> u64 {
+    let at: u64 = start
+    while at < end {
+        let ins: u64 = code[at]
+        let a: u64 = dec_a(ins)
+        if a == step || a == step + 1u64 { break }
+        let op: u8 = dec_op(ins)
+        match op {
+            OP_MOVE => regs[a] = regs[dec_b(ins)],
+            OP_LOAD_INT => regs[a] = TAG_INT | dec_imm(ins).to_u64(),
+            OP_NOP => {},
+            OP_ADD | OP_SUB | OP_MUL | OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_FMADD | OP_FMADD_L => {
+                let (x, y) = (regs[dec_b(ins)], regs[dec_c(ins)])
+                if !is_int(x) || !is_int(y) { break }
+                let (l, r) = (as_i32_raw(x), as_i32_raw(y))
+                match op {
+                    OP_MUL => regs[a] = mul_int(l, r),
+                    OP_BIT_AND => regs[a] = val_int(l & r),
+                    OP_BIT_OR => regs[a] = val_int(l | r),
+                    OP_BIT_XOR => regs[a] = val_int(l ^ r),
+                    _ => {
+                        let z: i64 = 0i64
+                        if op == OP_ADD { z = l.to_i64() + r.to_i64() }
+                        else if op == OP_SUB { z = l.to_i64() - r.to_i64() }
+                        else {
+                            let add: u64 = regs[dec_imm(ins).to_u64() & 255u64]
+                            if !is_int(add) { break }
+                            z = l.to_i64() * r.to_i64() + as_i32_raw(add).to_i64()
+                        }
+                        if z < -2_147_483_648i64 || z > 2_147_483_647i64 { break }
+                        regs[a] = val_int(z.to_i32())
+                    },
+                }
+            },
+            _ => break,
+        }
+        at += 1u64
+    }
+    at
+}
+
 /// Handle `OP_YIELD` (`YIELD_VALUE` or `YIELD_STAR` on untouched sync generator) directly inside `vm_exec_frame`.
 /// Returns `(status, next_cl, next_pr, next_base, next_this, next_pc)`. On `YIELD_LOOP_BAIL`, nothing changed.
 @inline(never)
@@ -482,6 +529,8 @@ priv fn yield_in_loop(
     top: u64,
     base: u64,
     pc: u64,
+    unlimited: bool,
+    hot_limit: u32,
 ) -> (u8, u64, u64, u64, u64, u64) {
     let gn: u64 = vm.gen_frames.len()
     let gf: GenFrame = vm.gen_frames[gn - 1u64]
@@ -492,34 +541,56 @@ priv fn yield_in_loop(
     let ykind: u64 = dec_c(ins)
     if ykind == YIELD_VALUE {
         let v: u64 = all[base + dec_a(ins)]
-        put_aside_all(mut vm, all, gf.gen_oid, CONT_YIELD, top, pc, dec_a(ins).to_u8())
-        // Pop the active leaf and any outer `yield*` wrappers, restoring outer wrappers to `CONT_STAR`
-        let root: GenFrame = gf
-        let k: u64 = gn
-        while k > 0u64 {
-            k -= 1u64
-            let e: GenFrame = vm.gen_frames[k]
-            if k < gn - 1u64 {
-                let eci: u32 = vm.objects[e.gen_oid.to_u64()].cont
-                if eci != NO_PID { vm.async_conts[eci.to_u64()].kind = CONT_STAR }
-            }
-            if !e.is_star {
-                root = e
-                break
-            }
-        }
-        vm.gen_frames.truncate(k)
+        let k: u64 = gn - 1u64
+        while k > 0u64 && vm.gen_frames[k].is_star { k -= 1u64 }
+        let root: GenFrame = vm.gen_frames[k]
         let li: u64 = root.list_aid.to_u64()
         vm.arrays[li].elems[0] = v
         gc_wrote_arr(mut vm, li, v)
-        set_hidden_slot(mut vm, root.rec_oid, REC_DONE, VAL_FALSE)
         let caller: CallFrame = vm.frames[top - 1u64]
         let cbase: u64 = caller.base
-        all[cbase + root.step_reg.to_u64() + 2u64] = val_int(0i32)
-        let next_pc: u64 = root.body_pc.to_u64()
+        let step: u64 = root.step_reg.to_u64()
+        all[cbase + step + 2u64] = val_int(0i32)
+        let body: u64 = root.body_pc.to_u64()
+        let next_pc: u64 = body
         if root.elem_dst != 255u8 {
             all[cbase + root.elem_dst.to_u64()] = v
             next_pc += 1u64
+            // Only the unmetered interpreter may elide yield and step checks.
+            // Neither a long chain nor a replaced list can skip step_star_chain.
+            if unlimited && gn - k <= 32u64 && caller.pc > next_pc && caller.pc - next_pc <= 16u64
+                && all[cbase + step + 1u64] == val_arr(root.list_aid) && all[cbase + step] != val_arr(root.list_aid)
+            {
+                let pid: u64 = caller.proto_id.to_u64()
+                let code: [u64] = if hot_limit == 0u32 { protos[pid].fast.view_of() } else { protos[pid].ufast.view_of() }
+                let end: u64 = caller.pc - 1u64
+                if end < code.len() && dec_op(code[end]) == F_OF_ELEM && dec_a(code[end]) == step && dec_imm(code[end]).to_u64() == body {
+                    let regs: [u64] = all.slice_mut(cbase, cbase + caller.max_regs.to_u64())
+                    next_pc = consume_yield(code, mut regs, next_pc, end, step)
+                    if next_pc == end {
+                        let leaf: CallFrame = vm.frames[top]
+                        all[base + dec_a(ins)] = VAL_UNDEFINED
+                        let resume: u64 = dec_imm(ins).to_u64()
+                        vm.frames[top].pc = resume
+                        return (YIELD_LOOP_PUSHED, leaf.closure_id.to_u64(), leaf.proto_id.to_u64(), base, leaf.this_val, resume)
+                    }
+                }
+            }
+        }
+        put_aside_all(mut vm, all, gf.gen_oid, CONT_YIELD, top, pc, dec_a(ins).to_u8())
+        for i in k..gn - 1u64 {
+            let eci: u32 = vm.objects[vm.gen_frames[i].gen_oid.to_u64()].cont
+            if eci != NO_PID { vm.async_conts[eci.to_u64()].kind = CONT_STAR }
+        }
+        vm.gen_frames.truncate(k)
+        set_hidden_slot(mut vm, root.rec_oid, REC_DONE, VAL_FALSE)
+        // The producer is now fully suspended. A fused first load from
+        // the private iterator list can be replayed at the loop header.
+        if hot_limit != 0u32 && unlimited && gn == k + 1u64 && !caller.is_ctor
+            && (next_pc == body || (root.elem_dst != 255u8 && next_pc == body + 1u64
+                && (root.elem_dst.to_u64() < step || root.elem_dst.to_u64() > step + 2u64)))
+            && loop_is_hot(mut vm, caller.proto_id.to_u64(), body, hot_limit) {
+            return (YIELD_LOOP_HOT, caller.closure_id.to_u64(), caller.proto_id.to_u64(), cbase, caller.this_val, body)
         }
         return (YIELD_LOOP_YIELDED, caller.closure_id.to_u64(), caller.proto_id.to_u64(), cbase, caller.this_val, next_pc)
     }

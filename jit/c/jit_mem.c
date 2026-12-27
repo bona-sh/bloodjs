@@ -698,8 +698,10 @@ uint64_t bjs_jit_ask_at(void) { return (uint64_t)(uintptr_t)bjs_jit_ask; }
 // ---------------------------------------------------------------------------
 
 #define BJS_VAL_UNDEFINED 0xFFF9000000000000ULL
+#define BJS_VAL_FALSE     0xFFF9000000000002ULL
 #define BJS_VAL_TRUE      0xFFF9000000000003ULL
 #define BJS_VAL_TDZ       0xFFF9000000000004ULL
+#define BJS_TAG_BASE      0xFFF8000000000000ULL
 #define BJS_TAG_PRIM      0xFFF9000000000000ULL
 #define BJS_TAG_INT       0xFFFA000000000000ULL
 #define BJS_TAG_STR       0xFFFB000000000000ULL
@@ -707,6 +709,7 @@ uint64_t bjs_jit_ask_at(void) { return (uint64_t)(uintptr_t)bjs_jit_ask; }
 #define BJS_TAG_FN        0xFFFF000000000000ULL
 #define BJS_TAG_BIG       0xFFFF000200000000ULL
 #define BJS_TA_MAP_TOP    0xFFFE0006ULL
+#define BJS_TA_SET_TOP    0xFFFE0007ULL
 #define BJS_GC_DIRTY      3u
 
 // State word indices matching jit/hot.blood
@@ -720,6 +723,24 @@ uint64_t bjs_jit_ask_at(void) { return (uint64_t)(uintptr_t)bjs_jit_ask; }
 #define BJS_ST_DIRTY_LEN      3895
 #define BJS_ST_KEYS           3910
 #define BJS_ST_ADD_CACHE      4256
+#define BJS_ST_APPEND         4294
+#define BJS_ST_SETS           4300
+#define BJS_ST_MAP_ORDER      4320
+#define BJS_ST_GEN_LIST       4417
+#define BJS_ST_CURSOR         4421
+#define BJS_ST_GROWN          3999
+#define BJS_ST_ASCII_ORDER    4425
+#define BJS_ST_LAY_O_PROTO    4553
+#define BJS_ST_CTORS          4554
+#define BJS_ST_LAY_O_CAP      4560
+#define BJS_ST_LAY_O_IS_PROTO 4561
+#define BJS_ST_MISSING        4880
+#define BJS_ST_FIELDS         5904
+#define BJS_ST_LAY_S_OWNER    4567
+#define BJS_ST_TRANSITIONS    4562
+#define BJS_ST_SLICES         4624
+#define BJS_ST_ROOT           14
+#define BJS_ST_MAP_HINTS      4352
 #define BJS_ST_MAPS           4257
 #define BJS_ST_MAPS_N         4258
 #define BJS_ST_INTERNED_N     4259
@@ -758,7 +779,9 @@ void bjs_jit_buf_zero(uint64_t addr, uint64_t bytes) {
 
 static inline uint64_t bjs_add_set(uint64_t left, uint64_t right) {
     uint64_t h = (left * 0x9E3779B97F4A7C15ULL) ^ (right * 0xBF58476D1CE4E5B9ULL);
-    return (h ^ (h >> 32)) & 2047ULL;
+    // Whole numbers held as doubles can have 44 or more trailing
+    // zero bits. Mix the top 11 bits of the products into the set too.
+    return (h ^ (h >> 53)) & 2047ULL;
 }
 
 void bjs_jit_add_put(uint64_t cache_ptr, uint64_t left, uint64_t right, uint64_t res) {
@@ -787,8 +810,74 @@ uint64_t bjs_jit_add_lookup(uint64_t st_ptr, uint64_t left, uint64_t right) {
     return BJS_VAL_TDZ;
 }
 
+// Append only into space already granted to the unique owner. The
+// interpreter flushes the bytes at the next VM operation or side exit.
+// Other strings, numbers needing JS formatting and self-aliases miss
+// without changing either the buffer or its visible UTF-16 length.
+static uint64_t bjs_jit_append(uint64_t st_ptr, uint64_t left, uint64_t right) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    uint64_t *out = st + BJS_ST_APPEND;
+    if (!out[0] || out[0] != left || right == left) return BJS_VAL_TDZ;
+    const uint8_t *src;
+    uint8_t digits[12];
+    size_t n;
+    if ((right >> 32) == (BJS_TAG_STR >> 32)) {
+        uint32_t id = (uint32_t)right;
+        if (id >= st[BJS_ST_STR_TAB_N]) return BJS_VAL_TDZ;
+        const uint64_t *tab = (const uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB];
+        const uint64_t *s = tab + 2ULL * id;
+        if (s[0] <= 1 || s[1] >= 128) return BJS_VAL_TDZ;
+        if (s[1] == 0) return left;
+        src = (const uint8_t *)(uintptr_t)s[0];
+        n = (size_t)s[1];
+    } else {
+        int32_t i;
+        if ((right >> 32) == (BJS_TAG_INT >> 32)) {
+            i = (int32_t)right;
+        } else {
+            // Reject non-numeric tags and non-finite values before conversion.
+            if (((right >> 52) & 0x7ff) == 0x7ff) return BJS_VAL_TDZ;
+            double d;
+            memcpy(&d, &right, sizeof d);
+            if (!(d >= INT32_MIN && d <= INT32_MAX) || (double)(int32_t)d != d)
+                return BJS_VAL_TDZ;
+            i = (int32_t)d;
+        }
+        uint32_t rem = i < 0 ? 0u - (uint32_t)i : (uint32_t)i;
+        n = 0;
+        do {
+            digits[sizeof digits - ++n] = (uint8_t)('0' + rem % 10u);
+            rem /= 10u;
+        } while (rem != 0);
+        if (i < 0) digits[sizeof digits - ++n] = '-';
+        src = digits + sizeof digits - n;
+    }
+    if (out[1] + n > out[2]) return BJS_VAL_TDZ;
+    memcpy((uint8_t *)(uintptr_t)out[3] + out[1], src, n);
+    out[1] += n;
+    *(uint32_t *)(uintptr_t)out[4] += (uint32_t)n;
+    return left;
+}
+uint64_t bjs_jit_append_at(void) { return (uint64_t)(uintptr_t)bjs_jit_append; }
+
+// The JIT guards lo <= hi <= the ASCII byte count. Empty string is +0.
+// Restrict the fast path to integers that need no rounding or overflow test.
+static int64_t bjs_jit_decimal(uint64_t ptr, uint64_t lo, uint64_t hi) {
+    const unsigned char *s = (const unsigned char *)(uintptr_t)ptr;
+    if (hi - lo > 9) return -1;
+    int64_t n = 0;
+    for (uint64_t i = lo; i < hi; ++i) {
+        unsigned d = (unsigned)s[i] - '0';
+        if (d > 9) return -1;
+        n = 10 * n + d;
+    }
+    return n;
+}
+
+uint64_t bjs_jit_decimal_at(void) { return (uint64_t)(uintptr_t)bjs_jit_decimal; }
+
 // Compare two ASCII strings via ST_STR_TAB: returns -1, 0, +1; 2 = uncached (stored in ST_TAV); 3 = non-string or non-ASCII.
-int64_t bjs_jit_str_cmp(uint64_t st_ptr, uint64_t a, uint64_t b) {
+static inline int64_t bjs_string_order(uint64_t st_ptr, uint64_t a, uint64_t b, int locale) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     if ((a >> 32) != (BJS_TAG_STR >> 32) || (b >> 32) != (BJS_TAG_STR >> 32)) return 3;
     if (a == b) return 0;
@@ -804,12 +893,100 @@ int64_t bjs_jit_str_cmp(uint64_t st_ptr, uint64_t a, uint64_t b) {
     uint64_t la = tab[2 * aid + 1];
     uint64_t lb = tab[2 * bid + 1];
     uint64_t m = la < lb ? la : lb;
+    if (locale) {
+        // Same primary and case weights as compare_ascii. Control characters
+        // with no weight can change alignment, so defer to full collation.
+        const uint64_t *weights = st + BJS_ST_ASCII_ORDER;
+        const uint8_t *x = (const uint8_t *)(uintptr_t)pa;
+        const uint8_t *y = (const uint8_t *)(uintptr_t)pb;
+        int cases = 0;
+        for (uint64_t i = 0; i < m; i++) {
+            if ((x[i] | y[i]) >= 128) return 3;
+            uint64_t wx = weights[x[i]], wy = weights[y[i]];
+            if (!wx || !wy) return 3;
+            if (wx != wy) return wx < wy ? -1 : 1;
+            if (x[i] != y[i] && !cases) cases = x[i] > y[i] ? -1 : 1;
+        }
+        if (la == lb) return cases;
+        uint8_t next = la > lb ? x[m] : y[m];
+        if (next >= 128 || !weights[next]) return 3;
+        return la > lb ? 1 : -1;
+    }
     if (m > 0) {
         int c = memcmp((const void *)(uintptr_t)pa, (const void *)(uintptr_t)pb, (size_t)m);
         if (c != 0) return c < 0 ? -1 : 1;
     }
     return la < lb ? -1 : (la > lb ? 1 : 0);
 }
+
+int64_t bjs_jit_str_cmp(uint64_t st_ptr, uint64_t a, uint64_t b) {
+    return bjs_string_order(st_ptr, a, b, 0);
+}
+
+static int64_t bjs_jit_locale(uint64_t st_ptr, uint64_t a, uint64_t b) {
+    return bjs_string_order(st_ptr, a, b, 1);
+}
+uint64_t bjs_jit_locale_at(void) { return (uint64_t)(uintptr_t)bjs_jit_locale; }
+
+// Polymorphic primitive comparison. Modes 0, 1, 2 are ===, <, <=.
+// Relational comparisons needing conversion and heap BigInts stay in the VM.
+static uint64_t bjs_jit_compare(uint64_t state, uint64_t a, uint64_t b, uint64_t mode) {
+    int ax = (a >> 32) == (BJS_TAG_INT >> 32);
+    int bx = (b >> 32) == (BJS_TAG_INT >> 32);
+    if ((ax || a < BJS_TAG_BASE) && (bx || b < BJS_TAG_BASE)) {
+        double x, y;
+        if (ax) x = (int32_t)a;
+        else memcpy(&x, &a, sizeof x);
+        if (bx) y = (int32_t)b;
+        else memcpy(&y, &b, sizeof y);
+        // Signed zeros compare equal, and all three tests reject NaN.
+        int yes = mode == 0 ? x == y : mode == 1 ? x < y : x <= y;
+        return yes ? BJS_VAL_TRUE : BJS_VAL_FALSE;
+    }
+    if ((a >> 32) == (BJS_TAG_STR >> 32) && (b >> 32) == (BJS_TAG_STR >> 32)) {
+        int64_t cmp = bjs_jit_str_cmp(state, a, b);
+        if (cmp > 1) {
+            // The slow path refreshes both entries before resuming.
+            ((uint64_t *)(uintptr_t)state)[BJS_ST_TAV] = 0;
+            return BJS_VAL_TDZ;
+        }
+        int yes = mode == 0 ? cmp == 0 : mode == 1 ? cmp < 0 : cmp <= 0;
+        return yes ? BJS_VAL_TRUE : BJS_VAL_FALSE;
+    }
+    if (mode != 0) return BJS_VAL_TDZ;
+    if (a == b) return BJS_VAL_TRUE;
+    if (a >= BJS_TAG_BIG && b >= BJS_TAG_BIG) return BJS_VAL_TDZ;
+    return BJS_VAL_FALSE;
+}
+
+// Math.min/max on the dense argument list of a spread. The caller
+// already checked the function identity. No coercion can run here.
+// Return double bits, with a single sentinel outside the double range.
+static uint64_t bjs_jit_extrema(uint64_t ptr, uint64_t n, uint64_t low) {
+    const uint64_t *args = (const uint64_t *)(uintptr_t)ptr;
+    if (n > 4096) return BJS_VAL_TDZ;
+    double result = low ? INFINITY : -INFINITY;
+    int nan_seen = 0;
+    for (uint64_t i = 0; i < n; ++i) {
+        uint64_t v = args[i];
+        double x;
+        if ((v >> 32) == (BJS_TAG_INT >> 32)) x = (int32_t)v;
+        else if (v < BJS_TAG_BASE) memcpy(&x, &v, sizeof x);
+        else return BJS_VAL_TDZ;
+        // A NaN does not suppress later user-defined conversions.
+        nan_seen |= isnan(x);
+        if ((low ? x < result : x > result) ||
+            (x == 0.0 && result == 0.0 && (low ? signbit(x) : !signbit(x)))) result = x;
+    }
+    if (nan_seen) return UINT64_C(0x7ff8000000000000);
+    uint64_t bits;
+    memcpy(&bits, &result, sizeof bits);
+    return bits;
+}
+
+uint64_t bjs_jit_extrema_at(void) { return (uint64_t)(uintptr_t)bjs_jit_extrema; }
+
+uint64_t bjs_jit_compare_at(void) { return (uint64_t)(uintptr_t)bjs_jit_compare; }
 
 void bjs_jit_put32(uint64_t a, uint32_t v) { *(uint32_t *)(uintptr_t)a = v; }
 
@@ -833,8 +1010,22 @@ static inline uint64_t bjs_canon_key(const uint64_t *st, uint64_t key) {
     return BJS_VAL_TDZ;
 }
 
+// Same seeded linear probe as KeyTable.place. The index of a missing key
+// is a free slot. The storage belongs to the VM for the entire probe.
+static inline uint64_t bjs_home(uint64_t mask, uint64_t s0, uint64_t s1, uint64_t ck) {
+    __uint128_t w = (__uint128_t)(ck ^ s0) * s1;
+    return ((uint64_t)w ^ (uint64_t)(w >> 64)) & mask;
+}
+
+static inline uint64_t bjs_place(const uint64_t *keys, uint64_t mask,
+                                  uint64_t s0, uint64_t s1, uint64_t ck) {
+    uint64_t i = bjs_home(mask, s0, s1, ck);
+    while (keys[i] != ck && keys[i] != BJS_VAL_TDZ) i = (i + 1ULL) & mask;
+    return i;
+}
+
 // The place of the value `key` has in a Map, in the Map as it is in memory now. 0: there is none, 1: ask the VM.
-static inline uint64_t *bjs_map_place(const uint64_t *st, uint64_t map_val, uint64_t key, uintptr_t *map) {
+static inline uint64_t *bjs_map_place(uint64_t *st, uint64_t map_val, uint64_t key, uintptr_t *map, uint64_t *empty, uint64_t *canonical) {
     if ((map_val >> 32) != BJS_TA_MAP_TOP) return (uint64_t *)1;
     uint64_t mid = map_val & 0xFFFFFFFFULL;
     if (mid >= st[BJS_ST_MAPS_N]) return (uint64_t *)1;
@@ -844,27 +1035,205 @@ static inline uint64_t *bjs_map_place(const uint64_t *st, uint64_t map_val, uint
     if (n == 0) return (uint64_t *)1;
     uint64_t ck = bjs_canon_key(st, key);
     if (ck == BJS_VAL_TDZ) return (uint64_t *)1;
-    const uint64_t *keys = *(uint64_t *const *)(m + lay[1]);
-    __uint128_t w = (__uint128_t)(ck ^ *(const uint64_t *)(m + lay[5])) * (__uint128_t)*(const uint64_t *)(m + lay[6]);
-    uint64_t i = ((uint64_t)w ^ (uint64_t)(w >> 64)) & (n - 1ULL);
-    while (keys[i] != ck && keys[i] != BJS_VAL_TDZ) i = (i + 1ULL) & (n - 1ULL);
-    if (keys[i] == BJS_VAL_TDZ) return (uint64_t *)0;
+    // Only remember an index, never an address. Recheck both length
+    // and key on the current Map, including after deletions, compaction,
+    // a GC, or a change of receiver. Holes cannot equal a valid key.
+    const uint64_t *order = st + BJS_ST_MAP_ORDER;
+    uint64_t *hint = st + BJS_ST_MAP_HINTS + (ck & 63ULL);
+    uint64_t at = *hint;
+    if (at >= *(const uint64_t *)(m + order[1]) ||
+        (*(uint64_t *const *)(m + order[0]))[at] != ck) {
+        const uint64_t *keys = *(uint64_t *const *)(m + lay[1]);
+        uint64_t i = bjs_place(keys, n - 1ULL, *(const uint64_t *)(m + lay[5]),
+                               *(const uint64_t *)(m + lay[6]), ck);
+        if (keys[i] == BJS_VAL_TDZ) {
+            if (empty) { *empty = i; *canonical = ck; *map = m; }
+            return (uint64_t *)0;
+        }
+        at = (*(uint64_t *const *)(m + lay[3]))[i];
+        *hint = at;
+    }
     *map = m;
-    return *(uint64_t *const *)(m + lay[4]) + (*(uint64_t *const *)(m + lay[3]))[i];
+    return *(uint64_t *const *)(m + lay[4]) + at;
+}
+
+uint64_t bjs_jit_table_has(uint64_t st_ptr, uint64_t tab, uint64_t key) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    if ((tab >> 32) == BJS_TA_SET_TOP) {
+        const uint64_t *lay = st + BJS_ST_SETS;
+        uint64_t id = (uint32_t)tab;
+        if (id >= lay[18]) return BJS_VAL_TDZ;
+        uintptr_t m = lay[17] + id * lay[0];
+        uint64_t n = *(uint64_t *)(m + (intptr_t)lay[2]);
+        if (!n) return BJS_VAL_FALSE;
+        uint64_t ck = bjs_canon_key(st, key);
+        if (ck == BJS_VAL_TDZ) return BJS_VAL_TDZ;
+        const uint64_t *keys = *(const uint64_t **)(m + (intptr_t)lay[1]);
+        uint64_t i = bjs_place(keys, n - 1, *(uint64_t *)(m + (intptr_t)lay[5]),
+                              *(uint64_t *)(m + (intptr_t)lay[6]), ck);
+        return keys[i] == ck ? BJS_VAL_TRUE : BJS_VAL_FALSE;
+    }
+    uintptr_t m = 0;
+    const uint64_t *p = bjs_map_place(st, tab, key, &m, NULL, NULL);
+    if ((uintptr_t)p == 1) return BJS_VAL_TDZ;
+    return p == NULL ? BJS_VAL_FALSE : BJS_VAL_TRUE;
 }
 
 uint64_t bjs_jit_map_get(uint64_t st_ptr, uint64_t map_val, uint64_t key) {
     uintptr_t m = 0;
-    const uint64_t *p = bjs_map_place((const uint64_t *)(uintptr_t)st_ptr, map_val, key, &m);
+    const uint64_t *p = bjs_map_place((uint64_t *)(uintptr_t)st_ptr, map_val, key, &m, NULL, NULL);
     if ((uintptr_t)p <= 1) return p == NULL ? BJS_VAL_UNDEFINED : BJS_VAL_TDZ;
     return *p;
 }
 
+// The base of a Map is &charged[0]. The addresses below are offsets
+// discovered in layout.blood. No pointer into a table survives a call.
+static inline uint64_t *bjs_map_field(uintptr_t m, uint64_t offset) {
+    return (uint64_t *)(m + (intptr_t)offset);
+}
+
+// Grow only within storage the VM already owns. Leave reallocation,
+// marking a visited table, and any reordering to the VM.
+static inline uint64_t bjs_table_insert(uint64_t *st, uint64_t map_val, uintptr_t m,
+                                      uint64_t i, uint64_t ck, uint64_t val, int set) {
+    const uint64_t *order = st + BJS_ST_MAP_ORDER;
+    const uint64_t *lay = st + (set ? BJS_ST_SETS : BJS_ST_LAY_MAP);
+    const uint64_t *o = set ? lay + 8 : order;
+    uint64_t *count = bjs_map_field(m, o[2]);
+    uint64_t *len = bjs_map_field(m, o[1]);
+    uint64_t *vlen = set ? NULL : bjs_map_field(m, o[4]);
+    uint64_t *slen = bjs_map_field(m, o[7]);
+    uint64_t n = *len, bytes = order[9], grown = st[BJS_ST_GROWN];
+    if ((map_val == order[12] && n >= INT32_MAX) || *(uint8_t *)(m + (intptr_t)lay[7]) == (uint8_t)st[BJS_ST_EPOCH] ||
+        *count >= *bjs_map_field(m, lay[2]) / 2 ||
+        n >= *bjs_map_field(m, o[3]) || (!set && (n != *vlen || n >= *bjs_map_field(m, o[5]))) ||
+        grown >= order[11] || bytes > order[11] - grown) return BJS_VAL_TDZ;
+    if (*slen) {
+        if (*slen != n + 1 || *slen >= *bjs_map_field(m, o[8])) return BJS_VAL_TDZ;
+        uint64_t *seqs = *(uint64_t **)(m + (intptr_t)o[6]);
+        if (seqs[n] == UINT64_MAX) return BJS_VAL_TDZ;
+        seqs[n + 1] = seqs[n] + 1;
+        *slen = n + 2;
+    }
+    (*(uint64_t **)(m + (intptr_t)lay[1]))[i] = ck;
+    (*(uint64_t **)(m + (intptr_t)lay[3]))[i] = n;
+    (*(uint64_t **)(m + (intptr_t)o[0]))[n] = ck;
+    if (!set) {
+        (*(uint64_t **)(m + (intptr_t)lay[4]))[n] = val;
+        *vlen = n + 1;
+        st[BJS_ST_MAP_HINTS + (ck & 63)] = n;
+    }
+    *len = n + 1;
+    // Iteration observes keys appended before exhaustion. No data moved.
+    if (map_val == order[12]) st[BJS_ST_CURSOR] = n + 1;
+    (*count)++;
+    *(uint64_t *)m += bytes;
+    st[BJS_ST_GROWN] = grown + bytes;
+    return map_val;
+}
+
+// Consume one position in an ordered Map/Set loop. All three addresses
+// are bound on entry. The driver clears length on an invalidating call
+// and publishes the new position and the list write barrier on exit.
+static uint64_t bjs_jit_cursor_next(uint64_t st_ptr) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    uint64_t *c = st + BJS_ST_CURSOR;
+    const uint64_t *keys = (const uint64_t *)(uintptr_t)c[1];
+    uint64_t p = c[3];
+    while (p < c[0] && keys[p] == BJS_VAL_TDZ) ++p;
+    if (p >= c[0]) return 0;
+    *(uint64_t *)(uintptr_t)st[BJS_ST_GEN_LIST] = ((const uint64_t *)(uintptr_t)c[2])[p];
+    c[3] = p + 1;
+    return 1;
+}
+uint64_t bjs_jit_cursor_next_at(void) { return (uint64_t)(uintptr_t)bjs_jit_cursor_next; }
+
+static uint64_t bjs_jit_set_add(uint64_t st_ptr, uint64_t tab, uint64_t key) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    const uint64_t *lay = st + BJS_ST_SETS;
+    uint64_t id = (uint32_t)tab;
+    if ((tab >> 32) != BJS_TA_SET_TOP || id >= lay[18]) return BJS_VAL_TDZ;
+    uintptr_t m = lay[17] + id * lay[0];
+    uint64_t n = *bjs_map_field(m, lay[2]);
+    if (!n) return BJS_VAL_TDZ;
+    uint64_t ck = bjs_canon_key(st, key);
+    if (ck == BJS_VAL_TDZ) return BJS_VAL_TDZ;
+    uint64_t *keys = *(uint64_t **)(m + (intptr_t)lay[1]);
+    uint64_t i = bjs_place(keys, n - 1, *bjs_map_field(m, lay[5]), *bjs_map_field(m, lay[6]), ck);
+    if (keys[i] != BJS_VAL_TDZ) return tab;
+    return bjs_table_insert(st, tab, m, i, ck, ck, 1);
+}
+
+// Unobserved .keys()/.values() iterator, with a single projection of
+// next(). The positions before the last first key stay holes until a VM
+// call compacts or clears the Map. Never retain an address across calls.
+static uint64_t bjs_jit_map_first(uint64_t st_ptr, uint64_t tab, uint64_t field) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    uint64_t mid = (uint32_t)tab;
+    if ((tab >> 32) != BJS_TA_MAP_TOP || mid >= st[BJS_ST_MAPS_N]) return BJS_VAL_TDZ;
+    uint64_t *o = st + BJS_ST_MAP_ORDER;
+    const uint64_t *lay = st + BJS_ST_LAY_MAP;
+    uintptr_t m = st[BJS_ST_MAPS] + mid * lay[0];
+    if (!*bjs_map_field(m, o[2])) return field == 2 ? BJS_VAL_TRUE : BJS_VAL_UNDEFINED;
+    if (field == 2) return BJS_VAL_FALSE;
+    uint64_t n = *bjs_map_field(m, o[1]);
+    const uint64_t *keys = *(uint64_t **)(m + (intptr_t)o[0]);
+    uint64_t p = o[13] == tab ? o[14] : 0;
+    while (p < n && keys[p] == BJS_VAL_TDZ) p++;
+    if (p >= n) return BJS_VAL_TDZ;
+    o[13] = tab;
+    o[14] = p;
+    return field == 0 ? keys[p] : (*(uint64_t **)(m + (intptr_t)lay[4]))[p];
+}
+
+static uint64_t bjs_jit_map_delete(uint64_t st_ptr, uint64_t map_val, uint64_t key) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    uint64_t mid = (uint32_t)map_val;
+    int set = (map_val >> 32) == BJS_TA_SET_TOP;
+    const uint64_t *order = st + BJS_ST_MAP_ORDER;
+    const uint64_t *lay = st + (set ? BJS_ST_SETS : BJS_ST_LAY_MAP);
+    const uint64_t *o = set ? lay + 8 : order;
+    if ((!set && (map_val >> 32) != BJS_TA_MAP_TOP) || mid >= (set ? lay[18] : st[BJS_ST_MAPS_N]) ||
+        map_val == order[12]) return BJS_VAL_TDZ;
+    uintptr_t m = (set ? lay[17] : st[BJS_ST_MAPS]) + mid * lay[0];
+    uint64_t n = *bjs_map_field(m, lay[2]);
+    if (!n) return BJS_VAL_FALSE;
+    uint64_t ck = bjs_canon_key(st, key);
+    if (ck == BJS_VAL_TDZ) return BJS_VAL_TDZ;
+    uint64_t *keys = *(uint64_t **)(m + (intptr_t)lay[1]);
+    uint64_t s0 = *bjs_map_field(m, lay[5]), s1 = *bjs_map_field(m, lay[6]);
+    uint64_t mask = n - 1;
+    uint64_t hole = bjs_place(keys, mask, s0, s1, ck);
+    if (keys[hole] == BJS_VAL_TDZ) return BJS_VAL_FALSE;
+    uint64_t *count = bjs_map_field(m, o[2]);
+    uint64_t len = *bjs_map_field(m, o[1]);
+    // Compaction and returning any previously retained bytes are VM work.
+    if ((len > 32 && (*count - 1) * 2 < len) || *(uint64_t *)m > order[10] + len * order[9]) return BJS_VAL_TDZ;
+    uint64_t *at = *(uint64_t **)(m + (intptr_t)lay[3]);
+    uint64_t index = at[hole];
+    // KeyTable.remove closes the linear probe cluster around the hole.
+    for (uint64_t j = (hole + 1) & mask; keys[j] != BJS_VAL_TDZ; j = (j + 1) & mask) {
+        uint64_t home = bjs_home(mask, s0, s1, keys[j]);
+        if (((j - home) & mask) >= ((j - hole) & mask)) {
+            keys[hole] = keys[j];
+            at[hole] = at[j];
+            hole = j;
+        }
+    }
+    keys[hole] = BJS_VAL_TDZ;
+    (*count)--;
+    (*(uint64_t **)(m + (intptr_t)o[0]))[index] = BJS_VAL_TDZ;
+    if (!set) (*(uint64_t **)(m + (intptr_t)lay[4]))[index] = BJS_VAL_UNDEFINED;
+    return BJS_VAL_TRUE;
+}
+
 uint64_t bjs_jit_map_set(uint64_t st_ptr, uint64_t map_val, uint64_t key, uint64_t val) {
-    const uint64_t *st = (const uint64_t *)(uintptr_t)st_ptr;
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     uintptr_t m = 0;
-    uint64_t *p = bjs_map_place(st, map_val, key, &m);
-    if ((uintptr_t)p <= 1) return BJS_VAL_TDZ;
+    uint64_t empty = 0, ck = 0;
+    uint64_t *p = bjs_map_place(st, map_val, key, &m, &empty, &ck);
+    if ((uintptr_t)p == 1) return BJS_VAL_TDZ;
+    if (!p) return bjs_table_insert(st, map_val, m, empty, ck, val, 0);
     // The collector has been here: it has to hear of what it might miss
     if (val >= BJS_TAG_STR && *(const uint8_t *)(m + st[BJS_ST_LAY_MAP + 7]) == (uint8_t)st[BJS_ST_EPOCH]) return BJS_VAL_TDZ;
     *p = val;
@@ -881,21 +1250,38 @@ static inline uint64_t bjs_find_shape_slot(const uint64_t *st, uintptr_t sh, uin
         __uint128_t w = (__uint128_t)(pair ^ st[BJS_ST_LINE_S0]) * (__uint128_t)st[BJS_ST_LINE_S1];
         uint64_t i = ((uint64_t)w ^ (uint64_t)(w >> 64)) & mask;
         while (lkeys[i] != pair && lkeys[i] != BJS_VAL_TDZ) i = (i + 1ULL) & mask;
-        if (lkeys[i] == BJS_VAL_TDZ) return UINT64_MAX;
+        if (lkeys[i] == BJS_VAL_TDZ) return UINT64_MAX - 1;
         return ((const uint64_t *)(uintptr_t)st[BJS_ST_LINE_AT])[i];
     }
     uint64_t n = *(const uint64_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEN]);
-    if (n == 0 || n > 64ULL) return UINT64_MAX;
+    if (n > 64ULL) return UINT64_MAX;
     const uint32_t *keys = *(const uint32_t *const *)(sh + (intptr_t)st[BJS_ST_LAY_S_KEYS]);
     uint32_t k32 = (uint32_t)kid;
     for (uint64_t j = 0; j < n; j++) {
         if (keys[j] == k32) return j;
     }
-    return UINT64_MAX;
+    return UINT64_MAX - 1;
+}
+
+// Shared shapes have immutable keys for the lifetime of their ids.
+// An owned shape can grow or reorder its keys in place. The driver
+// clears these weak pairs before the VM can reuse shared ids.
+static inline uint64_t bjs_cached_slot(uint64_t *st, uintptr_t sh, uint32_t sid, uint64_t kid) {
+    if (*(const uint32_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_OWNER]) != UINT32_MAX)
+        return bjs_find_shape_slot(st, sh, kid);
+    uint64_t key = ((uint64_t)sid << 32) | (kid + 1);
+    uint64_t *entry = st + BJS_ST_FIELDS + 2 * ((sid * 257u + kid) & 511);
+    if (entry[0] == key) return entry[1];
+    uint64_t slot = bjs_find_shape_slot(st, sh, kid);
+    if (slot != UINT64_MAX) {
+        entry[0] = key;
+        entry[1] = slot;
+    }
+    return slot;
 }
 
 uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val) {
-    const uint64_t *st = (const uint64_t *)(uintptr_t)st_ptr;
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     if ((obj_val >> 32) != (BJS_TAG_OBJ >> 32) || (key_val >> 32) != (BJS_TAG_STR >> 32)) return BJS_VAL_TDZ;
     uint64_t oid = obj_val & 0xFFFFFFFFULL;
     if (oid >= st[BJS_ST_OBJS_N] || oid == st[BJS_ST_GLOBAL_OID]) return BJS_VAL_TDZ;
@@ -908,8 +1294,18 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val) {
     if (sid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
     uintptr_t sh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)sid * st[BJS_ST_LAY_SH_SIZE]);
     if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return BJS_VAL_TDZ;
-    uint64_t slot = bjs_find_shape_slot(st, sh, kid);
-    if (slot >= *(const uint64_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_LEN])) return BJS_VAL_TDZ;
+    uint64_t slot = bjs_cached_slot(st, sh, sid, kid);
+    if (slot >= *(const uint64_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_LEN])) {
+        // UINT64_MAX means that the search was inconclusive (oversized
+        // shape or missing line table). Never turn that into a JS miss.
+        if (slot == UINT64_MAX) return BJS_VAL_TDZ;
+        uint64_t proof = st[BJS_ST_MISSING + ((kid + 1) & 1023)];
+        if ((uint32_t)proof != kid + 1 ||
+            *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_PROTO]) != UINT32_MAX ||
+            *(const uint32_t *)(uintptr_t)st[BJS_ST_ROOT] != (proof >> 32)) return BJS_VAL_TDZ;
+        for (int i = 0; i < 5; i++) if (st[BJS_ST_CTORS + i] == obj_val) return BJS_VAL_TDZ;
+        return BJS_VAL_UNDEFINED;
+    }
     const uint64_t *slots = *(const uint64_t *const *)(obj + (intptr_t)st[BJS_ST_LAY_O_SLOTS]);
     return slots[slot];
 }
@@ -928,8 +1324,29 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
     if (sid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
     uintptr_t sh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)sid * st[BJS_ST_LAY_SH_SIZE]);
     if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEVEL]) != 0 || *(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return BJS_VAL_TDZ;
-    uint64_t slot = bjs_find_shape_slot(st, sh, kid);
-    if (slot >= *(const uint64_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_LEN])) return BJS_VAL_TDZ;
+    uint64_t *len = (uint64_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_LEN]);
+    uint64_t slot = bjs_cached_slot(st, sh, sid, kid);
+    uint32_t next = 0;
+    if (slot >= *len) {
+        // Grow only into existing capacity. A hit describes a transition
+        // that the VM actually performed from this immutable shared shape.
+        if (sid >= st[BJS_ST_TRANSITIONS + 1]) return BJS_VAL_TDZ;
+        uint64_t entry = ((const uint64_t *)(uintptr_t)st[BJS_ST_TRANSITIONS])[sid];
+        if ((uint32_t)entry != kid + 1 || *len != *(const uint64_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEN]))
+            return BJS_VAL_TDZ;
+        uint64_t proof = st[BJS_ST_MISSING + ((kid + 1) & 1023)];
+        next = (uint32_t)(entry >> 32);
+        if ((uint32_t)proof != kid + 1 || !next || next >= st[BJS_ST_SHAPES_N] ||
+            *(const uint32_t *)(uintptr_t)st[BJS_ST_ROOT] != (proof >> 32) ||
+            *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_PROTO]) != UINT32_MAX ||
+            *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_IS_PROTO]) ||
+            *len >= *(const uint64_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_CAP]))
+            return BJS_VAL_TDZ;
+        for (int i = 0; i < 5; i++) if (st[BJS_ST_CTORS + i] == obj_val) return BJS_VAL_TDZ;
+        uint64_t room = st[BJS_ST_MAP_ORDER + 11];
+        if (room < 8 || st[BJS_ST_GROWN] > room - 8) return BJS_VAL_TDZ;
+        slot = *len;
+    }
     if (val >= BJS_TAG_STR) {
         uint8_t *mp = (uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_MARK]);
         if (*mp == (uint8_t)st[BJS_ST_EPOCH]) {
@@ -942,6 +1359,13 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
     }
     uint64_t *slots = *(uint64_t **)(obj + (intptr_t)st[BJS_ST_LAY_O_SLOTS]);
     slots[slot] = val;
+    if (next) {
+        // objs_at uses the address of charged[0] as the object base.
+        *(uint64_t *)obj += 8;
+        st[BJS_ST_GROWN] += 8;
+        *(uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]) = next;
+        *len = slot + 1;
+    }
     return BJS_VAL_TRUE;
 }
 
@@ -968,7 +1392,21 @@ uint64_t bjs_jit_ctor_proto(uint64_t st_ptr, uint64_t fn_val) {
 }
 
 uint64_t bjs_jit_add_lookup_at(void) { return (uint64_t)(uintptr_t)bjs_jit_add_lookup; }
+uint64_t bjs_jit_table_has_at(void)  { return (uint64_t)(uintptr_t)bjs_jit_table_has; }
 uint64_t bjs_jit_map_get_at(void)    { return (uint64_t)(uintptr_t)bjs_jit_map_get; }
+// Hit only an exact primitive slice. Appended bytes may still be
+// private to native code until the next call into the driver.
+static uint64_t bjs_jit_slice_key(uint64_t st_ptr, uint64_t text, uint64_t start, uint64_t end) {
+    const uint64_t *st = (const uint64_t *)(uintptr_t)st_ptr;
+    const uint64_t *e = st + BJS_ST_SLICES + (text & 63u) * 4;
+    return e[0] != 0 && e[0] == text && e[1] == start && e[2] == end && st[BJS_ST_APPEND] != text
+        ? e[3] : BJS_VAL_TDZ;
+}
+uint64_t bjs_jit_slice_key_at(void) { return (uint64_t)(uintptr_t)bjs_jit_slice_key; }
+
+uint64_t bjs_jit_set_add_at(void)  { return (uint64_t)(uintptr_t)bjs_jit_set_add; }
+uint64_t bjs_jit_map_first_at(void) { return (uint64_t)(uintptr_t)bjs_jit_map_first; }
+uint64_t bjs_jit_map_delete_at(void) { return (uint64_t)(uintptr_t)bjs_jit_map_delete; }
 uint64_t bjs_jit_map_set_at(void)    { return (uint64_t)(uintptr_t)bjs_jit_map_set; }
 uint64_t bjs_jit_obj_get_at(void)    { return (uint64_t)(uintptr_t)bjs_jit_obj_get; }
 uint64_t bjs_jit_obj_set_at(void)    { return (uint64_t)(uintptr_t)bjs_jit_obj_set; }
