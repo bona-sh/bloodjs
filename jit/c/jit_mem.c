@@ -728,6 +728,7 @@ uint64_t bjs_jit_ask_at(void) { return (uint64_t)(uintptr_t)bjs_jit_ask; }
 #define BJS_ST_DIRTY_BUF      3890
 #define BJS_ST_STR_TAB        3892
 #define BJS_ST_STR_TAB_N      3893
+#define BJS_ST_STR_U16        3894
 #define BJS_ST_DIRTY_LEN      3895
 #define BJS_ST_KEYS           3910
 #define BJS_ST_ADD_CACHE      4256
@@ -935,6 +936,70 @@ static int64_t bjs_jit_locale(uint64_t st_ptr, uint64_t a, uint64_t b) {
     return bjs_string_order(st_ptr, a, b, 1);
 }
 uint64_t bjs_jit_locale_at(void) { return (uint64_t)(uintptr_t)bjs_jit_locale; }
+
+// A direct-mapped table of pure primitive conversions, indexed by the
+// exact VM request. Only the driver publishes entries. All strings in
+// the request and answer are immutable, and collection expires the IDs.
+#define BJS_ST_FORMATS 4600
+#define BJS_ST_ASK 3896
+typedef struct {
+    uint64_t request[12];
+    uint64_t epoch;
+    uint64_t result;
+} bjs_format_entry;
+
+static inline bjs_format_entry *bjs_format_slot(uint64_t *st) {
+    bjs_format_entry *table = (bjs_format_entry *)(uintptr_t)st[BJS_ST_FORMATS];
+    const uint64_t *q = st + BJS_ST_ASK;
+    if (!table || q[3] > 8) return NULL;
+    uint64_t h = q[0];
+    for (unsigned i = 1; i < 4 + q[3]; ++i)
+        h = (h ^ q[i]) * UINT64_C(0x9e3779b97f4a7c15);
+    return &table[h >> 54];
+}
+
+static uint64_t bjs_jit_formatted(uint64_t state) {
+    uint64_t *st = (uint64_t *)(uintptr_t)state;
+    const bjs_format_entry *e = bjs_format_slot(st);
+    const uint64_t *q = st + BJS_ST_ASK;
+    if (!e || e->epoch != st[BJS_ST_FORMATS + 1] ||
+        memcmp(e->request, q, (4 + q[3]) * sizeof(*q)) != 0)
+        return BJS_VAL_TDZ;
+    return e->result;
+}
+
+uint64_t bjs_jit_formatted_at(void) { return (uint64_t)(uintptr_t)bjs_jit_formatted; }
+uint64_t bjs_jit_format_alloc(void) { return bjs_jit_buf_alloc(1024 * sizeof(bjs_format_entry)); }
+
+void bjs_jit_format_put(uint64_t state, uint64_t result) {
+    uint64_t *st = (uint64_t *)(uintptr_t)state;
+    bjs_format_entry *e = bjs_format_slot(st);
+    const uint64_t *q = st + BJS_ST_ASK;
+    if (!e) return;
+    memcpy(e->request, q, (4 + q[3]) * sizeof(*q));
+    e->result = result;
+    e->epoch = st[BJS_ST_FORMATS + 1];
+}
+
+// ToBoolean cannot call user code. Like a direct string length load,
+// the operand is a live JS value and the length table stays pinned
+// during this unit, including while an ASCII append is in progress.
+static uint64_t bjs_jit_truth(uint64_t state, uint64_t v) {
+    if (v < BJS_TAG_BASE) {
+        uint64_t mag = v & UINT64_C(0x7fffffffffffffff);
+        return mag != 0 && mag <= UINT64_C(0x7ff0000000000000);
+    }
+    if (v >> 48 == BJS_TAG_PRIM >> 48) return v == BJS_VAL_TRUE;
+    if (v >> 48 == BJS_TAG_INT >> 48) return (uint32_t)v != 0;
+    if (v >> 48 == BJS_TAG_STR >> 48) {
+        const uint64_t *st = (const uint64_t *)(uintptr_t)state;
+        const uint32_t *len = (const uint32_t *)(uintptr_t)st[BJS_ST_STR_U16];
+        return len[(uint32_t)v] != 0;
+    }
+    return v != UINT64_C(0xffff800000000000); // the unique zero BigInt
+}
+
+uint64_t bjs_jit_truth_at(void) { return (uint64_t)(uintptr_t)bjs_jit_truth; }
 
 // Polymorphic primitive comparison. Modes 0, 1, 2 are ===, <, <=.
 // Relational comparisons needing conversion and heap BigInts stay in the VM.
