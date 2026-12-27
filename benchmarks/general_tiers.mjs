@@ -16,6 +16,7 @@ assert(programs.length > 0);
 const engines = [
   ['v8', process.execPath, []],
   ['vm', bin, ['--unlimited','--jitless','--jit-stats']],
+  ...(process.env.BASELINE ? [['before', resolve(process.env.BASELINE), ['--unlimited','--jit-stats']]] : []),
   ['native', bin, ['--unlimited','--jit-stats']],
 ];
 const n = Number(process.env.SAMPLES ?? 21);
@@ -61,27 +62,28 @@ try {
       const sorted = samples.slice().sort((a,b)=>a-b);
       row[key] = sorted[Math.floor(n/2)];
       if (key !== 'v8') {
-        const match = /jit attempted (\d+) compiled (\d+) hits (\d+) iterations (\d+) bailouts (\d+) calls (\d+)/.exec(r.stderr);
+        const match = /jit attempted (\d+) compiled (\d+) hits (\d+) iterations (\d+) bailouts (\d+) calls (\d+)(?: units (\d+) entries (\d+))?/.exec(r.stderr);
         assert(match, name + ' ' + r.stderr);
-        const [attempted, compiled, hits, iterations, bailouts, calls] = match.slice(1).map(Number);
-        if (key === 'vm') assert.equal(attempted+compiled+hits+iterations+bailouts+calls, 0);
-        else Object.assign(row, {attempted,compiled,hits,iterations,bailouts,calls});
+        const [attempted, compiled, hits, iterations, bailouts, calls, units, entries] = match.slice(1).map(v=>Number(v ?? 0));
+        if (key === 'vm') assert.equal(attempted+compiled+hits+iterations+bailouts+calls+units+entries, 0);
+        else if (key === 'native') Object.assign(row, {attempted,compiled,hits,iterations,bailouts,calls,units,entries});
       }
     }
-    for (const key of ['vm','native']) {
+    for (const [key] of engines.slice(1)) {
       for (const [trial, result] of values.v8.entries()) {
         assert.equal(values[key][trial], result, name + ' ' + key + ' call ' + trial);
       }
     }
     row.result = values.v8.at(-1).replace(/^[^:]+:/, '');
     rows.push(row);
-    console.log(name.padEnd(24), ...['v8','vm','native'].map(k=>row[k].toFixed(5).padStart(10)),
-      (row.native / row.v8).toFixed(2).padStart(7) + 'x', 'hits', row.hits);
+    console.log(name.padEnd(24), ...engines.map(([k])=>row[k].toFixed(5).padStart(10)),
+      (row.native / row.v8).toFixed(2).padStart(7) + 'x', 'hits', row.hits, 'entries', row.entries);
   }
   const mean = (a,b) => Math.exp(rows.reduce((sum,r)=>sum+Math.log(r[a]/r[b]),0)/rows.length);
   console.log(JSON.stringify({node:process.version, v8:process.versions.v8, warm, n, batch, checked: rows.length*engines.length*(warm+n)*batch,
-    nativeOverV8:mean('native','v8'), vmOverNative:mean('vm','native'), rows}));
-  console.log(rows.length, 'matched,', rows.filter(r=>r.hits>0).length, 'used the JIT,',
+    nativeOverV8:mean('native','v8'), vmOverNative:mean('vm','native'),
+    beforeOverNative:process.env.BASELINE ? mean('before','native') : undefined, rows}));
+  console.log(rows.length, 'matched,', rows.filter(r=>r.hits>0 || r.entries>0).length, 'used the JIT,',
     rows.filter(r=>r.native<r.v8).length, 'ahead of V8. Geomean time vs V8',
     mean('native','v8').toFixed(2) + 'x. Speedup vs VM',mean('vm','native').toFixed(2)+'x.');
 } finally {

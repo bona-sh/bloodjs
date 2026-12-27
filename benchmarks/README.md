@@ -29,6 +29,14 @@ Use `WARMUPS` and `SAMPLES` to change the interval counts. With `BATCH=8`, each 
 
 An optional second path supplies a different script suite. For example, run `node benchmarks/general_tiers.mjs ./bloodjs ./embedded.js` with the output of Pulse's embedded-module exporter. The suite defines `now()`, `say()` and `T.name = ...` for each zero-argument workload returning a primitive value. It must skip its own driver when `ONLY` is `"__none__"`. Loading the program is outside the timed intervals.
 
+Set `BASELINE` to a second BloodJS executable to time it alongside the other three engines. For example, to measure allocation removal on ARM64, build the two revisions with the same flags and run
+
+```sh
+BASELINE=./before WARMUPS=40 SAMPLES=31 node benchmarks/general_tiers.mjs ./after benchmarks/temporary_values.js
+```
+
+Five programs exercise short-lived records, tuples, inlined updates and rest arguments. The escaping records control publishes the objects and requires real storage. Keep this targeted suite separate from the 28 general programs. In the JSON, `beforeOverNative` above 1 means a speedup and `nativeOverV8` below 1 means BloodJS was faster. The CLI runs with `--unlimited`. The JIT counters include both warmup and measurement. A loop hit or a whole-function entry shows that some compiled code ran, without measuring how much time the program spent in it.
+
 ## How the engines are compared
 
 The BloodJS VM and all other engines run the same file, [`zomi_workloads.js`](zomi_workloads.js), unchanged. The JIT and `--aot` rows come from benchmark programs of their own, which run the same kernels from the same start. The engines take turns for several passes (six for the tables below), and each row keeps its fastest pass, which filters out other load on the machine.
