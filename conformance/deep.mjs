@@ -178,7 +178,8 @@ if (!jit) {
   for (const [name, [floor, make]] of chosen(nested)) {
     deepest(name, floor, n => {
       writeFileSync(file, make(n));
-      return limited(bin, file);
+      // The CLI accepts top-level await only in its async entry point.
+      return name === 'awaits' ? limited(bin, '--async', file) : limited(bin, file);
     });
   }
 }
