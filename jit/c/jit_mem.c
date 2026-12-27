@@ -618,12 +618,13 @@ typedef struct {
     uint64_t args[8];
     uint64_t answer;
     uint64_t room;       // the code's own memory; two words in front of what x29 points to are for its end
-    uint64_t spare[2];
+    uint64_t shapes, regs;  // ST_KEYS, ST_REGS in the VM state
     uint64_t host[20];   // registers of the other side while one of them runs, from byte 128
     uint64_t own[20];    // from byte 288
 } jit_ask;
 
-#define ASK_ROOM (64u * 1024u)
+// emit_code bounds each frame including its record and alignment.
+#define ASK_FRAME (16u * 1024u)
 
 #if defined(__aarch64__)
 
@@ -666,15 +667,22 @@ __attribute__((naked, noinline, used)) static void ask_end(uint64_t area) {
     __asm__ volatile("add x9, x0, #128\nmov x0, #0\n" ASK_TAKE "ret\n");
 }
 
-uint64_t bjs_jit_go(uint64_t fn, uint64_t *state, size_t n, uint64_t area) {
+uint64_t bjs_jit_go(uint64_t fn, uint64_t *state, size_t n, uint64_t area, uint64_t depth) {
     jit_ask *q = (jit_ask *)(state + area);
     (void)n;
     if (fn == 0) return 0;
-    if (q->room == 0) {
-        q->room = (uint64_t)(uintptr_t)malloc(ASK_ROOM);
-        if (q->room == 0) abort();
+    // Every private stack starts with its capacity. No state word
+    // outside the request itself is available for allocator metadata.
+    if (depth > 128u) abort();
+    size_t bytes = ASK_FRAME * (depth + 1u);
+    uint64_t *room = (uint64_t *)(uintptr_t)q->room;
+    if (!room || *room < bytes) {
+        room = realloc(room, sizeof(*room) + bytes);
+        if (!room) abort();
+        *room = bytes;
+        q->room = (uint64_t)(uintptr_t)room;
     }
-    uint64_t *f = (uint64_t *)(uintptr_t)(((q->room + 15) & ~(uint64_t)15) + 16);
+    uint64_t *f = (uint64_t *)(uintptr_t)((((uintptr_t)(room + 1) + 15) & ~(uintptr_t)15) + 16);
     f[-2] = (uint64_t)(uintptr_t)q;
     f[-1] = (uint64_t)(uintptr_t)ask_end;
     q->own[10] = (uint64_t)(uintptr_t)f;
@@ -685,7 +693,7 @@ uint64_t bjs_jit_go(uint64_t fn, uint64_t *state, size_t n, uint64_t area) {
 
 #else
 
-uint64_t bjs_jit_go(uint64_t fn, uint64_t *state, size_t n, uint64_t area) { (void)fn; (void)state; (void)n; (void)area; abort(); }
+uint64_t bjs_jit_go(uint64_t fn, uint64_t *state, size_t n, uint64_t area, uint64_t depth) { (void)fn; (void)state; (void)n; (void)area; (void)depth; abort(); }
 uint64_t bjs_jit_more(uint64_t area) { (void)area; abort(); }
 uint64_t bjs_jit_ask(uint64_t area) { (void)area; abort(); }
 
