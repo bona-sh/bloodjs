@@ -166,7 +166,7 @@ The slowest 1% of the game ticks took about 1.1 ms, garbage collection included.
 
 ## VM, AOT, and JIT
 
-The native `bloodjs` command starts scripts in the VM. On supported CPUs it automatically compiles eligible numeric loops, including nested loops with branches and calls to small arithmetic functions. It can also compile hot self-recursive integer functions. Use `--jitless` to keep the interpreter or `--jit-stats` to see how much code ran natively. The npm Wasm package and the portable Blood library use the VM. AOT runs only on request.
+The native `bloodjs` command starts scripts in the VM. On supported CPUs it automatically compiles eligible numeric loops, including nested loops with branches and calls to small arithmetic functions. It can also compile hot self-recursive integer functions. Use `--jitless` to keep the interpreter or `--jit-stats` to see how much code ran natively. `--jit-explain` lists, after the run, the functions and lines that took most time, and for each whether machine code ran there, why it did not or why it stopped (use it with `--unlimited`: scripts with a step limit stay in the interpreter). The npm Wasm package and the portable Blood library use the VM. AOT runs only on request.
 
 | Tier | Use it for | How it works |
 |---|---|---|
