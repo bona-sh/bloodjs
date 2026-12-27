@@ -334,6 +334,8 @@ let text: str = vm.with_view_bytes(view, from, to) { bytes => std.enc.base64_str
 let n: u64 = vm.with_view_bytes_mut(view, from, from + reply.len()) { out => std.slice.copy_bytes(mut out, reply) }?
 // decode(view, from, to, text): the text of a JavaScript string next to the bytes it goes into
 let n: Option<u64> = vm.with_text_into_view(text, view, from, to) { s, out => (try std.enc.base64_decode_into(s, .Standard, mut out)).ok() }?
+// compare(a, i, j, b, k, l)
+let order: std.Ordering = vm.with_two_views(.{ view: a, from: i, to: j }, .{ view: b, from: k, to: l }) { x, y => std.bytes.cmp(x, y) }?
 ```
 
 The callback cannot use the VM, keep the bytes or change their number: the compiler refuses it. So no script runs in between and no collection starts. An error of the callback passes through, and what it wrote stays. A range outside the view is a `RangeError`, any other value than a view a `TypeError`. A typed array over a detached buffer has no bytes. The step limit counts the range, not the whole view. Bytes that belong to an array of wider elements, such as `new Float64Array(8)`, are copied for the call, within the memory limit. In the text, a surrogate without its partner reads as U+FFFD.
