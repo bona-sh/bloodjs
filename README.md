@@ -376,6 +376,14 @@ for e in host.vm.take_unhandled_rejections() { std.sys.Stdio.eprintln(e.formatte
 - While jobs still wait, the list is empty, because one of them may handle the error.
 - The error that ends an async script is not in it: `pump` returns that one. A script that fails leaves nothing in the list.
 
+**Find out who is calling.** In a function that scripts call, `capture_call_sites` returns the calls that run at this moment, as a JavaScript array of the `CallSite` objects that `Error.prepareStackTrace` gets:
+
+```blood
+let sites: u64 = vm.capture_call_sites(bloodjs.VAL_UNDEFINED, 10)?   // at most 10, the innermost first
+```
+
+It never calls `Error.prepareStackTrace` or the function of `set_stack_formatter`, so it also works while one of them runs. `Error.stackTraceLimit` doesn't count, and there are never more than 1,000. A function in place of `VAL_UNDEFINED` leaves out its last call and what that called, as in `Error.captureStackTrace`. Code whose name starts with `vm.hidden_sources` only appears if no other code runs. Lines and columns need `vm.keep_source`, set before the code is loaded.
+
 **Reload for as long as you like.** What only an old script used is freed: its code, names, literals, and object layouts. Layouts that objects share take at most a quarter of the memory limit.
 
 ## Tested like a sandbox should be
