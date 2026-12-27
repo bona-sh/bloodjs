@@ -44,6 +44,12 @@ const chains = {
 
 // The least depth to accept, and the program
 const nested = {
+  jsonObject: [300, n => `JSON.parse('{"x":'.repeat(${n}) + '0' + '}'.repeat(${n}))`],
+  jsonArray: [300, n => `JSON.parse('['.repeat(${n}) + '-1.25e3' + ']'.repeat(${n}))`],
+  jsonReviver: [180, n => `JSON.parse('['.repeat(${n}) + '1' + ']'.repeat(${n}), (k,v,c) => c.source || v)`],
+  jsonReentry: [8, n => `let left = ${n};
+    function revive(k,v,c) { return --left > 0 ? JSON.parse(c.source, revive) : v; }
+    JSON.parse('1.0', revive)`],
   assign: [125, n => `let a; ${'a = '.repeat(n)}1; a`],
   parens: [62, n => `${'('.repeat(n)}1${')'.repeat(n)}`],
   sumright: [41, n => `let a = 1; ${'a + ('.repeat(n)}1${')'.repeat(n)}`],

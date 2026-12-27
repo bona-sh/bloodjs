@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -32,6 +33,18 @@
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
 #endif
+
+// Both native CLIs run on the main thread. Leave room for the caller,
+// compiler and non-recursive helpers even under a reduced stack limit.
+uint64_t bjs_jit_cli_stack(void) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_STACK, &limit) != 0) return 384000;
+    if (limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur >= 8000000) return 6000000;
+    uint64_t bytes = limit.rlim_cur;
+    uint64_t reserve = bytes / 4;
+    if (reserve < 140000) reserve = 140000;
+    return bytes > reserve ? bytes - reserve : 0;
+}
 
 // Allocate a JIT-executable memory page.
 // - macOS arm64: W^X via MAP_JIT + pthread_jit_write_protect_np().
