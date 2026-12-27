@@ -441,7 +441,7 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 
 ## Build from source
 
-Requires the [Blood toolchain](https://github.com/anomalyco/blood) `v0.0.19`.
+Requires the [Blood toolchain](https://github.com/anomalyco/blood) `v0.0.25`.
 
 ```sh
 blood pkg fetch   # once, in a fresh clone
