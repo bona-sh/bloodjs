@@ -62,7 +62,7 @@ pub const ST_REGS_END: i64 = 31072i64   // word 3884: end of valid vm.regs slice
 pub const ST_REC_DEPTH: i64 = 31080i64  // word 3885: current native recursion depth
 pub const ST_REC_LIMIT: i64 = 31088i64  // word 3886: max allowed native recursion depth
 pub const ST_REC_EXITED: i64 = 31096i64 // word 3887: number of caller frames unwound into ST_REC_BUF
-pub const ST_REC_BUF: i64 = 31104i64    // word 3888: pointer to (ret_pc, ret_reg) pairs for unwound callers
+pub const ST_REC_BUF: i64 = 31104i64    // word 3888: pointer to the unwound callers and their callee metadata
 pub const ST_CUR_CID: i64 = 31112i64    // word 3889: boxed closure value (TAG_FN | cid) of the running unit
 pub const ST_DIRTY_BUF: i64 = 31120i64  // word 3890: pointer to inline GC dirty-object buffer (1024 u64s)
 pub const ST_TINY_STRS: i64 = 31128i64  // word 3891: address of `vm.tiny_strs` (128 ASCII 1-char strings)
@@ -267,7 +267,17 @@ struct RecUnwind {
     frames: Vec<RecFrame>
 }
 
+// An unwound caller records the resume PC and result register.
+// For an inlined callee the last two words hold the function and
+// receiver. A call to the entry reuses both from the outermost frame.
+priv const REC_FRAME_SHIFT: i64 = 5i64
+priv const REC_FRAME_BYTES: u64 = 32u64
+priv const REC_INLINE: i64 = 256i64
+priv const REC_DEPTH: u64 = 128u64
+
 struct RecFrame {
+    child: Val    // DEAD for a direct copy of the entry closure
+    receiver: Val
     base: i64
     ret_pc: u32
     ret_reg: u8
@@ -370,6 +380,7 @@ pub struct Hot {
     pub repeatable: bool = false
     pub asks: bool
     pub self_calls: bool
+    pub rec_width: u64 = 0u64    // widest frame that can run before a recursive edge
     pub fixed_self: bool = false   // a constant call target must be the running closure
     may_self: bool          // outermost whole function contains OP_CALL/OP_CALL_UV1
     ret_ex: u64
@@ -1134,10 +1145,16 @@ priv fn Hot.finish(mut h: Hot) fails { bloodjs.JsError } {
             let p0: Ins = ins(.AddSh, .I)
             p0.a = buf
             p0.b = cnt
-            p0.imm = 4i64
+            p0.imm = REC_FRAME_SHIFT
             let at: u32 = h.f.append(b, p0)?
             h.store(b, MK_I64, at, 0i64, h.raw(b, .ConstI, .I, NONE, NONE, frame.ret_pc.to_i64())?)?
-            h.store(b, MK_I64, at, 8i64, h.raw(b, .ConstI, .I, NONE, NONE, frame.ret_reg.to_i64())?)?
+            let meta: i64 = frame.ret_reg.to_i64()
+            if frame.child.k != K_NONE {
+                meta += REC_INLINE
+                h.put(b, at, 16i64, frame.child)?
+                h.put(b, at, 24i64, frame.receiver)?
+            }
+            h.store(b, MK_I64, at, 8i64, h.raw(b, .ConstI, .I, NONE, NONE, meta)?)?
             let one: u32 = h.raw(b, .ConstI, .I, NONE, NONE, 1i64)?
             let c1: u32 = h.raw(b, .Add, .I, cnt, one, 0i64)?
             h.store(b, MK_I64, h.st, ST_REC_EXITED, c1)?
@@ -2954,18 +2971,29 @@ priv fn Hot.new_cell(mut h: Hot, mut vm: bloodjs.Vm, x: Val) -> Val fails { bloo
     r
 }
 
-/// Emit a direct native ARM64 self-recursive call (`BL entry`) for a whole-function unit.
-priv fn Hot.self_call(mut h: Hot, mut le: Learnt, mut vm: bloodjs.Vm, callee: Val, receiver: Val, args: Vec<Val>, dst: u64, pc: u64) -> bool fails { bloodjs.JsError } {
+/// Return to the same native entry, directly or through inlined callees.
+priv fn Hot.self_call(mut h: Hot, mut le: Learnt, mut vm: bloodjs.Vm, callee: Val, receiver: Val, args: Vec<Val>, dst: u64, pc: u64, by_list: bool = false) -> bool fails { bloodjs.JsError } {
     let fi: u64 = h.fns.len() - 1u64
-    // Only a direct copy of this entry. Other inlined functions have
-    // independent register layouts and closure environments.
-    if h.fns[fi].cid != NONE || h.fns[fi].pid != h.fns[0].pid || h.fns[0].from != 0u64 || h.fns[0].ups != NONE || h.producing || le.no_self || h.level(le) > 4u32 { return false }
+    if h.fns[0].from != 0u64 || h.fns[0].ups != NONE || h.producing || le.no_self || h.level(le) > 4u32 { return false }
     let pid: u64 = h.fns[0].pid
-    if !bloodjs.is_fn(callee.ex) || bloodjs.is_native_fn(callee.ex) || vm.closures[bloodjs.as_id(callee.ex).to_u64()].proto_id != pid.to_u32() { return false }
+    let target: u64 = h.sample(callee)
+    if !bloodjs.is_fn(target) || bloodjs.is_native_fn(target) || vm.closures[bloodjs.as_id(target).to_u64()].proto_id != pid.to_u32() { return false }
     if callee.k == K_FUN && callee.v != h.fns[0].now { return false }
     if callee.k != K_FUN && callee.k != K_BOX { return false }
     let p: view bloodjs.RuntimeProto = vm.protos[pid]
-    if !p.captured_params.is_empty() || p.has_rest || p.max_regs > 64u8 { return false }
+    if p.is_async || p.gen != bloodjs.GEN_NONE || !p.captured_params.is_empty() || p.has_rest || p.max_regs > 64u8 { return false }
+    // A callback cycle can return to this entry through a different
+    // inlined function. Its frame has a separate closure, receiver and
+    // register layout. Keep special returns on the interpreter path.
+    let mixed: bool = false
+    for i in 1u64..fi + 1u64 {
+        let g: view Fn = h.fns[i]
+        if g.cid == NONE && g.pid == pid { continue }
+        if !h.unlimited || g.cid == NONE || g.ctor || g.sup || g.discard || g.quiet { return false }
+        if g.cid == ASK && g.clo.k != K_BOX && g.clo.k != K_FUN { return false }
+        if g.this.k == K_ARR || vm.protos[g.pid].max_regs > 64u8 { return false }
+        mixed = true
+    }
     // Recursive frames share the driver's receiver slot, including on
     // a side exit. A direct method on the very same object can reuse it.
     let me: Val = h.fns[0].this
@@ -2990,9 +3018,8 @@ priv fn Hot.self_call(mut h: Hot, mut le: Learnt, mut vm: bloodjs.Vm, callee: Va
     let here: u32 = if fi == 0u64 { depth } else { h.f.bin(.Add, .I, depth, h.f.const_i(fi.to_i64())?)? }
     h.guard_soft(CC_LO, here, limit)
     let before: u32 = h.counter(h.f.cur)?
-    h.tick()?
-    let size: i64 = p.max_regs.to_i64() * 8i64
-    if (fi == 0u64 && p.code.len() <= 40u64 || fi == 1u64 && p.code.len() <= 20u64) && h.f.ins.len() < h.most / 2u64 {
+    h.charge(if by_list { 1u64 + args.len() } else { 1u64 })?
+    if !mixed && (fi == 0u64 && p.code.len() <= 40u64 || fi == 1u64 && p.code.len() <= 20u64) && h.f.ins.len() < h.most / 2u64 {
         // Inline a level, sharing the running closure, and let its own
         // recursive edges call the same native entry. No stack traffic
         // for leaves. All input and depth guards precede the call debit.
@@ -3006,7 +3033,15 @@ priv fn Hot.self_call(mut h: Hot, mut le: Learnt, mut vm: bloodjs.Vm, callee: Va
         h.enter_fn(vm, pid, NONE, h.fns[0].now, me, move regs, dst.to_u8(), clo, NONE, false)
         return h.inline_body(mut le, mut vm, fi, dst, pc)?
     }
-    let stride: u32 = h.f.const_i(size * (fi + 1u64).to_i64())?
+    // Keep the frames contiguous in VM register order. Entry reserves
+    // room for the largest width at every remaining depth.
+    let bytes: i64 = 0i64
+    for frame in h.fns {
+        let count: u64 = vm.protos[frame.pid].max_regs.to_u64()
+        h.rec_width = std.num.max(h.rec_width, count)
+        bytes += count.to_i64() * 8i64
+    }
+    let stride: u32 = h.f.const_i(bytes)?
     let next_regs: u32 = h.f.bin(.Add, .I, h.regs, stride)?
     let undef: Val = val(K_BOX, h.f.const_i(bloodjs.VAL_UNDEFINED.to_i64())?)
     for i in 0u64..p.param_count.to_u64() {
@@ -3059,7 +3094,15 @@ priv fn Hot.self_call(mut h: Hot, mut le: Learnt, mut vm: bloodjs.Vm, callee: Va
         let reg: u8 = if i == fi { dst.to_u8() } else { h.fns[i + 1u64].ret_reg }
         let live: [u64; 4] = h.fns[i].live[resume]
         h.not_yet(i, mut live, resume, reg.to_u64())
-        callers.push(RecFrame { base: size * i.to_i64(), ret_pc: resume.to_u32(), ret_reg: reg, regs: h.fns[i].regs.clone(), live })
+        bytes -= vm.protos[h.fns[i].pid].max_regs.to_i64() * 8i64
+        let child: Val = DEAD
+        let recv: Val = undef
+        if i != fi && h.fns[i + 1u64].cid != NONE {
+            let g: view Fn = h.fns[i + 1u64]
+            child = if g.cid == ASK { g.clo } else { val(K_FUN, g.cid) }
+            if g.this.k != K_NONE { recv = g.this }
+        }
+        callers.push(RecFrame { child, receiver: recv, base: bytes, ret_pc: resume.to_u32(), ret_reg: reg, regs: h.fns[i].regs.clone(), live })
     }
     h.rec_unwinds.push(RecUnwind { from_blk: fail_blk, frames: move callers })
     // Hot path: callee returned normally with ST_EXIT == 0 and result in ST_RET
@@ -3342,6 +3385,7 @@ priv fn Hot.forward(mut h: Hot, mut le: Learnt, mut vm: bloodjs.Vm, x: Val, list
         xs = move ys
     }
     let n: u64 = xs.len()
+    if h.self_call(mut le, mut vm, x, me, xs, dst, pc, list)? { return true }
     if h.poly_call(mut le, mut vm, x, me, 0u64, n, xs, list, dst, pc)? { return true }
     if x.k == K_BOX && h.level(le) > 3u32 { return false }
     let ups: u32 = if x.k == K_BOX { h.same_fn(le, vm, x)? } else { NONE }
@@ -4412,6 +4456,8 @@ priv fn Hot.scalarize(mut h: Hot, mut le: Learnt) fails { bloodjs.JsError } {
     // temporary dead by then can still disappear in every activation.
     for unwind in h.rec_unwinds {
         for caller in unwind.frames {
+            if caller.child.k == K_BOX { used[caller.child.v.to_u64()] = true }
+            if caller.receiver.k == K_BOX { used[caller.receiver.v.to_u64()] = true }
             for i in 0u64..caller.regs.len() {
                 let x: Val = caller.regs[i]
                 if x.k == K_BOX && has(caller.live, i) { used[x.v.to_u64()] = true }
@@ -6266,6 +6312,7 @@ priv fn Hot.one(mut h: Hot, mut le: Learnt, mut vm: bloodjs.Vm, pc: u64) fails {
             let fun: u64 = h.sample(x)
             let .Some(xs) = h.unpacked(le, vm, y)? else { return h.give_up() }
             let n: u64 = xs.len()
+            if !is_super && h.self_call(mut le, mut vm, x, me, xs, a, pc, true)? { return }
             if !is_super && !bloodjs.is_native_fn(fun) && h.poly_call(mut le, mut vm, x, me, 0u64, n, xs, true, a, pc)? { return }
             let ups: u32 = NONE
             if x.k == K_BOX { if bloodjs.is_native_fn(fun) { h.guard(false, CC_EQ, x.v, h.f.const_i(fun.to_i64())?) } else { ups = h.same_fn(le, vm, x)? } }
