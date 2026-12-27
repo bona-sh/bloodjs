@@ -585,10 +585,22 @@ uint64_t bjs_jit_entropy(void) {
 uint64_t bjs_jit_addr_of(uint64_t *p, size_t n) { (void)n; return (uint64_t)(uintptr_t)p; }
 uint64_t bjs_jit_get64(uint64_t a) { return *(uint64_t *)(uintptr_t)a; }
 void bjs_jit_put64(uint64_t a, uint64_t v) { *(uint64_t *)(uintptr_t)a = v; }
-uint64_t bjs_jit_addr_word(uint64_t *p) { return (uint64_t)(uintptr_t)p; }
 uint64_t bjs_jit_addr_bytes(uint8_t *p, size_t n) { (void)n; return (uint64_t)(uintptr_t)p; }
 #include <stdio.h>
 int32_t bjs_jit_trace(void) { return getenv("JIT_TRACE") != NULL; }
+// Where these lists are, in one go: asked for each time a unit is entered.
+void bjs_jit_addrs(uint64_t *to, size_t n, uint64_t *cells, size_t a, uint8_t *marks, size_t b, uint64_t *objs, size_t c, uint64_t *arrs, size_t d,
+                   uint64_t *clos, size_t e, uint32_t *shapes, size_t f, uint8_t *interned, size_t g, uint32_t *u16, size_t h) {
+    (void)n; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h;
+    to[4] = (uint64_t)(uintptr_t)cells;
+    to[7] = (uint64_t)(uintptr_t)marks;
+    to[5] = (uint64_t)(uintptr_t)objs;
+    to[6] = (uint64_t)(uintptr_t)arrs;
+    to[3998] = (uint64_t)(uintptr_t)clos;
+    to[3910] = (uint64_t)(uintptr_t)shapes & ~7ULL;
+    to[9] = (uint64_t)(uintptr_t)interned;
+    to[3894] = (uint64_t)(uintptr_t)u16;
+}
 void bjs_jit_say(uint64_t x) { fprintf(stderr, "%lld\n", (long long)x); }
 void bjs_jit_say_text(const uint8_t *p, size_t n) { fwrite(p, 1, n, stderr); }
 
@@ -708,8 +720,8 @@ uint64_t bjs_jit_ask_at(void) { return (uint64_t)(uintptr_t)bjs_jit_ask; }
 #define BJS_ST_DIRTY_LEN      3895
 #define BJS_ST_KEYS           3910
 #define BJS_ST_ADD_CACHE      4256
-#define BJS_ST_MAP_TAB        4257
-#define BJS_ST_MAP_TAB_N      4258
+#define BJS_ST_MAPS           4257
+#define BJS_ST_MAPS_N         4258
 #define BJS_ST_INTERNED_N     4259
 #define BJS_ST_CANON          4260
 #define BJS_ST_CANON_N        4261
@@ -737,18 +749,8 @@ uint64_t bjs_jit_ask_at(void) { return (uint64_t)(uintptr_t)bjs_jit_ask; }
 #define BJS_ST_LAY_CLO_SIZE   4283
 #define BJS_ST_CLOSURES_N     4284
 #define BJS_ST_WK_PROTOTYPE   4285
+#define BJS_ST_LAY_MAP        4286  // size, keys, length, places, values, s0, s1, mark
 #define BJS_ST_CLOSURES       3998
-
-typedef struct {
-    uint64_t *keys;
-    uint64_t *at;
-    uint64_t *vals;
-    uint64_t  mask;
-    uint64_t  s0;
-    uint64_t  s1;
-    uint64_t  flags; // bit 0: valid plain map with keys; bit 1: mark == gc_epoch
-    uint64_t  pad;
-} BjsMapDesc;
 
 void bjs_jit_buf_zero(uint64_t addr, uint64_t bytes) {
     if (addr != 0 && bytes > 0) memset((void *)(uintptr_t)addr, 0, (size_t)bytes);
@@ -831,39 +833,41 @@ static inline uint64_t bjs_canon_key(const uint64_t *st, uint64_t key) {
     return BJS_VAL_TDZ;
 }
 
-uint64_t bjs_jit_map_get(uint64_t st_ptr, uint64_t map_val, uint64_t key) {
-    const uint64_t *st = (const uint64_t *)(uintptr_t)st_ptr;
-    if ((map_val >> 32) != BJS_TA_MAP_TOP) return BJS_VAL_TDZ;
+// The place of the value `key` has in a Map, in the Map as it is in memory now. 0: there is none, 1: ask the VM.
+static inline uint64_t *bjs_map_place(const uint64_t *st, uint64_t map_val, uint64_t key, uintptr_t *map) {
+    if ((map_val >> 32) != BJS_TA_MAP_TOP) return (uint64_t *)1;
     uint64_t mid = map_val & 0xFFFFFFFFULL;
-    if (mid >= st[BJS_ST_MAP_TAB_N]) return BJS_VAL_TDZ;
-    const BjsMapDesc *d = &((const BjsMapDesc *)(uintptr_t)st[BJS_ST_MAP_TAB])[mid];
-    if ((d->flags & 1ULL) == 0) return BJS_VAL_TDZ;
+    if (mid >= st[BJS_ST_MAPS_N]) return (uint64_t *)1;
+    const uint64_t *lay = &st[BJS_ST_LAY_MAP];
+    uintptr_t m = (uintptr_t)(st[BJS_ST_MAPS] + mid * lay[0]);
+    uint64_t n = *(const uint64_t *)(m + lay[2]);
+    if (n == 0) return (uint64_t *)1;
     uint64_t ck = bjs_canon_key(st, key);
-    if (ck == BJS_VAL_TDZ) return BJS_VAL_TDZ;
-    __uint128_t w = (__uint128_t)(ck ^ d->s0) * (__uint128_t)d->s1;
-    uint64_t i = ((uint64_t)w ^ (uint64_t)(w >> 64)) & d->mask;
-    const uint64_t *keys = d->keys;
-    while (keys[i] != ck && keys[i] != BJS_VAL_TDZ) i = (i + 1ULL) & d->mask;
-    if (keys[i] == BJS_VAL_TDZ) return BJS_VAL_UNDEFINED;
-    return d->vals[d->at[i]];
+    if (ck == BJS_VAL_TDZ) return (uint64_t *)1;
+    const uint64_t *keys = *(uint64_t *const *)(m + lay[1]);
+    __uint128_t w = (__uint128_t)(ck ^ *(const uint64_t *)(m + lay[5])) * (__uint128_t)*(const uint64_t *)(m + lay[6]);
+    uint64_t i = ((uint64_t)w ^ (uint64_t)(w >> 64)) & (n - 1ULL);
+    while (keys[i] != ck && keys[i] != BJS_VAL_TDZ) i = (i + 1ULL) & (n - 1ULL);
+    if (keys[i] == BJS_VAL_TDZ) return (uint64_t *)0;
+    *map = m;
+    return *(uint64_t *const *)(m + lay[4]) + (*(uint64_t *const *)(m + lay[3]))[i];
+}
+
+uint64_t bjs_jit_map_get(uint64_t st_ptr, uint64_t map_val, uint64_t key) {
+    uintptr_t m = 0;
+    const uint64_t *p = bjs_map_place((const uint64_t *)(uintptr_t)st_ptr, map_val, key, &m);
+    if ((uintptr_t)p <= 1) return p == NULL ? BJS_VAL_UNDEFINED : BJS_VAL_TDZ;
+    return *p;
 }
 
 uint64_t bjs_jit_map_set(uint64_t st_ptr, uint64_t map_val, uint64_t key, uint64_t val) {
     const uint64_t *st = (const uint64_t *)(uintptr_t)st_ptr;
-    if ((map_val >> 32) != BJS_TA_MAP_TOP) return BJS_VAL_TDZ;
-    uint64_t mid = map_val & 0xFFFFFFFFULL;
-    if (mid >= st[BJS_ST_MAP_TAB_N]) return BJS_VAL_TDZ;
-    const BjsMapDesc *d = &((const BjsMapDesc *)(uintptr_t)st[BJS_ST_MAP_TAB])[mid];
-    if ((d->flags & 1ULL) == 0) return BJS_VAL_TDZ;
-    if (val >= BJS_TAG_STR && (d->flags & 2ULL) != 0) return BJS_VAL_TDZ;
-    uint64_t ck = bjs_canon_key(st, key);
-    if (ck == BJS_VAL_TDZ) return BJS_VAL_TDZ;
-    __uint128_t w = (__uint128_t)(ck ^ d->s0) * (__uint128_t)d->s1;
-    uint64_t i = ((uint64_t)w ^ (uint64_t)(w >> 64)) & d->mask;
-    const uint64_t *keys = d->keys;
-    while (keys[i] != ck && keys[i] != BJS_VAL_TDZ) i = (i + 1ULL) & d->mask;
-    if (keys[i] == BJS_VAL_TDZ) return BJS_VAL_TDZ;
-    d->vals[d->at[i]] = val;
+    uintptr_t m = 0;
+    uint64_t *p = bjs_map_place(st, map_val, key, &m);
+    if ((uintptr_t)p <= 1) return BJS_VAL_TDZ;
+    // The collector has been here: it has to hear of what it might miss
+    if (val >= BJS_TAG_STR && *(const uint8_t *)(m + st[BJS_ST_LAY_MAP + 7]) == (uint8_t)st[BJS_ST_EPOCH]) return BJS_VAL_TDZ;
+    *p = val;
     return map_val;
 }
 
