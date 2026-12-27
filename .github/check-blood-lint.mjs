@@ -43,7 +43,8 @@ for (const finding of report.findings) {
   const {severity, rule, def_name, span, message} = finding;
   // A duplicate on a previously reviewed declaration is new, too.
   if (expected.delete(`${severity} ${rule} ${def_name}`)) continue;
-  console.error(`${span.file}:${span.line}:${span.col} ${severity} [${rule}] ${def_name} — ${message}`);
+  const location = span ? `${span.file}:${span.line}:${span.col}` : 'Blood lint';
+  console.error(`${location} ${severity} [${rule}] ${def_name} — ${message}`);
   added++;
 }
 console.log(`Blood lint found ${added} new and ${report.count - added} known public API findings`);
