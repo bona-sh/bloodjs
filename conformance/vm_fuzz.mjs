@@ -1,4 +1,4 @@
-// node conformance/vm_fuzz.mjs [--bin PATH] [--base PATH] [--seed N] [--count N] [--kind loops|arrays|callbacks|calls|generators|ints|objects|regex|text] [--gc-stress]
+// node conformance/vm_fuzz.mjs [--bin PATH] [--base PATH] [--seed N] [--count N] [--kind loops|arrays|callbacks|calls|generators|ints|objects|regex|text|views] [--gc-stress]
 //
 // Random programs for the interpreter's fast paths (num_loop, call_fast, cb_fast, the regular expression engine).
 // Each runs four times: with `--stats`, which leaves whole functions to the interpreter, also with `--no-fast-paths`,
@@ -570,7 +570,58 @@ function ints(r) {
   return SHOW + src.join('\n') + '\nconsole.log(all(A));';
 }
 
-const KINDS = { loops: (r) => new Loops(r).program(), arrays, callbacks, calls, generators, ints, objects, regex, text };
+
+/** Views: other element types over the same bytes, subclasses, and buffers that move, shrink, grow or go away inside a loop. */
+const VIEW_KINDS = ['Uint8Array', 'Uint8Array', 'Uint8Array', 'Buf', 'Buf', 'Int8Array', 'Uint8ClampedArray', 'Uint16Array', 'Int16Array', 'Uint32Array', 'Int32Array', 'Float32Array', 'Float64Array'];
+function views(r) {
+  const out = ['class Buf extends Uint8Array { constructor(a, b, c) { super(a, b, c); } first() { return this[0]; } }',
+    'const wide = { Uint8Array: 1, Buf: 1, Int8Array: 1, Uint8ClampedArray: 1, Uint16Array: 2, Int16Array: 2, Uint32Array: 4, Int32Array: 4, Float32Array: 4, Float64Array: 8 };',
+    'const A = new ArrayBuffer(256), R = new ArrayBuffer(64, { maxByteLength: 256 }), H = new SharedArrayBuffer(64), D = new Float64Array(24);'];
+  const names = [];
+  const n = r.int(3, 7);
+  for (let i = 0; i < n; i++) {
+    const k = r.of(...VIEW_KINDS), size = { Uint8Array: 1, Buf: 1, Int8Array: 1, Uint8ClampedArray: 1, Uint16Array: 2, Int16Array: 2, Uint32Array: 4, Int32Array: 4, Float32Array: 4, Float64Array: 8 }[k];
+    const C = k, off = r.int(0, 3) * 8 + r.int(0, 3) * size, x = r.next();
+    if (x < 0.5) out.push(`let v${i} = new ${C}(A, ${off}, ${r.int(0, 12)});`);
+    else if (x < 0.62) out.push(`let v${i} = new ${C}(${r.int(0, 20)}).subarray(${r.int(-4, 4)}, ${r.int(4, 20)});`);
+    else if (x < 0.72 && names.length) out.push(`let v${i} = ${r.of(...names)}.subarray(${r.int(0, 3)});`);
+    else if (x < 0.8) out.push(`let v${i} = new ${C}(R${r.p(0.5) ? `, 0, ${r.int(0, 8)}` : ''});`);
+    else if (x < 0.85) out.push(`let v${i} = new ${C}(H, 0, ${r.int(1, 8)});`);
+    else if (x < 0.92 && k !== 'Buf') out.push(`let v${i} = new ${C}(D.buffer, ${off}, ${r.int(1, 8)});`);
+    else out.push(`let v${i} = new ${C}(${r.int(0, 20)});`);
+    if (r.p(0.12) && size === 1) out.push(`Object.setPrototypeOf(v${i}, Buf.prototype);`);
+    names.push(`v${i}`);
+  }
+  const v = () => r.of(...names);
+  const idx = () => r.of('i', 'i', 'i', 'i & 7', 'i + 1', 'i - 1', '3', 'j', 'x & 15', 'a.length - 1', 'i * 0.5', '-1');
+  const val = () => r.of('i', 'x', 'x * 0.5', '-i', 'i * 300', 'b[i & 7]', 'NaN', '0.5', '1.5', '2.5', '254.5', '4294967295', '-0', 'x & 255', 'i / 2');
+  const event = () => r.of(
+    () => 'try { A.transfer(); } catch (e) { x = -1; }', () => 'try { structuredClone(A, { transfer: [A] }); } catch (e) { x = -2; }',
+    () => `R.resize(${r.int(0, 32) * 8});`, () => `R.resize(${r.int(0, 32) * 8});`, () => `a = ${v()};`, () => `b = ${v()};`, () => 'b = a.subarray(1);',
+    () => "Object.defineProperty(Buf.prototype, 'length', { get() { return 3; }, configurable: true });", () => "Object.defineProperty(a, 'length', { value: 5, configurable: true });",
+    () => 'delete Buf.prototype.length;', () => 'Object.setPrototypeOf(a, Buf.prototype);', () => 'Object.setPrototypeOf(a, { length: 2 });', () => 'a.extra = i;',
+    () => 'for (let q = 0; q < 300; q++) keep[q & 15] = new Uint8Array(400).subarray(q & 7);', () => 'D[1] = i;', () => "if (i > 2) throw new Error('stop');",
+  )();
+  const st = () => r.of(
+    () => `s += a[${idx()}] ?? 7;`, () => `x = (x + (a[${idx()}] | 0)) & 0xffffff;`, () => `a[${idx()}] = ${val()};`, () => `a[i] = b[${idx()}];`, () => `b[${idx()}] = a[i] + 1;`,
+    () => 's += a.length;', () => `a[${idx()}] += ${val()};`, () => 'a[i]++;', () => `if (a[${idx()}] === b[i]) x++;`, () => 'for (const q of b) x = (x * 3 + (q | 0)) & 0xffff;',
+    () => 's += a.byteLength - b.byteOffset;', () => `c[${idx()}] = ${val()}; x ^= a[i] & 255;`,
+  )();
+  const fns = r.int(1, 3);
+  for (let f = 0; f < fns; f++) {
+    const test = r.of('i < a.length', 'i < a.length', `i < ${r.int(4, 14)}`, 'i < b.length');
+    out.push(`function f${f}(a, b, c, on) { let s = 0, x = ${r.int(0, 9)}; for (let j = 0; j < 3; j++) for (let i = 0; ${test} && i < 40; i++) { ${r.list(r.int(1, 4), st).join(' ')}${r.p(0.6) ? ` if (on && j === 1 && i === ${r.int(0, 5)}) { ${event()} }` : ''} } return S(s) + ':' + x; }`);
+  }
+  out.push('const keep = [];');
+  const dump = `console.log(${names.map((q) => `all(${q})`).join(", '|', ")});`;
+  for (let c = 0; c < r.int(2, 4); c++) {
+    const f = `f${r.int(0, fns - 1)}`, args = [[v(), v(), v()], [v(), v(), v()]], when = r.of(-1, 150, 299, 77);
+    out.push(`{ let t = ''; for (let k = 0; k < 300; k++) { try { const g = k % ${r.of(1, 2, 7)} ? ${f}(${args[0]}, k === ${when}) : ${f}(${args[1]}, k === ${when}); if (k > 296 || k === ${when}) t += g + ' '; } catch (e) { t += e.name; } } console.log(t); }`, dump);
+  }
+  return out.join('\n');
+}
+
+const KINDS = { loops: (r) => new Loops(r).program(), arrays, callbacks, calls, generators, ints, objects, regex, text, views };
 export function generate(seed, kind) {
   const names = ['loops', 'generators', 'text', 'arrays', 'ints', 'loops', 'calls', 'callbacks', 'regex', 'objects'];
   const k = kind ?? names[seed % names.length];
