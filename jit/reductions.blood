@@ -1,0 +1,255 @@
+namespace bloodjs_jit
+
+// Evaluate a prefix of a pure counted reduction four words at a time.
+// The ordinary loop executes the last one to four turns, so it also
+// produces every value live after the loop, including virtual objects.
+// The vector path only changes the index, sum and optional step count
+// in the registers assigned to the header phis.
+
+@derive(Copy)
+struct LaneValue {
+    reg: u32
+    bound: i64
+}
+
+struct WordLanes {
+    index: u32
+    limit: i64
+    values: Map<u32, LaneValue>
+    spare: Vec<u32>
+    constants: Vec<(u32, u32)>
+    body: Vec<u32>
+}
+
+// Arithmetic modulo 2^32 also gives the low word of 64-bit arithmetic.
+// Only use right shifts of the nonnegative induction variable. For a
+// checked sum we need a bound on each contribution in addition to bits.
+priv fn WordLanes.expression(mut p: WordLanes, f: Ir, v: u32, depth: u32) -> Option<LaneValue> {
+    if v == p.index { return .Some(LaneValue { reg: 31u32, bound: p.limit }) }
+    if p.values.lookup(v) is .Some(hit) { return .Some(hit) }
+    if depth == 0u32 || v == NONE { return .None }
+    let x: Ins = f.at(v)
+    if x.ty != .I { return .None }
+    let unknown: i64 = 2147483649i64
+    let dst: u32 = p.spare.pop() ?? NONE
+    if dst == NONE { return .None }
+    let bound: i64 = unknown
+    if x.op == .ConstI {
+        if !within(x.imm, unknown) { return .None }
+        bound = x.imm.abs()
+        p.constants.push((dst, x.imm.to_u32()))
+    } else if x.op == .Lsl || x.op == .Asr || x.op == .Lsr {
+        if x.a != p.index || !f.is_const_i(x.b) { return .None }
+        let k: i64 = f.at(x.b).imm
+        if k < 1i64 || k > 31i64 { return .None }
+        if x.op == .Lsl {
+            p.body.push(r2(0x4F20_5400u32 | (k.to_u32() << 16u32), dst, 31u32))
+            bound = std.num.min(unknown, p.limit << k)
+        } else {
+            p.body.push(r2(0x6F00_0400u32 | ((64u32 - k.to_u32()) << 16u32), dst, 31u32))
+            bound = p.limit >> k
+        }
+    } else {
+        let op: u32 = match x.op {
+            .Add => 0x4EA0_8400u32, .Sub => 0x6EA0_8400u32, .Mul => 0x4EA0_9C00u32,
+            .And => 0x4E20_1C00u32, .Or => 0x4EA0_1C00u32, .Xor => 0x6E20_1C00u32,
+            _ => return .None,
+        }
+        let .Some(a) = p.expression(f, x.a, depth - 1u32) else { return .None }
+        let .Some(b) = p.expression(f, x.b, depth - 1u32) else { return .None }
+        p.body.push(r3(op, dst, a.reg, b.reg))
+        if x.op == .And && f.is_const_i(x.b) && f.at(x.b).imm >= 0i64 { bound = b.bound }
+        if a.bound < unknown && b.bound < unknown {
+            if x.op == .Add || x.op == .Sub { bound = std.num.min(unknown, a.bound + b.bound) }
+            if x.op == .Mul { bound = std.num.min(unknown, a.bound * b.bound) }
+        }
+    }
+    let result: LaneValue = LaneValue { reg: dst, bound }
+    p.values.insert(v, result)
+    .Some(result)
+}
+
+priv fn plus_operand(x: Ins, v: u32) -> u32 {
+    if x.op != .Add || x.ty != .I { return NONE }
+    if x.a == v { x.b } else if x.b == v { x.a } else { NONE }
+}
+
+// A guarded integer multiplication can carry a separate check for
+// negative zero. Its select is nonnegative if both arms are nonnegative.
+priv fn lane_nonnegative(f: Ir, v: u32, index: u32, depth: u32) -> bool {
+    if v == index { return true }
+    if depth == 0u32 || v == NONE { return false }
+    let x: Ins = f.at(v)
+    if x.ty != .I { return false }
+    match x.op {
+        .ConstI => x.imm >= 0i64,
+        .Uxtw => true,
+        .And => lane_nonnegative(f, x.a, index, depth - 1u32) || lane_nonnegative(f, x.b, index, depth - 1u32),
+        .Or | .Xor => lane_nonnegative(f, x.a, index, depth - 1u32) && lane_nonnegative(f, x.b, index, depth - 1u32),
+        .SelI => lane_nonnegative(f, x.c, index, depth - 1u32) && lane_nonnegative(f, x.d, index, depth - 1u32),
+        _ => false,
+    }
+}
+
+// The vector entry is reachable only from the latch. A scalar turn
+// has just observed each invariant guard. The accepted loop has no
+// stores, calls or safepoints, so a descriptor at a fixed address cannot
+// change before the next turn.
+priv fn lane_invariant(f: Ir, v: u32, head: u32, back: u32) -> bool {
+    if v == NONE { return false }
+    let x: Ins = f.at(v)
+    if x.blk < head || x.blk > back || x.op == .ConstI { return true }
+    if x.op != .Load || x.alias_set != MEM_HEADER || x.cc != MK_U32 || x.b != NONE || x.c != NONE || x.d != NONE { return false }
+    let base: u32 = f.at(x.a).blk
+    base < head || base > back
+}
+
+priv fn word_prefix(mut a: Arm64Asm, f: Ir, al: Alloc, head: u32, scalar: u64) -> u64 {
+    let hi: u64 = head.to_u64()
+    if f.blks[hi].preds.len() != 2u64 || f.blks[hi].preds[0] >= head { return scalar }
+    let back: u32 = f.blks[hi].preds[1]
+    if back < head || f.blks[hi].phis.len() < 2u64 || f.blks[hi].phis.len() > 3u64 { return scalar }
+    let latch: view Blk = f.blks[back.to_u64()]
+    if latch.t != .BrI || latch.s1 != head || latch.cc != CC_LT || latch.bit != NONE || !f.is_const_i(latch.b) { return scalar }
+    let limit: i64 = f.at(latch.b).imm
+    if limit < 32i64 || limit > 2147483647i64 { return scalar }
+
+    let (index, total, steps, sum, root, expr) = (NONE, NONE, NONE, NONE, NONE, NONE)
+    let floating: u32 = NONE
+    let ticks: i64 = 0i64
+    for v in f.blks[hi].phis {
+        let phi: Ins = f.at(v)
+        if al.reg[v.to_u64()] == NONE || f.args[phi.c.to_u64()].len() != 2u64 { return scalar }
+        let val: u32 = f.args[phi.c.to_u64()][1]
+        if val == NONE { return scalar }
+        if phi.ty == .F {
+            let add: Ins = f.at(val)
+            if total != NONE || add.op != .FAdd || add.ty != .F { return scalar }
+            let input: u32 = if add.a == v { add.b } else if add.b == v { add.a } else { return scalar }
+            let convert: Ins = f.at(input)
+            if convert.op != .I2F || convert.ty != .F { return scalar }
+            floating = al.reg[v.to_u64()]
+            total = 14u32
+            expr = convert.a
+            continue
+        }
+        if phi.ty != .I { return scalar }
+        let rhs: u32 = plus_operand(f.at(val), v)
+        if val == latch.a {
+            if !f.is_const_i(rhs) || f.at(rhs).imm != 1i64 { return scalar }
+            index = v
+        } else if f.is_const_i(rhs) {
+            if steps != NONE || f.at(rhs).imm <= 0i64 || f.at(rhs).imm > 65535i64 { return scalar }
+            steps = al.reg[v.to_u64()]
+            ticks = f.at(rhs).imm
+        } else {
+            if total != NONE { return scalar }
+            total = al.reg[v.to_u64()]
+            sum = val
+            root = if f.at(sum).op == .Sxtw { f.at(sum).a } else { sum }
+            expr = plus_operand(f.at(root), v)
+        }
+    }
+    if index == NONE || total == NONE || expr == NONE { return scalar }
+    let pos: u32 = al.reg[index.to_u64()]
+    if pos == total || pos == steps || total == steps { return scalar }
+
+    // No effects, mutable reads, budget polls, calls or other
+    // control flow may be bypassed. An overflow check on the sum can
+    // be discharged for the entire prefix by a bound at the header.
+    let checked: bool = floating != NONE || root == sum
+    let checks: Vec<u32> = []
+    let at: u32 = head
+    loop {
+        let b: view Blk = f.blks[at.to_u64()]
+        if at != head && (!b.phis.is_empty() || b.preds.len() != 1u64) { return scalar }
+        for i in b.ins {
+            if f.at(i).op == .Load && lane_invariant(f, i, head, back) { continue }
+            if !(f.at(i).op is .ConstI | .Add | .Sub | .Mul | .And | .Or | .Xor | .Sxtw | .Uxtw | .SelI | .FAdd | .I2F | .Asr | .Lsr | .Lsl) { return scalar }
+        }
+        if at == back { break }
+        if b.t != .Jump {
+            if b.t != .BrI || b.bit != NONE { return scalar }
+            if lane_invariant(f, b.a, head, back) && lane_invariant(f, b.b, head, back) {
+                // Already checked on the first, scalar iteration.
+            } else if b.cc == CC_FITS_I32 {
+                if b.a == root { checked = true } else { checks.push(b.a) }
+            } else if b.cc != CC_GE || !f.is_const_i(b.b) || f.at(b.b).imm != 0i64 || !lane_nonnegative(f, b.a, index, 5u32) { return scalar }
+        }
+        if b.s1 <= at || b.s1 > back { return scalar }
+        at = b.s1
+    }
+    // x16/x17 and v28-v31 are emitter temporaries. Only borrow other
+    // caller-saved registers unused throughout this compilation.
+    let p: WordLanes = WordLanes { index, limit, spare: [], body: [], constants: [], values: Map.new() }
+    for r in 0u32..28u32 {
+        if (r < 8u32 || r >= 16u32) && !al.used[32u64 + r.to_u64()] { p.spare.push(r) }
+    }
+    let .Some(term) = p.expression(f, expr, 10u32) else { return scalar }
+    for v in checks {
+        let .Some(value) = p.expression(f, v, 10u32) else { return scalar }
+        if value.bound > 2147483647i64 { return scalar }
+    }
+    let margin: i64 = if checked { term.bound * limit } else { 0i64 }
+    if margin >= 2147483648i64 { return scalar }
+    a.b(scalar)
+    let entry: u64 = a.new_label()
+    a.bind(entry)
+    let tail: u64 = a.new_label()
+    let body: u64 = a.new_label()
+    // The unsigned comparison also rejects negative initial indices.
+    a.mov_imm64(X16, (limit - 16i64).to_u64())
+    a.cmp_x(pos, X16)
+    a.b_cond(CC_HS, tail)
+    if floating != NONE {
+        // The scalar accumulator may be any double, including NaN or a
+        // fraction. Enter only on an exact signed word and keep the
+        // complete sum in range. Each I2F contribution is integral.
+        a.emit(r2(0x1E78_0000u32, total, floating)) // fcvtzs
+        a.emit(r2(0x1E62_0000u32, 28u32, total))
+        a.emit(r3(0x1E60_2000u32, 0u32, floating, 28u32))
+        a.b_cond(CC_NE, tail)
+        a.sxtw(total, total)
+    }
+    if checked {
+        a.mov_imm64(X16, (-2147483648i64 + margin).to_u64())
+        a.cmp_x(total, X16)
+        a.b_cond(CC_LT, tail)
+        a.mov_imm64(X16, (2147483647i64 - margin).to_u64())
+        a.cmp_x(total, X16)
+        a.b_cond(CC_GT, tail)
+    }
+    for c in p.constants {
+        a.mov_imm32(X16, c.1)
+        a.dup_4s_w(c.0, X16)
+    }
+    a.mov_imm64(X16, 0x0000_0001_0000_0000u64)
+    a.emit(r2(0x9E67_0000u32, 28u32, X16))
+    a.mov_imm64(X16, 0x0000_0003_0000_0002u64)
+    a.emit(r2(0x4E18_1C00u32, 28u32, X16))
+    a.dup_4s_w(31u32, pos)
+    a.emit(r3(0x4EA0_8400u32, 31u32, 31u32, 28u32))
+    a.emit(0x4F00_0480u32 | 29u32) // movi v29.4s, #4
+    a.emit(0x4F00_0400u32 | 30u32) // movi v30.4s, #0
+    a.mov_imm64(X17, (limit - 1i64).to_u64())
+    a.sub_x(X17, X17, pos)
+    a.lsr_x_imm(X17, X17, 2u32)
+    a.add_x_lsl(pos, pos, X17, 2u32)
+    if steps != NONE {
+        a.mov_imm64(X16, (ticks * 4i64).to_u64())
+        a.emit(r3(0x9B00_0000u32 | (steps << 10u32), steps, X17, X16))
+    }
+    a.bind(body)
+    for w in p.body { a.emit(w) }
+    a.emit(r3(0x4EA0_8400u32, 30u32, 30u32, term.reg))
+    a.emit(r3(0x4EA0_8400u32, 31u32, 31u32, 29u32))
+    a.emit(0xF100_0631u32) // subs x17, x17, #1
+    a.b_cond(CC_NE, body)
+    a.emit(r2(0x4EB1_B800u32, 30u32, 30u32)) // addv s30, v30.4s
+    a.fmov_w_s(X16, 30u32)
+    a.add_x(total, total, X16)
+    a.sxtw(total, total)
+    if floating != NONE { a.emit(r2(0x1E62_0000u32, floating, total)) }
+    a.bind(tail)
+    entry
+}
