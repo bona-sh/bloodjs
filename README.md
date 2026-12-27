@@ -325,6 +325,19 @@ priv fn dispatch(mut vm: bloodjs.Vm, move call: bloodjs.SyncCall) -> Result<u64,
 
 `copy_view_bytes` accepts an `ArrayBuffer`, a typed array or a `DataView`. It copies the visible range as raw bytes, including the offset of a subarray. A DataView from an older snapshot without private bounds is rejected. The host owns the copy. Both calls check step and memory limits. The VM roots arguments until the handler returns. Pin values you plan to keep. A restored sandbox has no handler, so check its registrations before binding one.
 
+**Read and write those bytes in place** when a copy costs too much. The ranges count from the start of the view, and `view_byte_len` says how far they may go:
+
+```blood
+// base64(view, from, to)
+let text: str = vm.with_view_bytes(view, from, to) { bytes => std.enc.base64_str(bytes, .Standard) }?
+// fill(view, from, reply) with bytes that the host has
+let n: u64 = vm.with_view_bytes_mut(view, from, from + reply.len()) { out => std.slice.copy_bytes(mut out, reply) }?
+// decode(view, from, to, text): the text of a JavaScript string next to the bytes it goes into
+let n: Option<u64> = vm.with_text_into_view(text, view, from, to) { s, out => (try std.enc.base64_decode_into(s, .Standard, mut out)).ok() }?
+```
+
+The callback cannot use the VM, keep the bytes or change their number: the compiler refuses it. So no script runs in between and no collection starts. An error of the callback passes through, and what it wrote stays. A range outside the view is a `RangeError`, any other value than a view a `TypeError`. A typed array over a detached buffer has no bytes. The step limit counts the range, not the whole view. Bytes that belong to an array of wider elements, such as `new Float64Array(8)`, are copied for the call, within the memory limit. In the text, a surrogate without its partner reads as U+FFFD.
+
 **Save a waiting script** and go on in another process:
 
 ```blood
