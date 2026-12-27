@@ -429,7 +429,7 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - `JSON.parse` throws a `RangeError` for data nested more than 500 deep, and so does making a prototype chain longer than 1,000 objects.
 - Every kind of object takes properties of your own, also functions, arrays, Maps, typed arrays, and promises. Where a built-in function would have to use such a property and can't, it throws a `TypeError`: resolving with a promise whose own `then` is not a function, and string methods given a RegExp with its own `exec`, `flags`, or flag such as `global`.
 - `localeCompare` and the `toLocale…` methods follow the rules of English. A locale with other rules throws an error: `es` for sorting, `tr` for upper case, `de` for numbers.
-- `Symbol.match`, `matchAll`, `replace`, `search`, `split`, `isConcatSpreadable`, and `species` exist, but built-in functions don't look for them on your objects.
+- `Symbol.match`, `matchAll`, `replace`, `search`, `split`, and `isConcatSpreadable` exist, but built-in functions don't look for them on your objects. Typed arrays and the `then` of promises look for `Symbol.species`, but arrays and `ArrayBuffer` don't.
 - A `BigInt` can have at most 2^20 bits. Going over throws a `RangeError`.
 - An object used as a key in `o[key] += 1` or `o[key]++` converts to text once, as the standard says. Node converts it for the read and again for the write.
 - A call can have any number of arguments, and a function about 30,000 parameters and variables. With more, it is refused with an error. Chains of operators, calls, members, `? :`, and `else if` can have any length.
