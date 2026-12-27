@@ -47,8 +47,7 @@ function refFn(code, name, arg) {
 }
 
 /** Runs a kernel module like jit/host.blood does: 12 floats per entity, `ctx.time`/`ctx.tick` advance first. */
-function refKernel(code, { entities = 1, frames = 1, dt = 1 / 60 } = {}) {
-  const systems = new Function(`"use strict";${code.replace(/export\s+const\s+systems/, "const systems")}\n;return systems;`)();
+function runSystems(systems, { entities = 1, frames = 1, dt = 1 / 60 } = {}) {
   const n = Math.max(1, entities);
   const transforms = new Float32Array(n * 12);
   for (let i = 0; i < n; i++) {
@@ -63,6 +62,11 @@ function refKernel(code, { entities = 1, frames = 1, dt = 1 / 60 } = {}) {
     for (const s of systems) s.run(ctx);
   }
   return Number(ctx.hud.score);
+}
+
+function refKernel(code, opts) {
+  const systems = new Function(`"use strict";${code.replace(/export\s+const\s+systems/, "const systems")}\n;return systems;`)();
+  return runSystems(systems, opts);
 }
 
 async function checkFn(src, name, args, engine) {
@@ -84,16 +88,22 @@ async function checkFn(src, name, args, engine) {
   }
 }
 
-/**
- * The score must be the exact JavaScript number. `libm` marks kernels that use functions like Math.sin, for
- * which JavaScriptCore gives other last digits than V8 (and BloodJS).
- */
+// Some transcendental functions round differently in V8, JavaScriptCore and
+// Blood. If host rounding differs, require exact parity with the BloodJS VM.
 async function checkKernel(code, opts = {}, libm = false, engine = "jit") {
   const want = refKernel(code, opts);
   const got = await runKernel(code, opts);
   assert.equal(got.ok, true, got.error);
-  const same = Object.is(got.score, want) || (onBun && libm && Math.abs(got.score - want) <= 1e-12 * Math.max(1, Math.abs(want)));
-  assert.ok(same, `expected ${show(want)}, got ${show(got.score)} (usedJit ${got.usedJit}, ${got.fallbackReason ?? ""})\n${code}`);
+  if (libm && !Object.is(got.score, want)) {
+    const tolerance = (onBun ? 1e-12 : 4 * Number.EPSILON) * Math.max(1, Math.abs(want));
+    assert.ok(Number.isFinite(want) && Math.abs(got.score - want) <= tolerance, `expected ${show(want)}, got ${show(got.score)}\n${code}`);
+    const script = code.replace(/export\s+const\s+systems/, "const systems");
+    const vm = await evalNative(`"use strict";\n${runSystems}\n${script}\nrunSystems(systems, ${JSON.stringify(opts)})`);
+    assert.equal(vm.ok, true, vm.error);
+    assert.ok(Object.is(got.score, vm.value), `VM got ${show(vm.value)}, kernel got ${show(got.score)}\n${code}`);
+  } else {
+    assert.ok(Object.is(got.score, want), `expected ${show(want)}, got ${show(got.score)} (usedJit ${got.usedJit}, ${got.fallbackReason ?? ""})\n${code}`);
+  }
   if (engine) assert.equal(got.usedJit, engine === "jit", `expected it to run in the ${engine}: ${got.fallbackReason ?? ""}\n${code}`);
 }
 
@@ -381,7 +391,8 @@ const FN_CASES = [
   ["two arrays in the same function sum with a guard", "jit", "function f(n) { const a = new Uint8Array(65); const b = new Uint8Array(65); for (let i = 0; i < 65; i += 2) a[i] = 1; for (let i = 0; i < 65; i += 3) b[i] = 1; let s = 0; for (let i = 0; i <= 64; i++) s += a[i]; for (let i = n; i <= 64; i++) s += b[i]; return s; }", [0, 1, 64, 65]],
   // More locals than registers
   ["ten locals and an array", "jit", "function f(n) { const t = new Uint8Array(8); let a = n; let b = a + 1; let c = b * 2; let d = c - a; let e = d ^ b; let g = e | 1; let h = g + d; let i = h % 97; for (let k = 0; k < 8; k++) { t[k] = i + k; a += t[k]; b ^= a; c -= b; d += c & 7; e = e * 3 % 101; g += e; h ^= g; i = (i + h) & 63; } return (a ^ b ^ c ^ d ^ e ^ g ^ h ^ i) + a; }", [0, 9, -9, 1000]],
-  ["too many locals", "vm", `function f(n) { ${Array.from({ length: 24 }, (_, i) => `let v${i} = n + ${i};`).join(" ")} return ${Array.from({ length: 24 }, (_, i) => `v${i}`).join(" * 2 + ")}; }`, [0, 3]],
+  ["24 locals in an adaptive frame", "jit", `function f(n) { ${Array.from({ length: 24 }, (_, i) => `let v${i} = n + ${i};`).join(" ")} return ${Array.from({ length: 24 }, (_, i) => `v${i}`).join(" * 2 + ")}; }`, [0, 3]],
+  ["locals exceed the leaf frame", "vm", `function f(n) { ${Array.from({ length: 530 }, (_, i) => `let v${i} = n + ${i};`).join(" ")} return v0 + v529; }`, [0, 3]],
   ["an expression deeper than the registers", null, "function f(n) { return n - (n * 2 - (n * 3 - (n * 4 - (n * 5 - (n * 6 - (n * 7 - (n * 8 - (n * 9 - (n * 10 - (n * 11 - (n * 12 - (n * 13 - (n * 14 - n * 15))))))))))))); }", [1, -7]],
   // Things only the VM does, through this API
   ["values JSON can carry", "vm", "function f(n) { return [true, false, null, 's\"\\u2028\\n😀\\u0000', { a: { b: [n, 0.1] }, 'k-1': '' }, [], {}][n]; }", [0, 1, 2, 3, 4, 5, 6]],
