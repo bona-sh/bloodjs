@@ -1288,7 +1288,7 @@ static inline uint64_t bjs_cached_slot(uint64_t *st, uintptr_t sh, uint32_t sid,
     return slot;
 }
 
-uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val) {
+uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, uint64_t has) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     if ((obj_val >> 32) != (BJS_TAG_OBJ >> 32) || (key_val >> 32) != (BJS_TAG_STR >> 32)) return BJS_VAL_TDZ;
     uint64_t oid = obj_val & 0xFFFFFFFFULL;
@@ -1312,10 +1312,11 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val) {
             *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_PROTO]) != UINT32_MAX ||
             *(const uint32_t *)(uintptr_t)st[BJS_ST_ROOT] != (proof >> 32)) return BJS_VAL_TDZ;
         for (int i = 0; i < 5; i++) if (st[BJS_ST_CTORS + i] == obj_val) return BJS_VAL_TDZ;
-        return BJS_VAL_UNDEFINED;
+        return has ? BJS_VAL_FALSE : BJS_VAL_UNDEFINED;
     }
     const uint64_t *slots = *(const uint64_t *const *)(obj + (intptr_t)st[BJS_ST_LAY_O_SLOTS]);
-    return slots[slot];
+    // A property set to undefined is still present.
+    return has ? BJS_VAL_TRUE : slots[slot];
 }
 
 uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, uint64_t val) {
