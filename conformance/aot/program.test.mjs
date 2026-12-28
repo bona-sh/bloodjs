@@ -205,7 +205,7 @@ test('--fresh-node: the 28 scripts of the scoreboard print what Node prints, or 
     }
   }
   t.diagnostic(`${native.length} of 28 native: ${native.join(', ')}`);
-  for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'functional_chain', 'spectral_norm']) assert.ok(native.includes(name), name);
+  for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'string_build', 'functional_chain', 'nqueens', 'spectral_norm']) assert.ok(native.includes(name), name);
 });
 
 for (const option of ['--fresh-node', '--fresh-node-timed']) test(`${option}: the first word on stderr says why there is no program`, (t) => {
@@ -386,6 +386,76 @@ test('--fresh-node-timed: what the other compilers take is refused if this one d
   }
 });
 
+test('recursive search: unmodified sparse search matches Node once and warm', (t) => {
+  const dir = project(t);
+  for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', true]]) {
+    writeFileSync(join(dir, 'script.js'), script('nqueens', warm));
+    build(dir, 'nqueens', option);
+    for (const command of [[join(dir, 'program')], [process.execPath, 'script.js']]) {
+      const { status, stdout, stderr } = start(dir, ...command);
+      assert.deepEqual({ status, stdout }, { status: 0, stdout: `${fixtures.general.nqueens}\n` });
+      assert.ok(warm ? isTime(stderr) : stderr === '', stderr);
+    }
+  }
+});
+
+test('recursive search: backtracking, sparse keys and continue steps match Node', (t) => {
+  const dir = project(t);
+  for (const body of [
+    `return visit([],0);
+     function visit(used,level){
+       if(level>=3)return 1;
+       var count=0;
+       for(var k=1;k<6;++k){
+         if(used[k+10])continue;
+         used[k+10]=true;
+         count+=k*visit(used,level+1);
+         used[k+10]=false;
+       }
+       return count
+     }`,
+    `function walk(i,a,b){
+       if(i===4)return 1;
+       debugger;
+       if(a[i])return 100;
+       a[i]=b[i+1]=true;
+       var x=walk(i+1,a,b);
+       a[i]=false;
+       if(!b[i+1]||a[i])return 200;
+       return x+0.25
+     }
+     return walk(0,[],[])`,
+  ]) {
+    const src = `var r={};r.solve=function(){${body}};console.log(r.solve())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    sameAsNode(dir, src, '--fresh-node');
+  }
+});
+
+test('recursive search: refuse observable holes, aliases, effects and unsafe keys', (t) => {
+  for (const change of [
+    'var x=a[0]', 'if(a[0]===false)return 1', 'if(a[0]===0)return 1', 'var x=a.length', 'return a',
+    'var z=a', 'return f(n+1,a,a)', 'return f(n+1,b,a)', 'return f(n+1,[],b)',
+    'a[n]=1', 'a[n]=b[n]=0', 'return a[n]=true', 'a[n++]=true', 'a[n-1]=true',
+    'a[1.5]=true', 'a[n+65535]=true', 'a[0]=true;console.log(1)',
+    'for(var i=0;i<4;i++){i++;a[i]=true}', 'for(var i=0;i<4;i++){}a[i]=true',
+  ]) {
+    const src = `var r={};r.solve=function(){
+      function f(n,a,b){if(n===2)return 1;${change};return f(n+1,a,b)}
+      return f(0,[],[])
+    };console.log(r.solve())`;
+    assert.ok(isScript(src), change);
+    const dir = folder(t, { 'script.js': src });
+    for (const option of ['--fresh-node', '--fresh-node-timed']) {
+      try {
+        assert.match(refuses(dir, '--aot-program', option, 'script.js', '-o', 'out.blood'), /^AOT_UNSUPPORTED: /);
+      } catch (cause) {
+        throw new Error(`Expected refusal for ${change}`, { cause });
+      }
+    }
+  }
+});
+
 test('nested recursion: unchanged one-shot and warm scripts match Node', (t) => {
   const dir = project(t);
   for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', true]]) {
@@ -464,6 +534,6 @@ test('--fresh-node-timed: the 28 scripts of the scoreboard, once and warm, give 
       native.push(name);
     }
     t.diagnostic(`${warm ? 'warm' : 'once'}: ${native.length} of 28 native: ${native.join(', ')}`);
-    for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'functional_chain', 'spectral_norm']) assert.ok(native.includes(name), name);
+    for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'string_build', 'functional_chain', 'nqueens', 'spectral_norm']) assert.ok(native.includes(name), name);
   }
 });
