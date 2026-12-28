@@ -17,7 +17,8 @@ const BIN = realpathSync(findBin());
 const REQUIRED_NATIVE = [
   'collatz', 'mandelbrot', 'destructure_spread', 'string_build', 'functional_chain', 'nqueens',
   'levenshtein', 'binary_trees', 'tak', 'crc32', 'vm_interpreter', 'spectral_norm', 'exceptions',
-  'matmul_nested_arrays', 'linked_list', 'closures_compose', 'classes_and_methods', 'object_dictionary',
+  'matmul_nested_arrays', 'fannkuch', 'linked_list', 'closures_compose', 'classes_and_methods', 'sort_records',
+  'object_dictionary', 'word_count_map', 'tokenizer',
 ];
 const GOOD = '"use strict"; function twice(x) { return x * 2 } const answer = twice(20) + 2; console.log(answer)';
 
@@ -121,6 +122,16 @@ test('scripts it does not support are refused without running any of them, and s
   const dir = folder(t, { 'in.js': '"use strict"; while (true) {} console.log(1)' });
   assert.doesNotMatch(refuses(dir, '--aot-program', 'in.js', '-o', 'out.blood'), /StepBudget/);
   assert.match(refuses(dir, '--max-steps', '500', 'in.js'), /StepBudgetExceeded/);
+});
+
+test('deeply nested loops are refused soon, and still run without the option', (t) => {
+  for (const [head, tail] of [['for(;;){', 'break;}'], ['do{', '}while(0);']]) {
+    const src = `var h={};h.f=function(){${head.repeat(35)}${tail.repeat(35)}return 1};console.log(h.f())`;
+    const dir = folder(t, { 'in.js': src });
+    refuses(dir, '--aot-program', '--fresh-node', 'in.js', '-o', 'out.blood');
+    refuses(dir, '--aot-program', '--fresh-node-timed', 'in.js', '-o', 'out.blood');
+    assert.deepEqual(start(dir, BIN, 'in.js'), start(dir, process.execPath, 'in.js'), src);
+  }
 });
 
 test('no other option goes with it', (t) => {
@@ -454,6 +465,71 @@ test('numeric factories: aliasing and escaped state refuse without output', (t) 
     writeFileSync(join(dir, 'script.js'), src);
     for (const option of ['--fresh-node', '--fresh-node-timed']) {
       refuses(dir, '--aot-program', option, 'script.js', '-o', 'app/main.blood');
+    }
+  }
+});
+
+test('ASCII scans: unchanged tokenizer matches Node fresh, timed and warm', (t) => {
+  const dir = project(t);
+  for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', false], ['--fresh-node-timed', true]]) {
+    writeFileSync(join(dir, 'script.js'), script('tokenizer', warm));
+    build(dir, 'tokenizer', option);
+    for (const command of [[join(dir, 'program')], [process.execPath, 'script.js']]) {
+      const { status, stdout, stderr } = start(dir, ...command);
+      assert.deepEqual({ status, stdout }, { status: 0, stdout: `${fixtures.general.tokenizer}\n` });
+      assert.ok(warm ? isTime(stderr) : stderr === '', stderr);
+    }
+  }
+});
+
+test('ASCII scans: dynamic indices, nested exits and ordered side effects match Node', (t) => {
+  const dir = project(t);
+  for (const body of [
+    `var s='A';for(var i=8;i<13;i++)s+=':'+i+'|'+(i+1)+'/'+s.length;
+     var p=0,h=0;while(p<s.length)h=(h*131+s.charCodeAt(p++))|0;return h`,
+    `var s='a:42,,bb:3,!',i=0,h=0,c;
+     while(i<s.length){c=s.charCodeAt(i++);if(c===44)continue;if(c===33)break;
+       var start=i-1;while(i<s.length){if(s.charCodeAt(i)===58)break;i++}
+       h=h*100+s.slice(start,i++).length;
+       while((c=s.charCodeAt(i))>=48&&c<=57){h=h*10+c-48;i++}}
+     return h+i`,
+    `const s='abc';var i=0,h=0;while((h=s.charCodeAt(i++))===h){}
+     if(h===h||i!==4)return -1;return s.charCodeAt(-0.8)+s.charCodeAt(1.9)+s.charCodeAt(0/0)+s.charCodeAt()`,
+    `var s='';return s.charCodeAt(0)`,
+    `var s='abc';return s.charCodeAt(-1)+s.charCodeAt(1/0)`,
+    `var s='abcdef',i=1;return s.slice(i++,i++ + 2).length*10000+s.slice(-3.8,-1).length*1000+
+     s.slice(1/0,-1/0).length*100+s.slice(0/0).length*10+s.slice(-1/0,1/0).length+i`,
+    `var s='Z',n=2;for(var j=0;j<3;j++)s+=(n++ + j)+'/'+n++ + (n+1);
+     var h=0;for(var k=0;k<s.length;k++){if(k===2)continue;if(k>11)break;h=h*2+s.charCodeAt(k)}return h+n`,
+    `var s='\\x00Z',p=0,n=0;while(p<s.length){if(s.charCodeAt(p++)===0||s.charCodeAt(p++)===90)n++}
+     return p*100+n+s.slice().length`,
+    `var a='x',b='yz',p=0,h=0;while(p<2){let a=p++;if(a)continue;h+=b.charCodeAt(a)}return a.charCodeAt(0)+h`,
+    `let s='!';const end=15;for(let i=8;i<=end;++i){if(i===10)continue;if(i===14)break;s+=':'+i}
+     return s.length*100+s.charCodeAt(s.length-1)`,
+    `var s='abc',i=134217729;return ((i*134217727-18014398509481984)|0)+s.slice(1,2).length`,
+    `var s=':abc!',i=0,n;while(true){var c=s.charCodeAt(i++);if(c===58)continue;
+     if(c===33){n=i;break}}return n+s.slice(1,n-1).length`,
+  ]) {
+    const src = `var jobs={};jobs.run=function(){${body}};console.log(jobs.run())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    for (const option of ['--fresh-node', '--fresh-node-timed']) sameAsNode(dir, src, option);
+  }
+});
+
+test('ASCII scans: valid scripts outside the proof stay on the engine', (t) => {
+  const dir = project(t);
+  for (const [body, output] of [
+    [`var s='a😀b';return s.charCodeAt(1)+s.slice(1,3).length`, '55359'],
+    [`var s='a';for(var i=0;i<3;i++)s+='é'+i;return s.charCodeAt(1)`, '233'],
+    [`var s='x';while(s.length<6)s+='!';return s.charCodeAt(5)`, '33'],
+    [`var s='a',i=0;var n=s.charCodeAt(0,i++);return n+i`, '98'],
+    [`var s='abc',f=s.slice;return f.call(s,1).length`, '2'],
+  ]) {
+    const src = `var jobs={};jobs.run=function(){${body}};console.log(jobs.run())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    assert.deepEqual(start(dir, process.execPath, 'script.js'), { status: 0, stdout: `${output}\n`, stderr: '' });
+    for (const option of ['--fresh-node', '--fresh-node-timed']) {
+      assert.match(refuses(dir, '--aot-program', option, 'script.js', '-o', 'app/main.blood'), /^AOT_UNSUPPORTED:/);
     }
   }
 });
