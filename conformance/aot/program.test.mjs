@@ -14,6 +14,11 @@ import { fixtures, script } from '../../benchmarks/scoreboard/sources.mjs';
 import { copyEngine, findBin, workspace } from './harness.mjs';
 
 const BIN = realpathSync(findBin());
+const REQUIRED_NATIVE = [
+  'collatz', 'mandelbrot', 'destructure_spread', 'string_build', 'functional_chain', 'nqueens',
+  'levenshtein', 'binary_trees', 'tak', 'crc32', 'vm_interpreter', 'spectral_norm', 'exceptions',
+  'matmul_nested_arrays', 'linked_list', 'closures_compose', 'classes_and_methods', 'object_dictionary',
+];
 const GOOD = '"use strict"; function twice(x) { return x * 2 } const answer = twice(20) + 2; console.log(answer)';
 
 function start(cwd, bin, ...args) {
@@ -205,7 +210,7 @@ test('--fresh-node: the 28 scripts of the scoreboard print what Node prints, or 
     }
   }
   t.diagnostic(`${native.length} of 28 native: ${native.join(', ')}`);
-  for (const name of ['collatz', 'mandelbrot']) assert.ok(native.includes(name), name);
+  for (const name of REQUIRED_NATIVE) assert.ok(native.includes(name), name);
 });
 
 for (const option of ['--fresh-node', '--fresh-node-timed']) test(`${option}: the first word on stderr says why there is no program`, (t) => {
@@ -386,6 +391,286 @@ test('--fresh-node-timed: what the other compilers take is refused if this one d
   }
 });
 
+test('numeric factories: direct calls retain independent state, order and lazy branches', (t) => {
+  const dir = project(t);
+  const factories = `
+    function shift(start,delta){
+      var value=start;
+      return function(){value+=delta;return value};
+    }
+    function add(x){return function(y){x+=y;return x}}`;
+  const run = `
+    var value=11, left=shift(value,2), right=shift(value,-1), plus=add(1);
+    var n=left()*100+right()*10+left();
+    if (0 && left()) n=-1;
+    if (1 || right()) n+=right() ? left() : right();
+    {let left=shift(90,4);n+=left();}
+    return n+plus(plus(2))*100+plus(3)+left()-right()`;
+  const src = `var jobs={};jobs.run=function(){${run}};${factories}console.log(jobs.run())`;
+  writeFileSync(join(dir, 'script.js'), src);
+  const result = sameAsNode(dir, src, '--fresh-node');
+  const timed = `${src};
+    jobs.other=function(){var inc=shift(1,3);return inc()+inc()};
+    function call(){return jobs.run()}
+    var expected=call();
+    function repeat(n){for(var i=0;i<n;i++)if(call()!==expected)throw Error("shared state")}
+    repeat(6);console.log(jobs.other());console.log(call())`;
+  writeFileSync(join(dir, 'script.js'), timed);
+  assert.equal(sameAsNode(dir, timed, '--fresh-node-timed'), `${result}11\n${result}`);
+});
+
+test('numeric factories: binary64 before bitwise conversion and new environments on loop entry', (t) => {
+  const dir = project(t);
+  for (const [factory, body] of [
+    [`function change(n){var x=n|0;return function(){x=(x*1664525+1013904223)&2147483647;return x}}`,
+     `var f=change(73),a=[];for(var i=0;i<17;i++)a.push(f()%100003);
+      return a[0]+a[16]*100000+f()`],
+    [`function scale(n){return function(){n=(n*134217727-18014398509481984)|0;return n}}`,
+     `var f=scale(134217729);return f()`],
+    [`function evolve(s){var x=s,y=1;return function(){var old=x;x+=y;y=old;return x}}`,
+     `var total=0;for(var i=0;i<5;i++){var next=evolve(i);total=total*10+next()+next()}return total`],
+    [`function choose(z){return function(k){if(k)return ++z;return z--}}`,
+     `var x=choose(2);var y=choose(x(0));return x(1)*100+y(0)*10+x(0)`],
+    [`function advance(x){return function(){return x++}}`,
+     `var next=advance(3),g=[];for(var i=0;i<2;i++){g[i]=[];for(var j=0;j<3;j++)g[i][j]=next()}
+      return g[0][2]*100+g[1][0]*10+next()`],
+    [`function collect(a,b){return function(x,y){a=a*10+x;b=b*10+y;return a*100+b}}`,
+     `var i=1,f=collect(i++,i++);return f(i++,i++)`],
+    [`function offset(n){var n=n+2;return function(k){var k=k+1;return n+=k}}`,
+     `var x=4,f=offset(x);return f(x)*100+f(x)+x`],
+  ]) {
+    const src = `${factory}var jobs={};jobs.run=function(){${body}};console.log(jobs.run())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    for (const option of ['--fresh-node', '--fresh-node-timed']) sameAsNode(dir, src, option);
+  }
+});
+
+test('numeric factories: aliasing and escaped state refuse without output', (t) => {
+  const dir = project(t);
+  for (const body of ['var g=f;return g()', 'return f', 'f=make(2);return f()', 'return [f][0]()']) {
+    const src = `function make(i){return function(){return ++i}}
+      var a={};a.run=function(){var f=make(1);${body}};console.log(a.run())`;
+    assert.ok(isScript(src));
+    writeFileSync(join(dir, 'script.js'), src);
+    for (const option of ['--fresh-node', '--fresh-node-timed']) {
+      refuses(dir, '--aot-program', option, 'script.js', '-o', 'app/main.blood');
+    }
+  }
+});
+
+test('private dictionaries: unchanged object_dictionary matches Node fresh, timed and warm', (t) => {
+  const dir = project(t);
+  for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', false], ['--fresh-node-timed', true]]) {
+    writeFileSync(join(dir, 'script.js'), script('object_dictionary', warm));
+    build(dir, 'object_dictionary', option);
+    for (const command of [[join(dir, 'program')], [process.execPath, 'script.js']]) {
+      const { status, stdout, stderr } = start(dir, ...command);
+      assert.deepEqual({ status, stdout }, { status: 0, stdout: `${fixtures.general.object_dictionary}\n` });
+      assert.ok(warm ? isTime(stderr) : stderr === '', stderr);
+    }
+  }
+});
+
+test('private dictionaries: key order, updates, lazy defaults and calls match Node', (t) => {
+  const dir = project(t);
+  for (const body of [
+    `var d={},s=0;d['z']=1;d['10']=2;d[2]=3;d['01']=4;d['4294967295']=5;
+     d['4294967294']=6;d['z']=7;d[''+(-0)]=8;d['-0']=9;
+     for(const k in d)s=s*10+d[k];return s`,
+    `var d={},n=count(2);d['x']=0;d['y']=-0;d['z']=0/0;d['a']=9;
+     return (d['x']||n())*10000+(d['a']||n())*1000+(d['y']||n())*100+(d['z']||n())*10+(d['absent']||n())`,
+    `var d={},n=count(1),s=0;d['a'+n()]=n();d['a'+n()]=(d['a'+n()]||n())+n();
+     for(var k in d)s=s*10+d[k];return s*100+n()+(d['a1']||99)`,
+    `var d={},n=count(-3),s=0;for(var i=0;i<12;i++){let key='row'+(n()%4);d[key]=(d[key]||-2)+i}
+     for(let key in d)s=s*10+d[key];return s`,
+    `var d={},s=0;d['p'+(0/0)]=3;d['pNaN']=4;d['p'+(1/0)]=5;d['p'+(-0)]=6;d['p0']=7;
+     for(var k in d)s=s*10+d[k];return s`,
+    `var d={},n=count(134217729),s=0;d['x'+((n()*134217727-18014398509481984)|0)]=7;
+     d['x0']=d['x0']||3;d['y']=d['x0']||(d['skipped']=9);
+     for(var q in d)s=s*10+d[q];return s`,
+    `var d={},n=count(1);d['a']=2;if(d['a']||n())return (d['b']||n())?n():-1;return 0`,
+    `var d={},s=0;d['outer']=(d['inner']=5)+1;
+     for(const k in d)s=s*10+d[k];d['inner']=3;for(const k in d)s=s*10+d[k];return s`,
+  ]) {
+    const src = `function count(x){return function(){return x++}}var jobs={};jobs.run=function(){${body}};console.log(jobs.run())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    for (const option of ['--fresh-node', '--fresh-node-timed']) sameAsNode(dir, src, option);
+  }
+});
+
+test('private dictionaries: inherited properties refuse before emitting a program', (t) => {
+  const dir = project(t);
+  for (const name of Object.getOwnPropertyNames(Object.prototype)) {
+    const src = `var jobs={};jobs.run=function(){var d={},k=${JSON.stringify(name)};
+      return (d[k]||0)?1:0};console.log(jobs.run())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    assert.equal(start(dir, process.execPath, 'script.js').stdout, '1\n', name);
+    for (const option of ['--fresh-node', '--fresh-node-timed']) {
+      assert.match(refuses(dir, '--aot-program', option, 'script.js', '-o', 'app/main.blood'), /^AOT_UNSUPPORTED:/);
+    }
+  }
+});
+
+test('mutable records: unchanged linked_list matches Node once and warm', (t) => {
+  const dir = project(t);
+  for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', true]]) {
+    writeFileSync(join(dir, 'script.js'), script('linked_list', warm));
+    build(dir, 'linked_list', option);
+    for (const command of [[join(dir, 'program')], [process.execPath, 'script.js']]) {
+      const { status, stdout, stderr } = start(dir, ...command);
+      assert.deepEqual({ status, stdout }, { status: 0, stdout: `${fixtures.general.linked_list}\n` });
+      assert.ok(warm ? isTime(stderr) : stderr === '', stderr);
+    }
+  }
+});
+
+test('mutable records: aliases, identity, numeric updates and rewiring match Node', (t) => {
+  const dir = project(t);
+  for (const body of [
+    `var a={cost:2.5,edge:null}, b=a, c={edge:b,cost:3};
+     b.cost+=a.cost; c.edge=b; var saved=c.edge; b=c; b.edge=null;
+     var total=0;
+     if(saved===a)total+=100;
+     if(b!==a)total+=10;
+     if(saved){saved.cost++;total+=a.cost;}
+     var detached=c.edge;if(detached)total+=1000;
+     return total+b.cost`,
+    `var first=null;
+     for(var j=1;j<6;j++)first={item:j,rest:first};
+     var old=first, x=first, y=null;
+     while(x!==null){var z=x.rest;x.rest=y;x.item*=2;y=x;x=z;}
+     var n=0;
+     while(y){n=n*11+y.item;y=y.rest;}
+     if(old)n+=old.item;
+     return n`,
+    `var start={left:null,right:null,num:7}, other={num:4,right:start,left:start};
+     var x=other.left,y=other.right;
+     if(x){x.num%=4;x.left=other;}
+     if(y){y.num+=other.num;var back=y.left;if(back)back.num+=y.num;}
+     return start.num*100+other.num`,
+  ]) {
+    const src = `var jobs={};jobs.run=function(){${body}};console.log(jobs.run())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    for (const option of ['--fresh-node', '--fresh-node-timed']) sameAsNode(dir, src, option);
+  }
+});
+
+test('mutable records: repeated calls own their records alongside ASCII helpers', (t) => {
+  const dir = project(t);
+  const src = `var r={};
+    r.text=function(){var s='a-b-c',v=s.split('-').join('');return v.length};
+    r.run=function(){var a={x:15,next:null},b=a;b.x%=4;a.next=b;
+      var c=b.next;if(c)c.x+=2;return a.x};
+    console.log(r.run());console.log(r.text());console.log(r.run())`;
+  writeFileSync(join(dir, 'script.js'), src);
+  assert.equal(sameAsNode(dir, src, '--fresh-node-timed'), '5\n3\n5\n');
+});
+
+test('recursive records: unchanged binary_trees matches Node once and warm', (t) => {
+  const dir = project(t);
+  for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', true]]) {
+    writeFileSync(join(dir, 'script.js'), script('binary_trees', warm));
+    build(dir, 'binary_trees', option);
+    for (const command of [[join(dir, 'program')], [process.execPath, 'script.js']]) {
+      const { status, stdout, stderr } = start(dir, ...command);
+      assert.deepEqual({ status, stdout }, { status: 0, stdout: `${fixtures.general.binary_trees}\n` });
+      assert.ok(warm ? isTime(stderr) : stderr === '', stderr);
+    }
+  }
+});
+
+test('recursive records: independent shapes, depths and helper graphs match Node', (t) => {
+  const dir = project(t);
+  for (const body of [
+    `function chain(d){return d===0?{next:null}:{next:chain(d-1)}}
+     function score(p){return p.next===null?2.5:2*score(p.next)-1}
+     return score(chain(4))-score(chain(0))`,
+    `function a(n){return n===0?{tail:null}:{tail:b(n-1)}}
+     function b(n){return n===0?{tail:null}:{tail:a(n-1)}}
+     function size(t){return t.tail===null?1:size(t.tail)+1}
+     return size(a(62))+size(b(1))`,
+    `function odd(p){return p.blue===null?3:even(p.red)-odd(p.green)}
+     function grow(h){return h===0?{red:null,green:null,blue:null}:
+       {blue:grow(h-1),red:grow(h-1),green:grow(h-1)}}
+     function even(p){return p.red===null?5:2*odd(p.blue)+even(p.green)}
+     var v=0;for(var j=2;j<5;j++)v+=j*even(grow(3));return v`,
+  ]) {
+    const src = `var jobs={};jobs.evalTree=function(){${body}};console.log(jobs.evalTree())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    sameAsNode(dir, src, '--fresh-node');
+  }
+});
+
+test('recursive search: unmodified sparse search matches Node once and warm', (t) => {
+  const dir = project(t);
+  for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', true]]) {
+    writeFileSync(join(dir, 'script.js'), script('nqueens', warm));
+    build(dir, 'nqueens', option);
+    for (const command of [[join(dir, 'program')], [process.execPath, 'script.js']]) {
+      const { status, stdout, stderr } = start(dir, ...command);
+      assert.deepEqual({ status, stdout }, { status: 0, stdout: `${fixtures.general.nqueens}\n` });
+      assert.ok(warm ? isTime(stderr) : stderr === '', stderr);
+    }
+  }
+});
+
+test('recursive search: backtracking, sparse keys and continue steps match Node', (t) => {
+  const dir = project(t);
+  for (const body of [
+    `return visit([],0);
+     function visit(used,level){
+       if(level>=3)return 1;
+       var count=0;
+       for(var k=1;k<6;++k){
+         if(used[k+10])continue;
+         used[k+10]=true;
+         count+=k*visit(used,level+1);
+         used[k+10]=false;
+       }
+       return count
+     }`,
+    `function walk(i,a,b){
+       if(i===4)return 1;
+       debugger;
+       if(a[i])return 100;
+       a[i]=b[i+1]=true;
+       var x=walk(i+1,a,b);
+       a[i]=false;
+       if(!b[i+1]||a[i])return 200;
+       return x+0.25
+     }
+     return walk(0,[],[])`,
+  ]) {
+    const src = `var r={};r.solve=function(){${body}};console.log(r.solve())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    sameAsNode(dir, src, '--fresh-node');
+  }
+});
+
+test('recursive search: refuse observable holes, aliases, effects and unsafe keys', (t) => {
+  for (const change of [
+    'var x=a[0]', 'if(a[0]===false)return 1', 'if(a[0]===0)return 1', 'var x=a.length', 'return a',
+    'var z=a', 'return f(n+1,a,a)', 'return f(n+1,b,a)', 'return f(n+1,[],b)',
+    'a[n]=1', 'a[n]=b[n]=0', 'return a[n]=true', 'a[n++]=true', 'a[n-1]=true',
+    'a[1.5]=true', 'a[n+65535]=true', 'a[0]=true;console.log(1)',
+    'for(var i=0;i<4;i++){i++;a[i]=true}', 'for(var i=0;i<4;i++){}a[i]=true',
+  ]) {
+    const src = `var r={};r.solve=function(){
+      function f(n,a,b){if(n===2)return 1;${change};return f(n+1,a,b)}
+      return f(0,[],[])
+    };console.log(r.solve())`;
+    assert.ok(isScript(src), change);
+    const dir = folder(t, { 'script.js': src });
+    for (const option of ['--fresh-node', '--fresh-node-timed']) {
+      try {
+        assert.match(refuses(dir, '--aot-program', option, 'script.js', '-o', 'out.blood'), /^AOT_UNSUPPORTED: /);
+      } catch (cause) {
+        throw new Error(`Expected refusal for ${change}`, { cause });
+      }
+    }
+  }
+});
+
 test('nested recursion: unchanged one-shot and warm scripts match Node', (t) => {
   const dir = project(t);
   for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', true]]) {
@@ -464,6 +749,6 @@ test('--fresh-node-timed: the 28 scripts of the scoreboard, once and warm, give 
       native.push(name);
     }
     t.diagnostic(`${warm ? 'warm' : 'once'}: ${native.length} of 28 native: ${native.join(', ')}`);
-    for (const name of ['collatz', 'mandelbrot']) assert.ok(native.includes(name), name);
+    for (const name of REQUIRED_NATIVE) assert.ok(native.includes(name), name);
   }
 });
