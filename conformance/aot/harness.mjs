@@ -15,6 +15,16 @@ export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 export const STEPS = 6;
 export const DT = 1 / 60;
 
+/**
+ * The manifest of a generated workspace. It names this repo's Blood, or `blood` would take the default of the machine:
+ * the vector forms of Math functions repeat what the std of that one version does.
+ */
+export function workspace(members) {
+  const pin = /^\s*toolchain:\s*"([^"]+)"/m.exec(readFileSync(join(ROOT, 'workspace.blood'), 'utf8'))?.[1];
+  if (!pin) throw new Error('workspace.blood names no toolchain');
+  return `Workspace {\n    members: ${JSON.stringify(members)}\n    toolchain: "${pin}"\n}\n`;
+}
+
 async function pool(items, width, fn) {
   const out = new Array(items.length);
   let next = 0;
@@ -260,7 +270,7 @@ export async function check(kernels, { bin, dir, blood = 'blood', opt = '3', was
     if (/.\.blood$/.test(f) && !/^(package|workspace)\.blood$|_tests\.blood$/.test(f)) copyFileSync(join(ROOT, f), join(engine, f));
   }
   writeFileSync(join(engine, 'package.blood'), 'Package {\n    name: "bloodjs"\n}\n');
-  writeFileSync(join(dir, 'workspace.blood'), 'Workspace {\n    members: ["bloodjs", "aotcheck"]\n}\n');
+  writeFileSync(join(dir, 'workspace.blood'), workspace(['bloodjs', 'aotcheck']));
   const width = Math.max(2, Math.min(8, cpus().length >> 1));
   const refused = [];
   const bad = [];
