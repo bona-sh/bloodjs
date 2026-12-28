@@ -63,13 +63,43 @@ the isolated Blood package live under `.work/` for the duration of a run.
   different rounding. Agreement does not imply identical intermediate state
   or array contents.
 
-`--compiler` probes only the one-shot general/tool sources with `--aot`.
+By default `--compiler` probes the one-shot general/tool sources with `--aot`.
 `refused` requires a `JsError.Compile` diagnostic starting with `AOT:`, exit 1
 and no output artifact. Syntax errors and other compiler errors fail the run.
-Emission alone is `emitted-unverified`: there is no general executable path
-yet. Unrequested paths are `unprobed`. Only validated compiled kernels count
+Emission alone is `emitted-unverified`. Unrequested paths are `unprobed`.
+Only validated compiled kernels count
 as `native`. `fallback` stays zero because this runner never substitutes VM,
 JIT or Node for AOT. No AOT timing is assigned to unsupported cases.
+
+## Optional fresh native general programs
+
+Requires a compiler supporting `--aot-program --fresh-node`. For example:
+
+```sh
+node benchmarks/scoreboard/score.mjs --compiler ./.cache/score-bloodjs --fresh-native --native --smoke > .cache/fresh.jsonl
+```
+
+`--fresh-native` replaces the legacy probe for all 28 general rows. Tools
+keep their probe and `--native` independently controls the nine kernels.
+Node and the compiler receive the same `script(name, false)` file. Each
+successful emission builds in its own workspace with the repository pin
+and the engine copied by the conformance harness. Each engine runs once
+before sampling. Node must match the fixture; native preflight and every
+timed process must match Node's exit status and raw stdout and stderr.
+Only `native-fresh` earns `fresh.native` times. General warm runs remain
+Node-only.
+
+Exit 1 with stderr starting `AOT_UNSUPPORTED:`, `AOT_UNCLASSIFIED:` or
+`AOT_SYNTAX:`, empty stdout and no artifact records `unsupported`,
+`unclassified` or `syntax` respectively. Keep all three counts separate
+and report native coverage out of 28. Other failures invalidate the run.
+
+The environment records the build arguments and process counts. Each
+general row records one compiler invocation (`emitMs`, including refusals)
+and zero or one Blood builds (`buildMs` when built), with source and
+emission digests and the Blood version when built. These are wall times
+in ms, excluding workspace setup. Compare execution costs per row only;
+never extrapolate an overall speedup from the supported subset.
 
 ## Sampling
 

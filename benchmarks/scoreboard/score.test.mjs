@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import { measure, probe, summarize } from './score.mjs';
+import { generalFresh, measure, probe, summarize } from './score.mjs';
 import { dir, fixtures, script } from './sources.mjs';
 
 const js = source => [process.execPath, '-e', source];
@@ -67,6 +67,85 @@ test('opposite pair swings remain visible when the median ratio is one', () => {
   const result = summarize([5, 10, 10, 10, 15, 10]);
   assert.equal(result.aaPct, 0);
   assert.equal(result.aaMedianAbsPct, 50);
+});
+
+function standIn(path, body) {
+  writeFileSync(path, `#!/bin/sh\nset -eu\n${body}\n`, {mode: 0o755});
+  return path;
+}
+
+function attemptFresh(t, {emit = 'echo generated > "$5"', program = 'echo 40', build} = {}) {
+  const work = temp(t);
+  writeFileSync(join(work, 'expected'), script('nqueens', false));
+  const compiler = standIn(join(work, 'compiler'), `
+test "$#" = 5
+test "$1" = --aot-program
+test "$2" = --fresh-node
+test "$4" = -o
+cmp "$3" "$(dirname "$0")/expected"
+${emit}`);
+  const pin = readFileSync(join(dir, '../../workspace.blood'), 'utf8').match(/toolchain:\s*"([\d.]+)"/)[1];
+  const blood = standIn(join(work, 'blood'), `
+grep -Fq 'toolchain: "${pin}"' workspace.blood
+if [ "$1" = --version ]; then echo test-blood; exit 0; fi
+test "$1 $2" = 'build aot_program.main'
+test -f bloodjs/package.blood
+grep -q ../bloodjs app/package.blood
+test "$(cat app/main.blood)" = generated
+${build ?? `cat > program <<'EOF'
+#!/bin/sh
+${program}
+EOF
+chmod +x program`}`);
+  return generalFresh(work, compiler, 'nqueens', 1, blood);
+}
+
+test('the exact fresh script earns paired native samples only after a pinned build and preflight', t => {
+  const {aot, fresh} = attemptFresh(t);
+  assert.equal(aot.status, 'native-fresh');
+  assert.equal(aot.blood, 'test-blood');
+  assert.equal(aot.emitRuns, 1);
+  assert.equal(aot.buildRuns, 1);
+  assert(aot.emitMs > 0 && aot.buildMs > 0);
+  for (const engine of [fresh.node, fresh.native]) {
+    assert.equal(engine.times.length, 2);
+    assert(engine.times.every(ms => ms > 0));
+    assert(Number.isFinite(engine.aaPct));
+  }
+});
+
+test('each documented refusal keeps its reason and Node pair without a build or native time', t => {
+  for (const kind of ['UNSUPPORTED', 'UNCLASSIFIED', 'SYNTAX']) {
+    const {aot, fresh} = attemptFresh(t, {emit: `echo "AOT_${kind}: detail" >&2; exit 1`});
+    assert.equal(aot.status, kind.toLowerCase());
+    assert.equal(aot.reason, `AOT_${kind}: detail`);
+    assert.equal(aot.buildRuns, 0);
+    assert.equal(fresh.node.times.length, 2);
+    assert(!('native' in fresh));
+  }
+});
+
+test('compiler, artifact and build failures cannot become refusals or VM retries', t => {
+  const refuse = 'echo AOT_UNSUPPORTED: >&2; exit 1';
+  for (const emit of ['exit 0', ': > "$5"', 'echo failure >&2; exit 1', 'echo AOT_SYNTAX: >&2; exit 2',
+    `echo stray; ${refuse}`, `echo partial > "$5"; ${refuse}`, `ln -s missing "$5"; ${refuse}`,
+    `echo "// changed" >> "$3"; ${refuse}`])
+    assert.throws(() => attemptFresh(t, {emit}), undefined, emit);
+  for (const build of ['exit 1', 'exit 0']) assert.throws(() => attemptFresh(t, {build}));
+});
+
+test('reject mutations in preflight or the last measured process, even with the right number', t => {
+  for (const [bad, field] of [['printf 40', /stdout/], ['echo 40; printf "\\377" >&2', /stderr/],
+    ['echo 40; exit 1', /exit/]]) {
+    for (const run of [1, 3]) {
+      const program = `counter="$0.count"
+n=$(cat "$counter" 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > "$counter"
+if [ "$n" = ${run} ]; then ${bad}; else echo 40; fi`;
+      assert.throws(() => attemptFresh(t, {program}), field);
+    }
+  }
 });
 
 test('native build uses the repository toolchain even when its pin changes', t => {
