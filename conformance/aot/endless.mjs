@@ -7,7 +7,7 @@ import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compile, findBin, ROOT } from './harness.mjs';
+import { compile, findBin, ROOT, workspace } from './harness.mjs';
 
 const HANGS_MS = 3000;
 const here = join(dirname(fileURLToPath(import.meta.url)), 'endless');
@@ -45,7 +45,7 @@ if (jit) {
     if (/.\.blood$/.test(f) && !/^(package|workspace)\.blood$|_tests\.blood$/.test(f)) copyFileSync(join(ROOT, f), join(dir, 'bloodjs', f));
   }
   writeFileSync(join(dir, 'bloodjs/package.blood'), 'Package {\n    name: "bloodjs"\n}\n');
-  writeFileSync(join(dir, 'workspace.blood'), 'Workspace {\n    members: ["bloodjs", "endless"]\n}\n');
+  writeFileSync(join(dir, 'workspace.blood'), workspace(['bloodjs', 'endless']));
   writeFileSync(join(dir, 'endless/package.blood'), 'Package {\n    name: "endless"\n    version: "0.1.0"\n    entry: "endless.main"\n    deps: [\n        Dep { name: "bloodjs", source: .Path { path: "../bloodjs" } }\n    ]\n    ffi: Ffi {\n        symbols: ["aot_*"]\n    }\n}\n');
   const built = [];
   for (const [i, name] of names.entries()) {
