@@ -568,8 +568,10 @@ The function that is called takes no arguments and computes one number from its 
 Both fresh modes support one closed registry function with nested helper functions. Helpers may read immutable numbers from their enclosing functions.
 
 - **Helpers without recursion** can also take plain arrays of numbers from their caller, read and write elements whose index is proven to exist, and use `Math.sqrt` and `Math.round`. They cannot make such an array longer, and one call cannot pass the same array twice. You promise that `Math` is the built-in one.
-- **Helpers that call themselves directly** take only numbers. Mutual recursion is refused.
+- **Helpers that call themselves directly** take only numbers. Mutual recursion between them is refused.
 - **A single recursive search helper** can also take fresh `[]` arguments alongside small integer literals. It can mark and clear indexed slots with booleans and test them in conditions. Arrays must stay in their original argument positions. The compiler refuses reads that distinguish holes from `false`, escaping arrays, and indices it cannot bound. Counted `for` loops can skip an iteration with `continue` or return early.
+
+Both modes also accept `visit(build(depth))` with a literal integer depth from 0 through 62. Builders return immutable records with the same one to eight fields. At depth zero every field is `null`; otherwise each holds a fresh record built at depth minus one. A visitor checks a field against `null` before descending and returns a number. The compiler bounds construction and traversal separately at 65,536 records or visits per registry invocation, including counted loop repetitions. Each evaluation owns its records until the visitor returns.
 
 **Compiled host limit:** with recursive helpers, each registry invocation allows 64 simultaneous calls, counting the registry function itself and all active helpers. Node can accept deeper calls. Exceeding this limit stops the compiled program with exit code 1 and `Error: nested call depth exceeded` on stderr. Earlier output remains. There is no fallback to the VM and no replay.
 

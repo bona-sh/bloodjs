@@ -1,0 +1,120 @@
+namespace bloodjs
+
+// All producers in a unit share one layout. A leaf has only null fields;
+// every other record has only initialized, strictly smaller children.
+// Consequently testing any one field refines all of them at once.
+priv struct TreePlan {
+    fields: Map<str, u64> = Map.new()
+    builders: Set<u64> = Set.new()
+    targets: Map<u32, u64> = Map.new()
+    fanout: u64 = 0
+}
+
+priv fn tree_return(ast: Ast, body: u32) -> Option<u32> {
+    if body != NO_NODE && ast.stmts[body.to_u64()] is .Block { stmts } && stmts.len() == 1
+        && ast.stmts[stmts[0].to_u64()] is .Return { arg } && arg != NO_NODE
+        && ast.exprs[arg.to_u64()] is .Cond { .. } { return .Some(arg) }
+    .None
+}
+
+priv fn tree_candidate(ast: Ast, scan: AotScan, entry: u64) -> bool {
+    for edge in scan.calls {
+        if edge.caller == entry && tree_return(ast, scan.functions[edge.target].body) is .Some(id)
+            && ast.exprs[id.to_u64()] is .Cond { cons, .. }
+            && ast.exprs[cons.to_u64()] is .ObjectLit { .. } { return true }
+    }
+    false
+}
+
+priv fn tree_layout(ast: Ast, scan: AotScan, entry: u64) -> TreePlan fails { JsError } {
+    let p = TreePlan {}
+    for b in scan.bindings {
+        if b.name.starts_with(TMP_PREFIX) || (b.captured && b.kind != .Function)
+            || (b.kind == .Parameter && b.writes != 0) { fail aot_err("unsafe tree binding") }
+    }
+    for edge in scan.calls {
+        let .Call { args, .. } = ast.exprs[edge.expr.to_u64()] else { fail aot_err("unknown tree call") }
+        if args.len() != 1 || edge.target == entry { fail aot_err("expected unary tree helper") }
+        p.targets.insert(edge.expr, edge.target)
+    }
+    for f in 1..scan.functions.len() {
+        let info = scan.functions[f]
+        if info.escapes { fail aot_err("escaping tree helper") }
+        if f == entry { continue }
+        let .Some(id) = tree_return(ast, info.body) else { fail aot_err("expected conditional tree return") }
+        let .Cond { cons, .. } = ast.exprs[id.to_u64()] else { fail aot_err("missing tree arms") }
+        if ast.exprs[cons.to_u64()] is .ObjectLit { props } {
+            if props.is_empty() || props.len() > 8 { fail aot_err("unsupported tree width") }
+            let first = p.fields.is_empty()
+            let seen: Set<str> = Set.new()
+            for prop in props {
+                if prop.key.is_empty() || str_has_js_escape(prop.key) || !seen.insert(prop.key.clone())
+                    || !(ast.exprs[prop.val.to_u64()] is .Null) { fail aot_err("invalid tree leaf") }
+                if first { p.fields.insert(prop.key.clone(), seen.len() - 1) }
+                if !p.fields.contains(prop.key) { fail aot_err("different tree fields") }
+            }
+            if props.len() != p.fields.len() { fail aot_err("missing tree field") }
+            let _ = p.builders.insert(f)
+        }
+    }
+    p.fanout = p.fields.len()
+    p
+}
+
+priv fn tree_field(p: TreePlan, ast: Ast, scan: AotScan, param: u64, id: u32) -> u64 fails { JsError } {
+    if ast.exprs[id.to_u64()] is .Member { obj, prop, optional: false }
+        && scan.uses.lookup(obj) == .Some(param) && p.fields.lookup(prop) is .Some(slot) { return slot }
+    fail aot_err("unknown tree field")
+}
+
+// Bound both allocations and visits, even for consumers visiting a child
+// repeatedly. Charge all syntactic sites, including both arms of a choice.
+priv const TREE_LIMIT: u64 = 65536
+
+priv fn tree_product(a: u64, b: u64) -> u64 fails { JsError } {
+    if b == 0 || a > TREE_LIMIT / b { fail aot_err("large tree expansion") }
+    a * b
+}
+
+priv fn tree_sites(p: TreePlan, mut g: ScalarEmitter, ast: Ast, scan: AotScan, body: u32) fails { JsError } {
+    let todo: Vec<(Part, u64)> = [(own_stmt(body), 1)]
+    let budget = TREE_LIMIT
+    let dense = DensePlan {}
+    while todo.try_pop() is .Some(item) {
+        let at = item.0
+        if at.is_stmt {
+            match ast.stmts[at.id.to_u64()] {
+                .FuncDecl { .. } => continue,
+                .For { body: inner, .. } => {
+                    let .Some(loop_info) = dense_counted(dense, ast, scan, at.id, true) else { fail aot_err("unbounded tree loop") }
+                    todo.push((own_stmt(inner), tree_product(item.1, loop_info.trips)?))
+                    continue
+                },
+                .Block { .. } | .If { .. } | .Return { .. } | .ExprStmt { .. } | .VarDecl { .. } | .Empty => {},
+                _ => fail aot_err("unsupported tree control flow"),
+            }
+        } else if ast.exprs[at.id.to_u64()] is .Call { args, .. } {
+            let .Some(reader) = p.targets.lookup(at.id) else { fail aot_err("unknown tree consumer") }
+            let .Some(builder) = p.targets.lookup(args[0]) else { fail aot_err("expected fresh tree") }
+            if p.builders.contains(reader) || !p.builders.contains(builder) { fail aot_err("wrong tree call types") }
+            let .Call { args: inputs, .. } = ast.exprs[args[0].to_u64()] else { fail aot_err("missing tree call") }
+            let .Some(depth) = dense_literal(ast, inputs[0]) else { fail aot_err("unknown tree depth") }
+            if depth > NESTED_DEPTH - 2 { fail aot_err("deep tree") }
+            let cost: u64 = 1
+            for _ in 0..depth {
+                cost = tree_product(cost, p.fanout)? + 1
+            }
+            let charge = tree_product(cost, item.1)?
+            if charge > budget { fail aot_err("tree allocation budget exceeded") }
+            budget -= charge
+            // One fresh owner per evaluation. Only the Number leaves this
+            // expression; subsequent loop iterations cannot retain a handle.
+            g.tree_calls.insert(at.id, "{\n    let nodes: Vec<TreeNode> = []\n    let root = tree_$builder(mut nodes, ${depth}.0)\n    tree_$reader(nodes, root)\n    }")
+            continue
+        }
+        let children: Vec<Part> = []
+        push_below(ast, at, mut children)
+        for child in children { todo.push((child, item.1)) }
+    }
+    if budget == TREE_LIMIT { fail aot_err("missing tree evaluation") }
+}

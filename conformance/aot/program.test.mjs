@@ -205,7 +205,7 @@ test('--fresh-node: the 28 scripts of the scoreboard print what Node prints, or 
     }
   }
   t.diagnostic(`${native.length} of 28 native: ${native.join(', ')}`);
-  for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'string_build', 'functional_chain', 'nqueens', 'spectral_norm']) assert.ok(native.includes(name), name);
+  for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'string_build', 'functional_chain', 'nqueens', 'levenshtein', 'spectral_norm']) assert.ok(native.includes(name), name);
 });
 
 for (const option of ['--fresh-node', '--fresh-node-timed']) test(`${option}: the first word on stderr says why there is no program`, (t) => {
@@ -386,6 +386,41 @@ test('--fresh-node-timed: what the other compilers take is refused if this one d
   }
 });
 
+test('recursive records: unchanged binary_trees matches Node once and warm', (t) => {
+  const dir = project(t);
+  for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', true]]) {
+    writeFileSync(join(dir, 'script.js'), script('binary_trees', warm));
+    build(dir, 'binary_trees', option);
+    for (const command of [[join(dir, 'program')], [process.execPath, 'script.js']]) {
+      const { status, stdout, stderr } = start(dir, ...command);
+      assert.deepEqual({ status, stdout }, { status: 0, stdout: `${fixtures.general.binary_trees}\n` });
+      assert.ok(warm ? isTime(stderr) : stderr === '', stderr);
+    }
+  }
+});
+
+test('recursive records: independent shapes, depths and helper graphs match Node', (t) => {
+  const dir = project(t);
+  for (const body of [
+    `function chain(d){return d===0?{next:null}:{next:chain(d-1)}}
+     function score(p){return p.next===null?2.5:2*score(p.next)-1}
+     return score(chain(4))-score(chain(0))`,
+    `function a(n){return n===0?{tail:null}:{tail:b(n-1)}}
+     function b(n){return n===0?{tail:null}:{tail:a(n-1)}}
+     function size(t){return t.tail===null?1:size(t.tail)+1}
+     return size(a(62))+size(b(1))`,
+    `function odd(p){return p.blue===null?3:even(p.red)-odd(p.green)}
+     function grow(h){return h===0?{red:null,green:null,blue:null}:
+       {blue:grow(h-1),red:grow(h-1),green:grow(h-1)}}
+     function even(p){return p.red===null?5:2*odd(p.blue)+even(p.green)}
+     var v=0;for(var j=2;j<5;j++)v+=j*even(grow(3));return v`,
+  ]) {
+    const src = `var jobs={};jobs.evalTree=function(){${body}};console.log(jobs.evalTree())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    sameAsNode(dir, src, '--fresh-node');
+  }
+});
+
 test('recursive search: unmodified sparse search matches Node once and warm', (t) => {
   const dir = project(t);
   for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', true]]) {
@@ -534,6 +569,6 @@ test('--fresh-node-timed: the 28 scripts of the scoreboard, once and warm, give 
       native.push(name);
     }
     t.diagnostic(`${warm ? 'warm' : 'once'}: ${native.length} of 28 native: ${native.join(', ')}`);
-    for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'string_build', 'functional_chain', 'nqueens', 'spectral_norm']) assert.ok(native.includes(name), name);
+    for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'string_build', 'functional_chain', 'nqueens', 'levenshtein', 'spectral_norm']) assert.ok(native.includes(name), name);
   }
 });
