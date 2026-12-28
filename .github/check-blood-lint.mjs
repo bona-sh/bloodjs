@@ -4,6 +4,7 @@
 import { spawnSync } from 'node:child_process';
 
 const expected = new Set([
+  'warning unwired_export bloodjs.SandboxHost.allow_direct_eval',
   'warning unwired_export bloodjs.SandboxHost.eval_deferred_cached',
   'warning unwired_export bloodjs.lex',
   'warning unwired_export bloodjs.Vm.ask_for_jobs',
@@ -11,6 +12,9 @@ const expected = new Set([
   'warning unwired_export bloodjs.Vm.compile_source_module',
   // Pulse's worker serializer marks both ends of a copied shared buffer.
   'warning unwired_export bloodjs.Vm.mark_worker_buffer',
+  // Embedder opt-in and exact-range writes without lending shared storage.
+  'warning unwired_export bloodjs.with_shared_blocks',
+  'warning unwired_export bloodjs.Vm.encode_view_prefix',
   'warning unwired_export bloodjs.Vm.error_place',
   'warning unwired_export bloodjs.Vm.set_stack_formatter',
   'warning unwired_export bloodjs.Vm.debug_async',
