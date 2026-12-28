@@ -1,0 +1,176 @@
+namespace bloodjs
+
+// Opt-in offline compilation under InitHost's isolation contract. As with
+// link_aot_program, parser diagnostics are never lowering refusals. No host
+// calls during planning; generated loops have no runtime budget.
+priv fn order_aot_program(name: str, src: str, host: InitHost) -> AotProgram fails { JsError } {
+    let (ast, strict) = program_classify(src)?
+    link_check_syntax(ast)?
+    let source = try {
+        let plan = roots_validated(src.len(), move ast, strict, host)?
+        order_emit(name, move plan)?
+    } catch {
+        JsError.Compile { msg } => return .Fallback { reason: msg }
+        e => fail e
+    }
+    .Native { source }
+}
+
+// The binding distinguishes receivers, the site distinguishes properties.
+// These identifiers cannot be written in JS and never enter generated text.
+priv fn order_name(edge: RootCall) -> str {
+    ":fn${edge.binding.stmt}.${edge.binding.index}.${edge.site}"
+}
+
+priv fn order_params(ast: Ast, edge: RootCall) -> Vec<str> fails { JsError } {
+    match ast.stmts[edge.site.to_u64()] {
+        .FuncDecl { body, params, .. } if body == edge.target && edge.binding.stmt == edge.site => params.clone(),
+        .ExprStmt { expr } => {
+            let .Assign { right, .. } = ast.exprs[expr.to_u64()] else { fail aot_err("missing installation") }
+            let .Closure { id } = init_value(ast, right, 32)? else { fail aot_err("missing closure") }
+            let .FuncExpr { params, body, .. } = ast.exprs[id.to_u64()] else { fail aot_err("missing function") }
+            if body != edge.target { fail aot_err("wrong installation target") }
+            params.clone()
+        },
+        _ => fail aot_err("missing ordered callee"),
+    }
+}
+
+// Only a discarded call may fall through (checked at every site by
+// RootAnalysis.visit). Supply an unobservable result for the scalar ABI.
+priv fn order_return(mut ast: Ast, body: u32) fails { JsError } {
+    let .Block { stmts } = ast.stmts[body.to_u64()] else { fail aot_err("missing body") }
+    if !stmts.is_empty() && ast.stmts[stmts[stmts.len()-1].to_u64()] is .Return { .. } { return }
+    let block = stmts.clone()
+    let zero = ast.add_expr(.Int { val: 0 })
+    block.push(ast.add_stmt(.Return { arg: zero }))
+    ast.stmts[body.to_u64()] = .Block { stmts: block }
+}
+
+// A retained declaration can mix scalar initializers with inert items.
+// Only erase values proved inert by the same evaluator as the root pass.
+priv fn order_constants(mut ast: Ast, sid: u32) fails { JsError } {
+    let .VarDecl { items, .. } = ast.stmts[sid.to_u64()] else { fail aot_err("missing declaration") }
+    let numeric: Vec<VarDeclItem> = []
+    for item in items {
+        if ast.exprs[item.init.to_u64()] is .ObjectLit { props } && props.is_empty() { continue }
+        if (try init_value(ast, item.init, 32)) is .Ok(v) {
+            let .Number { val } = v else { continue }
+            ast.exprs[item.init.to_u64()] = .Num { val }
+        }
+        numeric.push(item.clone())
+    }
+    if numeric.is_empty() { fail aot_err("empty numeric declaration") }
+    // No global assignments or early reads survived roots_validated.
+    ast.stmts[sid.to_u64()] = .VarDecl { kind: .Const, items: numeric, exported: false }
+}
+
+// After projection only immutable numeric globals and function bindings
+// may be free. Forward numeric captures through the acyclic call graph by
+// binding ID, even if a caller has a parameter or local with the same name.
+priv fn order_captures(facts: AotScan, arities: [u64]) -> Vec<Vec<u64>> fails { JsError } {
+    if facts.functions.len() != arities.len() { fail aot_err("unexpected nested function") }
+    let extra: Vec<Vec<u64>> = []
+    for f in facts.functions {
+        let ids: Vec<u64> = []
+        for id in f.free {
+            let b = facts.bindings[id]
+            if b.kind == .Function { continue }
+            if b.owner != 0 || b.kind != .Const || b.writes != 0 { fail aot_err("mutable capture") }
+            ids.push(id)
+        }
+        if ids.len() + arities[extra.len()] > 16 { fail aot_err("too many ordered arguments") }
+        extra.push(ids)
+    }
+    for _ in facts.functions {
+        let changed = false
+        for edge in facts.calls {
+            if edge.caller == 0 { continue }
+            for i in 0..extra[edge.target].len() {
+                let id = extra[edge.target][i]
+                if extra[edge.caller].contains(id) { continue }
+                if extra[edge.caller].len() + arities[edge.caller] >= 16 { fail aot_err("too many forwarded arguments") }
+                extra[edge.caller].push(id)
+                changed = true
+            }
+        }
+        if !changed { return extra }
+    }
+    fail aot_err("unresolved capture graph")
+}
+
+priv fn order_emit(name: str, move plan: AotRoots) -> str fails { JsError } {
+    if plan.reachable.len() > 32 || plan.calls.len() > 1024 { fail aot_err("large ordered graph") }
+    let ast = move plan.ast
+    let arities: Vec<u64> = [0]
+    let seen: Set<u32> = Set.new()
+    ast.root_stmts.clear()
+    for id in plan.calls.keys_view() {
+        let .Some(edge) = plan.calls.lookup(id) else { fail aot_err("missing edge") }
+        if seen.insert(edge.target) {
+            let params = order_params(ast, edge)?
+            arities.push(params.len())
+            order_return(mut ast, edge.target)?
+            let decl = ast.add_stmt(.FuncDecl {
+                name: order_name(edge), params, body: edge.target, exported: false,
+                is_async: false, is_gen: false, has_rest: false,
+            })
+            ast.root_stmts.push(decl)
+        }
+        let .Call { callee, .. } = ast.exprs[id.to_u64()] else { fail aot_err("missing ordered call") }
+        ast.exprs[callee.to_u64()] = .Ident { name: order_name(edge) }
+    }
+    for sid in plan.roots {
+        if plan.logs.contains(sid) {
+            let expr = program_output(ast, sid.to_u64())?
+            ast.stmts[sid.to_u64()] = .ExprStmt { expr }
+        } else if ast.stmts[sid.to_u64()] is .VarDecl { .. } {
+            order_constants(mut ast, sid)?
+        }
+        ast.root_stmts.push(sid)
+    }
+    // Numeric locals only; no receiver observation, parameter aliasing,
+    // implicit global writes or mode-sensitive constructs survive analysis.
+    ast.sloppy = false
+    let todo: Vec<Part> = [own_stmt(id) for id in ast.root_stmts]
+    let nodes: u64 = 0
+    while todo.try_pop() is .Some(at) {
+        nodes += 1
+        if nodes > 1024 { fail aot_err("large ordered unit") }
+        push_below(ast, at, mut todo)
+    }
+    let facts = aot_scan(ast)?
+    if facts.calls.len() != plan.calls.len() { fail aot_err("lost ordered call") }
+    for call in facts.calls {
+        let .Some(edge) = plan.calls.lookup(call.expr) else { fail aot_err("unexpected call") }
+        if edge.caller != facts.functions[call.caller].body || edge.target != facts.functions[call.target].body {
+            fail aot_err("changed call resolution")
+        }
+    }
+    let extra = order_captures(facts, arities)?
+    let gen = scalar_helpers(ast, facts, arities, move extra)?
+    gen.source.push("\npub fn main() fails { std.sys.IoError } {\n    provide { std.sys.Host } {\n")
+    for sid in plan.roots {
+        match ast.stmts[sid.to_u64()] {
+            .VarDecl { .. } => scalar_declaration(mut gen, ast, facts, sid)?,
+            .ExprStmt { expr } => {
+                let value = scalar_expr(mut gen, ast, facts, expr, 0)?
+                if plan.logs.contains(sid) { gen.source.push("    output($value)?\n") }
+            },
+            _ => fail aot_err("unhandled ordered effect"),
+        }
+    }
+    gen.source.push("    }\n}\n")
+    if !plan.logs.is_empty() {
+        gen.source.push("""
+
+            priv fn output(v: f64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+                let text = if v == 0.0 && v.to_bits() != 0 { "-0" } else { bloodjs.num_to_js_str(v) }
+                std.sys.Stdio.write_out("$${text}\\n")?
+            }
+        """)
+    }
+    let source = "// Generated by BloodJS from `${aot_sanitize_comment(name)}`\nnamespace aot_program\n"
+    source.push(scalar_finish(mut gen))
+    source
+}
