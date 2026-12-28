@@ -391,6 +391,61 @@ test('--fresh-node-timed: what the other compilers take is refused if this one d
   }
 });
 
+test('mutable records: unchanged linked_list matches Node once and warm', (t) => {
+  const dir = project(t);
+  for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', true]]) {
+    writeFileSync(join(dir, 'script.js'), script('linked_list', warm));
+    build(dir, 'linked_list', option);
+    for (const command of [[join(dir, 'program')], [process.execPath, 'script.js']]) {
+      const { status, stdout, stderr } = start(dir, ...command);
+      assert.deepEqual({ status, stdout }, { status: 0, stdout: `${fixtures.general.linked_list}\n` });
+      assert.ok(warm ? isTime(stderr) : stderr === '', stderr);
+    }
+  }
+});
+
+test('mutable records: aliases, identity, numeric updates and rewiring match Node', (t) => {
+  const dir = project(t);
+  for (const body of [
+    `var a={cost:2.5,edge:null}, b=a, c={edge:b,cost:3};
+     b.cost+=a.cost; c.edge=b; var saved=c.edge; b=c; b.edge=null;
+     var total=0;
+     if(saved===a)total+=100;
+     if(b!==a)total+=10;
+     if(saved){saved.cost++;total+=a.cost;}
+     var detached=c.edge;if(detached)total+=1000;
+     return total+b.cost`,
+    `var first=null;
+     for(var j=1;j<6;j++)first={item:j,rest:first};
+     var old=first, x=first, y=null;
+     while(x!==null){var z=x.rest;x.rest=y;x.item*=2;y=x;x=z;}
+     var n=0;
+     while(y){n=n*11+y.item;y=y.rest;}
+     if(old)n+=old.item;
+     return n`,
+    `var start={left:null,right:null,num:7}, other={num:4,right:start,left:start};
+     var x=other.left,y=other.right;
+     if(x){x.num%=4;x.left=other;}
+     if(y){y.num+=other.num;var back=y.left;if(back)back.num+=y.num;}
+     return start.num*100+other.num`,
+  ]) {
+    const src = `var jobs={};jobs.run=function(){${body}};console.log(jobs.run())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    for (const option of ['--fresh-node', '--fresh-node-timed']) sameAsNode(dir, src, option);
+  }
+});
+
+test('mutable records: repeated calls own their records alongside ASCII helpers', (t) => {
+  const dir = project(t);
+  const src = `var r={};
+    r.text=function(){var s='a-b-c',v=s.split('-').join('');return v.length};
+    r.run=function(){var a={x:15,next:null},b=a;b.x%=4;a.next=b;
+      var c=b.next;if(c)c.x+=2;return a.x};
+    console.log(r.run());console.log(r.text());console.log(r.run())`;
+  writeFileSync(join(dir, 'script.js'), src);
+  assert.equal(sameAsNode(dir, src, '--fresh-node-timed'), '5\n3\n5\n');
+});
+
 test('recursive records: unchanged binary_trees matches Node once and warm', (t) => {
   const dir = project(t);
   for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', true]]) {
