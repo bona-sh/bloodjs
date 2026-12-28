@@ -166,7 +166,7 @@ The slowest 1% of the game ticks took about 1.1 ms, garbage collection included.
 
 ## VM, AOT, and JIT
 
-The native `bloodjs` command starts scripts in the VM. On supported CPUs it automatically compiles eligible numeric loops, including nested loops with branches and calls to small arithmetic functions. It can also compile hot self-recursive integer functions. Use `--jitless` to keep the interpreter or `--jit-stats` to see how much code ran natively. The npm Wasm package and the portable Blood library use the VM. AOT runs only on request.
+The native `bloodjs` command starts scripts in the VM. On supported CPUs it automatically compiles eligible numeric loops, including nested loops with branches and calls to small arithmetic functions. It can also compile hot self-recursive integer functions. Use `--jitless` to keep the interpreter or `--jit-stats` to see how much code ran natively. `--jit-explain` lists, after the run, the functions and lines that took most time, and for each whether machine code ran there, why it did not or why it stopped (use it with `--unlimited`: scripts with a step limit stay in the interpreter). `--jit-fail-guard N` is for tests: `conformance/fail_guards.mjs` uses it to send machine code back to the interpreter at every place where it can, and compares the results with `--jitless`. The npm Wasm package and the portable Blood library use the VM. AOT runs only on request.
 
 | Tier | Use it for | How it works |
 |---|---|---|
@@ -325,6 +325,21 @@ priv fn dispatch(mut vm: bloodjs.Vm, move call: bloodjs.SyncCall) -> Result<u64,
 
 `copy_view_bytes` accepts an `ArrayBuffer`, a typed array or a `DataView`. It copies the visible range as raw bytes, including the offset of a subarray. A DataView from an older snapshot without private bounds is rejected. The host owns the copy. Both calls check step and memory limits. The VM roots arguments until the handler returns. Pin values you plan to keep. A restored sandbox has no handler, so check its registrations before binding one.
 
+**Read and write those bytes in place** when a copy costs too much. The ranges count from the start of the view, and `view_byte_len` says how far they may go:
+
+```blood
+// base64(view, from, to)
+let text: str = vm.with_view_bytes(view, from, to) { bytes => std.enc.base64_str(bytes, .Standard) }?
+// fill(view, from, reply) with bytes that the host has
+let n: u64 = vm.with_view_bytes_mut(view, from, from + reply.len()) { out => std.slice.copy_bytes(mut out, reply) }?
+// decode(view, from, to, text): the text of a JavaScript string next to the bytes it goes into
+let n: Option<u64> = vm.with_text_into_view(text, view, from, to) { s, out => (try std.enc.base64_decode_into(s, .Standard, mut out)).ok() }?
+// compare(a, i, j, b, k, l)
+let order: std.Ordering = vm.with_two_views(.{ view: a, from: i, to: j }, .{ view: b, from: k, to: l }) { x, y => std.bytes.cmp(x, y) }?
+```
+
+The callback cannot use the VM, keep the bytes or change their number: the compiler refuses it. So no script runs in between and no collection starts. An error of the callback passes through, and what it wrote stays. A range outside the view is a `RangeError`, any other value than a view a `TypeError`. A typed array over a detached buffer has no bytes. The step limit counts the range, not the whole view. Bytes that belong to an array of wider elements, such as `new Float64Array(8)`, are copied for the call, within the memory limit. In the text, a surrogate without its partner reads as U+FFFD.
+
 **Save a waiting script** and go on in another process:
 
 ```blood
@@ -360,6 +375,14 @@ for e in host.vm.take_unhandled_rejections() { std.sys.Stdio.eprintln(e.formatte
 - Each promise is reported once, and at most 100 between two calls. The list is saved with a snapshot.
 - While jobs still wait, the list is empty, because one of them may handle the error.
 - The error that ends an async script is not in it: `pump` returns that one. A script that fails leaves nothing in the list.
+
+**Find out who is calling.** In a function that scripts call, `capture_call_sites` returns the calls that run at this moment, as a JavaScript array of the `CallSite` objects that `Error.prepareStackTrace` gets:
+
+```blood
+let sites: u64 = vm.capture_call_sites(bloodjs.VAL_UNDEFINED, 10)?   // at most 10, the innermost first
+```
+
+It never calls `Error.prepareStackTrace` or the function of `set_stack_formatter`, so it also works while one of them runs. `Error.stackTraceLimit` doesn't count, and there are never more than 1,000. A function in place of `VAL_UNDEFINED` leaves out its last call and what that called, as in `Error.captureStackTrace`. Code whose name starts with `vm.hidden_sources` only appears if no other code runs. Lines and columns need `vm.keep_source`, set before the code is loaded.
 
 **Reload for as long as you like.** What only an old script used is freed: its code, names, literals, and object layouts. Layouts that objects share take at most a quarter of the memory limit.
 
@@ -414,7 +437,7 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - `JSON.parse` throws a `RangeError` for data nested more than 500 deep, and so does making a prototype chain longer than 1,000 objects.
 - Every kind of object takes properties of your own, also functions, arrays, Maps, typed arrays, and promises. Where a built-in function would have to use such a property and can't, it throws a `TypeError`: resolving with a promise whose own `then` is not a function, and string methods given a RegExp with its own `exec`, `flags`, or flag such as `global`.
 - `localeCompare` and the `toLocale…` methods follow the rules of English. A locale with other rules throws an error: `es` for sorting, `tr` for upper case, `de` for numbers.
-- `Symbol.match`, `matchAll`, `replace`, `search`, `split`, `isConcatSpreadable`, and `species` exist, but built-in functions don't look for them on your objects.
+- `Symbol.match`, `matchAll`, `replace`, `search`, `split`, and `isConcatSpreadable` exist, but built-in functions don't look for them on your objects. Typed arrays and the `then` of promises look for `Symbol.species`, but arrays and `ArrayBuffer` don't.
 - A `BigInt` can have at most 2^20 bits. Going over throws a `RangeError`.
 - An object used as a key in `o[key] += 1` or `o[key]++` converts to text once, as the standard says. Node converts it for the read and again for the write.
 - A call can have any number of arguments, and a function about 30,000 parameters and variables. With more, it is refused with an error. Chains of operators, calls, members, `? :`, and `else if` can have any length.

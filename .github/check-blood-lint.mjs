@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 const expected = new Set([
   'warning unwired_export bloodjs.SandboxHost.eval_deferred_cached',
   'warning unwired_export bloodjs.Vm.ask_for_jobs',
+  'warning unwired_export bloodjs.Vm.capture_call_sites',
   'warning unwired_export bloodjs.Vm.set_stack_formatter',
   'warning unwired_export bloodjs_jit.CodeSlab.new',
   'warning unwired_export bloodjs_jit.CodeSlab.release',
@@ -42,7 +43,8 @@ for (const finding of report.findings) {
   const {severity, rule, def_name, span, message} = finding;
   // A duplicate on a previously reviewed declaration is new, too.
   if (expected.delete(`${severity} ${rule} ${def_name}`)) continue;
-  console.error(`${span.file}:${span.line}:${span.col} ${severity} [${rule}] ${def_name} — ${message}`);
+  const location = span ? `${span.file}:${span.line}:${span.col}` : 'Blood lint';
+  console.error(`${location} ${severity} [${rule}] ${def_name} — ${message}`);
   added++;
 }
 console.log(`Blood lint found ${added} new and ${report.count - added} known public API findings`);

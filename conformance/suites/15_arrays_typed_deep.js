@@ -528,6 +528,44 @@ export default {
       code: "const never = new Promise(() => {}); async function f(a) { let b = a + 1, c = [b], d = [c]; await never; return d; } for (let i = 0; i < 110000; i++) f(i);",
     },
 
+    // Methods that make their result with the constructor of the array: `Symbol.species`
+    {
+      name: "typed_array_methods_keep_the_subclass",
+      code: "class B extends Uint8Array { sum() { return this.reduce((a, x) => a + x, 0); } } const b = new B([1, 2, 3, 4, 5, 6]), all = [b.subarray(1, 3), b.slice(1, 3), b.map(x => x * 2), b.filter(x => x & 1), Uint8Array.prototype.subarray.call(b, -2), Uint8Array.prototype.slice.call(b, 4)]; const s = b.subarray(1, 5).subarray(1); s[0] = 99; return [all.map(r => [r instanceof B, r.constructor === B, Object.getPrototypeOf(r) === B.prototype, r.sum(), [...r]]), b[2], s.byteOffset, s.buffer === b.buffer, [b.toReversed(), b.toSorted(), b.with(0, 1)].map(r => r instanceof B)];",
+    },
+    {
+      name: "typed_array_species_as_node_sets_it_up_for_buffer",
+      code: "class Fast extends Uint8Array { constructor(a, b, c) { super(a, b, c); } } function Buf() {} Buf.prototype = Fast.prototype; Fast.prototype.constructor = Buf; Fast.prototype.text = function () { return String.fromCharCode(...this); }; Object.defineProperty(Buf, Symbol.species, { configurable: true, get() { return Fast; } }); const b = new Fast([104, 101, 108, 108, 111]); return [Uint8Array.prototype.subarray.call(b, 1, 3).text(), b.slice(3).text(), b.map(x => x + 1).text(), b.filter(x => x === 108).text(), b.subarray(1) instanceof Buf];",
+    },
+    {
+      name: "typed_array_species_arguments_and_order",
+      code: "const log = []; class B extends Uint8Array { constructor(...a) { super(...a); log.push(a.map(x => x instanceof ArrayBuffer ? 'buffer' : x)); } static get [Symbol.species]() { log.push('species'); return this; } } const b = new B(new ArrayBuffer(8), 2, 5); log.length = 0; b.subarray(1, 3); b.subarray(4, 2); b.slice(1); b.slice(3, 1); b.filter((x, i) => log.push('f' + i) && i > 2); b.map((x, i) => (log.push('m' + i), { valueOf() { log.push('v' + i); return i; } })); return log;",
+    },
+    {
+      name: "typed_array_species_of_another_type",
+      code: "const sp = S => class extends Uint8Array { static get [Symbol.species]() { return S; } }, show = r => [r.constructor.name, r.length, [...r]], f = v => [v.subarray(4, 6), v.slice(1, 3), v.map(x => x * 300), v.filter(x => x > 5)].map(show); const v = [1, 2, 3, 4, 5, 6, 7, 8], own = C => { const u = new Uint8Array(v); u.constructor = C; return u; }; class Long { constructor() { return new Uint8Array(12); } } const w = new Uint32Array([1, 2, 70000]); w.constructor = Uint16Array; return [f(new (sp(Uint8ClampedArray))(v)), f(new (sp(Long))(v)), show(new (sp(Int16Array))(v).slice(5)), show(w.slice(1)), show(w.subarray(1)), show(new (sp(Float64Array))(v).map(x => x / 4)), ...[undefined, null].map(S => f(new (class U extends Uint8Array { static get [Symbol.species]() { return S; } })(v))), f(own(undefined)), f(own({})), f(own({ [Symbol.species]: Uint8ClampedArray })), f(own({ [Symbol.species]: new Proxy(Uint8Array, {}) })), f(own({ [Symbol.species]: Uint8Array.bind(null) }))];",
+    },
+    {
+      name: "typed_array_species_results_are_checked",
+      code: "const make = [Array, function () { return {}; }, function () { return new DataView(new ArrayBuffer(9)); }, function () { const u = new Uint8Array(9); u.buffer.transfer(); return u; }, function () { throw new RangeError(); }, function () { return new Uint8Array(3); }, function () { return new Uint8Array(4); }, {}, 5, () => new Uint8Array(9), Math.max], run = f => { try { return f().length; } catch (e) { return e.name; } }; return [...make.map(S => { const u = new (class extends Uint8Array { static get [Symbol.species]() { return S; } })(4); return [run(() => u.subarray(0)), run(() => u.slice()), run(() => u.map(x => x)), run(() => u.filter(x => true)), run(() => u.slice(4)), run(() => u.filter(x => false))]; }), ...['x', 5, null, Symbol()].map(C => { const u = new Uint8Array(4); u.constructor = C; return [run(() => u.subarray(0)), run(() => u.slice()), run(() => u.map(x => x)), run(() => u.filter(x => true))]; }), run(() => new (class extends Uint8Array { static get [Symbol.species]() { return BigInt64Array; } })(4).slice())];",
+    },
+    {
+      name: "typed_array_species_is_inherited_and_can_be_changed",
+      code: "const T = Object.getPrototypeOf(Uint8Array), S = Symbol.species, was = [S, 'of'].map(k => [k, Object.getOwnPropertyDescriptor(T, k)]); class B extends Uint8Array {} class D extends B {} const u = new Uint8Array([1, 2, 3]), name = () => u.slice(1).constructor.name; const r = [[T, Uint8Array, BigInt64Array, B, D].map(C => [C[S] === C, Object.hasOwn(C, S), S in C, Reflect.get(C, S, 7) === 7]), name()]; Object.defineProperty(Uint8Array, S, { configurable: true, get() { return Uint16Array; } }); r.push(name(), B[S].name, u.map(x => x * 200)[2]); delete Uint8Array[S]; r.push(name(), B[S] === B); Object.defineProperty(Function.prototype, S, { configurable: true, get() { return Uint16Array; } }); r.push(name()); delete Function.prototype[S]; Object.defineProperty(T, 'who', { configurable: true, get() { return this.name; } }); r.push(Uint8Array.who, D.who, 'who' in Uint8Array, 'who' in D, T.who); delete T.who; r.push(Uint8Array.who, 'who' in D); Object.defineProperty(T, S, { get() { return Uint8ClampedArray; } }); r.push(name(), new D(2).subarray(1).constructor.name, D[S].name); delete T.of; r.push(typeof Uint8Array.of, typeof D.of, 'of' in Uint8Array, 'of' in D); for (const [k, d] of was) Object.defineProperty(T, k, d); r.push(name(), D[S] === D, typeof D.of); return r;",
+    },
+    {
+      name: "typed_array_result_in_the_same_buffer",
+      code: "const at = (C, off) => { const b = new ArrayBuffer(24), u = new (class extends Uint8Array { static get [Symbol.species]() { return function (n) { return new C(b, off, n); }; } })(b, 4, 6); u.set([1, 2, 3, 4, 5, 6]); return [[...u.slice(0, 5)], [...new Uint8Array(b)]]; }; return [at(Uint8Array, 5), at(Uint8Array, 3), at(Uint8Array, 4), at(Uint16Array, 4), at(Uint16Array, 8), at(Int8Array, 6)];",
+    },
+    {
+      name: "typed_array_buffer_changes_while_its_constructor_is_found",
+      code: "const out = [], run = f => { try { const r = f(); return [r.length, [...r]]; } catch (e) { return e.name; } }; for (const shrink of [b => b.resize(2), b => b.resize(0), b => b.resize(12), b => { b.transfer(); }]) for (const make of [b => new Uint8Array(b), b => new Uint8Array(b, 2, 6), b => new Uint8Array(b, 2), b => new Uint16Array(b, 2)]) for (const act of [u => u.slice(), u => u.slice(1, 5), u => u.slice(4), u => u.subarray(), u => u.subarray(1, 5), u => u.subarray(4, 4), u => u.map(x => x + 1), u => u.filter(x => true)]) { const go = (b, u) => run(() => act(u)), fresh = () => { const b = new ArrayBuffer(8, { maxByteLength: 16 }); new Uint8Array(b).fill(7); return [b, make(b)]; }; const [b, u] = fresh(); Object.defineProperty(u, 'constructor', { get() { shrink(b); } }); out.push(go(b, u)); const [c, v] = fresh(); v.constructor = { get [Symbol.species]() { shrink(c); return Uint8Array; } }; out.push(go(c, v)); const [d, w] = fresh(); w.constructor = { [Symbol.species]: function (...a) { const r = new Uint8Array(...a); if (a.length === 1) shrink(d); return r; } }; out.push(go(d, w)); } return out;",
+    },
+    {
+      name: "typed_array_subarray_follows_a_resizable_buffer",
+      code: "const b = new ArrayBuffer(8, { maxByteLength: 16 }), u = new Uint8Array(b), l = [u.subarray(2), u.subarray(2, undefined), u.subarray(2, 8), u.subarray(-3), new Uint8Array(b, 2, 4).subarray(1)]; const r = [l.map(x => x.length)]; b.resize(16); r.push(l.map(x => x.length)); b.resize(6); r.push(l.map(x => [x.length, x.byteOffset])); class B extends Uint8Array {} const s = new B(b).subarray(1); b.resize(9); r.push([s.length, s instanceof B]); return r;",
+    },
+
     // Still open: arrays have no holes
     {
       name: "array_constructor_slots_and_elisions_visited_by_callbacks",

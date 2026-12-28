@@ -128,6 +128,7 @@ pub struct Vm {
     pub i16_mark: Vec<u8>
     pub free_i16: Vec<u32>
     pub ta_views: Vec<TaView>
+    pub typed_chain: TypedChain = TypedChain {}
     pub free_views: Vec<u32>
     pub ta_buffers: Map<u64, TaBuffer>  // by the owning typed array
     pub u8_arrays: Vec<Vec<u8>>
@@ -258,6 +259,7 @@ pub struct Vm {
     hidden_globals: bool = false      // a `let` of a script has the name of a global variable
     pub vm_scripts: Vec<VmScriptRecord> = []
     pub vm_ctx_import_id: u64 = VAL_UNDEFINED
+    vm_ctx_tries: u64 = 0u64          // scripts whose TRY_SCRIPT is at or above this in `tries` are newer: see `running_import_id`
     pub disallow_code_gen: bool = false
     /// A Node host: functions without "use strict" are sloppy. All code is strict otherwise
     pub sloppy_scripts: bool = false
@@ -294,6 +296,8 @@ pub struct Vm {
     pub gen_next_slot: u32 = 0u32
     pub gen_sym_slot: u32 = 0u32
     pub key_cache: Vec<u32> = []
+    pub fail_guard: FailGuard = FailGuard {}
+    pub watch: Watch = Watch {}       // `--jit-explain`: see watch.blood
 }
 
 /// Plain data the embedding program publishes for its hooks to read while a script runs.
@@ -1683,7 +1687,7 @@ pub fn Vm.new_with_key(sip_key: std.crypto.SipKey) -> Vm {
         type_names: [],
         hidden_names: [],
         tiny_strs: [],
-        spare_strs: [[], [], [], [], [], []],
+        spare_strs: [[], [], [], [], [], [], []],
         spare_bufs: [[], [], [], [], [], [], [], []],
         proto_hot: Vec.with_capacity(8),
         proto_shown: Vec.with_capacity(8),
@@ -2169,10 +2173,78 @@ priv fn hex_digit_lower(n: u8) -> u8 {
     if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
 }
 
+/// Can JSON hold all of `bytes` between quotes as they are? False also for a byte that could start one of our own escapes.
+@overflow(wrap)
+@inline(always)
+priv fn json_is_plain(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    if n >= 16u64 {
+        let i: u64 = 0u64
+        while i < n {
+            // The last block overlaps the one before
+            let x: simd<u8, 16> = std.simd.u8x16.load_slice(bytes, std.num.min(i, n - 16u64))
+            let odd: simd<bool, 16> = json_stops(x) | (x == std.simd.u8x16.splat(0xEFu8))
+            if std.simd.boolx16.any(odd) { return false }
+            i += 16u64
+        }
+        return true
+    }
+    if n >= 8u64 { return (odd_in_word(word_at(bytes, 0u64)) | odd_in_word(word_at(bytes, n - 8u64))) == 0u64 }
+    for b in bytes { if b < 0x20u8 || b == '"' || b == '\\' || b == 0xEFu8 { return false } }
+    true
+}
+
+/// Not 0 if one of the 8 bytes of `w` is a control character, a quote, a backslash or 0xEF.
+@overflow(wrap)
+@inline(always)
+priv fn odd_in_word(w: u64) -> u64 {
+    let ones: u64 = 0x0101_0101_0101_0101u64
+    let quote: u64 = w ^ (ones * 0x22u64)
+    let slash: u64 = w ^ (ones * 0x5Cu64)
+    let own: u64 = w ^ (ones * 0xEFu64)
+    let low: u64 = (w - ones * 0x20u64) & ~w
+    (low | ((quote - ones) & ~quote) | ((slash - ones) & ~slash) | ((own - ones) & ~own)) & (ones * 0x80u64)
+}
+
+/// The bytes of `x` that end a run of plain characters in a JSON string.
+@inline(always)
+priv fn json_stops(x: simd<u8, 16>) -> simd<bool, 16> {
+    (x < std.simd.u8x16.splat(0x20u8)) | (x == std.simd.u8x16.splat('"')) | (x == std.simd.u8x16.splat('\\'))
+}
+
+/// End of the plain characters of a JSON string from `from` on, and whether they are all ASCII.
+@inline(always)
+priv fn json_plain_end(data: [u8], from: u64) -> (u64, bool) {
+    let n: u64 = data.len()
+    let i: u64 = from
+    let ascii: bool = true
+    while i + 16u64 <= n {
+        let x: simd<u8, 16> = std.simd.u8x16.load_slice(data, i)
+        let stops: u32 = std.simd.boolx16.bitmask(json_stops(x))
+        let k: u32 = if stops == 0u32 { 16u32 } else { stops.trailing_zeros() }
+        let high: simd<bool, 16> = x >= std.simd.u8x16.splat(0x80u8)
+        if ascii && std.simd.boolx16.any(high) { ascii = std.simd.boolx16.bitmask(high) & ((1u32 << k) - 1u32) == 0u32 }
+        i += k.to_u64()
+        if stops != 0u32 { return (i, ascii) }
+    }
+    while i < n {
+        let b: u8 = data[i]
+        if b < 0x20u8 || b == '"' || b == '\\' { break }
+        if b >= 0x80u8 { ascii = false }
+        i += 1u64
+    }
+    (i, ascii)
+}
+
 pub fn json_escape_into(mut out: std.bytes.Bytes, s: str) {
     let bytes: [u8] = s
     let n: u64 = bytes.len()
     out.push_byte('"')
+    if json_is_plain(bytes) {
+        out.push_bytes(bytes)
+        out.push_byte('"')
+        return
+    }
     let start: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
@@ -2260,9 +2332,10 @@ priv fn push_json_indent(mut out: std.bytes.Bytes, indent: str, depth: u64) {
     }
 }
 
-priv const JSON_POW10: [f64; 16] = [
+priv const JSON_POW10: [f64; 23] = [
     1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
     1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 ]
 
 @inline(always)
@@ -2299,149 +2372,130 @@ priv fn json_parse_hex4(data: [u8], pos: u64) -> u32 fails { JsError } {
     acc
 }
 
-@cold
-priv fn json_parse_str_escaped(src: str, data: [u8], start_after_quote: u64, first_bs: u64) -> (str, u64) fails { JsError } {
+@inline(never)
+priv fn json_parse_str_escaped(mut vm: Vm, src: str, data: [u8], start_after_quote: u64, first_bs: u64) -> (str, u64) fails { JsError } {
     let n: u64 = data.len()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
-    if first_bs > start_after_quote {
-        out.push_bytes(data[start_after_quote..first_bs])
-    }
+    // Source spans are already valid UTF-8. Only escapes produce new
+    // code units, so no byte buffer or second UTF-8 validation is needed.
+    let out: str = vm.text_buffer(std.num.min(n - start_after_quote, 64u64))
     let i: u64 = first_bs
-    let seg_start: u64 = first_bs
+    let start: u64 = start_after_quote
     while i < n {
         let c: u8 = data[i]
-        if c == '"' {
-            if i > seg_start { out.push_bytes(data[seg_start..i]) }
-            let s: str = out.to_str() catch {
-                std.Malformed { .. } => fail js_runtime_err("JSON.parse invalid UTF-8 string")
-            }
-            return (s, i + 1u64)
+        if c < 0x20u8 { fail js_runtime_err("JSON.parse unescaped control character") }
+        if c != '\\' && c != '"' { i = json_plain_end(data, i).0; continue }
+        if i > start { out.push(src[start..i]) }
+        if c == '"' { return (move out, i + 1u64) }
+        i += 1u64
+        if i >= n { fail js_runtime_err("JSON.parse unterminated escape") }
+        let esc: u8 = data[i]
+        let decoded: u8 = match esc {
+            '"' | '\\' | '/' => esc,
+            'b' => 0x08u8,
+            'f' => 0x0Cu8,
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'u' => 0xFFu8,
+            _ => fail js_runtime_err("JSON.parse invalid escape"),
         }
-        if c < 0x20u8 {
-            fail js_runtime_err("JSON.parse unescaped control character")
-        }
-        if c == '\\' {
-            if i > seg_start { out.push_bytes(data[seg_start..i]) }
+        if decoded < 0x80u8 {
+            std.text.push_byte(mut out, decoded)
             i += 1u64
-            if i >= n { fail js_runtime_err("JSON.parse unterminated escape") }
-            let esc: u8 = data[i]
-            match esc {
-                '"' => { out.push_byte('"'); i += 1u64 },
-                '\\' => { out.push_byte('\\'); i += 1u64 },
-                '/' => { out.push_byte('/'); i += 1u64 },
-                'b' => { out.push_byte(0x08u8); i += 1u64 },
-                'f' => { out.push_byte(0x0Cu8); i += 1u64 },
-                'n' => { out.push_byte('\n'); i += 1u64 },
-                'r' => { out.push_byte('\r'); i += 1u64 },
-                't' => { out.push_byte('\t'); i += 1u64 },
-                'u' => {
-                    let u1: u32 = json_parse_hex4(data, i + 1u64)?
-                    i += 5u64
-                    if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
-                        if i + 6u64 <= n && data[i] == '\\' && data[i + 1u64] == 'u' {
-                            let u2: u32 = json_parse_hex4(data, i + 2u64)?
-                            if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
-                                i += 6u64
-                                u1 = 0x10000u32 + ((u1 - 0xD800u32) << 10) + (u2 - 0xDC00u32)
-                            }
-                        }
-                    }
-                    // A lone half is stored as U+FFFD, as in string literals
-                    push_js_cp(u1, mut out)
-                },
-                _ => fail js_runtime_err("JSON.parse invalid escape"),
-            }
-            seg_start = i
         } else {
-            i += 1u64
+            let u1: u32 = json_parse_hex4(data, i + 1u64)?
+            i += 5u64
+            if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                if i + 6u64 <= n && data[i] == '\\' && data[i + 1u64] == 'u' {
+                    let u2: u32 = json_parse_hex4(data, i + 2u64)?
+                    if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                        i += 6u64
+                        u1 = 0x10000u32 + ((u1 - 0xD800u32) << 10) + (u2 - 0xDC00u32)
+                    }
+                }
+            }
+            if u1 == 0xFDD0u32 || (u1 >= 0xD800u32 && u1 <= 0xDFFFu32) {
+                // Keep the internal encoding of lone surrogates and
+                // the escape marker identical to string literals.
+                let special = std.bytes.Bytes.with_capacity(6u64)
+                push_js_cp(u1, mut special)
+                out.push(special.to_str() ?? "")
+            } else {
+                std.text.push_scalar(mut out, u1)
+            }
         }
+        start = i
     }
-    let _ = src
     fail js_runtime_err("JSON.parse unterminated string")
 }
 
+// Count digits by the distance between delimiters. Only the short
+// mantissa path consumes the accumulator, so it can wrap while scanning
+// longer literals. Those are always converted from their original text.
+@inline(always)
+@overflow(wrap)
 priv fn json_parse_number(src: str, data: [u8], start: u64) -> (u64, u64) fails { JsError } {
     let n: u64 = data.len()
-    let i: u64 = start
-    let neg: bool = false
-    if i < n && data[i] == '-' {
-        neg = true
-        i += 1u64
-    }
-    if i >= n { fail js_runtime_err("JSON.parse invalid number") }
-    let int_start: u64 = i
-    let mant: u64 = 0u64
-    let digits: u64 = 0u64
-    if data[i] == '0' {
-        i += 1u64
-        digits = 1u64
-        if i < n && data[i] >= '0' && data[i] <= '9' {
-            fail js_runtime_err("JSON.parse leading zero in number")
-        }
-    } else if data[i] >= '1' && data[i] <= '9' {
-        while i < n {
-            let c: u8 = data[i]
-            if c >= '0' && c <= '9' {
-                if digits < 16u64 {
-                    mant = mant * 10u64 + (c - '0').to_u64()
-                }
-                digits += 1u64
-                i += 1u64
-            } else {
-                break
-            }
-        }
+    let neg: bool = data[start] == '-'
+    let begin: u64 = if neg { start + 1u64 } else { start }
+    if begin >= n { fail js_runtime_err("JSON.parse invalid number") }
+    let first: u8 = data[begin] - '0'
+    if first > 9u8 { fail js_runtime_err("JSON.parse invalid number") }
+    let mant: u64 = first.to_u64()
+    let i: u64 = begin + 1u64
+    if first == 0u8 {
+        if i < n && data[i] - '0' <= 9u8 { fail js_runtime_err("JSON.parse leading zero in number") }
     } else {
-        fail js_runtime_err("JSON.parse invalid number")
-    }
-    let _ = int_start
-    let is_float: bool = false
-    let frac_digits: u64 = 0u64
-    if i < n && data[i] == '.' {
-        is_float = true
-        i += 1u64
-        if i >= n || data[i] < '0' || data[i] > '9' {
-            fail js_runtime_err("JSON.parse invalid fraction")
-        }
         while i < n {
-            let c: u8 = data[i]
-            if c >= '0' && c <= '9' {
-                if digits < 16u64 {
-                    mant = mant * 10u64 + (c - '0').to_u64()
-                }
-                digits += 1u64
-                frac_digits += 1u64
-                i += 1u64
-            } else {
-                break
+            let d: u8 = data[i] - '0'
+            if d > 9u8 { break }
+            mant = mant * 10u64 + d.to_u64()
+            i += 1u64
+        }
+    }
+    let whole: u64 = i - begin
+    let frac: u64 = 0u64
+    if i < n && data[i] == '.' {
+        i += 1u64
+        let decimal: u64 = i
+        while i < n {
+            let d: u8 = data[i] - '0'
+            if d > 9u8 { break }
+            mant = mant * 10u64 + d.to_u64()
+            i += 1u64
+        }
+        frac = i - decimal
+        if frac == 0u64 { fail js_runtime_err("JSON.parse invalid fraction") }
+    }
+    if i < n && (data[i] == 'e' || data[i] == 'E') {
+        i += 1u64
+        let down: bool = i < n && data[i] == '-'
+        if down || (i < n && data[i] == '+') { i += 1u64 }
+        let exponent: u64 = i
+        let exp: u64 = 0u64
+        while i < n {
+            let d: u8 = data[i] - '0'
+            if d > 9u8 { break }
+            if exp < 100u64 { exp = exp * 10u64 + d.to_u64() }
+            i += 1u64
+        }
+        if i == exponent { fail js_runtime_err("JSON.parse invalid exponent") }
+        if whole + frac <= 15u64 {
+            // Both operands are exact in binary64. The single operation
+            // rounds once, including the sign of zero.
+            let shift: i64 = (if down { -exp.to_i64() } else { exp.to_i64() }) - frac.to_i64()
+            if shift >= -22i64 && shift <= 22i64 {
+                let value: f64 = if shift < 0i64 { mant.to_f64() / JSON_POW10[(-shift).to_u64()] }
+                    else { mant.to_f64() * JSON_POW10[shift.to_u64()] }
+                return (val_f64(if neg { -value } else { value }), i)
             }
         }
-    }
-    let has_exp: bool = false
-    if i < n && (data[i] == 'e' || data[i] == 'E') {
-        is_float = true
-        has_exp = true
-        i += 1u64
-        if i < n && (data[i] == '+' || data[i] == '-') {
-            i += 1u64
-        }
-        if i >= n || data[i] < '0' || data[i] > '9' {
-            fail js_runtime_err("JSON.parse invalid exponent")
-        }
-        while i < n && data[i] >= '0' && data[i] <= '9' {
-            i += 1u64
-        }
-    }
-    if !is_float && digits <= 9u64 {
-        if neg {
-            if mant == 0u64 { return (val_f64(-0.0), i) }
-            return (val_int(-(mant.to_i32())), i)
-        }
-        return (val_int(mant.to_i32()), i)
-    }
-    if !has_exp && digits <= 15u64 && frac_digits <= 15u64 {
-        let fv: f64 = mant.to_f64() / JSON_POW10[frac_digits]
-        return (val_f64(if neg { -fv } else { fv }), i)
+    } else if frac == 0u64 && whole <= 9u64 {
+        if !neg { return (val_int(mant.to_i32()), i) }
+        return (if mant == 0u64 { val_f64(-0.0) } else { val_int(-mant.to_i32()) }, i)
+    } else if whole + frac <= 15u64 {
+        let value: f64 = mant.to_f64() / JSON_POW10[frac]
+        return (val_f64(if neg { -value } else { value }), i)
     }
     let fv: f64 = std.num.parse_f64(src[start..i]) catch {
         std.Malformed { .. } => fail js_runtime_err("JSON.parse invalid number")
@@ -2449,19 +2503,47 @@ priv fn json_parse_number(src: str, data: [u8], start: u64) -> (u64, u64) fails 
     (val_f64(fv), i)
 }
 
+// Only a reviver that can observe its third argument needs the original
+// token spans. Object keys and array indices use separate tables because
+// object and array IDs are allocated independently. A duplicate name
+// replaces the earlier record, regardless of enumeration order.
+@derive(Copy)
+priv struct JsonRecord {
+    value: u64
+    begin: u64
+    end: u64
+}
+
+priv struct JsonRecords {
+    root: JsonRecord = JsonRecord { value: VAL_TDZ, begin: 0u64, end: 0u64 }
+    tables: Vec<Map<u64, JsonRecord>> = []
+    charged: u64 = 0u64
+}
+
+priv fn JsonRecords.remember(mut records: JsonRecords, mut vm: Vm, kind: u64, holder: u64, key: u64, value: u64, begin: u64, end: u64) fails { JsError } {
+    // Container roots are kept by the parser until the entire walk ends.
+    // A callback can drop the last reference to any later value or key.
+    if is_str(value) { vm.temp_roots.push(value) }
+    if kind == 0u64 { vm.temp_roots.push(val_str(key.to_u32())) }
+    // Keep the temporary storage charged through nested reviver calls.
+    // This also pays for the roots retained for duplicate keys.
+    vm.charge_mem(96u64)?
+    records.charged += 96u64
+    records.tables[kind].insert((holder << 32u64) | key, JsonRecord { value, begin, end })
+}
+
 /// Fast single-pass RFC 8259 JSON parser with shape-transition key prediction,
 /// Clinger's exact IEEE-754 decimal fast path, zero-copy unescaped string scanning,
 /// and full depth/memory/GC safety!
-priv fn parse_json_val(mut vm: Vm, src: str, data: [u8], pos: u64, depth: u64) -> (u64, u64) fails { JsError } {
+priv fn parse_json_val(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64, mut records: JsonRecords) -> (u64, u64) fails { JsError } {
     if depth > MAX_JSON_DEPTH { fail vm_throw_range_err(mut vm, "JSON.parse maximum depth exceeded") }
-    let p: u64 = json_skip_ws(data, pos)
     let n: u64 = data.len()
     if p >= n { fail js_runtime_err("JSON.parse unexpected EOF") }
     let c: u8 = data[p]
     match c {
         '"' => parse_json_text(mut vm, src, data, p)?,
-        '{' => parse_json_object(mut vm, src, data, p, depth)?,
-        '[' => parse_json_array(mut vm, src, data, p, depth)?,
+        '{' => parse_json_object(mut vm, src, data, p, depth, mut records)?,
+        '[' => parse_json_array(mut vm, src, data, p, depth, mut records)?,
         't' => {
             if n - p >= 4u64 && data[p + 1u64] == 'r' && data[p + 2u64] == 'u' && data[p + 3u64] == 'e' {
                 (VAL_TRUE, p + 4u64)
@@ -2492,29 +2574,26 @@ priv fn parse_json_val(mut vm: Vm, src: str, data: [u8], pos: u64, depth: u64) -
 
 @inline(never)
 priv fn parse_json_text(mut vm: Vm, src: str, data: [u8], p: u64) -> (u64, u64) fails { JsError } {
-    let n: u64 = data.len()
     let s_start: u64 = p + 1u64
-    let i: u64 = s_start
-    while i < n {
-        let b: u8 = data[i]
-        if b == '"' {
-            let s: str = src[s_start..i].clone()
-            return (val_str(vm.alloc_dyn_str(move s)?), i + 1u64)
-        }
-        if b == '\\' {
-            let (s, end_p) = json_parse_str_escaped(src, data, s_start, i)?
-            return (val_str(vm.alloc_dyn_str(move s)?), end_p)
-        }
-        if b < 0x20u8 {
-            fail js_runtime_err("JSON.parse unescaped control character")
-        }
-        i += 1u64
+    let (i, ascii) = json_plain_end(data, s_start)
+    if i >= data.len() { fail js_runtime_err("JSON.parse unterminated string") }
+    if data[i] == '"' {
+        let s: str = src[s_start..i].clone()
+        let len: u64 = i - s_start
+        if !ascii || len <= 1u64 { return (val_str(vm.alloc_dyn_str(move s)?), i + 1u64) }
+        // The charge of `alloc_dyn_str` for finding out how long it is
+        if len >= LONG_STR { charge_steps(mut vm, len / 1024u64)? }
+        return (val_str(vm.alloc_dyn_str_units(move s, len)?), i + 1u64)
     }
-    fail js_runtime_err("JSON.parse unterminated string")
+    if data[i] == '\\' {
+        let (s, end_p) = json_parse_str_escaped(mut vm, src, data, s_start, i)?
+        return (val_str(vm.alloc_dyn_str(move s)?), end_p)
+    }
+    fail js_runtime_err("JSON.parse unescaped control character")
 }
 
 @inline(never)
-priv fn parse_json_object(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64) -> (u64, u64) fails { JsError } {
+priv fn parse_json_object(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64, mut records: JsonRecords) -> (u64, u64) fails { JsError } {
     let n: u64 = data.len()
     if vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && 64u64 <= vm.memory_limit - vm.memory_used) {
         vm.memory_used = sat_add_u64(vm.memory_used, 64u64)
@@ -2525,7 +2604,7 @@ priv fn parse_json_object(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64) 
     let oi: u64 = oid.to_u64()
     let mark: u64 = vm.temp_roots.len()
     vm.temp_roots.push(val_obj(oid))
-    defer vm.temp_roots.truncate(mark)
+    defer { if records.tables.is_empty() { vm.temp_roots.truncate(mark) } }
     let cur_shape: u32 = 0u32
     // As long as the keys are the first of this shape, they are neither looked up nor given to the object
     let table: u32 = NO_PID
@@ -2536,16 +2615,10 @@ priv fn parse_json_object(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64) 
     loop {
         if i >= n || data[i] != '"' { fail js_runtime_err("JSON.parse expected string key") }
         let ks: u64 = i + 1u64
-        let j: u64 = ks
-        let has_esc: bool = false
-        while j < n {
-            let b: u8 = data[j]
-            if b == '"' { break }
-            if b == '\\' { has_esc = true; break }
-            if b < 0x20u8 { fail js_runtime_err("JSON.parse unescaped control character") }
-            j += 1u64
-        }
-        let (key, k_end) = if has_esc { json_parse_str_escaped(src, data, ks, j)? } else { ("", j + 1u64) }
+        let (j, _) = json_plain_end(data, ks)
+        let has_esc: bool = j < n && data[j] == '\\'
+        if j < n && data[j] < 0x20u8 { fail js_runtime_err("JSON.parse unescaped control character") }
+        let (key, k_end) = if has_esc { json_parse_str_escaped(mut vm, src, data, ks, j)? } else { ("", j + 1u64) }
         if !has_esc && j >= n { fail js_runtime_err("JSON.parse unterminated key") }
         let after_k: u64 = json_skip_ws(data, k_end)
         if after_k >= n || data[after_k] != ':' { fail js_runtime_err("JSON.parse expected ':'") }
@@ -2557,7 +2630,8 @@ priv fn parse_json_object(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64) 
             table = NO_PID
         }
         let matched_shape: u32 = if has_esc { IC_INVALID_SHAPE } else if table != NO_PID { cur_shape } else { predicted_shape(vm, cur_shape, data[ks..j]) }
-        let (ev, after_v) = parse_json_val(mut vm, src, data, after_k + 1u64, depth + 1u64)?
+        let begin: u64 = json_skip_ws(data, after_k + 1u64)
+        let (ev, after_v) = parse_json_val(mut vm, src, data, begin, depth + 1u64, mut records)?
         if matched_shape != IC_INVALID_SHAPE && vm.objects[oi].shape_id == cur_shape {
             if vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && 8u64 <= vm.memory_limit - vm.memory_used) {
                 vm.memory_used = sat_add_u64(vm.memory_used, 8u64)
@@ -2568,9 +2642,17 @@ priv fn parse_json_object(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64) 
             vm.objects[oi].slots.push(ev); gc_wrote_obj(mut vm, oi, ev)
             vm.objects[oi].charged[0u64] += 8u64
             cur_shape = matched_shape
+            if !records.tables.is_empty() {
+                let shape: u32 = if table == NO_PID { matched_shape } else { table }
+                let kid: u32 = vm.shapes[shape.to_u64()].keys[count]
+                records.remember(mut vm, 0u64, oi, kid.to_u64(), ev, begin, after_v)?
+            }
         } else {
-            set_json_key(mut vm, oid, if has_esc { key } else { src[ks..j].clone() }, ev)?
+            let kid: u32 = set_json_key(mut vm, oid, if has_esc { key } else { src[ks..j].clone() }, ev)?
             cur_shape = vm.objects[oi].shape_id
+            if !records.tables.is_empty() {
+                records.remember(mut vm, 0u64, oi, kid.to_u64(), ev, begin, after_v)?
+            }
         }
         i = json_skip_ws(data, after_v)
         if i < n && data[i] == ',' {
@@ -2622,16 +2704,17 @@ priv fn predicted_shape(vm: Vm, cur_shape: u32, key_bytes: [u8]) -> u32 {
 }
 
 @inline(never)
-priv fn set_json_key(mut vm: Vm, oid: u32, move key: str, val: u64) fails { JsError } {
+priv fn set_json_key(mut vm: Vm, oid: u32, move key: str, val: u64) -> u32 fails { JsError } {
     let mark: u64 = vm.temp_roots.len()
     vm.temp_roots.push(val)
     defer vm.temp_roots.truncate(mark)
     let kid: u32 = vm.intern_checked(slot_name(move key))?
     vm.obj_set_by_id_checked(oid, kid, val)?
+    kid
 }
 
 @inline(never)
-priv fn parse_json_array(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64) -> (u64, u64) fails { JsError } {
+priv fn parse_json_array(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64, mut records: JsonRecords) -> (u64, u64) fails { JsError } {
     let n: u64 = data.len()
     if vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && 32u64 <= vm.memory_limit - vm.memory_used) {
         vm.memory_used = sat_add_u64(vm.memory_used, 32u64)
@@ -2642,13 +2725,19 @@ priv fn parse_json_array(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64) -
     let ai: u64 = aid.to_u64()
     let mark: u64 = vm.temp_roots.len()
     vm.temp_roots.push(val_arr(aid))
-    defer vm.temp_roots.truncate(mark)
+    defer { if records.tables.is_empty() { vm.temp_roots.truncate(mark) } }
     let i: u64 = json_skip_ws(data, p + 1u64)
     if i < n && data[i] == ']' {
         return (val_arr(aid), i + 1u64)
     }
     loop {
-        let (ev, after_v) = parse_json_val(mut vm, src, data, i, depth + 1u64)?
+        // Numbers need no JS object or recursive call. Scan them in the
+        // array loop, with the usual depth check on the last level.
+        let (ev, after_v) = if i < n && depth < MAX_JSON_DEPTH && (data[i] == '-' || (data[i] >= '0' && data[i] <= '9')) {
+            json_parse_number(src, data, i)?
+        } else {
+            parse_json_val(mut vm, src, data, i, depth + 1u64, mut records)?
+        }
         if vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && 8u64 <= vm.memory_limit - vm.memory_used) {
             vm.memory_used = sat_add_u64(vm.memory_used, 8u64)
         } else {
@@ -2656,6 +2745,9 @@ priv fn parse_json_array(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64) -
         }
         vm.arrays[ai].elems.push(ev); gc_wrote_arr(mut vm, ai, ev)
         vm.arrays[ai].charged[0u64] += 8u64
+        if !records.tables.is_empty() {
+            records.remember(mut vm, 1u64, ai, vm.arrays[ai].elems.len() - 1u64, ev, i, after_v)?
+        }
         i = json_skip_ws(data, after_v)
         if i < n && data[i] == ',' {
             i = json_skip_ws(data, i + 1u64)
@@ -2669,8 +2761,15 @@ priv fn parse_json_array(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64) -
 }
 
 pub fn parse_json_str(mut vm: Vm, src: str) -> u64 fails { JsError } {
+    let records: JsonRecords = JsonRecords {}
+    read_json(mut vm, src, mut records)?
+}
+
+priv fn read_json(mut vm: Vm, src: str, mut records: JsonRecords) -> u64 fails { JsError } {
     let data: [u8] = src
-    let (v, end_p) = parse_json_val(mut vm, src, data, 0u64, vm.start_depth(MAX_JSON_DEPTH, JSON_PARSE_FRAME))?
+    let begin: u64 = json_skip_ws(data, 0u64)
+    let (v, end_p) = parse_json_val(mut vm, src, data, begin, vm.start_depth(MAX_JSON_DEPTH, JSON_PARSE_FRAME), mut records)?
+    if !records.tables.is_empty() { records.root = JsonRecord { value: v, begin, end: end_p } }
     let tail: u64 = json_skip_ws(data, end_p)
     if tail != data.len() {
         fail js_runtime_err("JSON.parse trailing data")
@@ -3887,7 +3986,7 @@ priv fn no_ta_index(idx_v: u64) -> u64 { if is_number(idx_v) { VAL_UNDEFINED } e
 @inline(always)
 priv fn array_miss(vm: Vm, aid: u64) -> u64 {
     // A custom prototype can supply an element beyond length as well as in a hole.
-    if vm.fn_objs.proto_dirty || (aid < vm.arrays.len() && vm.arrays[aid].props_oid != NO_PID) { VAL_TDZ } else { VAL_UNDEFINED }
+    if vm.fn_objs.known_changed || (aid < vm.arrays.len() && vm.arrays[aid].props_oid != NO_PID) { VAL_TDZ } else { VAL_UNDEFINED }
 }
 
 /// `arr_v[idx_v + off]` without running user code, or VAL_TDZ when `get_elem_with` has to handle it.
@@ -4105,7 +4204,7 @@ priv fn op_set_elem_charged(mut vm: Vm, arr_v: u64, idx_v: u64, val: u64, off: u
                 }
             }
         }
-        if vm.fn_objs.proto_dirty && is_hole && !vm.lib_protos.is_empty() {
+        if vm.fn_objs.known_changed && is_hole && !vm.lib_protos.is_empty() {
             if vm.str_intern.get_cloned("${idx}") is .Some(key) {
                 let (ak, av) = inherited_setter(mut vm, vm.lib_protos[LIB_ARRAY], key, NO_PID)?
                 if ak != SET_DONE { return (ak, av) }
@@ -4171,11 +4270,11 @@ priv fn op_set_elem_slow(mut vm: Vm, arr_v: u64, idx_v: u64, val: u64, off: u32)
         let aid: u64 = as_id(arr_v).to_u64()
         if aid >= vm.arrays.len() || !vm.arrays[aid].alive { return true }
         if vm.arrays[aid].props_oid != NO_PID { return false }
-        if idx < vm.arrays[aid].elems.len() && vm.arrays[aid].level != FROZEN && ((vm.arrays[aid].level == OPEN && !vm.fn_objs.proto_dirty) || vm.arrays[aid].elems[idx] != VAL_TDZ) {
+        if idx < vm.arrays[aid].elems.len() && vm.arrays[aid].level != FROZEN && ((vm.arrays[aid].level == OPEN && !vm.fn_objs.known_changed) || vm.arrays[aid].elems[idx] != VAL_TDZ) {
             vm.arrays[aid].elems[idx] = val; gc_wrote_arr(mut vm, aid, val)
             return true
         }
-        if idx == vm.arrays[aid].elems.len() && vm.arrays[aid].level == OPEN && !vm.fn_objs.proto_dirty && room_for_elems(mut vm, aid, 1u64) {
+        if idx == vm.arrays[aid].elems.len() && vm.arrays[aid].level == OPEN && !vm.fn_objs.known_changed && room_for_elems(mut vm, aid, 1u64) {
             arr_push(mut vm, aid, val)
             return true
         }
@@ -4223,7 +4322,7 @@ priv fn op_set_elem_other(mut vm: Vm, mut tf: [f32], arr_v: u64, key: u64, val: 
         }
         if top == TAG_ARR {
             let aid: u64 = as_id(arr_v).to_u64()
-            if aid < vm.arrays.len() && vm.arrays[aid].alive && vm.arrays[aid].props_oid == NO_PID && vm.arrays[aid].level != FROZEN && idx < vm.arrays[aid].elems.len() && ((vm.arrays[aid].level == OPEN && !vm.fn_objs.proto_dirty) || vm.arrays[aid].elems[idx] != VAL_TDZ) {
+            if aid < vm.arrays.len() && vm.arrays[aid].alive && vm.arrays[aid].props_oid == NO_PID && vm.arrays[aid].level != FROZEN && idx < vm.arrays[aid].elems.len() && ((vm.arrays[aid].level == OPEN && !vm.fn_objs.known_changed) || vm.arrays[aid].elems[idx] != VAL_TDZ) {
                 vm.arrays[aid].elems[idx] = val; gc_wrote_arr(mut vm, aid, val)
                 return true
             }
@@ -4242,11 +4341,11 @@ priv fn fast_set_elem_off(mut vm: Vm, mut tf: [f32], arr_v: u64, idx_v: u64, val
             let idx: u64 = raw_i.to_u64()
             if ai < vm.arrays.len() && vm.arrays[ai].alive && vm.arrays[ai].props_oid == NO_PID && vm.arrays[ai].level != FROZEN {
                 let n: u64 = vm.arrays[ai].elems.len()
-                if idx < n && ((vm.arrays[ai].level == OPEN && !vm.fn_objs.proto_dirty) || vm.arrays[ai].elems[idx] != VAL_TDZ) {
+                if idx < n && ((vm.arrays[ai].level == OPEN && !vm.fn_objs.known_changed) || vm.arrays[ai].elems[idx] != VAL_TDZ) {
                     vm.arrays[ai].elems[idx] = val; gc_wrote_arr(mut vm, ai, val)
                     return true
                 }
-                if idx == n && vm.arrays[ai].level == OPEN && !vm.fn_objs.proto_dirty && room_for_elems(mut vm, ai, 1u64) {
+                if idx == n && vm.arrays[ai].level == OPEN && !vm.fn_objs.known_changed && room_for_elems(mut vm, ai, 1u64) {
                     arr_push(mut vm, ai, val)
                     return true
                 }
@@ -4571,7 +4670,7 @@ priv fn op_set_prop_miss(mut vm: Vm, cur_proto: u64, ic_slot: u64, obj_v: u64, v
                 return (SET_DONE, 0u64)
             }
             let own_text: bool = is_ctor_obj(vm, obj_v) && (key_id == vm.wk.name || key_id == vm.wk.length || (key_id == vm.wk.prototype && obj_v != vm.fn_objs.fn_proto) || in_names(FN_POISONED, vm.strings[key_id.to_u64()]))
-            if !own_text && !vm.fn_objs.proto_dirty && vm.accessors.len() == 0u64 && !vm.shapes[shape.to_u64()].marked && vm.strings[key_id.to_u64()] != "__proto__" && !has_readonly_proto(mut vm, oi)? {
+            if !own_text && !vm.fn_objs.known_changed && vm.accessors.len() == 0u64 && !vm.shapes[shape.to_u64()].marked && vm.strings[key_id.to_u64()] != "__proto__" && !has_readonly_proto(mut vm, oi)? {
                 vm.charge_mem(8u64)?
                 errdefer release_mem(mut vm, 8u64)
                 let next_s: u32 = shape_with(mut vm, as_id(obj_v), key_id)?
@@ -4918,15 +5017,15 @@ priv fn op_throw_cold(mut vm: Vm, target_depth: u64, err_v: u64) -> (u64, u64, u
     fail JsError.JsThrow { val: err_v }
 }
 
-/// Unwind from `vm_exec_core`, which holds `protos`, to where `err_v` is handled, closing iterators on the way.
+/// Unwind from `vm_exec_core`, which holds `protos`, to where `err_v` is handled: see `leave_handlers`.
 priv fn unwind(mut vm: Vm, mut protos: Vec<RuntimeProto>, target_depth: u64, err_v: u64) -> (u64, u64, u64, u64, u64, bool, u64) fails { JsError } {
     while !vm.gen_frames.is_empty() && vm.gen_frames[vm.gen_frames.len() - 1u64].frame_idx >= target_depth {
         let gn: u64 = vm.gen_frames.len()
         let gf: GenFrame = vm.gen_frames[gn - 1u64]
         let gfi: u64 = gf.frame_idx
-        if vm.tries.len() > vm.frames[gfi].try_base && vm.tries[vm.tries.len() - 1u64].kind == TRY_ITER {
+        if vm.tries.len() > vm.frames[gfi].try_base && vm.tries[vm.tries.len() - 1u64].kind != TRY_CATCH {
             vm.protos = std.mem.take(mut protos)
-            let r: Result<(), JsError> = try leave_iterators(mut vm, gfi, err_v)
+            let r: Result<(), JsError> = try leave_handlers(mut vm, gfi, err_v)
             protos = std.mem.take(mut vm.protos)
             r?
         }
@@ -4949,9 +5048,9 @@ priv fn unwind(mut vm: Vm, mut protos: Vec<RuntimeProto>, target_depth: u64, err
             restore_gen_for_throw(mut vm, parent.gen_oid, gfi, popped.base)?
         }
     }
-    if vm.tries.len() > 0u64 && vm.tries[vm.tries.len() - 1u64].kind == TRY_ITER {
+    if vm.tries.len() > 0u64 && vm.tries[vm.tries.len() - 1u64].kind != TRY_CATCH {
         vm.protos = std.mem.take(mut protos)
-        let r: Result<(), JsError> = try leave_iterators(mut vm, target_depth, err_v)
+        let r: Result<(), JsError> = try leave_handlers(mut vm, target_depth, err_v)
         protos = std.mem.take(mut vm.protos)
         r?
     }
@@ -4969,29 +5068,29 @@ priv fn resume_async_with(mut vm: Vm, cont_id: u32, is_reject: bool, val: u64, h
     let ci: u64 = cont_id.to_u64()
     if ci >= vm.async_conts.len() || !vm.async_conts[ci].alive || vm.async_conts[ci].kind != CONT_AWAIT { return }
     vm.async_conts[ci].alive = false
-    vm.free_conts.push(cont_id)
     let fr: CallFrame = vm.async_conts[ci].frame
-    let saved_regs: Vec<u64> = std.mem.take(mut vm.async_conts[ci].saved_regs)
-    let saved_tries: Vec<TryHandler> = std.mem.take(mut vm.async_conts[ci].saved_tries)
     let dst_reg: u8 = vm.async_conts[ci].dst_reg
     let apid: u32 = vm.async_conts[ci].promise_id
-    release_mem(mut vm, cont_bytes(saved_regs.len()))
-    vm.enter_native(RUN_STACK)?
+    let n: u64 = vm.async_conts[ci].saved_regs.len()
+    release_mem(mut vm, cont_bytes(n))
+    let entered: Result<(), JsError> = try vm.enter_native(RUN_STACK)
+    if entered is .Err(e) { spare_cont(mut vm, cont_id); fail e }
     defer vm.native_used -= RUN_STACK
 
     let target_depth: u64 = vm.frames.len()
     let base: u64 = free_base(vm)
     let max_r: u64 = fr.max_regs.to_u64()
     if base + max_r + 16 > vm.regs.len() {
-        ensure_regs(mut vm, base + max_r + 128)?
+        let room: Result<(), JsError> = try ensure_regs(mut vm, base + max_r + 128)
+        if room is .Err(e) { spare_cont(mut vm, cont_id); fail e }
     }
-    for i in 0u64..saved_regs.len() {
-        vm.regs[base + i] = saved_regs[i]
-    }
+    for i in 0u64..n { vm.regs[base + i] = vm.async_conts[ci].saved_regs[i] }
     let try_base: u64 = vm.tries.len()
-    for th in saved_tries {
-        vm.tries.push(TryHandler { frame_idx: target_depth, catch_reg: th.catch_reg, catch_pc: th.catch_pc, kind: th.kind })
+    for i in 0u64..vm.async_conts[ci].saved_tries.len() {
+        let th: TryHandler = vm.async_conts[ci].saved_tries[i]
+        vm.tries.push(TryHandler { frame_idx: target_depth, ..th })
     }
+    spare_cont(mut vm, cont_id)
     if is_reject { vm.pending_throw = val } else { vm.regs[base + dst_reg.to_u64()] = val }
     vm.frames.push(CallFrame {
         proto_id: fr.proto_id,
@@ -5156,7 +5255,7 @@ priv fn exec_array_cb_loop_with(mut vm: Vm, recv: u64, aid: u64, cb: u64, this_a
 
     // Fast path for regular synchronous JS closures without rest/captured params
     let fallback_from: u64 = 0u64
-    if vm.arrays[aid].props_oid == NO_PID && !vm.fn_objs.proto_dirty && is_fn(cb) && !is_native_fn(cb) && vm.frames.len() < vm.frame_limit {
+    if vm.arrays[aid].props_oid == NO_PID && !vm.fn_objs.known_changed && is_fn(cb) && !is_native_fn(cb) && vm.frames.len() < vm.frame_limit {
         let cid: u32 = as_id(cb)
         let cid_u: u64 = cid.to_u64()
         if cid_u < vm.closures.len() && vm.closures[cid_u].alive {
@@ -5248,12 +5347,12 @@ priv fn exec_array_cb_loop_with(mut vm: Vm, recv: u64, aid: u64, cb: u64, this_a
                         fail js_runtime_err(vm.interrupt_msg)
                     }
                     if i >= vm.arrays[aid].elems.len() {
-                        if vm.fn_objs.proto_dirty || vm.arrays[aid].props_oid != NO_PID { fallback_from = i; bailed = true }
+                        if vm.fn_objs.known_changed || vm.arrays[aid].props_oid != NO_PID { fallback_from = i; bailed = true }
                         break
                     }
                     let item: u64 = vm.arrays[aid].elems[i]
                     if item == VAL_TDZ {
-                        if vm.fn_objs.proto_dirty || vm.arrays[aid].props_oid != NO_PID {
+                        if vm.fn_objs.known_changed || vm.arrays[aid].props_oid != NO_PID {
                             fallback_from = i
                             bailed = true
                             break
@@ -5387,12 +5486,13 @@ priv fn step_limit(vm: Vm, steps: u64) -> u64 {
 
 /// Check the step budget, deadline, and cross-thread interrupt predicate.
 @cold
-priv fn step_checkpoint(mut vm: Vm, steps: u64) -> (u8, u64) {
+priv fn step_checkpoint(mut vm: Vm, steps: u64, pid: u64 = HERE, pc: u64 = 0u64, hot_limit: u32 = 0u32) -> (u8, u64) {
     vm.steps_used = steps
+    if vm.watch.on { watch_sample(mut vm, pid, pc, hot_limit) }
     if vm.step_budget > 0u64 && steps > vm.step_budget { return (FRAME_EXIT_BUDGET, 0u64) }
     if vm.deadline_ns > 0u64 && std.perf.now_ns() > vm.deadline_ns { return (FRAME_EXIT_TIMEOUT, 0u64) }
     if is_interrupted(vm) { return (FRAME_EXIT_INTERRUPT, 0u64) }
-    (0u8, step_limit(vm, steps))
+    (0u8, look_limit(vm, steps))
 }
 
 // The interpreter loop only converts numbers, booleans, null and undefined itself. Text takes long to read as a
@@ -5447,7 +5547,10 @@ priv fn mod_cost(x: f64, y: f64) -> u64 {
 @inline(always)
 priv fn slow_eq(vm: Vm, a: u64, b: u64) -> bool {
     if is_str(a) && is_str(b) { return a != b && both_long(vm, a, b) }
-    eq_converts(a, b) || is_big(a) || is_big(b) || (is_str(a) || is_str(b)) && a != VAL_NULL && a != VAL_UNDEFINED && b != VAL_NULL && b != VAL_UNDEFINED
+    // A nullish operand never reads the other value or converts it.
+    // Keep this in step with inline callbacks even for a large BigInt.
+    if a == VAL_NULL || a == VAL_UNDEFINED || b == VAL_NULL || b == VAL_UNDEFINED { return false }
+    eq_converts(a, b) || is_big(a) || is_big(b) || is_str(a) || is_str(b)
 }
 
 /// Texts that take the loop many times as long as a calculation to look through.
@@ -5599,7 +5702,7 @@ priv fn vm_exec_call_fast(
     let base: u64 = start_base
     let pc: u64 = 0u64
     let steps: u64 = vm.steps_used
-    let budget: u64 = step_limit(vm, steps)
+    let budget: u64 = look_limit(vm, steps)
     // How deep the function calls itself, looked at after 32 calls and then half as often each time. Calls from less
     // than `tree_below` frames up are likely a tree of many more.
     let look_in: u32 = 32u32
@@ -6294,7 +6397,7 @@ priv fn vm_exec_frame(
     let this_val: u64 = start.this_val
     let pc: u64 = start_pc
     let steps: u64 = vm.steps_used
-    let budget: u64 = step_limit(vm, steps)
+    let budget: u64 = look_limit(vm, steps)
 
     // The call, or the step of a generator, that the loop below stopped for
     let act: u8 = ACT_NONE
@@ -6307,7 +6410,7 @@ priv fn vm_exec_frame(
     let call_has_ret: bool = true
     // Frames above this one simply go back to their caller; this one is a generator, or the one that was called first
     let ret_floor: u64 = return_floor(vm, target_depth, inline_calls)
-    let proto_clean: bool = !vm.fn_objs.proto_dirty
+    let proto_clean: bool = !vm.fn_objs.known_changed
     let register_count: u64 = all.len()
 
     // One pass for each function entered or returned to
@@ -6337,7 +6440,7 @@ priv fn vm_exec_frame(
         }
         if budget > 0u64 {
             steps += 1u64
-            if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, call_ins, pc) }; budget = cp_next }
+            if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, 0u64, hot_limit); if cp_exit != 0u8 { return (cp_exit, call_ins, pc) }; budget = cp_next }
         }
         cur_closure = cid
         this_val = call_this
@@ -6354,14 +6457,14 @@ priv fn vm_exec_frame(
         let top: u64 = vm.frames.len() - 1u64
         if gen == ACT_GEN_START {
             let popped: CallFrame = vm.frames[top]
-            let g: u64 = start_gen_in_loop(mut vm, mut all, call_ins, top, pc)
+            let g: u64 = start_gen_in_loop(mut vm, protos, mut all, call_ins, top, pc, budget == 0u64, hot_limit)
             if g == VAL_TDZ { vm.steps_used = steps; return (FRAME_EXIT_DISPATCH, call_ins, pc) }
             if budget > 0u64 { steps += 1u64 }
             let caller: CallFrame = vm.frames[top - 1u64]
             cur_closure = caller.closure_id.to_u64(); cur_proto = caller.proto_id.to_u64(); base = caller.base; this_val = caller.this_val; pc = caller.pc
-            if popped.has_ret { all[base + popped.ret_reg.to_u64()] = g }
+            if popped.has_ret && g != VAL_UNDEFINED { all[base + popped.ret_reg.to_u64()] = g }
         } else if gen == ACT_YIELD {
-            let (yst, ycl, ypr, ybase, ythis, ypc) = yield_in_loop(mut vm, protos, mut all, call_ins, top, base, pc, budget == 0u64, hot_limit)
+            let (yst, ycl, ypr, ybase, ythis, ypc) = yield_in_loop(mut vm, protos, mut all, call_ins, top, base, pc, budget == 0u64 || watch_only(vm), hot_limit)
             if yst == YIELD_LOOP_HOT { vm.steps_used = steps; return (FRAME_EXIT_TIER_UP, call_ins, ypc) }
             if yst == YIELD_LOOP_BAIL { vm.steps_used = steps; return (FRAME_EXIT_DISPATCH, call_ins, pc) }
             if budget > 0u64 { steps += 1u64 }
@@ -6404,12 +6507,12 @@ priv fn vm_exec_frame(
         let op: u8 = dec_op(ins)
 
         match op {
-            OP_NOP => { if budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } } },
+            OP_NOP => { if budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } } },
             F_NATIVE_FOR | F_NATIVE_REGION => { vm.steps_used = steps; return (FRAME_EXIT_NATIVE, ins, pc) },
             OP_FOR_LT_INC_K => {
                 if budget > 0u64 {
                     steps += 1u64
-                    if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next }
+                    if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next }
                 }
                 let ra: u64 = dec_a(ins)
                 let va: u64 = regs[ra]
@@ -6439,7 +6542,7 @@ priv fn vm_exec_frame(
             OP_FOR_LE_INC_K => {
                 if budget > 0u64 {
                     steps += 1u64
-                    if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next }
+                    if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next }
                 }
                 let ra: u64 = dec_a(ins)
                 let va: u64 = regs[ra]
@@ -6469,7 +6572,7 @@ priv fn vm_exec_frame(
             OP_FOR_LT_INC => {
                 if budget > 0u64 {
                     steps += 1u64
-                    if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next }
+                    if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next }
                 }
                 let ra: u64 = dec_a(ins)
                 let rb: u64 = dec_b(ins)
@@ -6500,7 +6603,7 @@ priv fn vm_exec_frame(
             OP_FOR_LE_INC => {
                 if budget > 0u64 {
                     steps += 1u64
-                    if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next }
+                    if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next }
                 }
                 let ra: u64 = dec_a(ins)
                 let rb: u64 = dec_b(ins)
@@ -6602,7 +6705,7 @@ priv fn vm_exec_frame(
                 if is_native_fn(fn_v) && dec_imm(ins).to_u64() + dec_c(ins) <= 256u64 {
                     let r: u64 = native_in_loop(mut vm, as_id(fn_v), regs[dec_imm(ins).to_u64()..dec_imm(ins).to_u64() + dec_c(ins)])
                     if r != VAL_TDZ {
-                        if budget > 0u64 { steps += 1u64 + list_steps(vm, r); if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
+                        if budget > 0u64 { steps += 1u64 + list_steps(vm, r); if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
                         regs[dec_a(ins)] = r
                         continue
                     }
@@ -6637,7 +6740,7 @@ priv fn vm_exec_frame(
                     if hit == CHAIN_DATA && is_native_fn(fn_v) && dec_b(ins) + dec_c(ins) < 255u64 {
                         let r: u64 = native_in_loop(mut vm, as_id(fn_v), regs[dec_b(ins) + 1u64..dec_b(ins) + 1u64 + dec_c(ins)])
                         if r != VAL_TDZ {
-                            if budget > 0u64 { steps += 1u64 + list_steps(vm, r); if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
+                            if budget > 0u64 { steps += 1u64 + list_steps(vm, r); if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
                             regs[dec_a(ins)] = r
                             continue
                         }
@@ -6646,18 +6749,18 @@ priv fn vm_exec_frame(
                     let nid: u32 = static_in_loop(vm, recv, protos[cur_proto].str_ids[dec_imm(ins).to_u64()])
                     let r: u64 = if nid == 0u32 { VAL_TDZ } else { native_in_loop(mut vm, nid, regs[dec_b(ins) + 1u64..dec_b(ins) + 2u64]) }
                     if r != VAL_TDZ {
-                        if budget > 0u64 { steps += 1u64 + list_steps(vm, r); if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
+                        if budget > 0u64 { steps += 1u64 + list_steps(vm, r); if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
                         regs[dec_a(ins)] = r
                         continue
                     }
                 } else if dec_b(ins) + dec_c(ins) < 255u64 && (is_arr(recv) || is_str(recv) || is_ta(recv)) {
                     let key: u32 = protos[cur_proto].str_ids[dec_imm(ins).to_u64()]
                     let args: [u64] = regs[dec_b(ins) + 1u64..dec_b(ins) + 1u64 + dec_c(ins)]
-                    let r: u64 = if budget == 0u64 && is_arr(recv) && (key == vm.wk.every || key == vm.wk.some || key == vm.wk.reduce) {
+                    let r: u64 = if (budget == 0u64 || watch_only(vm)) && is_arr(recv) && (key == vm.wk.every || key == vm.wk.some || key == vm.wk.reduce) {
                         short_array_cb(mut vm, protos, recv, key, args)
                     } else if is_ta(recv) { table_in_loop(mut vm, recv, key, args) } else { method_in_loop(mut vm, recv, key, args) }
                     if r != VAL_TDZ {
-                        if budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
+                        if budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
                         regs[dec_a(ins)] = r
                         continue
                     }
@@ -7264,7 +7367,7 @@ priv fn vm_exec_frame(
             OP_OBJ_SPREAD => {
                 let n: u64 = copy_in_loop(mut vm, regs[dec_a(ins)], regs[dec_b(ins)])
                 if n == 1000u64 { vm.steps_used = steps; return (FRAME_EXIT_DISPATCH, ins, pc) }
-                if budget > 0u64 { steps += n; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
+                if budget > 0u64 { steps += n; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
             },
             OP_ITER_LIST => {
                 let from: u64 = regs[dec_b(ins)]
@@ -7277,7 +7380,7 @@ priv fn vm_exec_frame(
                     _ => VAL_TDZ,
                 }
                 if list == VAL_TDZ { vm.steps_used = steps; return (FRAME_EXIT_DISPATCH, ins, pc) }
-                if budget > 0u64 && dec_c(ins) == ITER_KEYS { steps += array_len(vm, list); if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
+                if budget > 0u64 && dec_c(ins) == ITER_KEYS { steps += array_len(vm, list); if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
                 regs[dec_a(ins)] = list
             },
             OP_ITER_CLOSE => {
@@ -7309,7 +7412,7 @@ priv fn vm_exec_frame(
                     vm.steps_used = steps
                     return (FRAME_EXIT_DISPATCH, ins, pc)
                 }
-                if budget > 0u64 { steps += array_len(vm, regs[dec_b(ins)]); if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
+                if budget > 0u64 { steps += array_len(vm, regs[dec_b(ins)]); if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
             },
             OP_CALL_METHOD_SPREAD => {
                 let recv: u64 = regs[dec_b(ins)]
@@ -7317,7 +7420,7 @@ priv fn vm_exec_frame(
                     vm.steps_used = steps
                     return (FRAME_EXIT_DISPATCH, ins, pc)
                 }
-                if budget > 0u64 { steps += 1u64 + array_len(vm, regs[dec_c(ins)]); if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
+                if budget > 0u64 { steps += 1u64 + array_len(vm, regs[dec_c(ins)]); if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
                 regs[dec_a(ins)] = val_int(array_len(vm, recv).to_i32())
             },
             OP_SUB => {
@@ -7677,7 +7780,7 @@ priv fn vm_exec_frame(
                 if tgt <= pc {
                     if budget > 0u64 {
                         steps += 1u64
-                        if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next }
+                        if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next }
                     }
                 }
                 if hot_limit > 0u32 && tgt < pc && loop_is_hot(mut vm, cur_proto, tgt, hot_limit) {
@@ -7741,7 +7844,7 @@ priv fn vm_exec_frame(
                 if hot_limit != 0u32 { record_direction(mut vm, cur_proto, pc, ins, jump) }
                 if jump {
                     let tgt: u64 = dec_imm(ins).to_u64()
-                    if tgt <= pc && budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
+                    if tgt <= pc && budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
                     if hot_limit > 0u32 && back_is_hot(mut vm, cur_proto, pc, tgt, hot_limit) { vm.steps_used = steps; return (FRAME_EXIT_TIER_UP, ins, tgt) }
                     pc = tgt
                 }
@@ -7915,7 +8018,7 @@ priv fn vm_exec_frame(
                             continue
                         }
                         if ic.proto_kind == IC_PROTO_ADD && ic.proto_shape == sh && ic.proto_epoch == vm.proto_epoch
-                            && (!vm.fn_objs.proto_dirty || !implicit_property(vm, protos[cur_proto].str_ids[dec_imm(ins).to_u64()]))
+                            && (!vm.fn_objs.known_changed || !implicit_property(vm, protos[cur_proto].str_ids[dec_imm(ins).to_u64()]))
                             && vm.objects[oi].proto == ic.proto_recv && vm.objects[oi].kind == OBJ_PLAIN && oi != vm.global_this_oid.to_u64() {
                             if push_slot(mut vm, oi, ic.proto_holder, val) {
                                 continue
@@ -7977,7 +8080,7 @@ priv fn vm_exec_frame(
                     if i < 2_147_483_647i32 && aid < vm.arrays.len() && vm.arrays[aid].alive {
                         let next: u64 = (i + 1i32).to_u32().to_u64()
                         if next < vm.arrays[aid].elems.len() {
-                            if budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
+                            if budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
                             regs[r + 2u64] = val_int(i + 1i32)
                             pc = dec_imm(ins).to_u64()
                             // The loop header still owns its first element load. Let
@@ -8009,10 +8112,10 @@ priv fn vm_exec_frame(
                     vm.steps_used = steps
                     return (FRAME_EXIT_DISPATCH, with_op(ins, OP_FOR_OF_STEP), pc)
                 }
-                if budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
+                if budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, ins, pc) }; budget = cp_next } }
                 regs[r + 2u64] = val_int(0i32)
                 pc = dec_imm(ins).to_u64()
-                if hot_limit > 0u32 && budget == 0u64 && loop_is_hot(mut vm, cur_proto, pc, hot_limit) {
+                if hot_limit > 0u32 && (budget == 0u64 || watch_only(vm)) && loop_is_hot(mut vm, cur_proto, pc, hot_limit) {
                     vm.steps_used = steps
                     return (FRAME_EXIT_TIER_UP, ins, pc)
                 }
@@ -8431,7 +8534,7 @@ priv fn vm_exec_frame(
                 regs[dec_a(ins)] = val_bool(yes)
                 pc += 1u64
                 if !yes {
-                    if dec_imm(next).to_u64() <= pc && budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, next, pc) }; budget = cp_next } }
+                    if dec_imm(next).to_u64() <= pc && budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, next, pc) }; budget = cp_next } }
                     if hot_limit > 0u32 && back_is_hot(mut vm, cur_proto, pc, dec_imm(next).to_u64(), hot_limit) { vm.steps_used = steps; return (FRAME_EXIT_TIER_UP, next, dec_imm(next).to_u64()) }
                     pc = jump_to(next)
                 }
@@ -8444,7 +8547,7 @@ priv fn vm_exec_frame(
                 regs[dec_a(ins)] = val_bool(yes)
                 pc += 1u64
                 if yes {
-                    if dec_imm(next).to_u64() <= pc && budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, next, pc) }; budget = cp_next } }
+                    if dec_imm(next).to_u64() <= pc && budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, next, pc) }; budget = cp_next } }
                     if hot_limit > 0u32 && back_is_hot(mut vm, cur_proto, pc, dec_imm(next).to_u64(), hot_limit) { vm.steps_used = steps; return (FRAME_EXIT_TIER_UP, next, dec_imm(next).to_u64()) }
                     pc = jump_to(next)
                 }
@@ -8457,7 +8560,7 @@ priv fn vm_exec_frame(
                 regs[dec_a(ins)] = val_bool(yes)
                 pc += 1u64
                 if yes {
-                    if dec_imm(next).to_u64() <= pc && budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps); if cp_exit != 0u8 { return (cp_exit, next, pc) }; budget = cp_next } }
+                    if dec_imm(next).to_u64() <= pc && budget > 0u64 { steps += 1u64; if steps > budget { let (cp_exit, cp_next) = step_checkpoint(mut vm, steps, cur_proto, pc, hot_limit); if cp_exit != 0u8 { return (cp_exit, next, pc) }; budget = cp_next } }
                     if hot_limit > 0u32 && back_is_hot(mut vm, cur_proto, pc, dec_imm(next).to_u64(), hot_limit) { vm.steps_used = steps; return (FRAME_EXIT_TIER_UP, next, dec_imm(next).to_u64()) }
                     pc = jump_to(next)
                 }
@@ -8575,23 +8678,23 @@ priv fn op_in_helper(mut vm: Vm, key_v: u64, obj_v: u64, slot: bool) -> u64 fail
         if kid == NO_PID && finds_char(vm, obj_v, ks) { return VAL_TRUE }
         if !inherits_builtins(mut vm, as_id(obj_v))? { return VAL_FALSE }
         let owner: str = chain_owner(vm, as_id(obj_v))
-        let owner_poid: u32 = if vm.fn_objs.proto_dirty { proto_oid_of_owner(vm, owner) } else { NO_PID }
+        let owner_poid: u32 = if names_changed(vm, kid) { proto_oid_of_owner(vm, owner) } else { NO_PID }
         if owner_poid != NO_PID && kid != NO_PID && vm.objects[as_id(obj_v).to_u64()].kind == OBJ_DATE && find_prop(mut vm, owner_poid, kid, false)?.kind != PROP_NONE { return VAL_TRUE }
         let owner_gone: bool = owner_poid != NO_PID && is_gone(vm, val_obj(owner_poid), ks)
         let root_oid: u32 = if vm.lib_protos.is_empty() { NO_PID } else { vm.lib_protos[LIB_OBJECT] }
         let root_gone: bool = root_oid != NO_PID && is_gone(vm, val_obj(root_oid), ks)
-        if vm.fn_objs.proto_dirty && root_oid != NO_PID && as_id(obj_v) != root_oid && kid != NO_PID && find_prop(mut vm, root_oid, kid, false)?.kind != PROP_NONE { return VAL_TRUE }
+        if names_changed(vm, kid) && root_oid != NO_PID && as_id(obj_v) != root_oid && kid != NO_PID && find_prop(mut vm, root_oid, kid, false)?.kind != PROP_NONE { return VAL_TRUE }
         return val_bool((!root_gone && key_id_inherited(ks)) || (!owner_gone && (has_method(owner, ks) || has_getter(owner, ks))) || root_has(vm, kid))
     }
     let kid: u32 = vm.str_intern.get_cloned(ks) ?? NO_PID
     let props: u32 = own_props(vm, obj_v)
     if props != NO_PID && kid != NO_PID && find_prop(mut vm, props, kid, false)?.kind != PROP_NONE { return VAL_TRUE }
     if detached_storage(mut vm, obj_v)? { return VAL_FALSE }
-    if is_fn(obj_v) && !is_native_fn(obj_v) && kid != NO_PID && inherited_static(vm, obj_v, kid) != VAL_UNDEFINED { return VAL_TRUE }
-    let poid: u32 = if vm.fn_objs.proto_dirty { proto_oid_of(vm, obj_v) } else { NO_PID }
+    if is_fn(obj_v) && kid != NO_PID && inherited_static(vm, obj_v, kid).kind != PROP_NONE { return VAL_TRUE }
+    let poid: u32 = if names_changed(vm, kid) { proto_oid_of(vm, obj_v) } else { NO_PID }
     if poid != NO_PID && kid != NO_PID && find_prop(mut vm, poid, kid, false)?.kind != PROP_NONE { return VAL_TRUE }
     let root_oid: u32 = if vm.lib_protos.is_empty() { NO_PID } else { vm.lib_protos[LIB_OBJECT] }
-    if vm.fn_objs.proto_dirty && root_oid != NO_PID && kid != NO_PID && find_prop(mut vm, root_oid, kid, false)?.kind != PROP_NONE { return VAL_TRUE }
+    if names_changed(vm, kid) && root_oid != NO_PID && kid != NO_PID && find_prop(mut vm, root_oid, kid, false)?.kind != PROP_NONE { return VAL_TRUE }
     let owner_gone: bool = poid != NO_PID && is_gone(vm, val_obj(poid), ks)
     let root_gone: bool = root_oid != NO_PID && is_gone(vm, val_obj(root_oid), ks)
     val_bool((!root_gone && key_id_inherited(ks)) || (!owner_gone && (has_method(type_name(vm, obj_v), ks) || (ks == "size" && (is_map(obj_v) || is_set(obj_v)))
@@ -8851,11 +8954,21 @@ priv fn get_prop_with(mut vm: Vm, mut protos: Vec<RuntimeProto>, obj_v: u64, key
     call_val_with(mut vm, mut protos, v, obj_v, none)?
 }
 
+/// The receiver or any of its prototypes may have a Proxy has trap.
+/// Put the functions back before the lookup, even for a bare global name.
+@inline(always)
+priv fn has_with(mut vm: Vm, mut protos: Vec<RuntimeProto>, key: u64, obj: u64, slot: bool) -> u64 fails { JsError } {
+    vm.protos = std.mem.take(mut protos)
+    let result: Result<u64, JsError> = try op_in_helper(mut vm, key, obj, slot)
+    protos = std.mem.take(mut vm.protos)
+    result?
+}
+
 /// Property `key` that the global object inherits: a name that is no global variable means that.
 @cold
 priv fn inherited_global(mut vm: Vm, mut protos: Vec<RuntimeProto>, key: u32) -> Option<u64> fails { JsError } {
     let g: u64 = val_obj(vm.global_this_oid)
-    if op_in_helper(mut vm, val_str(key), g, true)? == VAL_TRUE { .Some(get_prop_with(mut vm, mut protos, g, key)?) } else { .None }
+    if has_with(mut vm, mut protos, val_str(key), g, true)? == VAL_TRUE { .Some(get_prop_with(mut vm, mut protos, g, key)?) } else { .None }
 }
 
 /// `obj_v[idx_v + off]` for the cases the interpreter loop leaves out.
@@ -9001,7 +9114,7 @@ priv fn find_method(mut vm: Vm, mut protos: Vec<RuntimeProto>, recv: u64, key_id
     }
     if is_fn(recv) { return .Some(get_prop_with(mut vm, mut protos, recv, key_id)?) }
     if side_prop(vm, recv, key_id).kind != PROP_NONE || detached_storage(mut vm, recv)? { return .Some(get_prop_with(mut vm, mut protos, recv, key_id)?) }
-    if vm.fn_objs.proto_dirty {
+    if names_changed(vm, key_id) {
         let kname: str = vm.strings[key_id.to_u64()].clone()
         let poid: u32 = proto_oid_of(vm, recv)
         if poid != NO_PID && (vm.prop_find(poid, key_id, false).kind != PROP_NONE || is_gone(vm, val_obj(poid), kname)) {
@@ -9135,34 +9248,25 @@ priv fn suspend_frame(mut vm: Vm, fi: u64, pc: u64, dst_reg: u8, av: u64) -> u64
     let cur_fr: CallFrame = vm.frames[fi]
     let max_r: u64 = cur_fr.max_regs.to_u64()
     charge_rooted(mut vm, [av], cont_bytes(max_r))?
-    let saved_regs: Vec<u64> = Vec.with_capacity(max_r)
+    // The buffers of a frame that went on before serve again
+    let cont_id: u32 = alloc_cont_slot(mut vm, max_r)
+    let ci: u64 = cont_id.to_u64()
+    let saved_regs: Vec<u64> = std.mem.take(mut vm.async_conts[ci].saved_regs)
+    saved_regs.clear()
+    if saved_regs.cap() < max_r { saved_regs.reserve(max_r) }
     for i in 0u64..max_r { saved_regs.push(vm.regs[cur_fr.base + i]) }
-    let saved_tries: Vec<TryHandler> = []
-    for i in cur_fr.try_base..vm.tries.len() { saved_tries.push(vm.tries[i]) }
+    vm.async_conts[ci].saved_regs = move saved_regs
+    vm.async_conts[ci].saved_tries.clear()
+    for i in cur_fr.try_base..vm.tries.len() { vm.async_conts[ci].saved_tries.push(vm.tries[i]) }
     vm.tries.truncate(cur_fr.try_base)
     vm.frames.truncate(fi)
-    let cont: AsyncCont = AsyncCont {
-        frame: CallFrame {
-            proto_id: cur_fr.proto_id,
-            closure_id: cur_fr.closure_id,
-            base: 0u64,
-            pc,
-            max_regs: cur_fr.max_regs,
-            ret_reg: 0u8,
-            has_ret: false,
-            this_val: cur_fr.this_val,
-            try_base: 0u64,
-            async_pid: cur_fr.async_pid,
-            is_ctor: false,
-        },
-        saved_regs,
-        saved_tries,
-        dst_reg,
-        promise_id: cur_fr.async_pid,
-        cont_data: vm.continuation_data,
-        alive: true,
-    }
-    let cont_id: u32 = add_cont(mut vm, move cont)
+    vm.async_conts[ci].kind = CONT_AWAIT
+    vm.async_conts[ci].owner = NO_PID
+    vm.async_conts[ci].frame = CallFrame { base: 0u64, pc, ret_reg: 0u8, has_ret: false, try_base: 0u64, is_ctor: false, ..cur_fr }
+    vm.async_conts[ci].dst_reg = dst_reg
+    vm.async_conts[ci].promise_id = cur_fr.async_pid
+    vm.async_conts[ci].cont_data = vm.continuation_data
+    vm.async_conts[ci].alive = true
     let task: Microtask = Microtask { kind: 1u8, promise_id: NO_PID, fn_val: VAL_UNDEFINED, arg_val: av, child_pid: NO_PID, cont_id, is_reject: false, is_finally: false, cont_data: vm.continuation_data }
     if is_promise(av) {
         let pi: u64 = as_id(av).to_u64()
@@ -9540,7 +9644,9 @@ priv fn run_data_op(mut vm: Vm, mut protos: Vec<RuntimeProto>, ins: u64, fi: u64
             let kid: u32 = if dec_imm(ins) == 0u32 { prop_key_id(mut vm, mut protos, key)? }
                 else if is_str(key) && is_permanent(vm, key) { as_id(key) }
                 else { vm.intern_checked(vm.val_to_str(key))? }
-            if is_arr(dst) || is_num_ta(dst) || is_regex(dst) {
+            // A base constructor can return a proxy for the derived
+            // instance. Initializing a field then calls defineProperty.
+            if is_arr(dst) || is_num_ta(dst) || is_regex(dst) || is_proxy_val(vm, dst) {
                 vm.protos = std.mem.take(mut protos)
                 let r: Result<(), JsError> = try define_prop(mut vm, dst, kid, val)
                 protos = std.mem.take(mut vm.protos)
@@ -9614,10 +9720,7 @@ priv fn run_data_op(mut vm: Vm, mut protos: Vec<RuntimeProto>, ins: u64, fi: u64
                 while ei > 0u64 {
                     ei -= 1u64
                     let ext: u64 = vm.vm_contexts[ci].extensions[ei]
-                    vm.protos = std.mem.take(mut protos)
-                    let eh_r: Result<u64, JsError> = try op_in_helper(mut vm, val_str(sid), ext, true)
-                    protos = std.mem.take(mut vm.protos)
-                    if eh_r? == VAL_TRUE {
+                    if has_with(mut vm, mut protos, val_str(sid), ext, true)? == VAL_TRUE {
                         vm.regs[base + dec_a(ins)] = get_prop_with(mut vm, mut protos, ext, sid)?
                         return pc
                     }
@@ -9638,20 +9741,14 @@ priv fn run_data_op(mut vm: Vm, mut protos: Vec<RuntimeProto>, ins: u64, fi: u64
                     vm.regs[base + dec_a(ins)] = val_native(NAT_ESM_DYNAMIC_IMPORT)
                     return pc
                 }
-                vm.protos = std.mem.take(mut protos)
-                let has_r: Result<u64, JsError> = try op_in_helper(mut vm, val_str(sid), sbx, true)
-                protos = std.mem.take(mut vm.protos)
-                if has_r? == VAL_TRUE {
+                if has_with(mut vm, mut protos, val_str(sid), sbx, true)? == VAL_TRUE {
                     let found: u64 = get_prop_with(mut vm, mut protos, sbx, sid)?
                     // Scripts see their global object and not the object behind it
                     vm.regs[base + dec_a(ins)] = if found == sbx && gobj != NO_OBJ { gobj } else { found }
                     return pc
                 }
                 if intr != NO_OBJ && intr != sbx {
-                    vm.protos = std.mem.take(mut protos)
-                    let ih_r: Result<u64, JsError> = try op_in_helper(mut vm, val_str(sid), intr, true)
-                    protos = std.mem.take(mut vm.protos)
-                    if ih_r? == VAL_TRUE {
+                    if has_with(mut vm, mut protos, val_str(sid), intr, true)? == VAL_TRUE {
                         vm.regs[base + dec_a(ins)] = get_prop_with(mut vm, mut protos, intr, sid)?
                         return pc
                     }
@@ -9696,10 +9793,7 @@ priv fn run_data_op(mut vm: Vm, mut protos: Vec<RuntimeProto>, ins: u64, fi: u64
                 while ei > 0u64 {
                     ei -= 1u64
                     let ext: u64 = vm.vm_contexts[ci].extensions[ei]
-                    vm.protos = std.mem.take(mut protos)
-                    let eh_r: Result<u64, JsError> = try op_in_helper(mut vm, val_str(sid), ext, true)
-                    protos = std.mem.take(mut vm.protos)
-                    if eh_r? == VAL_TRUE {
+                    if has_with(mut vm, mut protos, val_str(sid), ext, true)? == VAL_TRUE {
                         set_prop_with(mut vm, mut protos, ext, sid, vm.regs[base + dec_a(ins)])?
                         return pc
                     }
@@ -9718,10 +9812,7 @@ priv fn run_data_op(mut vm: Vm, mut protos: Vec<RuntimeProto>, ins: u64, fi: u64
             if sbx != NO_OBJ {
                 vm.frames[fi].pc = pc
                 if !protos[cur_proto].sloppy {
-                    vm.protos = std.mem.take(mut protos)
-                    let known: Result<u64, JsError> = try op_in_helper(mut vm, val_str(sid), global_of_ctx(vm, eff_ctx), true)
-                    protos = std.mem.take(mut vm.protos)
-                    if known? != VAL_TRUE { fail vm_throw_ref_err(mut vm, "${vm.strings[sid.to_u64()]} is not defined") }
+                    if has_with(mut vm, mut protos, val_str(sid), global_of_ctx(vm, eff_ctx), true)? != VAL_TRUE { fail vm_throw_ref_err(mut vm, "${vm.strings[sid.to_u64()]} is not defined") }
                 }
                 set_prop_with(mut vm, mut protos, sbx, sid, vm.regs[base + dec_a(ins)])?
                 return pc
@@ -9862,10 +9953,8 @@ priv fn run_call_op(mut vm: Vm, mut protos: Vec<RuntimeProto>, ins: u64, fi: u64
             let rhs: u64 = vm.regs[base + dec_c(ins)]
             let key: u64 = vm.regs[base + dec_b(ins)]
             if is_ref(key) && is_object_value(rhs) { key = prop_key_with(mut vm, mut protos, key)? }
-            vm.protos = std.mem.take(mut protos)
-            let r: Result<u64, JsError> = try op_in_helper(mut vm, key, rhs, dec_imm(ins) & KEY_IS_SLOT != 0u32)
-            protos = std.mem.take(mut vm.protos)
-            vm.regs[base + dec_a(ins)] = r?
+            let r: u64 = has_with(mut vm, mut protos, key, rhs, dec_imm(ins) & KEY_IS_SLOT != 0u32)?
+            vm.regs[base + dec_a(ins)] = r
         },
         OP_INSTANCEOF => {
             let lhs: u64 = vm.regs[base + dec_b(ins)]
@@ -9967,6 +10056,57 @@ priv fn spread_args(mut vm: Vm, list: u64, to: u64) -> u64 fails { JsError } {
     ensure_regs(mut vm, to + args.len() + 4u64)?
     for i in 0u64..args.len() { vm.regs[to + i] = args[i] }
     args.len()
+}
+
+/// Keep a spread method's script frame on the VM stack. Starting a
+/// nested interpreter here would hide the entire call tree from the JIT.
+/// Resolve the method once, with the expanded arguments still rooted.
+@inline(never)
+priv fn op_method_spread(mut vm: Vm, mut protos: Vec<RuntimeProto>, ins: u64, fi: u64, pc: u64, callbacks: bool, exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {}) -> Option<(u64, u64, u64, u64)> fails { JsError } {
+    vm.enter_native(MID_STACK)?
+    defer vm.native_used -= MID_STACK
+    let (cur_proto, base) = (vm.frames[fi].proto_id.to_u64(), vm.frames[fi].base)
+    charge_steps(mut vm, 1u64)?
+    let recv: u64 = vm.regs[base + dec_b(ins)]
+    let key_id: u32 = protos[cur_proto].str_ids[dec_imm(ins).to_u64()]
+    if recv == VAL_NULL || recv == VAL_UNDEFINED { fail not_callable(mut vm, protos[cur_proto], pc, recv, key_id) }
+    let args: Vec<u64> = built_in_items(mut vm, vm.regs[base + dec_c(ins)])?
+    vm.frames[fi].pc = pc
+    let amark: u64 = vm.temp_roots.len()
+    for av in args { vm.temp_roots.push(av) }
+    defer vm.temp_roots.truncate(amark)
+    if find_method(mut vm, mut protos, recv, key_id)? is .Some(f) {
+        if !is_callable(vm, f) { fail not_callable(mut vm, protos[cur_proto], pc, recv, key_id) }
+        if is_fn(f) && native_ctor_id(vm, f).is_none() && !is_proxy_val(vm, f) {
+            // Preserve the fractional charge of entering the script.
+            charge_slow(mut vm, CORE_OP)?
+            // The argument vector is already expanded. Only the declared
+            // parameters and rest array need space in the register file.
+            vm.temp_roots.push(f)
+            vm.protos = std.mem.take(mut protos)
+            let pushed: Result<u64, JsError> = try push_closure_entry(mut vm, as_id(f), recv, args.view_of(), false)
+            protos = std.mem.take(mut vm.protos)
+            let at: u64 = pushed?
+            vm.frames[at].ret_reg = dec_a(ins).to_u8()
+            vm.frames[at].has_ret = true
+            return .Some((at, vm.frames[at].proto_id.to_u64(), as_id(f).to_u64(), vm.frames[at].base))
+        }
+        if only_forwards(vm, f) && forward_items(mut vm, f, recv, args.view_of())? is .Some((g, this_v, items)) {
+            return .Some(push_items_frame(mut vm, protos.view_of(), fi, pc, g, dec_a(ins).to_u8(), this_v, items.view_of())?)
+        }
+        vm.regs[base + dec_a(ins)] = call_val_with(mut vm, mut protos, f, recv, args.view_of())?
+    } else {
+        let top: u64 = vm.native_top
+        let mark: u64 = vm.temp_roots.len()
+        defer {
+            vm.native_top = top
+            vm.temp_roots.truncate(mark)
+        }
+        let arg_base: u64 = place_args(mut vm, args.view_of(), recv)?
+        let .Some(res) = dispatch_method(mut vm, mut protos, recv, key_id, arg_base, args.len(), callbacks, exec)? else { fail not_callable(mut vm, protos[cur_proto], pc, recv, key_id) }
+        vm.regs[base + dec_a(ins)] = res
+    }
+    .None
 }
 
 /// `f(...list)` for a script function: the frame to go on in.
@@ -10072,7 +10212,7 @@ priv fn push_items_frame(mut vm: Vm, protos: [RuntimeProto], fi: u64, pc: u64, f
 
 /// Forward `Reflect.apply(target, thisArg, argsList)` directly onto the VM frame stack with zero native stack.
 /// Covers direct JS functions as well as `Function.prototype.call` / `Function.prototype.apply` (used by
-/// `Function.prototype.bind` and Node's `primordials.uncurryThis`).
+/// `Function.prototype.bind` and Node's `primordials.uncurryThis`), and the scripts of `vm_script_run`.
 @inline(never)
 priv fn op_reflect_apply_forward(mut vm: Vm, mut protos: Vec<RuntimeProto>, fi: u64, pc: u64, ret_reg: u8, arg_base: u64, argc: u64) -> Option<(u64, u64, u64, u64)> fails { JsError } {
     if argc < 3u64 { return .None }
@@ -10080,6 +10220,7 @@ priv fn op_reflect_apply_forward(mut vm: Vm, mut protos: Vec<RuntimeProto>, fi: 
     let a1: u64 = vm.regs[arg_base + 1u64]
     let a2: u64 = vm.regs[arg_base + 2u64]
     if !is_object_value(a2) { return .None }
+    if a0 == val_native(NAT_VM_SCRIPT_RUN) { return push_script_frame(mut vm, protos.view_of(), fi, pc, ret_reg, a2)? }
     if is_fn(a0) && !is_native_fn(a0) {
         let items: Vec<u64> = extract_apply_items(mut vm, mut protos, a2, a0, a1)?
         return .Some(push_items_frame(mut vm, protos.view_of(), fi, pc, a0, ret_reg, a1, items.view_of())?)
@@ -10156,43 +10297,6 @@ priv fn forward_items(mut vm: Vm, fun: u64, this_val: u64, args: [u64]) -> Optio
         } else { return .None }
         charge_steps(mut vm, 1u64 + items.len() / 8u64)?
     }
-    .None
-}
-
-/// `recv.key(...list)`: the frame to go on in, or None when a native function did it all.
-@inline(never)
-priv fn op_method_spread(mut vm: Vm, mut protos: Vec<RuntimeProto>, ins: u64, fi: u64, pc: u64, callbacks: bool, exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {}) -> Option<(u64, u64, u64, u64)> fails { JsError } {
-    let (cur_proto, base) = (vm.frames[fi].proto_id.to_u64(), vm.frames[fi].base)
-    charge_steps(mut vm, 1u64)?
-    let recv: u64 = vm.regs[base + dec_b(ins)]
-    let key_id: u32 = protos[cur_proto].str_ids[dec_imm(ins).to_u64()]
-    if recv == VAL_NULL || recv == VAL_UNDEFINED { fail not_callable(mut vm, protos[cur_proto], pc, recv, key_id) }
-    let args: Vec<u64> = built_in_items(mut vm, vm.regs[base + dec_c(ins)])?
-    vm.frames[fi].pc = pc
-    let amark: u64 = vm.temp_roots.len()
-    for av in args { vm.temp_roots.push(av) }
-    defer vm.temp_roots.truncate(amark)
-    if find_method(mut vm, mut protos, recv, key_id)? is .Some(f) {
-        if !is_callable(vm, f) { fail not_callable(mut vm, protos[cur_proto], pc, recv, key_id) }
-        if is_fn(f) && (!is_native_fn(f) || only_forwards(vm, f)) && forward_items(mut vm, f, recv, args.view_of())? is .Some((g, this_v, items)) {
-            return .Some(push_items_frame(mut vm, protos.view_of(), fi, pc, g, dec_a(ins).to_u8(), this_v, items.view_of())?)
-        }
-        vm.enter_native(RUN_STACK)?
-        defer vm.native_used -= RUN_STACK
-        vm.regs[base + dec_a(ins)] = call_val_with(mut vm, mut protos, f, recv, args.view_of())?
-        return .None
-    }
-    vm.enter_native(RUN_STACK)?
-    let top: u64 = vm.native_top
-    let mark: u64 = vm.temp_roots.len()
-    defer {
-        vm.native_used -= RUN_STACK
-        vm.native_top = top
-        vm.temp_roots.truncate(mark)
-    }
-    let arg_base: u64 = place_args(mut vm, args.view_of(), recv)?
-    let .Some(res) = dispatch_method(mut vm, mut protos, recv, key_id, arg_base, args.len(), callbacks, exec)? else { fail not_callable(mut vm, protos[cur_proto], pc, recv, key_id) }
-    vm.regs[base + dec_a(ins)] = res
     .None
 }
 
@@ -10285,6 +10389,7 @@ priv fn vm_exec_core(mut vm: Vm, target_depth: u64, jit: bool, resume_interprete
     }
 
     loop {
+        if vm.watch.on { watch_slow_end(mut vm, fi) }
         if vm.pending_init_pid != NO_PID {
             let ipid: u32 = vm.pending_init_pid
             vm.pending_init_pid = NO_PID
@@ -10390,6 +10495,7 @@ priv fn vm_exec_core(mut vm: Vm, target_depth: u64, jit: bool, resume_interprete
         if exit_code == FRAME_EXIT_BAD_BYTECODE { fail JsError.BadBytecode { msg: "invalid bytecode state during execution" } }
         if exit_code == FRAME_EXIT_DISPATCH && dec_op(ins) == F_NUM_LOOP {
             pc = dispatch_num_loop(mut vm, mut protos, cur_proto, cur_closure, base, ins, next_pc, hot_limit)?
+            if vm.watch.on { watch_sample(mut vm, cur_proto, next_pc, hot_limit) }
             skip_check = true
             continue
         }
@@ -10408,6 +10514,7 @@ priv fn vm_exec_core(mut vm: Vm, target_depth: u64, jit: bool, resume_interprete
         let op: u8 = if returning { OP_NOP } else { dec_op(ins) }
         // What the loop leaves to the code below takes many times as long
         if !returning { charge_slow(mut vm, CORE_OP)? }
+        if vm.watch.on && !returning { watch_slow(mut vm, cur_proto, pc, hot_limit) }
 
         // One JS-visible failure path: anything thrown below unwinds to the nearest catch
         let step: Result<(), JsError> = try {
@@ -10477,13 +10584,9 @@ priv fn vm_exec_core(mut vm: Vm, target_depth: u64, jit: bool, resume_interprete
                     charge_steps(mut vm, 1u64)?
                     let cur_fr: CallFrame = vm.frames[fi]
                     let av: u64 = vm.regs[base + dec_b(ins)]
-                    if op == OP_AWAIT && ((!is_promise(av) && has_then(mut vm, av)?) || (is_promise(av) && is_foreign(mut vm, av)?)) {
-                        vm.protos = std.mem.take(mut protos)
-                        let pid_r: Result<u32, JsError> = try vm.alloc_promise()
-                        protos = std.mem.take(mut vm.protos)
-                        let pid: u32 = pid_r?
-                        resolve_with(mut vm, mut protos, pid, av)?
-                        av = val_promise(pid)
+                    // Most promises have no properties of their own, and most other objects no `then`
+                    if op == OP_AWAIT && (if is_promise(av) { vm.own_queues || own_props(vm, av) != NO_PID } else { has_then(mut vm, av)? }) {
+                        av = awaited_with(mut vm, mut protos, av)?
                     }
                     if op == OP_AWAIT && cur_fr.async_pid == NO_PID {
                         if is_promise(av) { fail js_runtime_err("await on promise outside async context") }
@@ -10763,6 +10866,21 @@ priv fn vm_exec_core(mut vm: Vm, target_depth: u64, jit: bool, resume_interprete
 priv fn resolve_with(mut vm: Vm, mut protos: Vec<RuntimeProto>, pid: u32, v: u64) fails { JsError } {
     vm.protos = std.mem.take(mut protos)
     let r: Result<(), JsError> = try vm.promise_resolve_val(pid, v)
+    protos = std.mem.take(mut vm.protos)
+    r?
+}
+
+/// What OP_AWAIT waits for: `v` if it is a promise with the usual `constructor`, or else a promise resolved with it.
+/// `vm_exec` holds `protos`, but `constructor`, or `then` of another object, may be a getter, which runs code.
+priv fn awaited_with(mut vm: Vm, mut protos: Vec<RuntimeProto>, v: u64) -> u64 fails { JsError } {
+    vm.protos = std.mem.take(mut protos)
+    let r: Result<u64, JsError> = try {
+        if is_promise(v) && !is_foreign(mut vm, v)? { v } else {
+            let pid: u32 = vm.alloc_promise()?
+            vm.promise_resolve_val(pid, v)?
+            val_promise(pid)
+        }
+    }
     protos = std.mem.take(mut vm.protos)
     r?
 }
