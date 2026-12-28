@@ -1,10 +1,13 @@
 # AOT scoreboard
 
-From the repository root, use Node 22.22+ or 24, npm and the Blood toolchain
-pinned in `workspace.blood`. The standalone Node checks need only Node and npm.
+From the repository root, use Node 26.15.1 (V8 14.6), npm and the Blood toolchain
+pinned in `workspace.blood`. Node checks outputs and runs the tools. For V8
+timings [install verified standalone d8 15.8.62](../README.md) on Linux x64:
 
 ```sh
 npm ci --prefix benchmarks/scoreboard --ignore-scripts --no-audit --no-fund
+D8=$(bash benchmarks/install-d8.sh) || exit 1
+export D8
 node --test benchmarks/scoreboard/score.test.mjs
 node benchmarks/scoreboard/score.mjs --smoke
 ```
@@ -23,9 +26,11 @@ tail -1 .cache/score.jsonl
 
 Require exit 0 **and** a final `complete` record with 40 rows. Failures stop
 the run; discard partial output. The first record identifies the platform,
-Node/V8, pinned packages, compiler executable digest and native build. Each
+Node oracle, d8 version or reason for absence, pinned packages, compiler executable digest and native build. Each
 case records raw times, median, units and A/A noise by engine and mode. Keep
 the JSONL with the checkout commit and build command. There is no pooled score.
+Without d8, output checks and native measurements still run. A mode with no
+measured engine has an empty object. No Node times enter the samples.
 
 ## What runs
 
@@ -55,8 +60,8 @@ the isolated Blood package live under `.work/` for the duration of a run.
 * **Nine game kernels.** `--native` builds the checkout's `aot_kernels.blood`
   with the frozen `bench.blood` seed and row calls. With `--compiler`, first
   require byte-identical `--emit-aot-kernels` regeneration. The corresponding
-  Node factories come unchanged from `zomi_workloads.js`. These are separate
-  implementations: Node loops inside a closure, Blood calls a step per frame.
+  JavaScript factories come unchanged from `zomi_workloads.js`. These are separate
+  implementations: d8 loops inside a closure, Blood calls a step per frame.
   Both consume and compare score and transform sum after **each** game at its
   timed frame count (60, 300 or 600). The parent requires the exact frozen
   numeric pair and counts, with no tolerance. This can reject platforms with
@@ -81,13 +86,13 @@ node benchmarks/scoreboard/score.mjs --compiler ./.cache/score-bloodjs --fresh-n
 
 `--fresh-native` replaces the legacy probe for all 28 general rows. Tools
 keep their probe and `--native` independently controls the nine kernels.
-Node and the compiler receive the same `script(name, false)` file. Each
+Node, d8 and the compiler receive the same `script(name, false)` file. Each
 successful emission builds in its own workspace with the repository pin
-and the engine copied by the conformance harness. Each engine runs once
+and the engine copied by the conformance harness. Node and native run once
 before sampling. Node must match the fixture; native preflight and every
 timed process must match Node's exit status and raw stdout and stderr.
 Only `native-fresh` earns `fresh.native` times. General warm runs remain
-Node-only unless `--warm-native` is also set.
+d8-only unless `--warm-native` is also set.
 
 Exit 1 with stderr starting `AOT_UNSUPPORTED:`, `AOT_UNCLASSIFIED:` or
 `AOT_SYNTAX:`, empty stdout and no artifact records `unsupported`,
@@ -126,12 +131,12 @@ to `--aot-program --fresh-node-timed`. Combine with `--fresh-native` or
 behavior. Look for `warmAot` on general rows and `warmCoverage` (total 28)
 on the 40-row completion record. The same refusal categories, isolated
 builds, pin, build controls and separate emission/build costs apply.
-Each Node and native preflight and sample must exit zero, print the exact
+The Node and native preflights and all d8 and native samples must exit zero, print the exact
 fixture bytes including LF and write only one finite positive decimal
 ns/call value with LF to stderr. Samples convert that value to µs/call.
 
 Output parity alone earns `work-unverified`. Native runs once for preflight;
-its time is discarded. Only Node gets samples. Optional `--warm-export`
+its time is discarded. Only d8 gets samples. Optional `--warm-export`
 creates a new directory with `<name>/script.cjs` and `<name>/program` for
 each built candidate. Keep the JSONL with their SHA-256 digests.
 
@@ -185,8 +190,8 @@ A/A and report/trace identities. Archive the reviewed files alongside JSONL.
   Kernel processes run 10 warmup games then 20 timed games, averaging elapsed
   time per frame. Both exclude creation and endpoint checks from game timers.
   Fixed repetition counts do not guarantee JIT stabilization.
-* Each round runs Node/native/native/Node, reversing the order on alternate
-  rounds, or Node/Node when alone. `aaPct` is
+* Each round runs d8/native/native/d8, reversing the order on alternate
+  rounds, or a pair of runs when only one engine is measured. `aaPct` is
   `100 × abs(median(first / second per engine per round) − 1)`.
   `aaMedianAbsPct` is `100 × median(abs(first / second − 1))`, so opposite
   swings remain visible. One smoke pair cannot establish performance.

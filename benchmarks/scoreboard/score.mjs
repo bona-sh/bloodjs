@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { copyEngine, workspace } from '../../conformance/aot/harness.mjs';
 import { buildControls, buildNative, dir, fixtures, hash, kernelScript, pinnedBlood, script } from './sources.mjs';
+import { d8, oracle, v8 } from '../d8.mjs';
 
 const log = row => console.log(JSON.stringify(row));
 
@@ -81,7 +82,7 @@ export function summarize(times) {
     aaMedianAbsPct: 100 * median(ratios.map(r => Math.abs(r - 1))), times};
 }
 
-function sample(suite, name, mode, commands, rounds, reference) {
+export function sample(suite, name, mode, commands, rounds, reference) {
   const samples = Object.fromEntries(Object.keys(commands).map(engine => [engine, []]));
   for (let i = 0; i < rounds; i++) {
     const order = Object.keys(commands);
@@ -90,6 +91,14 @@ function sample(suite, name, mode, commands, rounds, reference) {
       samples[engine].push(measure(commands[engine], suite, name, mode, reference));
   }
   return Object.fromEntries(Object.entries(samples).map(([engine, times]) => [engine, summarize(times)]));
+}
+
+// d8's console.error adds a prefix. Preserve the guest source and its raw
+// numeric stderr protocol, including for scripts compiled by --fresh-node-timed.
+function shell(file, ...args) {
+  if (!d8) return {};
+  const setup = 'console.error = (...xs) => printErr(xs.join(" "));';
+  return {d8: [d8, '-e', setup, file, '--', ...args]};
 }
 
 const buildArgs = ['build', 'aot_program.main', '--opt', '3', '--lto', 'thin', '-o', './program'];
@@ -136,8 +145,8 @@ function generalProgram(work, compiler, name, rounds, blood, mode, {evidence, ex
   const source = Buffer.from(script(name, warm));
   if (report) assert.equal(report.sourceSha256, hash(source), `${name}: stale source evidence`);
   writeFileSync(file, source);
-  const commands = {node: [process.execPath, file]};
-  const reference = child(commands.node);
+  const commands = shell(file);
+  const reference = child([process.execPath, file]);
   assert.equal(reference.status, 0, reference.err);
   if (warm) warmTime(reference.err);
   else assert.equal(reference.stderr.length, 0);
@@ -234,14 +243,14 @@ function run(work) {
   const native = options.native && buildNative(work);
   const kernels = join(work, 'kernels.cjs');
   writeFileSync(kernels, kernelScript());
-  log({type: 'environment', revision: fixtures.revision, rounds, node: process.version,
+  log({type: 'environment', revision: fixtures.revision, rounds, oracle, d8: v8,
     ...((freshNative || warmNative) && {
       sourceRevision: execFileSync('git', ['rev-parse', 'HEAD'], {cwd: dir, encoding: 'utf8'}).trim(),
     }),
     ...(freshNative && {generalFresh: {buildArgs, buildControls, preflightPerEngine: 1, samplesPerEngine: rounds * 2}}),
     ...(warmNative && {generalWarm: {buildArgs, buildControls, counts, preflightPerEngine: 1,
       samplesPerVerifiedEngine: rounds * 2, evidenceReports: evidence?.size ?? 0, ignoredEntries}}),
-    v8: process.versions.v8, platform: [process.platform, release(), process.arch, cpus()[0]?.model],
+    platform: [process.platform, release(), process.arch, cpus()[0]?.model],
     packages: JSON.parse(readFileSync(join(dir, 'package.json'))).dependencies,
     compilerSha256: compiler ? hash(readFileSync(compiler)) : null, native});
   let total = 0;
@@ -264,14 +273,16 @@ function run(work) {
         }
         const commands = {};
         if (kernel) {
-          commands.node = [process.execPath, kernels, name, mode];
+          measure([process.execPath, kernels, name, mode], suite, name, mode);
+          Object.assign(commands, shell(kernels, name, mode));
           if (native) commands.native = [join(work, 'matched'), name, mode];
           row.aot = {status: native ? 'native' : 'unprobed'};
         } else {
           const file = join(work, `${name}-${mode}.cjs`);
           writeFileSync(file, script(name, mode === 'warm'));
           if (mode === 'fresh') row.aot = probe(compiler, file);
-          commands.node = [process.execPath, file];
+          measure([process.execPath, file], suite, name, mode);
+          Object.assign(commands, shell(file));
         }
         row[mode] = sample(suite, name, mode, commands, rounds);
       }
