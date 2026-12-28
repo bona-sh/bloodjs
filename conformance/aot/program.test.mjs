@@ -205,7 +205,7 @@ test('--fresh-node: the 28 scripts of the scoreboard print what Node prints, or 
     }
   }
   t.diagnostic(`${native.length} of 28 native: ${native.join(', ')}`);
-  for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'functional_chain']) assert.ok(native.includes(name), name);
+  for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'functional_chain', 'spectral_norm']) assert.ok(native.includes(name), name);
 });
 
 for (const option of ['--fresh-node', '--fresh-node-timed']) test(`${option}: the first word on stderr says why there is no program`, (t) => {
@@ -464,6 +464,6 @@ test('--fresh-node-timed: the 28 scripts of the scoreboard, once and warm, give 
       native.push(name);
     }
     t.diagnostic(`${warm ? 'warm' : 'once'}: ${native.length} of 28 native: ${native.join(', ')}`);
-    for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'functional_chain']) assert.ok(native.includes(name), name);
+    for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'functional_chain', 'spectral_norm']) assert.ok(native.includes(name), name);
   }
 });

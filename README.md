@@ -565,9 +565,12 @@ With this option **you promise what the compiler cannot see**. If any of it is n
 
 The function that is called takes no arguments and computes one number from its own variables. The others are checked for syntax but left out. The script can have at most 64 KB. **Loops are not metered:** a loop that never ends in the script never ends in the program, and nothing stops it.
 
-Both fresh modes support one closed registry function with directly self-recursive numeric helpers. Helpers may read immutable numbers from their enclosing functions. Mutual recursion is refused.
+Both fresh modes support one closed registry function with nested helper functions. Helpers may read immutable numbers from their enclosing functions.
 
-**Compiled host limit:** each registry invocation allows 64 simultaneous calls, counting the registry function itself and all active helpers. Node can accept deeper calls. Exceeding this limit stops the compiled program with exit code 1 and `Error: nested call depth exceeded` on stderr. Earlier output remains. There is no fallback to the VM and no replay.
+- **Helpers without recursion** can also take plain arrays of numbers from their caller, read and write elements whose index is proven to exist, and use `Math.sqrt` and `Math.round`. They cannot make such an array longer, and one call cannot pass the same array twice. You promise that `Math` is the built-in one.
+- **Helpers that call themselves directly** take only numbers. Mutual recursion is refused.
+
+**Compiled host limit:** with recursive helpers, each registry invocation allows 64 simultaneous calls, counting the registry function itself and all active helpers. Node can accept deeper calls. Exceeding this limit stops the compiled program with exit code 1 and `Error: nested call depth exceeded` on stderr. Earlier output remains. There is no fallback to the VM and no replay.
 
 Runtime is unbounded. The depth limit counts active calls only. Branching recursion can make exponentially many calls without exceeding it.
 
