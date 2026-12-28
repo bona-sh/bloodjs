@@ -12,6 +12,9 @@ const expected = new Set([
   'warning unwired_export bloodjs.Vm.compile_source_module',
   // Pulse's worker serializer marks both ends of a copied shared buffer.
   'warning unwired_export bloodjs.Vm.mark_worker_buffer',
+  // Embedder opt-in and exact-range writes without lending shared storage.
+  'warning unwired_export bloodjs.with_shared_blocks',
+  'warning unwired_export bloodjs.Vm.encode_view_prefix',
   'warning unwired_export bloodjs.Vm.error_place',
   'warning unwired_export bloodjs.Vm.set_stack_formatter',
   'warning unwired_export bloodjs.Vm.debug_async',
@@ -24,6 +27,13 @@ const expected = new Set([
   'warning unwired_export bloodjs.Vm.debug_step',
   'warning unwired_export bloodjs.Vm.debug_stop_each',
   'warning unwired_export bloodjs.Vm.gc_collect_running',
+  'warning unwired_export bloodjs.Vm.profile_cpu_start',
+  'warning unwired_export bloodjs.Vm.profile_cpu_stop',
+  'warning unwired_export bloodjs.Vm.profile_heap_running',
+  'warning unwired_export bloodjs.Vm.profile_heap_start',
+  'warning unwired_export bloodjs.Vm.profile_heap_stop',
+  'warning unwired_export bloodjs.Vm.profile_heap_take',
+  'warning unwired_export bloodjs.Vm.profile_waited',
   'warning unwired_export bloodjs.Vm.throw_call_sites',
   'warning unwired_export bloodjs_jit.CodeSlab.new',
   'warning unwired_export bloodjs_jit.CodeSlab.release',
