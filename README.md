@@ -166,11 +166,11 @@ The slowest 1% of the game ticks took about 1.1 ms, garbage collection included.
 
 ## VM, AOT, and JIT
 
-The native `bloodjs` command starts scripts in the VM. On supported CPUs it automatically compiles eligible numeric loops, including nested loops with branches and calls to small arithmetic functions. It can also compile hot self-recursive integer functions. Use `--jitless` to keep the interpreter or `--jit-stats` to see how much code ran natively. `--jit-explain` lists, after the run, the functions and lines that took most time, and for each whether machine code ran there, why it did not or why it stopped (use it with `--unlimited`: scripts with a step limit stay in the interpreter). `--jit-fail-guard N` is for tests: `conformance/fail_guards.mjs` uses it to send machine code back to the interpreter at every place where it can, and compares the results with `--jitless`. The npm Wasm package and the portable Blood library use the VM. AOT runs only on request.
+The native `bloodjs` command starts scripts in the VM. On supported CPUs it automatically compiles eligible numeric loops, including nested loops with branches and calls to small arithmetic functions. It can also compile hot self-recursive integer functions. On ARM64, and on Linux x86-64 with AVX2, BMI1, BMI2, FMA and LZCNT, it compiles whole hot functions of ordinary scripts too, with objects, strings and closures, but only in runs without a step limit, so on the command line with `--unlimited`. `BLOODJS_X64_UNITS=0` in the environment turns that part off on x86-64. Use `--jitless` to keep the interpreter or `--jit-stats` to see how much code ran natively. `--jit-explain` lists, after the run, the functions and lines that took most time, and for each whether machine code ran there, why it did not or why it stopped (use it with `--unlimited`: scripts with a step limit stay in the interpreter). `--jit-fail-guard N` is for tests: `conformance/fail_guards.mjs` uses it to send machine code back to the interpreter at every place where it can, and compares the results with `--jitless`. The npm Wasm package and the portable Blood library use the VM. AOT runs only on request.
 
 | Tier | Use it for | How it works |
 |---|---|---|
-| **Native CLI** (`bloodjs`) | Scripts and files on ARM64 and x86-64 | Native code handles numeric loops over dense arrays, small arithmetic helpers with captured numbers, field updates, byte fills through typed array views, and pure integer recursion with up to four parameters. |
+| **Native CLI** (`bloodjs`) | Scripts and files on ARM64 and x86-64 | Native code handles numeric loops over dense arrays, small arithmetic helpers with captured numbers, field updates, byte fills through typed array views, and pure integer recursion with up to four parameters. Without a step limit, also whole hot functions (on x86-64 only on Linux). |
 | **VM** (`--jitless`) | Untrusted scripts, AI agents, plugins, general JS | Register VM with step and memory limits, `async`/`await`, and snapshots. It generates no machine code, so it also works where that's forbidden. |
 | **AOT** (`--aot`) | Shipping your own numeric kernels, including on iOS and Wasm | Turns a numeric JS module into Blood source, which you compile into your app with the Blood toolchain. Nothing is compiled at run time. |
 | **JIT** (`bloodjs-jit`) | Hot reload of your own numeric kernels on ARM64 (NEON) and x86-64 (AVX2) | Emits machine code in about 0.04 to 1 ms per kernel, with no compiler installed. Code it can't compile runs in the VM instead, and the result tells you which one ran. |
@@ -193,17 +193,17 @@ The AOT and explicit kernel compilers can run independent iterations four at a t
 |---|---|---|
 | macOS arm64 | `bloodjs-jit` | Yes |
 | Linux arm64 | None yet, [download](https://github.com/bona-sh/bloodjs/releases) or build from source | In an emulator only |
-| Linux x86-64 with AVX2, BMI2, and FMA | None yet, [download](https://github.com/bona-sh/bloodjs/releases) or build from source | Yes |
+| Linux x86-64 with AVX2, BMI1, BMI2, FMA, and LZCNT | None yet, [download](https://github.com/bona-sh/bloodjs/releases) or build from source | Yes |
 
 **`Math.sin` and similar functions can differ from Node's in the last digit.** BloodJS has its own implementation of them. The VM, `--aot`, and the JIT all give the same result.
 
-**Use the portable VM for untrusted code.** Explicit kernel and AOT code has no VM step or memory limit. The automatic tier guards each native region, charges the interpreter step budget and falls back on overflow. A deadline, GC stress mode or `--no-fast-paths` disables automatic compilation. Executable pages and worker memory are host allocations outside the guest heap limit.
+**Use the portable VM for untrusted code.** Explicit kernel and AOT code has no VM step or memory limit. The automatic tier guards each native region, charges the interpreter step budget and falls back on overflow. GC stress mode or `--no-fast-paths` disables automatic compilation. A deadline disables it for loops, and a step limit for whole functions. Executable pages and worker memory are host allocations outside the guest heap limit.
 
 Native Blood embedders can wrap a script or a longer session in `bloodjs_jit.run_with_jit(mut host) { h => try h.eval_sync(name, source) }`. The root provides `std.tasks.PoolTasks` and `bloodjs_jit.JitMem`. See [the native entry point](native/main.blood) and its [dependency declaration](native/package.blood). Each scope owns a bounded code cache. Its worker receives numbers and operations, never VM pointers. The host retains `vm.jit_stats` when the scope ends. Snapshots contain neither the executable mappings nor their counters.
 
 ## Benchmarks
 
-Measured on rented Linux x86-64 machines (4 cores of an AMD EPYC) with `bloodjs` 0.5.0 and `bloodjs-jit` 0.4.0, using 19 small workloads written for this project, mostly game and number code. [`benchmarks/`](benchmarks/) has every row, the scripts to reproduce them, and corrections to numbers we published earlier.
+Measured on rented Linux x86-64 machines (4 cores of an AMD EPYC) with `bloodjs` 0.5.0 and `bloodjs-jit` 0.4.0, using 19 small workloads written for this project, mostly game and number code. The historical V8 results below used Node 22.22. [Current benchmarks](benchmarks/) use standalone d8 15.8.62 for V8 timings and Node 26.15.1 for output checks.
 
 **VM against other interpreters.** All engines run the same file and produce identical results. For ordinary programs, where the lead is smaller, see [compared with QuickJS](#compared-with-quickjs):
 
@@ -214,7 +214,7 @@ Measured on rented Linux x86-64 machines (4 cores of an AMD EPYC) with `bloodjs`
 
 **Numeric kernels against engines with a JIT.** `--aot` and the JIT give the same results as V8 on these kernels, bit for bit:
 
-| | vs Node V8 | vs Bun JSC |
+| | vs Node 22.22 (V8 12.4) | vs Bun JSC |
 |---|---:|---:|
 | `--aot` native, 9 kernels | **3.6×** (9/9 won) | **3.3×** (9/9 won) |
 | `--aot` in Wasm, 9 kernels | **2.3×** (9/9 won) | not measured |
@@ -399,27 +399,33 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **JIT against the VM:** the same programs, and modules that call the `Math` functions on hard inputs, must give the same results bit for bit.
 - **Deep code:** the longest and deepest programs of 83 kinds that BloodJS accepts must run on a native stack of 512 KB, so nested code can't crash the host.
 - **Endless loops:** 18 programs that never finish must hang when compiled too, because an optimizer that drops such a loop returns a result JavaScript never gives.
-- **Conformance against Node:** [`conformance/`](conformance/) runs 3,084 snippets in BloodJS and Node and compares the results. BloodJS passes **3,064 (99.4%)**. The 20 failures are listed in [`baseline.json`](conformance/baseline.json), and nearly all are the missing features and differences described below. This is our own suite, so it can miss what we didn't think of.
+- **Conformance against Node 26.15.1 (V8 14.6):** BloodJS passes **3,080 of 3,096 snippets (99.5%)** in [our differential suite](conformance/). See the [16 known failures](conformance/baseline.json) and [changes from Node 22](conformance/node-26.md).
 - In [Test262](conformance/README.md#test262), the native CLI passes **35,633 of 50,572 files (70.5%)**. We skipped 3,539 sloppy-only or module files. Five tests hit the engine’s 10-second deadline and failed. No process crashed or reached the runner’s 20-second timeout. The higher **95.1%** score covers only language and built-in tests after filtering by feature tags.
 
 CI runs the core and JIT suites on Linux x64, Linux arm64, and macOS arm64. The Test262 and Wasm/npm jobs run on Linux x64.
 
 ## Language support
 
-BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020**: classes, closures, destructuring, spread, template literals, `async`/`await`, `Promise.{all,race,allSettled,any}`, optional chaining, `??`, labels, private class members, generators, async generators, `for await`, tagged templates, `Symbol`, property descriptors, `BigInt`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Reflect`, `JSON`, `Date`, and typed arrays (`Float32Array`, `Float64Array`, `Int32Array`, `Uint32Array`, `Int16Array`, `Uint16Array`, `Uint8Array`, `Int8Array`, `Uint8ClampedArray`, `BigInt64Array`, `BigUint64Array`), which can share an `ArrayBuffer`. An entry of a `WeakMap` or `WeakSet` goes away, and its memory is free again, once its key is no longer used. Iterator helpers such as `map` and `take` work too. RegExp has lookahead, lookbehind, named groups, backreferences, `\p{…}`, and the `d` flag, and matching counts towards the step limit, so a bad pattern can't hang the host.
+BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020**: classes, closures, destructuring, spread, template literals, `async`/`await`, `Promise.{all,race,allSettled,any}`, optional chaining, `??`, labels, private class members, generators, async generators, `for await`, tagged templates, `Symbol`, property descriptors, `BigInt`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Reflect`, `JSON`, `Date`, and typed arrays (`Float32Array`, `Float64Array`, `Int32Array`, `Uint32Array`, `Int16Array`, `Uint16Array`, `Uint8Array`, `Int8Array`, `Uint8ClampedArray`, `BigInt64Array`, `BigUint64Array`), which can share an `ArrayBuffer`. The CLI and Node 26 enable `Float16Array`, `Math.f16round`, `DataView.prototype.getFloat16` and `setFloat16` by default. Other BloodJS hosts opt in with `vm.offer_float16()`. Compiled code leaves them to the VM. An entry of a `WeakMap` or `WeakSet` goes away, and its memory is free again, once its key is no longer used. Iterator helpers such as `map` and `take` work too. RegExp has lookahead, lookbehind, named groups, backreferences, `\p{…}`, and the `d` flag, and matching counts towards the step limit, so a bad pattern can't hang the host.
 
-Some newer functions work too: `toSorted`, `toReversed`, `toSpliced`, and `with` of arrays, the `Set` methods such as `union`, `Object.groupBy`, `Map.groupBy`, and `structuredClone`. Every host has the same built-ins: the command, an engine in your program, and the npm package. The code behind some of them loads when a script first uses it, and counts towards the memory limit from then on. To load it ahead of time, call `host.vm.install_library()`.
+Some newer functions work too: `toSorted`, `toReversed`, `toSpliced`, and `with` of arrays, the `Set` methods such as `union`, `Object.groupBy`, `Map.groupBy`, and `structuredClone`. Every host has the same built-ins: the command, an engine in your program, and the npm package. The one exception is the 16-bit floats above, which a host has to turn on. The code behind some of them loads when a script first uses it, and counts towards the memory limit from then on. To load it ahead of time, call `host.vm.install_library()`.
 
-The VM supports `new.target` and subclasses of typed arrays, `Map`, `Set`, `WeakMap`, and `WeakSet`. On ordinary integer typed arrays, `Atomics` reads, writes, exchanges, and read-modify-write operations use the visible range of the view. The VM has no shared memory. On valid non-shared inputs `notify` returns zero and both wait methods throw a `TypeError`. As in Node 22, `isLockFree` checks the exact numeric width.
+The VM supports `new.target` and subclasses of typed arrays, `Map`, `Set`, `WeakMap`, and `WeakSet`. On ordinary integer typed arrays, `Atomics` reads, writes, exchanges, and read-modify-write operations use the visible range of the view. On valid non-shared inputs `notify` returns zero and both wait methods throw a `TypeError`.
+
+Worker sharing is disabled. The experimental shared storage backend orders scalar accesses and entire atomic operations with one mutex per group. `Atomics.isLockFree` reports `true` only for the required width of 4 bytes, consistently across agents. Node 26.15.1 also reports 1, 2 and 8 on Linux x64. The required result for 4 does not imply native lock-free progress. Snapshots reject live external blocks; the default VM's local `SharedArrayBuffer` stores still restore as local copies.
+
+Trusted hosts can use `bloodjs.with_shared_blocks(limit, count)` to run a fresh VM with a group byte limit and a block count limit. Keep the VM and its handles inside the callback. The group and each participating VM reserve the full `maxByteLength` once per block, including before growth. Views and `structuredClone` share the reservation; `slice` needs a separate block. Host reads copy the requested bytes. Mutable borrows reject external storage: encode privately and pass only the bytes written to `Vm.write_view_bytes`. A range copy consists of individual accesses and is not an atomic transaction.
+
+`Atomics.wait` on such a buffer needs a second opt-in, `vm.may_wait = true`, on a native thread that may sleep. `Atomics.notify` wakes the VMs of the group that wait on the same byte, in the order they came, through a view of any width. A group holds at most 256 waits at once, and each counts 128 bytes against the memory limit of its VM. An interrupt, the deadline or a cancelled task scope ends any wait within about 10 ms and takes it out of the queue. `Atomics.waitAsync` does not wait for other VMs yet.
 
 **Not supported**
 
 - `import` and some subclasses of built-ins, including `Array` and `Promise`
 - `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `SharedArrayBuffer`, and `setTimeout`
-- **Methods:** `Promise.withResolvers`, `Promise.try`, `Array.fromAsync`, and `Error.captureStackTrace`
+- **Methods:** `Promise.withResolvers`, `Promise.try`, and `Error.captureStackTrace`
 - **RegExp:** the `v` flag
 - **Left out for safety:** `eval`, `import()`, and making functions from text. `Function` exists for `instanceof`, `f.constructor`, and its prototype, but calling it, with or without `new`, throws an `EvalError`, as do the constructors of async functions and generators
-- **Left out because new code doesn't use them:** sloppy mode, `with`, `__defineGetter__` and its three relatives, `getYear`, `setYear`, and `toGMTString` of dates, `RegExp.$1`, `compile` of a RegExp, and the HTML methods of strings, such as `"text".bold()`
+- **Left out because new code doesn't use them:** sloppy mode, `with`, `__defineGetter__` and its three relatives, `getYear`, `setYear`, and `toGMTString` of dates, `compile` of a RegExp, and the HTML methods of strings, such as `"text".bold()`
 
 This list covers what we know about. Anything else added after ES2020 is probably missing too.
 
@@ -431,13 +437,15 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - Wrapper objects such as `new Number(1)` and `Object("a")` work, but `console.log` prints them like the plain value, and your program gets the plain value too.
 - Plain calls can nest 10,000 deep. Calls that go through a built-in function, such as a callback of `map`, a getter, or `toString`, use the host's stack and nest far less: from about 20 deep on a small thread. Going over throws a `RangeError`, which a script can catch.
 - Deleting keys from an object with many of them is slow, because the keys keep their order: with 20,000 keys, a delete takes about 100 times as long as in a `Map`. After a delete, finding keys in an object with 500 to 4,000 of them is slower too. Without deletes, objects are as fast as a `Map`, and about 300,000 short keys with numbers fit in the default 32 MB.
-- Without the `u` flag, a RegExp still treats an emoji as one character: `.` matches all of it, and `[\uD800-\uDFFF]` matches nothing.
+- String methods look up pattern methods such as `Symbol.replace` only on objects, as in Node 26.
+- Every error has its own `stack` accessor, and `Error.prototype` has none. Node 26 does the same. The newer rule tested by Test262 puts it on `Error.prototype` only.
+- Async iteration over a sync iterator can miss cleanup after a rejected value or a missing `throw` method. `WeakMap.prototype` lacks `getOrInsert` and `getOrInsertComputed`.
 - `lastIndex` of a RegExp is a whole number: `re.lastIndex = -1` reads back as `0`, and an object converts to a number when it is assigned, not when the RegExp runs.
-- The state of a RegExp match counts towards the memory limit, about 300 bytes for each repeat of a group (`(?:a|b)*`). Repeating a single character or class (`[ab]*`) takes none. Groups can nest up to 255 deep.
+- A snapshot does not hold `RegExp.$1`, `RegExp.lastMatch` and the like.
+- The state of a RegExp match counts towards the memory limit, about 300 bytes for each repeat of a group (`(?:a|b)*`). Repeating a single character or class (`[ab]*`) takes none. Groups can nest up to 255 deep. What `RegExp.$1` and the like need of the last match, less than 700 bytes in each vm context, doesn't count, but its text does.
 - `JSON.parse` throws a `RangeError` for data nested more than 500 deep, and so does making a prototype chain longer than 1,000 objects.
-- Every kind of object takes properties of your own, also functions, arrays, Maps, typed arrays, and promises. Where a built-in function would have to use such a property and can't, it throws a `TypeError`: resolving with a promise whose own `then` is not a function, and string methods given a RegExp with its own `exec`, `flags`, or flag such as `global`.
+- Every kind of object takes properties of your own, also functions, arrays, Maps, typed arrays, and promises. Where a built-in function would have to use such a property and can't, it throws a `TypeError`: resolving with a promise whose own `then` is not a function.
 - `localeCompare` and the `toLocale…` methods follow the rules of English. A locale with other rules throws an error: `es` for sorting, `tr` for upper case, `de` for numbers.
-- `Symbol.match`, `matchAll`, `replace`, `search`, `split`, and `isConcatSpreadable` exist, but built-in functions don't look for them on your objects. Typed arrays and the `then` of promises look for `Symbol.species`, but arrays and `ArrayBuffer` don't.
 - A `BigInt` can have at most 2^20 bits. Going over throws a `RangeError`.
 - An object used as a key in `o[key] += 1` or `o[key]++` converts to text once, as the standard says. Node converts it for the read and again for the write.
 - A call can have any number of arguments, and a function about 30,000 parameters and variables. With more, it is refused with an error. Chains of operators, calls, members, `? :`, and `else if` can have any length.
@@ -453,7 +461,19 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - Functions keep no source text: `String(fn)` gives `function name() { [native code] }`.
 - `next` of one kind of built-in iterator also accepts an iterator of another kind.
 - `structuredClone` throws a plain `Error` for what it can't copy, such as a function or a symbol.
-- Iterator helpers follow the newer ECMAScript rules for a bad argument: they close the iterator (`it.map(5)` calls `it.return()`, then throws), and `take` and `drop` throw a `RangeError` for a number over 2^53 - 1. Node 22 does neither.
+- Iterator helpers close the iterator on a bad argument (`it.map(5)` calls `it.return()`, then throws), as in Node 26. `take` and `drop` throw a `RangeError` for finite counts over 2^53 − 1; Node 26 accepts them.
+
+### WebAssembly inside the VM
+
+A host written in Blood can give scripts `WebAssembly` with `Vm.enable_webassembly()`, before it makes `vm` contexts. The command has `--webassembly` for trying it. It is off otherwise, and in the npm package. This is work in progress:
+
+- **Works:** `WebAssembly.Module` with `imports`, `exports`, and `customSections`, `WebAssembly.validate`, `CompileError`, `LinkError`, and `RuntimeError`. A module is checked completely before a script gets it.
+- **Not yet:** `Instance`, `Memory`, `Table`, `Global`, `compile`, and `instantiate`. They throw an error that says so (the last two reject), so no code of a module runs.
+- **Modules** can use WebAssembly 2.0 without SIMD: mutable globals, sign extension, saturating conversions, several results, bulk memory, and reference types. Constant expressions can also add, subtract, and multiply.
+- **Refused with a `CompileError`:** SIMD, threads and shared memory, exceptions, tail calls, garbage collection, typed references, tables with an initial value, more than one memory, and 64-bit memory. Node 26 compiles these. It also takes a segment of elements whose type is a number, which WebAssembly forbids.
+- **Limits** on the size of modules are those of V8 in Node 26. The memory and step limits of the VM count for checking too.
+- A `vm` context gets a `WebAssembly` of its own, and one made with `contextCodeGeneration: { wasm: false }` refuses to compile.
+- A VM with WebAssembly can't be saved in a snapshot.
 
 ## Limits
 
@@ -542,7 +562,7 @@ Keep the package name `aot_program`, and let `rev` name the commit that your `bl
 
 - **What it takes:** a strict script of at most 8 KB, made of functions over numbers (inside them also constant objects of numbers), `const` numbers computed from them, and one `console.log(number)` at the end. The program prints what Node prints, `-0` included.
 - **Anything else is refused:** the command says why, exits with code 1, and leaves the output file as it was. It never runs the script, in the VM or otherwise. To run it in the VM, call `bloodjs` without this option.
-- **Only for scripts you trust:** the program has no step, memory, or time limit. So `--aot-program` refuses `--max-steps` and every other limit, in all its modes. As shown here it takes only `-o`. You can add one of the two options below, `--fresh-node` or `--fresh-node-timed`, but not both.
+- **Only for scripts you trust:** compiled programs have no program-wide step, memory, or time budget. Recursive helpers and private arrays of records have fixed limits described below. All modes of `--aot-program` refuse VM limits such as `--max-steps`. As shown here it takes only `-o`. You can add one of the two options below, `--fresh-node` or `--fresh-node-timed`, but not both.
 
 `--fresh-node` lets it take one more kind of script: functions put into an object, of which the last line calls one. The rest of the setup stays the same:
 
@@ -563,26 +583,53 @@ With this option **you promise what the compiler cannot see**. If any of it is n
 - Its top-level names are private to it: nothing on the global object or in a wrapper has the same names.
 - `console` and `performance` are those of Node, and reading them or their `log` and `now` has no effect. The built-in prototypes are unchanged.
 
-The function that is called takes no arguments and computes one number from its own variables. The others are checked for syntax but left out. The script can have at most 64 KB. **Loops are not metered:** a loop that never ends in the script never ends in the program, and nothing stops it.
+The function that is called takes no arguments and computes one number from its own variables. The others are checked for syntax but left out. The script can have at most 64 KB. Loops can run forever outside the private array cases with work limits described below.
 
 Loops can be `for`, `while`, and `do`, also without an end of their own, as in `for (;;)` and `while (true)`. `break` can leave the nearest loop, and `return` any of them. `continue`, labels, and a `break` from the middle of a `switch` clause are refused.
 
-Local arrays of numbers can be filled in a counted loop, several at once. Each index needs a proof that the element exists. The compiler finds it by following the integers that variables and array elements can hold, through arithmetic, conditions, and loops. So `a[b[i]]` compiles if everything that is ever stored in `b` is an index of `a`.
+Local arrays of numbers can be filled in a counted loop, several at once. Outside the private recursive numeric array case below, each numeric array index needs a proof that the element exists. The compiler finds it by following the integers that variables and array elements can hold, through arithmetic, conditions, and loops. So `a[b[i]]` compiles if everything that is ever stored in `b` is an index of `a`.
+
+The same proof decides how numbers are kept. A local variable or array is held in 64-bit integers if everything that is ever stored in it is an integer within 2^53 that is never `-0`. Counters, hashes, bit operations, and lookup tables then run without conversions. All others stay 64-bit floating point, as do those that are only ever read as such, so every result is the one that Node gives.
+
+In either fresh mode, a method can keep one private `new Map()` with ASCII string keys and numeric values. It can make up to 65,536 `set` calls, read with `get(key) || fallback`, and use `forEach` to update one numeric accumulator from the value and key length. Replacing a value keeps its original insertion order.
+
+Keys can come from splitting a short ASCII literal on a nonempty ASCII literal separator when the compiler can prove the index is in range. You promise that `Map`, its `get`, `set` and `forEach` methods, and `String.prototype.split` are the original built-ins. The separator’s prototype chain must also be unchanged: looking up `Symbol.split` on it must find no hook or getter on `String.prototype` or `Object.prototype`.
 
 Both fresh modes support one closed registry function with nested helper functions. Helpers may read immutable numbers from their enclosing functions.
 
 - **Helpers without recursion** can also take plain arrays of numbers from their caller, read and write elements whose index is proven to exist, and use `Math.sqrt` and `Math.round`. They cannot make such an array longer, and one call cannot pass the same array twice. You promise that `Math` is the built-in one.
 - **Rectangular arrays of numbers**, such as `m[i][j]`, can be built by the method or by a helper that returns them, as in `var m = make(3, 4, function (i, j) { return i + j })`. Every row must be new and get the same constant length from counted loops. The functions passed must be written in place and only compute numbers. Both indices of each access need a proof. A row cannot be used on its own, and such an array cannot be passed to another helper. All arrays of a method and its helpers together hold at most 65,536 numbers.
 - **Helpers that call themselves directly** take only numbers. Mutual recursion between them is refused.
+- **One self-recursive helper can share a private numeric array** with its registry method. The method starts with a dense `var` array literal and can fill it with unconditional `push` calls in counted loops, including values from stateful numeric factories. The helper takes numeric arguments, uses loops and direct calls whose results are discarded, and can read and write dynamic numeric keys. The array cannot escape or have aliases. The compiler refuses uses that could distinguish a missing value from its numeric conversion (`NaN`), such as returning a possibly missing element directly.
 - **A single recursive search helper** can also take fresh `[]` arguments alongside small integer literals. It can mark and clear indexed slots with booleans and test them in conditions. Arrays must stay in their original argument positions. The compiler refuses reads that distinguish holes from `false`, escaping arrays, and indices it cannot bound. Counted `for` loops can skip an iteration with `continue` or return early.
+
+**Private arrays of records.** In either fresh mode, a registry method can start with `var a = []` and share it with up to eight nonrecursive local helpers. The array stays private. Helpers can take and return numbers or record references. All records must have the same one to 16 numeric fields in the same order. Fields can be initialized by stateful numeric factories in the method. Copies and indexed swaps preserve identity: changing a field through one reference updates every alias, even after `pop()` removes the array entry.
+
+The method and helpers can use numeric keys, read `length`, call `push(record)` and call `pop()`. A missing key or empty `pop()` yields `undefined`, which can be tested before reading a field. Accessing a field on `undefined` stops the program with `TypeError`. Pushing past the maximum JavaScript array length stops it with `RangeError`. The array methods and prototype chains must be unchanged.
+
+Each invocation allows 65,536 record allocations (including popped records), 65,536 simultaneous array properties (holes cost nothing), and 4,194,304 local helper calls and loop iterations combined across the method and its helpers. Exceeding a limit reports `Error: record allocation limit exceeded`, `Error: array property limit exceeded` or `Error: array work limit exceeded`, respectively. These errors and the exceptions above preserve prior output, print one diagnostic to stderr and exit with code 1 without replay.
+
+Both modes can also consume a local synchronous generator directly in `for…of`. It can yield numbers from private array literals up to 24 levels deep, delegate to itself on a child guarded by `Array.isArray`, or use `yield*` on a flat numeric array. Each call starts a fresh traversal. The arrays must stay unchanged, the iterator cannot escape, and the consumer must run to completion. You promise that `Array.isArray`, the array and generator iterator prototypes, `Symbol.iterator` lookup and `next` are unchanged.
 
 Both modes also accept `visit(build(depth))` with a literal integer depth from 0 through 62. Builders return immutable records with the same one to eight fields. At depth zero every field is `null`; otherwise each holds a fresh record built at depth minus one. A visitor checks a field against `null` before descending and returns a number. The compiler bounds construction and traversal separately at 65,536 records or visits per registry invocation, including counted loop repetitions. Each evaluation owns its records until the visitor returns.
 
 A closed registry method can build and update local records with numeric fields and nullable links. All records share one layout of up to 16 fields. Assigning a record to another `var` preserves its identity. A link read from a field needs a local guard such as `if (p)` or `while (p !== null)` before dereference. Allocations are limited to 65,536 field slots per invocation and may repeat only in counted `for` loops. Traversal can rewire links, including cycles. As with other loops, termination is up to the script. Only a number can leave the method.
 
-**Compiled host limit:** with recursive helpers, each registry invocation allows 64 simultaneous calls, counting the registry function itself and all active helpers. Node can accept deeper calls. Exceeding this limit stops the compiled program with exit code 1 and `Error: nested call depth exceeded` on stderr. Earlier output remains. There is no fallback to the VM and no replay.
+Closed methods with recursive helpers can also build **immutable tagged records**. A record can hold single ASCII characters, numbers and earlier records. Each property has one type across all layouts. Nested helpers can share an initialized cursor and read ASCII strings by index, including a postfix increment, or convert a two-bound slice to a number. A tag switch can dispatch to returning branches. Helpers cannot escape, and a function whose locals are captured cannot reenter itself.
 
-Runtime is unbounded. The depth limit counts active calls only. Branching recursion can make exponentially many calls without exceeding it.
+Each invocation allows 64 active calls including the method, 1,048,576 helper or method entries and loop condition checks combined, 4,096 bytes per constructed string, and 65,536 field slots. Each allocation reserves the full layout of up to eight distinct properties. A missing character compares as `undefined`; missing numeric fields may enter arithmetic, where they convert to `NaN`. Dereferencing an absent child stops the program with `Error: missing private receiver`. Exceeding a limit also stops execution with exit code 1, preserving earlier output.
+
+**Compiled recursion limits:** ordinary nested recursion allows 64 simultaneous calls including the registry function. The depth limit alone leaves the total number of calls unbounded. Node can accept deeper calls.
+
+For the **private numeric array** case, each registry method invocation starts with fresh limits:
+
+| Limit | What counts | Diagnostic on stderr |
+|---|---|---|
+| 64 active helper calls | The first helper call and its active descendants, excluding the registry method | `Error: nested call depth exceeded` |
+| 4,194,304 units of work | One per helper call plus one per loop iteration inside the helper, across all depths. Array setup is excluded. | `Error: array work limit exceeded` |
+| 65,536 extra properties | Distinct numeric keys outside the initial dense array. Rewriting a key or leaving a gap costs no extra slots. | `Error: array property limit exceeded` |
+
+Exceeding any of these limits stops the program with exit code 1 and one diagnostic. Ordinary nested recursion uses the same depth diagnostic. Earlier effects, including stdout and stderr, remain intact. The program skips subsequent statements and never replays the script or falls back to the VM.
 
 `--fresh-node-timed` takes its place for scripts that do several things in order: call functions that call each other, print numbers with `console.error` anywhere and `console.log` outside of functions, read `performance.now()`, and stop with an `Error`:
 
@@ -608,7 +655,7 @@ You promise all of the above, and more:
 
 The program differs from Node in two things you can see. `performance.now()` counts milliseconds from the start of the program, not of Node, and with another resolution, so only differences between two reads mean something. And for an uncaught `Error`, stderr gets `Error: ` and the message, without the place in the script and the stack. The exit code is 1, as in Node. The throw has to be `if (…) throw Error('text')` in a function.
 
-Loops and calls are not metered here either, so this too is **only for scripts you trust**. Use one of the two options, not both. `bloodjs` never tries the other, and each takes some scripts that the other refuses.
+The same recursion and private array limits apply in timed mode. Other loops can still run forever, so this too is **only for scripts you trust**. Use one of the two options, not both. `bloodjs` never tries the other, and each takes some scripts that the other refuses.
 
 With either option, if there is no program, the exit code is 1, the output file stays as it was, and nothing has run. `bloodjs` does not try another way by itself. The start of stderr says why:
 

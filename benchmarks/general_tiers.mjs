@@ -5,6 +5,7 @@ import {strict as assert} from 'node:assert';
 import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {tmpdir} from 'node:os';
+import {d8, oracle, v8} from './d8.mjs';
 
 const bin = resolve(process.argv[2] ?? './bloodjs');
 // A second positional argument accepts another self-contained suite with
@@ -14,7 +15,8 @@ const programs = Array.from(source.matchAll(/^T\.(\w+)\s*=/gm), m => m[1]);
 assert.equal(new Set(programs).size, programs.length);
 assert(programs.length > 0);
 const engines = [
-  ['v8', process.execPath, []],
+  ['oracle', process.execPath, []],
+  ...(d8 ? [['v8', d8, []]] : []),
   ['vm', bin, ['--unlimited','--jitless','--jit-stats']],
   ...(process.env.BASELINE ? [['before', resolve(process.env.BASELINE), ['--unlimited','--jit-stats']]] : []),
   ['native', bin, ['--unlimited','--jit-stats']],
@@ -39,24 +41,29 @@ try {
   for (const [i, name] of programs.entries()) {
     // Disable the existing best-of-time driver. Only the timing and
     // reporting code is different from the QuickJS comparison.
-    writeFileSync(file, 'var ONLY = "__none__";\n' + source +
+    const prefix = 'var ONLY = "__none__";\n' + source +
       '\nvar run = T[' + JSON.stringify(name) + '], times = [], results = [], value = [];\n' +
       'function recordResult(v) {results.push(typeof v + ":" + (v === 0 && 1/v < 0 ? "-0" : String(v)));}\n' +
-      'for (var trial=0;trial<' + (n+warm) + ';trial++) {\n' +
+      'for (var trial=0;trial<' + (n+warm) + ';trial++) {\n';
+    const suffix = '}\nsay(JSON.stringify([results,times]));\n';
+    const checkFile = join(dir, 'oracle.js');
+    writeFileSync(checkFile, prefix + timed + record + suffix);
+    writeFileSync(file, prefix +
       '  var start=now(); ' + timed + ' var elapsed=now()-start;\n' +
       '  ' + record + '\n' +
       '  if(trial>=' + warm + ') times.push(elapsed/' + batch + ');\n' +
-      '}\nsay(JSON.stringify([results,times]));\n');
+      suffix);
     const row = {name};
     const values = {};
     for (let j=0; j<engines.length; ++j) {
       const [key, cmd, args] = engines[(i+j)%engines.length];
-      const r = spawnSync(cmd, [...args,file], {encoding:'utf8', timeout:60000, maxBuffer:1024*1024});
+      const r = spawnSync(cmd, [...args,key === 'oracle' ? checkFile : file], {encoding:'utf8', timeout:60000, maxBuffer:1024*1024});
       if (r.error) throw r.error;
       assert.equal(r.status, 0, name + ' ' + key + ' ' + r.signal + '\n' + r.stderr);
       const [results, samples] = JSON.parse(r.stdout);
       assert.equal(results.length, (warm+n)*batch, name + ' ' + key);
       values[key] = results;
+      if (key === 'oracle') continue;
       assert.equal(samples.length, n);
       assert(samples.every(t => t > 0 && Number.isFinite(t)), name);
       const sorted = samples.slice().sort((a,b)=>a-b);
@@ -70,22 +77,22 @@ try {
       }
     }
     for (const [key] of engines.slice(1)) {
-      for (const [trial, result] of values.v8.entries()) {
+      for (const [trial, result] of values.oracle.entries()) {
         assert.equal(values[key][trial], result, name + ' ' + key + ' call ' + trial);
       }
     }
-    row.result = values.v8.at(-1).replace(/^[^:]+:/, '');
+    row.result = values.oracle.at(-1).replace(/^[^:]+:/, '');
     rows.push(row);
-    console.log(name.padEnd(24), ...engines.map(([k])=>row[k].toFixed(5).padStart(10)),
-      (row.native / row.v8).toFixed(2).padStart(7) + 'x', 'hits', row.hits, 'entries', row.entries);
+    console.log(name.padEnd(24), ...engines.slice(1).map(([k])=>row[k].toFixed(5).padStart(10)),
+      ...(row.v8 ? [(row.native / row.v8).toFixed(2).padStart(7) + 'x'] : []), 'hits', row.hits, 'entries', row.entries);
   }
   const mean = (a,b) => Math.exp(rows.reduce((sum,r)=>sum+Math.log(r[a]/r[b]),0)/rows.length);
-  console.log(JSON.stringify({node:process.version, v8:process.versions.v8, warm, n, batch, checked: rows.length*engines.length*(warm+n)*batch,
-    nativeOverV8:mean('native','v8'), vmOverNative:mean('vm','native'),
+  console.log(JSON.stringify({oracle, d8:v8, v8:v8.version, warm, n, batch, checked: rows.length*engines.length*(warm+n)*batch,
+    nativeOverV8:d8 ? mean('native','v8') : undefined, vmOverNative:mean('vm','native'),
     beforeOverNative:process.env.BASELINE ? mean('before','native') : undefined, rows}));
   console.log(rows.length, 'matched,', rows.filter(r=>r.hits>0 || r.entries>0).length, 'used the JIT,',
-    rows.filter(r=>r.native<r.v8).length, 'ahead of V8. Geomean time vs V8',
-    mean('native','v8').toFixed(2) + 'x. Speedup vs VM',mean('vm','native').toFixed(2)+'x.');
+    d8 ? `${rows.filter(r=>r.native<r.v8).length} ahead of d8 ${v8.version}. Geomean time vs d8 ${mean('native','v8').toFixed(2)}x.` : v8.unavailable,
+    'Speedup vs VM',mean('vm','native').toFixed(2)+'x.');
 } finally {
   rmSync(dir, {recursive:true,force:true});
 }

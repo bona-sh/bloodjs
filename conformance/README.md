@@ -1,8 +1,8 @@
 # BloodJS conformance suite
 
-Runs JavaScript snippets in BloodJS and in **Node.js**, and compares the results. Node is the reference.
+Runs JavaScript snippets in BloodJS and in **Node.js 26.15.1 (V8 14.6.202.34-node.59)**. See [the oracle migration](node-26.md) for the changes from Node 22.
 
-**Current result: 3,064 of 3,084 pass (99.4%).** The 20 known failures are recorded in [`baseline.json`](baseline.json), and CI fails if a new one appears. Some are features BloodJS doesn't have, such as `eval` and classes that extend `Array` or `Map`. The rest are deliberate differences, such as strings that cannot hold half an emoji ([full list](../README.md#language-support)).
+**Current result: 3,080 of 3,096 pass (99.5%).** The 16 known failures are recorded in [`baseline.json`](baseline.json). Strict CI rejects new failures and changes to recorded failures. For long value mismatches the baseline includes a SHA-256 digest of the full expected and actual values, since the printed previews can look identical.
 
 This suite was written for BloodJS, and passing it doesn't make an engine ECMA-262 compliant. For the official tests, see [test262](#test262).
 
@@ -52,7 +52,7 @@ The first row counts every executed file once. The next two rows show overlappin
 
 [`test262.json`](test262.json) records folder totals, a digest of the sorted file paths, and one pass bit per executed file. `--check` fails if the file list changes, a previously passing file fails, or a process crashes or reaches the runner’s timeout. `--check --update` checks the old baseline before writing the new one. Use `--json` for per-file results.
 
-## Differential suite layout (41 files, 3,084 tests)
+## Differential suite layout (41 files, 3,096 tests)
 
 | Suite | Spec Coverage | Tests |
 |---|---|---:|
@@ -70,12 +70,12 @@ The first row counts every executed file once. The next two rows show overlappin
 | `12_strings_regex_deep.js` | Strings and `RegExp` in depth: Unicode, `replace` and `split` edge cases, `lastIndex`, invalid patterns, conversions, step and memory accounting | 146 |
 | `13_objects_classes_deep.js` | Objects and classes in depth: `super`, fields, accessors, `__proto__`, property order, conversions, errors, nested `JSON` | 216 |
 | `14_functions_control_deep.js` | Evaluation order, TDZ, destructuring, `finally`, `switch`, parameter scopes, `bind`, large functions | 126 |
-| `15_arrays_typed_deep.js` | Arrays, typed arrays, `Map` and `Set` in depth: changes during callbacks, out-of-range indexes, conversions on write, limits | 123 |
+| `15_arrays_typed_deep.js` | Arrays, typed arrays, `Map` and `Set` in depth: changes during callbacks, out-of-range indexes, conversions on write, limits | 132 |
 | `16_numbers_math_date.js` | Number parsing and formatting, `Math`, bitwise operators, `Date` | 133 |
 | `17_early_errors.js` | Programs JavaScript refuses before running them, next to valid ones that look almost the same | 208 |
-| `18_objects_calls_promises.js` | Property descriptors, `freeze`/`seal`, deep recursion, catchable stack overflow, promise jobs, `Promise.any` | 31 |
+| `18_objects_calls_promises.js` | Property descriptors, `freeze`/`seal`, deep recursion, catchable stack overflow, promise jobs, `Promise.any` | 32 |
 | `19_symbols.js` | `Symbol`, the registry, well-known symbols, symbol keys | 21 |
-| `20_iteration.js` | Iterables in `for..of`, spread and destructuring, closing iterators, built-in iterators | 27 |
+| `20_iteration.js` | Iterables in `for..of`, spread and destructuring, closing iterators, built-in iterators | 29 |
 | `21_generators.js` | `yield`, `yield*`, `return`, `throw`, `finally` | 20 |
 | `22_async_generators.js` | `for await`, async generators, their queue and order | 20 |
 | `23_iterator_helpers.js` | `Iterator.from`, `map`, `filter`, `take`, `drop`, `flatMap`, `reduce`, `toArray` | 23 |
@@ -116,7 +116,7 @@ The first row counts every executed file once. The next two rows show overlappin
 
 ## Running Locally
 
-Requires **Node.js 20+** and a compiled `bloodjs` binary:
+Use the Node release in [`.node-version`](../.node-version) and a compiled `bloodjs` binary. Run `node tools/check-node.mjs` from the repository root to verify the reference runtime.
 
 ```sh
 # 1. Build BloodJS
