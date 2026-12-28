@@ -9,6 +9,7 @@ import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import { fixtures, script } from '../../benchmarks/scoreboard/sources.mjs';
 import { copyEngine, findBin, workspace } from './harness.mjs';
 
@@ -39,6 +40,16 @@ function refuses(dir, ...args) {
   assert.notEqual(stderr, '', args.join(' '));
   assert.deepEqual(contents(dir), before, args.join(' '));
   return stderr;
+}
+
+/** Does Node accept this script? Nothing of it runs. */
+function isScript(src) {
+  try {
+    new vm.Script(src);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** A folder that builds what is in `app/main.blood`. */
@@ -191,30 +202,38 @@ test('--fresh-node: the first word on stderr says why there is no program', (t) 
   const tail = 'var r = {}; r.a = function () { return 7 }; console.log(r.a())';
   const strict = `'use strict'; ${tail}`;
   const deep = (n) => `'use strict'; var x = ${'('.repeat(n)}1${')'.repeat(n)}; ${tail}`;
-  const node = (src) => spawnSync(process.execPath, ['-e', 'new vm.Script(fs.readFileSync(0, "utf8"))'], { input: src }).status === 0;
   for (const [word, valid, sources] of [
     ['AOT_UNSUPPORTED', true, [
       '', 'console.log("text")', `console.log(1); ${tail}`, `${tail}; console.log(2)`, `while (true) {} ${tail}`, `globalThis.x = 1; ${tail}`,
       'var r = {}; r.a = function () { return Math.random() }; console.log(r.a())', '"use strict"; throw "a\\nb"',
       'var \u00fc = missing; console.log(1)',
     ]],
-    // Valid, but this parser cannot say so
+    // Valid, whatever the parser thinks of them
     ['AOT_UNCLASSIFIED', true, [
-      `var eval = 1; ${tail}`, `var n = 010; ${tail}`, `function f(x, x) {} ${tail}`, `<!-- note\n${tail}`, `${strict}\n--> note`,
-      `${strict}; function f() { return new (g())() }`, deep(400), `'use strict'; var await = 8; var x = await / 2; ${tail}`,
-      `'use strict'; var await = 8; var x = await / 2 / 2; ${tail}`, `'use strict'; var x = /[a--b]/v; ${tail}`,
+      `var eval = 1; ${tail}`, `var n = 010; ${tail}`, `function f(x, x) {} ${tail}`, `<!-- note )\n${tail}`, `${strict}\n--> note )`,
+      `${strict}; function f() { return new (g())() }`, deep(400), `'use strict'; var x = /[a--b]/v; ${tail}`,
+      // Where a `/` divides, and where it starts a pattern
+      '"use strict"; var x = ({default: 12}).default / 2 / 3;', '"use strict"; var x = function() {} / 2 / 3;',
+      '"use strict"; for (const x of /abc/) {}', '"use strict"; for (const x of /[)]/) {}', '"use strict"; for (const x of /`/) {}',
+      '"use strict"; var x = {} / 2 / 3, y = ({if: 1}).if / (2) / 3;', '"use strict"; var await = 8; var x = await / 2 / (3);',
+      '"use strict"; var x = (({default: 12}).default / 2) / 3;', '"use strict"; for (const x of /let a; let a;/) {}',
+      `function g(x) {} g(010); ${tail}`, `var a = 1; var a = 2; function f() { return new (g())() } ${tail}`,
     ]],
-    // Wrong, but a sloppy script gets no verdict from a strict parser, nor a pattern from this engine
-    ['AOT_UNCLASSIFIED', false, [`function f() { break } ${tail}`, `${tail} (`, `'use strict'; var x = /(/; ${tail}`]],
+    // Wrong, but nothing proves it
+    ['AOT_UNCLASSIFIED', false, [
+      `function f() { break } ${tail}`, `'use strict'; function f() { break } ${tail}`, `'use strict'; var x = /(/; ${tail}`,
+      `'use strict'; var eval = 1; ${tail}`, `'use strict'; var x = 'a\nb'; ${tail}`, `'use strict'; var x = 1 / 2; ${tail} (`,
+    ]],
     ['AOT_SYNTAX', false, [
-      `${strict} (`, `'use strict'; let a = 1, a = 2; ${tail}`, `'use strict'; function f() { break } ${tail}`, `'use strict'; var eval = 1; ${tail}`,
-      `'use strict'; var n = 010; ${tail}`, `'use strict'; return 1; ${tail}`, `'use strict'; var x = 'a\nb'; ${tail}`,
-      `'use strict'; import a from 'a'; ${tail}`,
+      `${strict} (`, `${tail} (`, `'use strict'; ${tail} }`, `'use strict'; var x = [1, 2); ${tail}`, `'use strict'; var x = \`a\${(1}\`; ${tail}`,
+      `'use strict'; ) var x = 1 / 2; ${tail}`, `// ( 1 / 2\n/* ( */ var x = '('; ${tail} )`, `${'('.repeat(3000)} ${tail}`,
+      `'use strict'; let a = 1, a = 2; ${tail}`, `let a = 1; const { b: a } = {}; ${tail}`, `'use strict'; class A {} let A; ${tail}`,
+      `function f() { { const a = 1; class a {} } } ${tail}`,
     ]],
   ]) {
     for (const src of sources) {
       const short = src.length > 300 ? `${src.slice(0, 60)}...` : src;
-      assert.equal(node(src), valid, short);
+      assert.equal(isScript(src), valid, short);
       const dir = folder(t, { 'in.js': src });
       for (const older of [false, true]) {
         if (older) writeFileSync(join(dir, 'out.blood'), 'older');
@@ -229,4 +248,36 @@ test('--fresh-node: the first word on stderr says why there is no program', (t) 
     ['missing.js', '-o', 'out.blood'], ['bytes.js', '-o', 'out.blood'], ['in.js', '-o', 'in.js'], ['in.js', '-o', 'missing/out.blood'],
     ['in.js'], ['in.js', '-o', 'out.blood', '--unlimited'], ['AOT_SYNTAX: x.js', '-o', './AOT_SYNTAX: x.js'],
   ]) assert.match(refuses(dir, '--aot-program', '--fresh-node', ...args), /^bloodjs error: /, args.join(' '));
+});
+
+test('--fresh-node: whatever one character is missing, AOT_SYNTAX is only said of what Node refuses', (t) => {
+  const slashes = [
+    "let a = {default: 6, b: [1, 2]}, d = a.default / 2 / 3;",
+    "for (const r of [/[(]/g, /a{2}`/]) { let a = `x${r}y${`${[d]}`}`; { let a = a => (a) } }",
+    "class A { a = 1; a = 2; static { let a; } get b() { return this.a / 2 } }",
+    "switch (d) { case 1: { const c = 1 } default: { const c = 2 } } // it's (",
+    "function f({ a }, [b] = []) { var a, b; if (a) /'/.test(b); return a++ / b } /* ` */",
+  ].join('\n');
+  const plain = [
+    "let a = {default: 6, b: [1, 2]}, aa = `x${`${[a.b[0]]}`}y${a}`;",
+    "for (const a of [1]) { const aa = a => (a); { let a = ')', b; } }",
+    "class A { a = 1; a = 2; static { let a; } } class AA extends A { get a() { return '}' } }",
+    "function f({ a }, [b] = []) { var a, b; try { f() } catch (e) { let a, ab } }",
+  ].join('\n');
+  const dir = folder(t, {});
+  for (const whole of [slashes, plain]) {
+    assert.ok(isScript(whole));
+    let proven = 0;
+    for (let i = -1; i < whole.length; i++) {
+      const src = i < 0 ? whole : whole.slice(0, i) + whole.slice(i + 1);
+      writeFileSync(join(dir, 'in.js'), src);
+      const { stderr } = start(dir, BIN, '--aot-program', '--fresh-node', 'in.js', '-o', 'out.blood');
+      if (!stderr.startsWith('AOT_SYNTAX: ')) continue;
+      proven++;
+      assert.ok(!isScript(src), `without character ${i}: ${stderr}\n${src}`);
+    }
+    t.diagnostic(`${proven} of ${whole.length} proven wrong`);
+    // Each bracket of `plain`, and `aa`, `ab` or `AA` when they lose a letter
+    assert.ok(whole === slashes || proven > 30);
+  }
 });

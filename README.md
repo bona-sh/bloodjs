@@ -570,11 +570,13 @@ If there is no program, the exit code is 1, the output file stays as it was, and
 | Stderr starts with | Meaning |
 |---|---|
 | `AOT_UNSUPPORTED:` | The script is valid, but there is no native program for it. |
-| `AOT_UNCLASSIFIED:` | The parser cannot tell if the script is valid. Ask Node. |
-| `AOT_SYNTAX:` | The script has a syntax error. |
+| `AOT_UNCLASSIFIED:` | The parser refuses the script, which may still be valid. Ask Node. |
+| `AOT_SYNTAX:` | The script has a syntax error for certain: no JavaScript engine accepts it. |
 | `bloodjs error:` | Something else: wrong options, or a file that cannot be read or written. |
 
-The parser knows only strict syntax, so an error in a script without `'use strict'` at its start is `AOT_UNCLASSIFIED`. So are HTML-like comments, code that is nested too deeply, regular expressions this engine refuses, and most refused scripts that contain the word `await`. Assigning to a call (`f() = 1`) is `AOT_SYNTAX`, as the standard says, though Node only throws when it gets there. Without `--fresh-node`, refusals have no such prefix.
+`AOT_SYNTAX` is only said with a proof that does not rest on the parser's refusal, and there are two: brackets that do not match, and one name that `let`, `const`, or `class` declares twice in the same block. A `/` that divides or starts a regular expression ends the search, because the parser can take one for the other: brackets count only before the first of them, and names only in a script without any.
+
+**Every other refusal by the parser is `AOT_UNCLASSIFIED`**, and that includes many real errors, such as a `break` outside of a loop. The parser knows only strict syntax, does not know all of the newest, and refuses HTML-like comments and code that is nested too deeply. Without `--fresh-node`, refusals have no such prefix.
 
 Build the JIT for your machine and run its benchmarks:
 
