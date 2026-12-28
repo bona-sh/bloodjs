@@ -1,0 +1,216 @@
+namespace bloodjs
+
+// Caller contract, NOT inferred from the AST: a fresh one-shot environment
+// with private script bindings (no preexisting bindings, global property
+// conflicts, wrapper parameters or other observers), pristine prototypes
+// and no reentry. console and performance are ordinary non-null objects;
+// reading either and their respective log and now functions is inert.
+// The final output uses the ordinary Node logger. Known host names are
+// refused below; that list cannot prove isolation on an arbitrary host.
+@derive(Copy)
+priv enum InitHost { FreshNode }
+
+// Call graph only: no claim about branch feasibility, termination, result
+// types, or which calls actually execute. IDs always refer to the original AST.
+priv struct AotInit {
+    ast: Ast
+    entry_call: u32
+    entry: u32 // body statement ID
+    entry_arity: u64
+    reachable: Set<u32> // exact transitive closure of syntactic direct calls
+    calls: Map<u32, u32> // call expression -> body, including the entry
+}
+
+priv fn init_member(ast: Ast, id: u32) -> (str, str) fails { JsError } {
+    if ast.exprs[id.to_u64()] is .Member { obj, prop, optional: false }
+        && ast.exprs[obj.to_u64()] is .Ident { name }
+        && prop != "__proto__" && prop != "constructor" && prop != "prototype"
+        && prop != "valueOf" && prop != "toString" {
+        return (name.clone(), prop.clone())
+    }
+    fail aot_err("expected a static registry property")
+}
+
+// Validate the entire source, including dormant functions and untaken arms.
+// A refusal is not a syntax verdict (in particular for sloppy scripts).
+priv fn aot_init(src: str, host: InitHost) -> AotInit fails { JsError } {
+    let (ast, strict) = program_classify(src)?
+    init_validated(move ast, strict, host)?
+}
+
+priv fn init_validated(move ast: Ast, strict: bool, host: InitHost) -> AotInit fails { JsError } {
+    let .FreshNode = host
+    if ast.sloppy == strict
+        || ast.root_stmts.is_empty() || ast.has_top_level_await || ast.is_es_module {
+        fail aot_err("expected an unambiguous classic script")
+    }
+    let last = ast.root_stmts.len() - 1
+    while last > 0 && ast.stmts[ast.root_stmts[last].to_u64()] is .Empty { last -= 1 }
+    let entry_call = program_output(ast, ast.root_stmts[last].to_u64())?
+    let .Call { callee, args } = ast.exprs[entry_call.to_u64()] else { fail aot_err("expected entry call") }
+    if !args.is_empty() { fail aot_err("expected nullary entry") }
+    let wanted = init_member(ast, callee)?
+    let names: Set<str> = Set.new()
+    let registries: Set<str> = Set.new()
+    let installed: Set<(str, str)> = Set.new()
+    let declarations: Vec<u32> = []
+    let selected = NO_NODE
+    for i in 0..last {
+        let sid = ast.root_stmts[i]
+        match ast.stmts[sid.to_u64()] {
+            .Empty => {},
+            .VarDecl { kind, items, .. } if kind is .Var | .Const => {
+                for item in items {
+                    init_binding(mut names, item.name)?
+                    if item.init == NO_NODE { fail aot_err("missing initializer") }
+                    if ast.exprs[item.init.to_u64()] is .ObjectLit { props } && props.is_empty() {
+                        let _ = registries.insert(item.name.clone())
+                    } else if init_value(ast, item.init, 32)? is .Console | .Performance | .HostFunction {
+                        fail aot_err("host alias")
+                    }
+                }
+            },
+            .FuncDecl { name, .. } => {
+                init_binding(mut names, name)?
+                declarations.push(sid)
+            },
+            .ExprStmt { expr } => {
+                if ast.exprs[expr.to_u64()] is .Str { .. } { continue }
+                let .Assign { op: .Assign, left, right } = ast.exprs[expr.to_u64()] else { fail aot_err("expected installation") }
+                let key = init_member(ast, left)?
+                if !registries.contains(key.0) || !installed.insert(key.clone()) {
+                    fail aot_err("unproven registry installation")
+                }
+                let .Closure { id } = init_value(ast, right, 32)? else { fail aot_err("expected function") }
+                if key == wanted { selected = id }
+            },
+            _ => fail aot_err("unsupported initialization"),
+        }
+    }
+    if selected == NO_NODE { fail aot_err("missing own entry") }
+    init_scan(move ast, declarations, entry_call, selected)?
+}
+
+priv fn init_binding(mut names: Set<str>, name: str) fails { JsError } {
+    program_check_name(name)?
+    if name == "console" || name == "performance" || name == "arguments" || name == "eval" || !names.insert(name.clone()) {
+        fail aot_err("ambiguous script binding")
+    }
+}
+
+priv struct InitScope {
+    names: Map<str, u32> // function declaration, or NO_NODE for a scalar
+    pending: Vec<u32> = []
+}
+
+priv fn init_enter(ast: Ast, body: u32, params: [str], stmts: [u32], mut todo: Vec<Part>) -> InitScope fails { JsError } {
+    if body != NO_NODE && (ast.param_stmts.contains(body) || (ast.sloppy && starts_strict(ast, body))) {
+        fail aot_err("complex parameters or mixed strictness")
+    }
+    let names: Map<str, u32> = Map.new()
+    for name in params {
+        if names.contains(name) { fail aot_err("duplicate parameter") }
+        names.insert(name.clone(), NO_NODE)
+    }
+    let vars: Vec<str> = []
+    for id in stmts {
+        if ast.stmts[id.to_u64()] is .FuncDecl { name, .. } {
+            if names.contains(name) { fail aot_err("ambiguous function") }
+            names.insert(name.clone(), id)
+        } else {
+            collect_var_names(ast, id, mut vars)
+        }
+    }
+    for name in vars {
+        if names.lookup(name) is .Some(id) && id != NO_NODE { fail aot_err("redeclared function") }
+        names.insert(name.clone(), NO_NODE)
+    }
+    for name in names.keys_view() {
+        if name == "eval" || name == "arguments" || name.starts_with(TMP_PREFIX) { fail aot_err("unsupported local") }
+    }
+    if body != NO_NODE {
+        // A sentinel closes this scope after all calls (including forward
+        // references) have been seen. Block declarations are refused below.
+        todo.push(own_stmt(NO_NODE))
+        let i = stmts.len()
+        while i > 0 {
+            i -= 1
+            if !(ast.stmts[stmts[i].to_u64()] is .FuncDecl { .. }) { todo.push(own_stmt(stmts[i])) }
+        }
+    }
+    InitScope { names }
+}
+
+priv fn init_resolve(ast: Ast, scopes: [InitScope], expr: u32) -> (u64, u32) fails { JsError } {
+    let .Ident { name } = ast.exprs[expr.to_u64()] else { fail aot_err("dynamic call or write") }
+    let i = scopes.len()
+    while i > 0 {
+        i -= 1
+        if scopes[i].names.lookup(name) is .Some(id) { return (i, id) }
+    }
+    fail aot_err("unresolved '$name'")
+}
+
+// The root exposes only function declarations. Registry, host and guarded
+// bindings cannot even be read. The reachable subset has only primitive
+// values, ordinary direct calls and function-scoped locals: no this, eval,
+// arguments, property operations, implicit globals or Annex B declarations.
+// Keep the original script mode; refuse mixed directives in sloppy code.
+priv fn init_scan(move ast: Ast, declarations: [u32], entry_call: u32, selected: u32) -> AotInit fails { JsError } {
+    let .FuncExpr { body: entry, params, name, has_rest: false, is_arrow_expr: false, .. } = ast.exprs[selected.to_u64()] else { fail aot_err("unsupported entry") }
+    if !name.is_empty() { fail aot_err("named entry") }
+    let .Block { stmts } = ast.stmts[entry.to_u64()] else { fail aot_err("missing entry body") }
+    let todo: Vec<Part> = [own_stmt(NO_NODE)] // root scope
+    let scopes: Vec<InitScope> = [init_enter(ast, NO_NODE, [], declarations, mut todo)?]
+    scopes.push(init_enter(ast, entry, params, stmts, mut todo)?)
+    let reachable: Set<u32> = Set.new()
+    let _ = reachable.insert(entry)
+    let calls: Map<u32, u32> = Map.new()
+    calls.insert(entry_call, entry)
+    while todo.try_pop() is .Some(at) {
+        let top = scopes.len() - 1
+        if at.id == NO_NODE {
+            // Enter only from the defining scope, never the caller's scope.
+            if scopes[top].pending.try_pop() is .Some(site) {
+                let .FuncDecl { body, params, is_gen: false, is_async: false, has_rest: false, .. } = ast.stmts[site.to_u64()] else { fail aot_err("unsupported callee") }
+                let .Block { stmts } = ast.stmts[body.to_u64()] else { fail aot_err("missing body") }
+                todo.push(at)
+                scopes.push(init_enter(ast, body, params, stmts, mut todo)?)
+            } else {
+                let _ = scopes.try_pop()
+            }
+            continue
+        }
+        if at.is_stmt {
+            match ast.stmts[at.id.to_u64()] {
+                .Block { .. } | .For { .. } | .VarDecl { kind: .Var, .. } | .Empty | .ExprStmt { .. }
+                | .Return { .. } | .If { .. } | .While { .. } | .DoWhile { .. } | .Break | .Continue => {},
+                _ => fail aot_err("unsupported reachable statement"),
+            }
+        } else {
+            match ast.exprs[at.id.to_u64()] {
+                .Call { callee, args } => {
+                    let (owner, site) = init_resolve(ast, scopes, callee)?
+                    if site == NO_NODE { fail aot_err("call through local") }
+                    let .FuncDecl { body, .. } = ast.stmts[site.to_u64()] else { fail aot_err("missing function") }
+                    calls.insert(at.id, body)
+                    if reachable.insert(body) { scopes[owner].pending.push(site) }
+                    for arg in args { todo.push(own_expr(arg)) }
+                    continue
+                },
+                .Ident { .. } => {
+                    if init_resolve(ast, scopes, at.id)?.1 != NO_NODE { fail aot_err("function alias or write") }
+                },
+                .Assign { left, .. } | .Update { arg: left, .. } => {
+                    if !(ast.exprs[left.to_u64()] is .Ident { .. }) { fail aot_err("dynamic write") }
+                },
+                .Unary { op, .. } if op is .Neg | .Pos | .Not | .BitNot | .Void | .Typeof => {},
+                .Binary { op, .. } if op != .In && op != .Instanceof => {},
+                .Cond { .. } | .Comma { .. } | .Num { .. } | .Int { .. } | .Str { .. } | .Bool { .. } | .Null | .Undefined => {},
+                _ => fail aot_err("unsupported reachable expression"),
+            }
+        }
+        push_below(ast, at, mut todo)
+    }
+    AotInit { entry_arity: params.len(), ast, entry_call, entry, reachable, calls }
+}

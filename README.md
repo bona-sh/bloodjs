@@ -544,6 +544,40 @@ Keep the package name `aot_program`, and let `rev` name the commit that your `bl
 - **Anything else is refused:** the command says why, exits with code 1, and leaves the output file as it was. It never runs the script, in the VM or otherwise. To run it in the VM, call `bloodjs` without this option.
 - **Only for scripts you trust:** the program has no step, memory, or time limit. So `--aot-program` takes no other option but `-o`, and refuses `--max-steps` and the like.
 
+`--fresh-node` lets it take one more kind of script: functions put into an object, of which the last line calls one. The rest of the setup stays the same:
+
+```js
+// sums.js
+var sums = {};
+sums.odd = function () { var n = 0; for (var i = 1; i < 100; i += 2) { n += i } return n };
+console.log(sums.odd());   // 2500
+```
+
+```sh
+./bloodjs --aot-program --fresh-node sums.js -o ../calc/main.blood
+```
+
+With this option **you promise what the compiler cannot see**. If any of it is not so, the program can print something else than the script would:
+
+- The script runs once, as a classic script (not a module), in a new Node process of its own. Nothing ran there before it, such as a `--require`, and nothing else looks at it or calls into it.
+- Its top-level names are private to it: nothing on the global object or in a wrapper has the same names.
+- `console` and `performance` are those of Node, and reading them or their `log` and `now` has no effect. The built-in prototypes are unchanged.
+
+The function that is called must take no arguments, call no other function, and compute one number from its own `var` variables. The others are checked for syntax but left out. The script can have at most 64 KB. **Loops are not metered:** a loop that never ends in the script never ends in the program, and nothing stops it.
+
+If there is no program, the exit code is 1, the output file stays as it was, and nothing has run. `bloodjs` does not try another way by itself. The start of stderr says why:
+
+| Stderr starts with | Meaning |
+|---|---|
+| `AOT_UNSUPPORTED:` | The script is valid, but there is no native program for it. |
+| `AOT_UNCLASSIFIED:` | The parser refuses the script, which may still be valid. Ask Node. |
+| `AOT_SYNTAX:` | The script has a syntax error for certain: no JavaScript engine accepts it. |
+| `bloodjs error:` | Something else: wrong options, or a file that cannot be read or written. |
+
+`AOT_SYNTAX` is only said with a proof that does not rest on the parser's refusal, and there are two: brackets that do not match, and one name that `let`, `const`, or `class` declares twice in the same block. A `/` that divides or starts a regular expression ends the search, because the parser can take one for the other: brackets count only before the first of them, and names only in a script without any.
+
+**Every other refusal by the parser is `AOT_UNCLASSIFIED`**, and that includes many real errors, such as a `break` outside of a loop. The parser knows only strict syntax, does not know all of the newest, and refuses HTML-like comments and code that is nested too deeply. Without `--fresh-node`, refusals have no such prefix.
+
 Build the JIT for your machine and run its benchmarks:
 
 ```sh
