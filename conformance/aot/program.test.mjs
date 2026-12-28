@@ -49,6 +49,7 @@ test('the built program does what Node does with the script', (t) => {
     [GOOD, '42\n'],
     ['"use strict"; function neg(x) { return -x } console.log(neg(0))', '-0\n'],
     ['"use strict"; const third = 1 / 3; console.log(third * 1e21)', '333333333333333300000\n'],
+    ['"use strict"; function area(w) { const box = { w: +w, h: 3 }; return box.w * box.h } console.log(area(1.5))', '4.5\n'],
     ['"use strict"; const none = 0 / 0; console.log(none)', 'NaN\n'],
   ]) {
     writeFileSync(join(dir, 'script.js'), src);
