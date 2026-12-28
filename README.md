@@ -545,7 +545,7 @@ Keep the package name `aot_program`, and let `rev` name the commit that your `bl
 
 - **What it takes:** a strict script of at most 8 KB, made of functions over numbers (inside them also constant objects of numbers), `const` numbers computed from them, and one `console.log(number)` at the end. The program prints what Node prints, `-0` included.
 - **Anything else is refused:** the command says why, exits with code 1, and leaves the output file as it was. It never runs the script, in the VM or otherwise. To run it in the VM, call `bloodjs` without this option.
-- **Only for scripts you trust:** the program has no step, memory, or time limit. So `--aot-program` refuses `--max-steps` and every other limit, in all its modes. As shown here it takes only `-o`. You can add one of the two options below, `--fresh-node` or `--fresh-node-timed`, but not both.
+- **Only for scripts you trust:** compiled programs have no program-wide step, memory, or time budget. Some recursive helpers have fixed limits described below. All modes of `--aot-program` refuse VM limits such as `--max-steps`. As shown here it takes only `-o`. You can add one of the two options below, `--fresh-node` or `--fresh-node-timed`, but not both.
 
 `--fresh-node` lets it take one more kind of script: functions put into an object, of which the last line calls one. The rest of the setup stays the same:
 
@@ -566,11 +566,11 @@ With this option **you promise what the compiler cannot see**. If any of it is n
 - Its top-level names are private to it: nothing on the global object or in a wrapper has the same names.
 - `console` and `performance` are those of Node, and reading them or their `log` and `now` has no effect. The built-in prototypes are unchanged.
 
-The function that is called takes no arguments and computes one number from its own variables. The others are checked for syntax but left out. The script can have at most 64 KB. **Loops are not metered:** a loop that never ends in the script never ends in the program, and nothing stops it.
+The function that is called takes no arguments and computes one number from its own variables. The others are checked for syntax but left out. The script can have at most 64 KB. Loops can run forever unless they run inside the private array helper described below.
 
 Loops can be `for`, `while`, and `do`, also without an end of their own, as in `for (;;)` and `while (true)`. `break` can leave the nearest loop, and `return` any of them. `continue`, labels, and a `break` from the middle of a `switch` clause are refused.
 
-Local arrays of numbers can be filled in a counted loop, several at once. Each index needs a proof that the element exists. The compiler finds it by following the integers that variables and array elements can hold, through arithmetic, conditions, and loops. So `a[b[i]]` compiles if everything that is ever stored in `b` is an index of `a`.
+Local arrays of numbers can be filled in a counted loop, several at once. Outside the private recursive array case below, each index needs a proof that the element exists. The compiler finds it by following the integers that variables and array elements can hold, through arithmetic, conditions, and loops. So `a[b[i]]` compiles if everything that is ever stored in `b` is an index of `a`.
 
 In either fresh mode, a method can keep one private `new Map()` with ASCII string keys and numeric values. It can make up to 65,536 `set` calls, read with `get(key) || fallback`, and use `forEach` to update one numeric accumulator from the value and key length. Replacing a value keeps its original insertion order.
 
@@ -581,6 +581,7 @@ Both fresh modes support one closed registry function with nested helper functio
 - **Helpers without recursion** can also take plain arrays of numbers from their caller, read and write elements whose index is proven to exist, and use `Math.sqrt` and `Math.round`. They cannot make such an array longer, and one call cannot pass the same array twice. You promise that `Math` is the built-in one.
 - **Rectangular arrays of numbers**, such as `m[i][j]`, can be built by the method or by a helper that returns them, as in `var m = make(3, 4, function (i, j) { return i + j })`. Every row must be new and get the same constant length from counted loops. The functions passed must be written in place and only compute numbers. Both indices of each access need a proof. A row cannot be used on its own, and such an array cannot be passed to another helper. All arrays of a method and its helpers together hold at most 65,536 numbers.
 - **Helpers that call themselves directly** take only numbers. Mutual recursion between them is refused.
+- **One self-recursive helper can share a private numeric array** with its registry method. The method starts with a dense `var` array literal and can fill it with unconditional `push` calls in counted loops, including values from stateful numeric factories. The helper takes numeric arguments, uses loops and direct calls whose results are discarded, and can read and write dynamic numeric keys. The array cannot escape or have aliases. The compiler refuses uses that could distinguish a missing value from its numeric conversion (`NaN`), such as returning a possibly missing element directly.
 - **A single recursive search helper** can also take fresh `[]` arguments alongside small integer literals. It can mark and clear indexed slots with booleans and test them in conditions. Arrays must stay in their original argument positions. The compiler refuses reads that distinguish holes from `false`, escaping arrays, and indices it cannot bound. Counted `for` loops can skip an iteration with `continue` or return early.
 
 Both modes can also consume a local synchronous generator directly in `for…of`. It can yield numbers from private array literals up to 24 levels deep, delegate to itself on a child guarded by `Array.isArray`, or use `yield*` on a flat numeric array. Each call starts a fresh traversal. The arrays must stay unchanged, the iterator cannot escape, and the consumer must run to completion. You promise that `Array.isArray`, the array and generator iterator prototypes, `Symbol.iterator` lookup and `next` are unchanged.
@@ -589,9 +590,17 @@ Both modes also accept `visit(build(depth))` with a literal integer depth from 0
 
 A closed registry method can build and update local records with numeric fields and nullable links. All records share one layout of up to 16 fields. Assigning a record to another `var` preserves its identity. A link read from a field needs a local guard such as `if (p)` or `while (p !== null)` before dereference. Allocations are limited to 65,536 field slots per invocation and may repeat only in counted `for` loops. Traversal can rewire links, including cycles. As with other loops, termination is up to the script. Only a number can leave the method.
 
-**Compiled host limit:** with recursive helpers, each registry invocation allows 64 simultaneous calls, counting the registry function itself and all active helpers. Node can accept deeper calls. Exceeding this limit stops the compiled program with exit code 1 and `Error: nested call depth exceeded` on stderr. Earlier output remains. There is no fallback to the VM and no replay.
+**Compiled recursion limits:** ordinary nested recursion allows 64 simultaneous calls including the registry function. The depth limit alone leaves the total number of calls unbounded. Node can accept deeper calls.
 
-Runtime is unbounded. The depth limit counts active calls only. Branching recursion can make exponentially many calls without exceeding it.
+For the **private numeric array** case, each registry method invocation starts with fresh limits:
+
+| Limit | What counts | Diagnostic on stderr |
+|---|---|---|
+| 64 active helper calls | The first helper call and its active descendants, excluding the registry method | `Error: nested call depth exceeded` |
+| 4,194,304 units of work | One per helper call plus one per loop iteration inside the helper, across all depths. Array setup is excluded. | `Error: array work limit exceeded` |
+| 65,536 extra properties | Distinct numeric keys outside the initial dense array. Rewriting a key or leaving a gap costs no extra slots. | `Error: array property limit exceeded` |
+
+Exceeding any of these limits stops the program with exit code 1 and one diagnostic. Ordinary nested recursion uses the same depth diagnostic. Earlier effects, including stdout and stderr, remain intact. The program skips subsequent statements and never replays the script or falls back to the VM.
 
 `--fresh-node-timed` takes its place for scripts that do several things in order: call functions that call each other, print numbers with `console.error` anywhere and `console.log` outside of functions, read `performance.now()`, and stop with an `Error`:
 
@@ -617,7 +626,7 @@ You promise all of the above, and more:
 
 The program differs from Node in two things you can see. `performance.now()` counts milliseconds from the start of the program, not of Node, and with another resolution, so only differences between two reads mean something. And for an uncaught `Error`, stderr gets `Error: ` and the message, without the place in the script and the stack. The exit code is 1, as in Node. The throw has to be `if (…) throw Error('text')` in a function.
 
-Loops and calls are not metered here either, so this too is **only for scripts you trust**. Use one of the two options, not both. `bloodjs` never tries the other, and each takes some scripts that the other refuses.
+The same recursion and private array limits apply in timed mode. Other loops can still run forever, so this too is **only for scripts you trust**. Use one of the two options, not both. `bloodjs` never tries the other, and each takes some scripts that the other refuses.
 
 With either option, if there is no program, the exit code is 1, the output file stays as it was, and nothing has run. `bloodjs` does not try another way by itself. The start of stderr says why:
 
