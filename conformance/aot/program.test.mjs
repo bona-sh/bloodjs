@@ -386,6 +386,61 @@ test('--fresh-node-timed: what the other compilers take is refused if this one d
   }
 });
 
+test('nested recursion: unchanged one-shot and warm scripts match Node', (t) => {
+  const dir = project(t);
+  for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', true]]) {
+    writeFileSync(join(dir, 'script.js'), script('tak', warm));
+    build(dir, 'tak', option);
+    for (const command of [[join(dir, 'program')], [process.execPath, 'script.js']]) {
+      const { status, stdout, stderr } = start(dir, ...command);
+      assert.deepEqual({ status, stdout }, { status: 0, stdout: `${fixtures.general.tak}\n` });
+      assert.ok(warm ? isTime(stderr) : stderr === '', stderr);
+    }
+  }
+});
+
+test('nested recursion: lexical captures, independent calls and lazy numeric branches', (t) => {
+  const dir = project(t);
+  for (const body of [
+    `const scale=3; return outer(4)-outer(2);
+     function outer(seed){
+       function via(seed){return series(seed)}
+       function series(n){return n>0?series(n-1)*scale+seed:seed/2}
+       return via(5)
+     }`,
+    `function tree(n,x){return n<=0?x:tree(n-1,x+0.1)-tree(n-1,x/3)}
+     return tree(6,1.25)`,
+    `function pick(x){return x?pick(x):-0} return pick(0)`,
+  ]) {
+    const src = `const r={};r.go=function(){${body}};console.log(r.go())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    sameAsNode(dir, src, '--fresh-node');
+  }
+});
+
+test('nested recursion: depth failure ends execution once, mutual recursion is refused', (t) => {
+  const dir = project(t);
+  const src = `var r={}; r.go=function(){function f(n){return n?f(n-1):1}return f(63)};
+               console.log(7); console.log(r.go()); console.log(8)`;
+  writeFileSync(join(dir, 'script.js'), src);
+  build(dir, src, '--fresh-node-timed');
+  assert.deepEqual(start(dir, join(dir, 'program')), {
+    status: 1, stdout: '7\n', stderr: 'Error: nested call depth exceeded\n',
+  });
+  writeFileSync(join(dir, 'script.js'), src.replace('f(63)', 'f(62)'));
+  assert.equal(sameAsNode(dir, src, '--fresh-node-timed'), '7\n1\n8\n');
+  for (const body of [
+    'function a(){return b()}function b(){return a()}return 0?a():1',
+    'function f(n){return n?f(n-1):x}const x=f(2);return x',
+    'function f(n){return n?f(n-1):this.x}return f(2)',
+  ]) {
+    const tmp = folder(t, { 'script.js': `var r={};r.go=function(){${body}};console.log(r.go())` });
+    for (const option of ['--fresh-node', '--fresh-node-timed']) {
+      assert.match(refuses(tmp, '--aot-program', option, 'script.js', '-o', 'out.blood'), /^AOT_UNSUPPORTED: /);
+    }
+  }
+});
+
 test('--fresh-node-timed: the 28 scripts of the scoreboard, once and warm, give the results of Node or are unsupported', (t) => {
   const names = Object.keys(fixtures.general);
   assert.equal(names.length, 28);

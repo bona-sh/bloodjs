@@ -563,7 +563,11 @@ With this option **you promise what the compiler cannot see**. If any of it is n
 - Its top-level names are private to it: nothing on the global object or in a wrapper has the same names.
 - `console` and `performance` are those of Node, and reading them or their `log` and `now` has no effect. The built-in prototypes are unchanged.
 
-The function that is called must take no arguments, call no other function, and compute one number from its own `var` variables. The others are checked for syntax but left out. The script can have at most 64 KB. **Loops are not metered:** a loop that never ends in the script never ends in the program, and nothing stops it.
+The function that is called takes no arguments and computes one number from its own variables. The others are checked for syntax but left out. The script can have at most 64 KB. **Loops are not metered:** a loop that never ends in the script never ends in the program, and nothing stops it.
+
+Both fresh modes support one closed registry function with directly self-recursive numeric helpers. Helpers may read immutable numbers from their enclosing functions. Mutual recursion is refused.
+
+**Compiled host limit:** each registry invocation allows 64 simultaneous calls, counting the registry function itself and all active helpers. Node can accept deeper calls. Exceeding this limit stops the compiled program with exit code 1 and `Error: nested call depth exceeded` on stderr. Earlier output remains. There is no fallback to the VM and no replay.
 
 `--fresh-node-timed` takes its place for scripts that do several things in order: call functions that call each other, print numbers with `console.error` anywhere and `console.log` outside of functions, read `performance.now()`, and stop with an `Error`:
 
