@@ -4,6 +4,10 @@
 //
 //   node conformance/promise_hooks.mjs [--bin ./bloodjs]
 //
+// Run it with Node 22.22.0, and not with a newer one: Pulse carries the library of that version, whose async hooks
+// count on these very events, until it moves on (BONA-505). CI uses another version, so it does not run this. The output
+// names the version it compared with.
+//
 // Each program writes a line such as `i2<1 r2 b3 on a3`: promise 2 was made for promise 1, 2 was settled, the job of 3
 // starts, the program logs "on", and the job ends. Promises have numbers in the order in which the hooks first see them.
 
@@ -13,6 +17,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+const PULSE_NODE = "v22.22.0";
 const at = process.argv.indexOf("--bin");
 const bin = path.resolve(at < 0 ? "./bloodjs" : process.argv[at + 1]);
 
@@ -73,6 +78,22 @@ const CASES = {
  genQueueAwaits: `async function* g(){ await 1; yield 2; await 3; yield Promise.resolve(4) } const i=g(); i.next().then(()=>log('1')); i.next().then(()=>log('2')); i.next().then(()=>log('3'));`,
  calls: `async function g(x){ if(x%3) await x; return x } async function f(){ let s=0; for(let i=0;i<200;i++) s+=await g(i); log(s) } f();`,
  thenable2: `const t={then(a){log('then');a({then(b){log('then2');b(1)}})}}; (async()=>{ log(await t) })();`,
+ ctorThrows: `const p=Promise.resolve(1); Object.defineProperty(p,"constructor",{get(){log('get'); throw 42}}); new Promise(r=>r(p)).catch(e=>log(e));`,
+ ctorCounts: `const p=Promise.resolve(1); let n=0; Object.defineProperty(p,"constructor",{get(){log('get'+ ++n); return Promise}}); new Promise(r=>r(p)).then(v=>log('v'+v));`,
+ ctorNoObject: `const p=Promise.resolve(1); p.constructor=5; new Promise(r=>r(p)).catch(e=>log(e.message));`,
+ ctorUndefined: `const p=Promise.resolve(1); p.constructor=undefined; new Promise(r=>r(p)).then(v=>log('v'+v));`,
+ speciesThrows: `const p=Promise.resolve(1); p.constructor={get [Symbol.species](){log('species'); throw 43}}; new Promise(r=>r(p)).catch(e=>log(e));`,
+ speciesNull: `const p=Promise.resolve(1); p.constructor={[Symbol.species]:null}; new Promise(r=>r(p)).then(v=>log('v'+v));`,
+ speciesClass: `const p=Promise.resolve(1); p.constructor={[Symbol.species]:class extends Promise{constructor(f){super(f); log('new')}}}; new Promise(r=>r(p)).then(v=>log('v'+v));`,
+ speciesNoConstructor: `const p=Promise.resolve(1); p.constructor={[Symbol.species]:()=>{}}; new Promise(r=>r(p)).catch(e=>log(e.message));`,
+ speciesPlain: `const p=Promise.resolve(1); p.constructor={[Symbol.species]:function(f){log('fn'); f(()=>log('res'),()=>log('rej'))}}; new Promise(r=>r(p)).then(v=>log('v'+v));`,
+ speciesOrder: `const p=Promise.resolve(1); p.constructor={[Symbol.species]:function(f){log('fn'); f(v=>{log('res'+v); if(v===2) throw 5},e=>log('rej'+e))}}; let n=0; const t=()=>{log('t'+n); if(++n<6) queueMicrotask(t)}; p.then(v=>{log('h'+v); return 2}); p.then(()=>{throw 3}); p.then(); queueMicrotask(t); new Promise(r=>r(p)).then(v=>log('v'+v));`,
+ subclassAdopted: `class P extends Promise{constructor(f){super(f); log('new')}} const p=P.resolve(1); new Promise(r=>r(p)).then(v=>log('v'+v));`,
+ ctorThrowsLater: `let r; const p=new Promise(a=>r=a); Object.defineProperty(p,"constructor",{get(){throw 42}}); new Promise(a=>a(p)).catch(e=>log(e)); r(1);`,
+ ctorWithoutHooks: `off(); const p=Promise.resolve(1); Object.defineProperty(p,"constructor",{get(){log('get'); throw 42}}); new Promise(r=>r(p)).catch(e=>log(e)); class P extends Promise{constructor(f){super(f); log('new')}} const q=P.resolve(1); new Promise(r=>r(q)).then(v=>log('v'+v));`,
+ keptThen: `const kept=[]; setHooks(p=>{kept.push(p)}); (async()=>{ await 5; try { await Promise.reject(3) } catch {} return 7 })(); let n=0; const w=()=>{ if(++n<20) return queueMicrotask(w); off(); kept.forEach((p,i)=>p.then(v=>log(i+':'+v),e=>log(i+'!'+e))) }; w();`,
+ thenInHook: `let busy=false,n=0; setHooks(p=>{ if(busy) return; busy=true; const i=n++; p.then(v=>log(i+':'+v),e=>log(i+'!'+e)); busy=false }); (async()=>{ await 5; await Promise.resolve(6); return 7 })();`,
+ manyAwaits: `const f=async function(i){ const own={i}; await i; if(own.i!==i||this.k!==i) log('lost') }; for(let i=0;i<200;i++) f.call({k:i},i);`,
  hot: `async function f(){ let s=0; for(let i=0;i<300;i++) s+=await i; log(s) } f();`,
 };
 
@@ -114,5 +135,5 @@ try {
     }
   }
 } finally { rmSync(dir, { recursive: true, force: true }); }
-console.log(`${Object.keys(CASES).length - wrong} of ${Object.keys(CASES).length} programs as in Node`);
+console.log(`${Object.keys(CASES).length - wrong} of ${Object.keys(CASES).length} programs as in Node ${process.version}${process.version === PULSE_NODE ? ", whose library Pulse carries until BONA-505" : `. What counts is ${PULSE_NODE}, whose library Pulse carries until BONA-505`}`);
 process.exitCode = wrong ? 1 : 0;
