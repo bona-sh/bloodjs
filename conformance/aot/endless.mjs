@@ -3,11 +3,11 @@
 // Programs that finish two frames and never the third. Compiled code has to hang there as well: leaving such a loop
 // out, or running into whatever follows it, gives a result that JavaScript never gives. Refusing one is fine.
 import { execFile } from 'node:child_process';
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compile, findBin, ROOT, workspace } from './harness.mjs';
+import { compile, copyEngine, findBin, workspace } from './harness.mjs';
 
 const HANGS_MS = 3000;
 const here = join(dirname(fileURLToPath(import.meta.url)), 'endless');
@@ -41,10 +41,7 @@ if (jit) {
 } else {
   const dir = join(tmpdir(), `bloodjs-aot-endless-${process.pid}`);
   for (const d of ['js', 'bloodjs', 'endless']) mkdirSync(join(dir, d), { recursive: true });
-  for (const f of readdirSync(ROOT)) {
-    if (/.\.blood$/.test(f) && !/^(package|workspace)\.blood$|_tests\.blood$/.test(f)) copyFileSync(join(ROOT, f), join(dir, 'bloodjs', f));
-  }
-  writeFileSync(join(dir, 'bloodjs/package.blood'), 'Package {\n    name: "bloodjs"\n}\n');
+  copyEngine(join(dir, 'bloodjs'));
   writeFileSync(join(dir, 'workspace.blood'), workspace(['bloodjs', 'endless']));
   writeFileSync(join(dir, 'endless/package.blood'), 'Package {\n    name: "endless"\n    version: "0.1.0"\n    entry: "endless.main"\n    deps: [\n        Dep { name: "bloodjs", source: .Path { path: "../bloodjs" } }\n    ]\n    ffi: Ffi {\n        symbols: ["aot_*"]\n    }\n}\n');
   const built = [];
