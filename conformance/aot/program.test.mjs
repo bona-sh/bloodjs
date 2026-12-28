@@ -17,7 +17,7 @@ const BIN = realpathSync(findBin());
 const REQUIRED_NATIVE = [
   'collatz', 'mandelbrot', 'destructure_spread', 'string_build', 'functional_chain', 'nqueens',
   'levenshtein', 'binary_trees', 'tak', 'crc32', 'vm_interpreter', 'spectral_norm', 'exceptions',
-  'matmul_nested_arrays', 'linked_list', 'closures_compose',
+  'matmul_nested_arrays', 'linked_list', 'closures_compose', 'classes_and_methods',
 ];
 const GOOD = '"use strict"; function twice(x) { return x * 2 } const answer = twice(20) + 2; console.log(answer)';
 
