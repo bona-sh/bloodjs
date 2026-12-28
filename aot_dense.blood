@@ -1,0 +1,184 @@
+namespace bloodjs
+
+// Acyclic calls, no reentry, and one allocation per binding per invocation.
+// Summing across the entire unit therefore bounds even the deepest live call
+// chain to 512 KiB of element storage. Repeated calls release their own Vecs.
+priv const DENSE_LIMIT: u64 = 65536
+
+priv struct DensePlan {
+    // Initialized prefix at the current statement; final capacity at emission.
+    lengths: Map<u64, u64> = Map.new()
+    reads: Map<u32, u64> = Map.new()
+    appends: Map<u32, u64> = Map.new()
+    receivers: Set<u32> = Set.new()
+}
+
+@derive(Copy)
+priv struct DenseLoop {
+    counter: u64
+    end: u64
+    append: u32 = NO_NODE
+}
+
+priv fn dense_literal(ast: Ast, id: u32) -> Option<u64> {
+    let .Some(n) = flow_literal(ast, id) else { return .None }
+    if n >= 0.0 && n <= DENSE_LIMIT.to_f64() && n.trunc() == n { return .Some(n.to_u64()) }
+    .None
+}
+
+// The head and step have no effects except on the induction variable.
+// An array length bound is only valid for a read loop, never for growth.
+priv fn DensePlan.counted(p: DensePlan, ast: Ast, facts: AotScan, sid: u32) -> Option<DenseLoop> {
+    let .For { init_stmt, cond, update, body } = ast.stmts[sid.to_u64()] else { return .None }
+    if init_stmt == NO_NODE || cond == NO_NODE || update == NO_NODE { return .None }
+    let .VarDecl { kind: .Var, items, .. } = ast.stmts[init_stmt.to_u64()] else { return .None }
+    if items.len() != 1 { return .None }
+    let .Some(start) = dense_literal(ast, items[0].init) else { return .None }
+    let .Some(ids) = facts.declarations.get_view(init_stmt) else { return .None }
+    let counter = ids[0]
+    let .Binary { op: .Lt, left, right } = ast.exprs[cond.to_u64()] else { return .None }
+    let .Update { is_inc: true, arg, .. } = ast.exprs[update.to_u64()] else { return .None }
+    if facts.uses.lookup(left) != .Some(counter) || facts.uses.lookup(arg) != .Some(counter) { return .None }
+    let last = body
+    if ast.stmts[body.to_u64()] is .Block { stmts } {
+        if stmts.is_empty() { return .None }
+        last = stmts[stmts.len() - 1]
+    }
+    let append = NO_NODE
+    if ast.stmts[last.to_u64()] is .ExprStmt { expr }
+        && ast.exprs[expr.to_u64()] is .Assign { op: .Assign, left: dst, .. }
+        && ast.exprs[dst.to_u64()] is .Index { obj, idx, optional: false }
+        && facts.uses.lookup(idx) == .Some(counter)
+        && facts.uses.lookup(obj) is .Some(b) && p.lengths.lookup(b) == .Some(start) {
+        append = expr
+    }
+    let end = if dense_literal(ast, right) is .Some(n) { n }
+        else if append == NO_NODE && ast.exprs[right.to_u64()] is .Member { obj, prop, optional: false }
+            && prop == "length" && facts.uses.lookup(obj) is .Some(b) && p.lengths.lookup(b) is .Some(n) { n }
+        else { return .None }
+    if end <= start { return .None }
+    // Include nested blocks, initializers, updates and even skipped branches.
+    let todo: Vec<Part> = [own_stmt(body)]
+    while todo.try_pop() is .Some(at) {
+        if at.is_stmt {
+            match ast.stmts[at.id.to_u64()] {
+                .Return { .. } | .Throw { .. } | .Break | .Continue => return .None,
+                .VarDecl { items, .. } => {
+                    let .Some(bindings) = facts.declarations.get_view(at.id) else { return .None }
+                    for i in 0..items.len() {
+                        if bindings[i] == counter && items[i].init != NO_NODE { return .None }
+                    }
+                },
+                _ => {},
+            }
+        } else {
+            match ast.exprs[at.id.to_u64()] {
+                .Assign { left: target, .. } | .Update { arg: target, .. } if facts.uses.lookup(target) == .Some(counter) => return .None,
+                _ => {},
+            }
+        }
+        push_below(ast, at, mut todo)
+    }
+    .Some(DenseLoop { counter, end, append })
+}
+
+priv fn dense_index(ast: Ast, facts: AotScan, idx: u32, len: u64, range: Option<DenseLoop>) -> bool {
+    if dense_literal(ast, idx) is .Some(i) { return i < len }
+    if range is .Some(r) && facts.uses.lookup(idx) == .Some(r.counter) { return r.end <= len }
+    // A small nonnegative mask clears the sign bit regardless of the other
+    // Number. Both operands must still execute in order and pass scalar flow.
+    if ast.exprs[idx.to_u64()] is .Binary { op: .BitAnd, left, right } {
+        for id in [left, right] {
+            if dense_literal(ast, id) is .Some(mask) && mask < len { return true }
+        }
+    }
+    false
+}
+
+// Walk with a fixed *lower* bound on initialized lengths. Even inside a
+// growth loop, reads may use only the prefix present before the first trip.
+priv fn DensePlan.inspect(mut p: DensePlan, ast: Ast, facts: AotScan, root: Part, range: Option<DenseLoop>) fails { JsError } {
+    let todo: Vec<Part> = [root]
+    while todo.try_pop() is .Some(at) {
+        if !at.is_stmt {
+            match ast.exprs[at.id.to_u64()] {
+                .ArrayLit { .. } => fail aot_err("expected direct local array initializer"),
+                .Assign { left, right, .. } if ast.exprs[left.to_u64()] is .Index { .. } => {
+                    if !(range is .Some(r) && r.append == at.id) { fail aot_err("unproved dense append") }
+                    let .Index { obj, .. } = ast.exprs[left.to_u64()] else { fail aot_err("missing append index") }
+                    let .Some(b) = facts.uses.lookup(obj) else { fail aot_err("missing append binding") }
+                    p.appends.insert(at.id, b)
+                    let _ = p.receivers.insert(obj)
+                    todo.push(own_expr(right))
+                    continue
+                },
+                .Index { obj, idx, .. } => {
+                    let .Some(b) = facts.uses.lookup(obj) else { fail aot_err("dynamic array receiver") }
+                    let .Some(len) = p.lengths.lookup(b) else { fail aot_err("uninitialized array") }
+                    if !dense_index(ast, facts, idx, len, range) { fail aot_err("unproved array index") }
+                    let _ = p.receivers.insert(obj)
+                    p.reads.insert(at.id, b)
+                },
+                .Member { obj, prop, .. } if prop == "length" => {
+                    let .Some(b) = facts.uses.lookup(obj) else { fail aot_err("dynamic length receiver") }
+                    if !p.lengths.contains(b) { fail aot_err("uninitialized length") }
+                    let _ = p.receivers.insert(obj)
+                    p.reads.insert(at.id, b)
+                },
+                _ => {},
+            }
+        }
+        push_below(ast, at, mut todo)
+    }
+}
+
+priv fn dense_plan(ast: Ast, facts: AotScan) -> DensePlan fails { JsError } {
+    let p = DensePlan {}
+    for f in 1..facts.functions.len() {
+        let .Block { stmts } = ast.stmts[facts.functions[f].body.to_u64()] else { fail aot_err("missing array scope") }
+        for sid in stmts {
+            if ast.stmts[sid.to_u64()] is .VarDecl { kind: .Var, items, .. } {
+                let .Some(ids) = facts.declarations.get_view(sid) else { fail aot_err("missing local bindings") }
+                for i in 0..items.len() {
+                    let init = items[i].init
+                    if init == NO_NODE { continue }
+                    if ast.exprs[init.to_u64()] is .ArrayLit { elems } {
+                        let b = ids[i]
+                        let binding = facts.bindings[b]
+                        if binding.owner != f || binding.kind != .Var || binding.captured || binding.writes != 1 {
+                            fail aot_err("array must be a single local binding")
+                        }
+                        for elem in elems {
+                            if elem == NO_NODE { fail aot_err("array hole") }
+                            p.inspect(ast, facts, own_expr(elem), .None)?
+                        }
+                        p.lengths.insert(b, elems.len())
+                    } else {
+                        p.inspect(ast, facts, own_expr(init), .None)?
+                    }
+                }
+            } else if ast.stmts[sid.to_u64()] is .For { init_stmt, cond, update, body }
+                && p.counted(ast, facts, sid) is .Some(r) {
+                p.inspect(ast, facts, own_stmt(init_stmt), .None)?
+                p.inspect(ast, facts, own_expr(cond), .None)?
+                p.inspect(ast, facts, own_expr(update), .None)?
+                p.inspect(ast, facts, own_stmt(body), .Some(r))?
+                if r.append != NO_NODE {
+                    let .Some(b) = p.appends.lookup(r.append) else { fail aot_err("missing append") }
+                    p.lengths.insert(b, r.end)
+                }
+            } else {
+                p.inspect(ast, facts, own_stmt(sid), .None)?
+            }
+        }
+    }
+    let total: u64 = 0
+    for n in p.lengths.values_view() { total += n }
+    if total > DENSE_LIMIT { fail aot_err("dense storage limit") }
+    for id in facts.uses.keys_view() {
+        if facts.uses.lookup(id) is .Some(b) && p.lengths.contains(b) && !p.receivers.contains(id) {
+            fail aot_err("array used as a value")
+        }
+    }
+    p
+}
