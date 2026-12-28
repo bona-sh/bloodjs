@@ -611,6 +611,13 @@ int32_t bjs_jit_x64_units(void) {
 #endif
 }
 
+// Whether a write to one word of a record leaves alone what was read from its other words: off, unless
+// BLOODJS_HEADER_WORDS is 1.
+int32_t bjs_jit_header_words(void) {
+    const char *s = getenv("BLOODJS_HEADER_WORDS");
+    return s && strcmp(s, "1") == 0;
+}
+
 int32_t bjs_jit_trace(void) { return getenv("JIT_TRACE") != NULL; }
 // Where these lists are, in one go: asked for each time a unit is entered.
 void bjs_jit_addrs(uint64_t *to, size_t n, uint64_t *cells, size_t a, uint8_t *marks, size_t b, uint64_t *objs, size_t c, uint64_t *arrs, size_t d,
