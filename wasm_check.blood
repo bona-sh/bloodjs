@@ -1,0 +1,1228 @@
+namespace bloodjs
+
+// Decoding and validation of WebAssembly modules: what WebAssembly 2.0 says without SIMD, and constant expressions
+// that add and multiply. Nothing here knows the VM.
+//
+// A module comes from outside, so nothing is taken because a number in the file asks for it. The work is done in
+// steps: `wasm_step` returns when it wants more memory (`need`) or has been busy for a while (`work`), and whoever calls it
+// pays for both and calls again. One pass reads every byte once, and no function takes memory of its own.
+
+/// Why a module is refused, and at which byte.
+pub enum WasmBad { At { at: u64, msg: str } }
+
+priv const WT_I32: u8 = 0x7Fu8
+priv const WT_I64: u8 = 0x7Eu8
+priv const WT_F32: u8 = 0x7Du8
+priv const WT_F64: u8 = 0x7Cu8
+priv const WT_FUNC: u8 = 0x70u8
+priv const WT_EXTERN: u8 = 0x6Fu8
+/// What the stack gives after a jump: any type.
+priv const WT_ANY: u8 = 0u8
+
+// The same limits as V8 in Node 22
+priv const WASM_MAX_ITEMS: u32 = 1_000_000u32
+priv const WASM_MAX_SEGMENTS: u32 = 100_000u32
+priv const WASM_MAX_LINKS: u32 = 100_000u32
+priv const WASM_MAX_TABLE: u32 = 10_000_000u32
+priv const WASM_MAX_PAGES: u32 = 65_536u32
+priv const WASM_MAX_BODY: u64 = 7_654_321u64
+priv const WASM_MAX_LOCALS: u64 = 50_000u64
+priv const WASM_MAX_PARAMS: u32 = 1_000u32
+priv const WASM_MAX_BR_TABLE: u32 = 65_520u32
+
+/// The largest number of values that one instruction pushes, and a little more.
+priv const WASM_PUSH_ROOM: u64 = 1_008u64
+/// How many bytes of code are checked before whoever waits is asked again.
+priv const WASM_SLICE: u64 = 65_536u64
+/// Memory for each byte of a section that fills tables: the most that any entry needs, with room for growing.
+priv const WASM_ENTRY_COST: u64 = 12u64
+
+priv const WASM_SECTIONS: [str; 13] = ["Custom", "Type", "Import", "Function", "Table", "Memory", "Global", "Export", "Start", "Element", "Code", "Data", "DataCount"]
+/// In which order sections come, by their number.
+priv const WASM_ORDER: [u8; 13] = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0B\x0C\x0A"
+
+/// A function type: `params` types from `at` in `WasmCheck.sig`, then `results` types.
+@derive(Copy)
+priv struct WasmType { at: u32, params: u32, results: u32 }
+
+@derive(Copy)
+priv struct WasmGlobal { kind: u8, writable: bool }
+
+/// Types in `WasmCheck.sig`.
+@derive(Copy)
+priv struct WasmSpan { at: u32, n: u32 }
+
+/// A block that is open.
+@derive(Copy)
+priv struct WasmFrame { height: u64, params: WasmSpan, results: WasmSpan, op: u8, dead: bool }
+
+/// The state of the check, and what is known about the module.
+priv struct WasmCheck {
+    /// The next byte. Also where the last failure was
+    pos: u64 = 0u64
+    /// Memory that `wasm_step` asks for, in bytes
+    need: u64 = 0u64
+    /// Memory paid for and not in use
+    room: u64 = 0u64
+    /// Bytes read since the caller last set this to 0, and what else took as long
+    work: u64 = 0u64
+    order: u8 = 0u8
+    types: Vec<WasmType> = []
+    /// Starts with every type once, for blocks with one result
+    sig: Vec<u8> = []
+    /// The type of each function, the imported ones first
+    funcs: Vec<u32> = []
+    imported_funcs: u64 = 0u64
+    /// The functions that `ref.func` may name
+    declared: Vec<bool> = []
+    tables: Vec<u8> = []
+    memories: u64 = 0u64
+    globals: Vec<WasmGlobal> = []
+    elems: Vec<u8> = []
+    data_count: Option<u32> = .None
+    data_seen: bool = false
+    code_seen: bool = false
+    /// Function bodies still to check, where the code section ends, and where the open body does (0 for none)
+    bodies: u64 = 0u64
+    code_end: u64 = 0u64
+    body_end: u64 = 0u64
+    locals: Vec<u8> = []
+    local_count: u64 = 0u64
+    stack: Vec<u8> = []
+    sp: u64 = 0u64
+    frames: Vec<WasmFrame> = []
+    depth: u64 = 0u64
+    /// What plain instructions take and give, by their first byte: see `wasm_plain_ops`
+    plain: Vec<u32> = []
+}
+
+priv fn wasm_bad(at: u64, msg: str) -> WasmBad { WasmBad.At { at, msg: msg.clone() } }
+
+// ---------------------------------------------------------------------------
+// Numbers and names
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn wasm_u8(b: [u8], mut pos: u64, what: str) -> u8 fails { WasmBad } {
+    if pos >= b.len() { fail wasm_bad(pos, "expected 1 byte (${what})") }
+    let v: u8 = b[pos]
+    pos += 1
+    v
+}
+
+/// An unsigned number of 32 bits.
+@inline(always)
+priv fn wasm_u32(b: [u8], mut pos: u64) -> u32 fails { WasmBad } {
+    if pos < b.len() && b[pos] < 0x80u8 {
+        let v: u32 = b[pos].to_u32()
+        pos += 1
+        return v
+    }
+    wasm_u32_long(b, mut pos)?
+}
+
+@inline(never)
+priv fn wasm_u32_long(b: [u8], mut pos: u64) -> u32 fails { WasmBad } {
+    let v: u32 = 0u32
+    let shift: u32 = 0u32
+    loop {
+        if pos >= b.len() { fail wasm_bad(pos, "expected more bytes of a LEB128 number") }
+        let x: u8 = b[pos]
+        if shift == 28u32 && x > 0x0Fu8 { fail wasm_bad(pos, if x >= 0x80u8 { "a LEB128 number of 32 bits is longer than 5 bytes" } else { "extra bits in varint" }) }
+        pos += 1
+        v |= (x & 0x7Fu8).to_u32() << shift
+        if x < 0x80u8 { return v }
+        shift += 7
+    }
+}
+
+/// Skip the offset of a load or store: like V8, a number of 64 bits that has to fit into 32.
+@inline(always)
+priv fn wasm_offset(b: [u8], mut pos: u64) fails { WasmBad } {
+    if pos < b.len() && b[pos] < 0x80u8 {
+        pos += 1
+        return
+    }
+    wasm_offset_long(b, mut pos)?
+}
+
+@inline(never)
+priv fn wasm_offset_long(b: [u8], mut pos: u64) fails { WasmBad } {
+    let at: u64 = pos
+    let v: u64 = 0u64
+    for i in 0u64..10u64 {
+        if pos >= b.len() { fail wasm_bad(pos, "expected more bytes of a LEB128 number") }
+        let x: u8 = b[pos]
+        if i == 9u64 && x > 1u8 { fail wasm_bad(pos, "length overflow while decoding offset") }
+        pos += 1
+        v |= (x & 0x7Fu8).to_u64() << (i * 7u64)
+        if x < 0x80u8 {
+            if v > std.u32.MAX.to_u64() { fail wasm_bad(at, "memory offset outside 32-bit range: ${v}") }
+            return
+        }
+    }
+}
+
+/// Skip a signed number of `bits` bits (32 or 64).
+@inline(always)
+priv fn wasm_skip_signed(b: [u8], mut pos: u64, bits: u64) fails { WasmBad } {
+    if pos < b.len() && b[pos] < 0x80u8 {
+        pos += 1
+        return
+    }
+    let _ = wasm_signed_long(b, mut pos, bits)?
+}
+
+/// A signed number of 32, 33 or 64 bits.
+@inline(never)
+priv fn wasm_signed_long(b: [u8], mut pos: u64, bits: u64) -> i64 fails { WasmBad } {
+    let v: u64 = 0u64
+    let shift: u64 = 0u64
+    loop {
+        if pos >= b.len() { fail wasm_bad(pos, "expected more bytes of a LEB128 number") }
+        let x: u8 = b[pos]
+        if shift + 7u64 >= bits {
+            // The last byte: what is left of the number, and only copies of its sign above that
+            if x >= 0x80u8 { fail wasm_bad(pos, "a LEB128 number of ${bits} bits is longer than ${shift / 7u64 + 1u64} bytes") }
+            let above: u8 = (x & 0x7Fu8) >> (bits - shift - 1u64).to_u8()
+            if above != 0u8 && above != (0x7Fu8 >> (bits - shift - 1u64).to_u8()) { fail wasm_bad(pos, "extra bits in varint") }
+        }
+        pos += 1
+        v |= (x & 0x7Fu8).to_u64() << shift
+        shift += 7
+        if x < 0x80u8 {
+            if shift < 64u64 && x & 0x40u8 != 0u8 { v |= std.u64.MAX << shift }
+            return std.u64.cast_signed(v)
+        }
+    }
+}
+
+/// Where the bytes of a name start and end.
+priv fn wasm_name(b: [u8], mut pos: u64, what: str) -> (u64, u64) fails { WasmBad } {
+    let n: u32 = wasm_u32(b, mut pos)?
+    if n.to_u64() > b.len() - pos { fail wasm_bad(pos, "expected ${n} bytes, fell off end") }
+    let from: u64 = pos
+    pos += n.to_u64()
+    let r: Result<(), std.Malformed> = try std.bytes.validate_utf8(b[from..pos])
+    if r.is_err() { fail wasm_bad(from, "invalid UTF-8 string (${what})") }
+    (from, pos)
+}
+
+/// How many entries follow. Each takes at least `least` bytes, so a count that the bytes cannot hold is refused at once.
+priv fn wasm_count(b: [u8], mut pos: u64, what: str, most: u32, least: u64) -> u64 fails { WasmBad } {
+    let at: u64 = pos
+    let n: u32 = wasm_u32(b, mut pos)?
+    if n > most { fail wasm_bad(at, "${what} count of ${n} exceeds internal limit of ${most}") }
+    if n.to_u64() * least > b.len() - pos { fail wasm_bad(at, "${what} count of ${n} does not fit into the ${b.len() - pos} bytes that follow") }
+    n.to_u64()
+}
+
+priv fn wasm_type_name(t: u8) -> str {
+    match t {
+        WT_I32 => "i32",
+        WT_I64 => "i64",
+        WT_F32 => "f32",
+        WT_F64 => "f64",
+        WT_FUNC => "funcref",
+        WT_EXTERN => "externref",
+        _ => "<bot>",
+    }
+}
+
+@inline(always)
+priv fn wasm_is_ref(t: u8) -> bool { t == WT_FUNC || t == WT_EXTERN }
+
+priv fn wasm_value_type(b: [u8], mut pos: u64) -> u8 fails { WasmBad } {
+    let at: u64 = pos
+    let t: u8 = wasm_u8(b, mut pos, "value type")?
+    if (t >= WT_F64 && t <= WT_I32) || wasm_is_ref(t) { return t }
+    if t == 0x7Bu8 { fail wasm_bad(at, "v128 is not supported (SIMD)") }
+    if t >= 0x63u8 && t <= 0x74u8 { fail wasm_bad(at, "value type 0x${wasm_hex(t)} is not supported (garbage collection and typed references)") }
+    fail wasm_bad(at, "invalid value type 0x${wasm_hex(t)}")
+}
+
+priv fn wasm_ref_type(b: [u8], mut pos: u64) -> u8 fails { WasmBad } {
+    let at: u64 = pos
+    let t: u8 = wasm_value_type(b, mut pos)?
+    if !wasm_is_ref(t) { fail wasm_bad(at, "expected a reference type, found ${wasm_type_name(t)}") }
+    t
+}
+
+/// The type that `ref.null` names.
+priv fn wasm_null_type(b: [u8], mut pos: u64) -> u8 fails { WasmBad } {
+    if pos < b.len() && (b[pos] < 0x40u8 || b[pos] >= 0x80u8) { fail wasm_bad(pos, "ref.null of a function type is not supported (typed references)") }
+    wasm_ref_type(b, mut pos)?
+}
+
+priv fn wasm_hex(x: u8) -> str { "${wasm_digit(x >> 4)}${wasm_digit(x & 15u8)}" }
+
+priv fn wasm_digit(d: u8) -> str { "0123456789abcdef"[d.to_u64()..d.to_u64() + 1u64].clone() }
+
+priv fn wasm_four(b: [u8], at: u64) -> str { "${wasm_hex(b[at])} ${wasm_hex(b[at + 1u64])} ${wasm_hex(b[at + 2u64])} ${wasm_hex(b[at + 3u64])}" }
+
+// ---------------------------------------------------------------------------
+// Sections
+// ---------------------------------------------------------------------------
+
+/// Which section of a module that passed the check has number `id`: from where to where, without its header.
+priv fn wasm_section(b: [u8], id: u8) -> (u64, u64) fails { WasmBad } {
+    let pos: u64 = 8u64
+    while pos < b.len() {
+        let found: u8 = b[pos]
+        pos += 1
+        let n: u64 = wasm_u32(b, mut pos)?.to_u64()
+        if found == id { return (pos, pos + n) }
+        pos += n
+    }
+    (0u64, 0u64)
+}
+
+priv fn new_wasm_check() -> WasmCheck {
+    let sig: Vec<u8> = [WT_I32, WT_I64, WT_F32, WT_F64, WT_FUNC, WT_EXTERN]
+    WasmCheck { sig: move sig, plain: wasm_plain_ops() }
+}
+
+/// Take `n` bytes of what the caller paid for, or ask for them.
+priv fn WasmCheck.take(mut c: WasmCheck, n: u64) -> bool {
+    if c.room < n {
+        c.need = n - c.room
+        return false
+    }
+    c.room -= n
+    true
+}
+
+/// Go on with the check of module `b`. True when it is done, false when `need` or `work` have to be paid first.
+priv fn wasm_step(mut c: WasmCheck, b: [u8]) -> bool fails { WasmBad } {
+    if c.pos == 0u64 {
+        if b.is_empty() { fail wasm_bad(0u64, "BufferSource argument is empty") }
+        if b.len() < 4u64 { fail wasm_bad(0u64, "expected 4 bytes, fell off end") }
+        if b[0u64] != 0u8 || b[1u64] != 'a' || b[2u64] != 's' || b[3u64] != 'm' { fail wasm_bad(0u64, "expected magic word 00 61 73 6d, found ${wasm_four(b, 0u64)}") }
+        if b.len() < 8u64 { fail wasm_bad(4u64, "expected 4 bytes, fell off end") }
+        if b[4u64] != 1u8 || b[5u64] != 0u8 || b[6u64] != 0u8 || b[7u64] != 0u8 { fail wasm_bad(4u64, "expected version 01 00 00 00, found ${wasm_four(b, 4u64)}") }
+        c.pos = 8
+    }
+    loop {
+        if c.body_end != 0u64 {
+            if !c.make_stacks() { return false }
+            let from: u64 = c.pos
+            let ended: bool = wasm_check_body(mut c, b[..c.body_end])?
+            c.work += c.pos - from
+            if ended { c.body_end = 0 }
+            if c.work >= WASM_SLICE || !ended { return false }
+            continue
+        }
+        if c.bodies > 0u64 {
+            if !c.open_body(b[..c.code_end])? { return false }
+            continue
+        }
+        if c.code_end != 0u64 {
+            if c.pos != c.code_end { fail wasm_bad(c.pos, "section was shorter than expected size (${c.code_end - c.pos} bytes left)") }
+            c.code_end = 0
+        }
+        if c.pos >= b.len() { break }
+        if c.work >= WASM_SLICE || !c.section(b)? { return false }
+    }
+    if !c.code_seen && c.funcs.len() > c.imported_funcs { fail wasm_bad(c.pos, "function count is ${c.funcs.len() - c.imported_funcs}, but code section is absent") }
+    if !c.data_seen && c.data_count is .Some(n) && n != 0u32 { fail wasm_bad(c.pos, "data segments count 0 mismatch (${n} expected)") }
+    true
+}
+
+/// The section at `pos`. False when it has to wait for memory.
+priv fn WasmCheck.section(mut c: WasmCheck, b: [u8]) -> bool fails { WasmBad } {
+    let start: u64 = c.pos
+    let id: u8 = b[start]
+    let pos: u64 = start + 1u64
+    if id == 13u8 { fail wasm_bad(start, "a tag section is not supported (exceptions)") }
+    if id > 12u8 { fail wasm_bad(start, "unknown section code #0x${wasm_hex(id)}") }
+    let name: str = WASM_SECTIONS[id.to_u64()].clone()
+    let n: u64 = wasm_u32(b, mut pos)?.to_u64()
+    if n > b.len() - pos { fail wasm_bad(pos, "section (code ${id}, \"${name}\") extends past end of the module (length ${n}, remaining bytes ${b.len() - pos})") }
+    let end: u64 = pos + n
+    let s: [u8] = b[..end]
+    if id == 0u8 {
+        let _ = wasm_name(s, mut pos, "section name")?
+        c.work += 16u64 + (pos - start)
+        c.pos = end
+        return true
+    }
+    let order: u8 = WASM_ORDER[id.to_u64()]
+    if order <= c.order { fail wasm_bad(start, "unexpected section <${name}>") }
+    if id != 10u8 && id != 11u8 && !c.take(n * WASM_ENTRY_COST) { return false }
+    c.order = order
+    c.pos = pos
+    match id {
+        1u8 => c.type_section(s)?,
+        2u8 => c.import_section(s)?,
+        3u8 => c.function_section(s)?,
+        4u8 => {
+            let count: u64 = wasm_count(s, mut c.pos, "table", WASM_MAX_SEGMENTS, 3u64)?
+            for _ in 0u64..count { c.table_type(s)? }
+        },
+        5u8 => {
+            let count: u64 = wasm_count(s, mut c.pos, "memory", WASM_MAX_SEGMENTS, 2u64)?
+            for _ in 0u64..count { c.memory_type(s)? }
+        },
+        6u8 => {
+            let count: u64 = wasm_count(s, mut c.pos, "globals", WASM_MAX_ITEMS, 4u64)?
+            for _ in 0u64..count {
+                let g: WasmGlobal = c.global_type(s)?
+                c.const_expr(s, g.kind)?
+                c.globals.push(g)
+            }
+        },
+        7u8 => c.export_section(s)?,
+        8u8 => {
+            let at: u64 = c.pos
+            let f: u64 = wasm_u32(s, mut c.pos)?.to_u64()
+            if f >= c.funcs.len() { fail wasm_bad(at, "function index ${f} out of bounds (${c.funcs.len()} entries)") }
+            let t: WasmType = c.types[c.funcs[f].to_u64()]
+            if t.params != 0u32 || t.results != 0u32 { fail wasm_bad(at, "invalid start function: non-zero parameter or return count") }
+        },
+        9u8 => c.element_section(s)?,
+        12u8 => { c.data_count = .Some(wasm_count(s, mut c.pos, "data segments", WASM_MAX_SEGMENTS, 0u64)?.to_u32()) },
+        10u8 => {
+            let count: u64 = wasm_count(s, mut c.pos, "functions", WASM_MAX_ITEMS, 2u64)?
+            let want: u64 = c.funcs.len() - c.imported_funcs
+            if count != want { fail wasm_bad(c.pos, "function body count ${count} mismatch (${want} expected)") }
+            c.code_seen = true
+            c.bodies = count
+            c.code_end = end
+            return true
+        },
+        _ => c.data_section(s)?,
+    }
+    if c.pos != end { fail wasm_bad(c.pos, "section was shorter than expected size (${n} bytes expected, ${c.pos - (end - n)} decoded)") }
+    // The bytes of data segments are only skipped
+    c.work += if id == 11u8 { 64u64 } else { n }
+    true
+}
+
+priv fn WasmCheck.type_section(mut c: WasmCheck, b: [u8]) fails { WasmBad } {
+    let count: u64 = wasm_count(b, mut c.pos, "types", WASM_MAX_ITEMS, 3u64)?
+    c.types.reserve(count)
+    c.sig.reserve(b.len() - c.pos)
+    for _ in 0u64..count {
+        let at: u64 = c.pos
+        let form: u8 = wasm_u8(b, mut c.pos, "type kind")?
+        if form >= 0x4Eu8 && form <= 0x5Fu8 { fail wasm_bad(at, "type form 0x${wasm_hex(form)} is not supported (garbage collection)") }
+        if form != 0x60u8 { fail wasm_bad(at, "unknown type form: ${form}") }
+        let from: u32 = c.sig.len().to_u32()
+        let params: u64 = wasm_count(b, mut c.pos, "param", WASM_MAX_PARAMS, 1u64)?
+        for _ in 0u64..params { c.sig.push(wasm_value_type(b, mut c.pos)?) }
+        let results: u64 = wasm_count(b, mut c.pos, "return", WASM_MAX_PARAMS, 1u64)?
+        for _ in 0u64..results { c.sig.push(wasm_value_type(b, mut c.pos)?) }
+        c.types.push(WasmType { at: from, params: params.to_u32(), results: results.to_u32() })
+    }
+}
+
+priv fn WasmCheck.type_index(mut c: WasmCheck, b: [u8]) -> u32 fails { WasmBad } {
+    let at: u64 = c.pos
+    let t: u32 = wasm_u32(b, mut c.pos)?
+    if t.to_u64() >= c.types.len() { fail wasm_bad(at, "no signature at index ${t} (${c.types.len()} types)") }
+    t
+}
+
+priv fn WasmCheck.import_section(mut c: WasmCheck, b: [u8]) fails { WasmBad } {
+    let count: u64 = wasm_count(b, mut c.pos, "imports", WASM_MAX_LINKS, 4u64)?
+    for _ in 0u64..count {
+        let _ = wasm_name(b, mut c.pos, "module name")?
+        let _ = wasm_name(b, mut c.pos, "field name")?
+        let at: u64 = c.pos
+        match wasm_u8(b, mut c.pos, "kind")? {
+            0u8 => { c.funcs.push(c.type_index(b)?) },
+            1u8 => c.table_type(b)?,
+            2u8 => c.memory_type(b)?,
+            3u8 => { c.globals.push(c.global_type(b)?) },
+            4u8 => fail wasm_bad(at, "an imported tag is not supported (exceptions)"),
+            k => fail wasm_bad(at, "unknown import desc code 0x${wasm_hex(k)}"),
+        }
+    }
+    c.imported_funcs = c.funcs.len()
+}
+
+priv fn WasmCheck.function_section(mut c: WasmCheck, b: [u8]) fails { WasmBad } {
+    let count: u64 = wasm_count(b, mut c.pos, "functions", WASM_MAX_ITEMS, 1u64)?
+    if c.imported_funcs + count > WASM_MAX_ITEMS.to_u64() { fail wasm_bad(c.pos, "${c.imported_funcs + count} functions exceed the internal limit of ${WASM_MAX_ITEMS}") }
+    c.funcs.reserve(count)
+    for _ in 0u64..count { c.funcs.push(c.type_index(b)?) }
+}
+
+/// The least and the most that a table or memory holds, both at most `most`.
+priv fn WasmCheck.limits(mut c: WasmCheck, b: [u8], what: str, unit: str, most: u32) fails { WasmBad } {
+    let at: u64 = c.pos
+    let flags: u8 = wasm_u8(b, mut c.pos, "${what} limits flags")?
+    if flags == 2u8 || flags == 3u8 { fail wasm_bad(at, "a shared ${what} is not supported (threads)") }
+    if flags >= 4u8 && flags <= 7u8 { fail wasm_bad(at, "a ${what} with 64-bit addresses is not supported (memory64)") }
+    if flags > 1u8 { fail wasm_bad(at, "invalid ${what} limits flags 0x${wasm_hex(flags)}") }
+    let least_at: u64 = c.pos
+    let least: u32 = wasm_u32(b, mut c.pos)?
+    if least > most { fail wasm_bad(least_at, "initial ${what} size (${least} ${unit}) is larger than implementation limit (${most} ${unit})") }
+    if flags == 1u8 {
+        let top_at: u64 = c.pos
+        let top: u32 = wasm_u32(b, mut c.pos)?
+        if top > most { fail wasm_bad(top_at, "maximum ${what} size (${top} ${unit}) is larger than implementation limit (${most} ${unit})") }
+        if top < least { fail wasm_bad(top_at, "maximum ${what} size (${top} ${unit}) is lower than the initial (${least} ${unit})") }
+    }
+}
+
+priv fn WasmCheck.table_type(mut c: WasmCheck, b: [u8]) fails { WasmBad } {
+    if c.pos < b.len() && b[c.pos] == 0x40u8 { fail wasm_bad(c.pos, "a table with an initial value is not supported (typed references)") }
+    let t: u8 = wasm_ref_type(b, mut c.pos)?
+    if c.tables.len() >= WASM_MAX_SEGMENTS.to_u64() { fail wasm_bad(c.pos, "more than ${WASM_MAX_SEGMENTS} tables") }
+    // As in V8, whether there is room for so many shows when the table is made
+    c.limits(b, "table", "elements", std.u32.MAX)?
+    c.tables.push(t)
+}
+
+priv fn WasmCheck.memory_type(mut c: WasmCheck, b: [u8]) fails { WasmBad } {
+    if c.memories > 0u64 { fail wasm_bad(c.pos, "multiple memories are not supported") }
+    c.limits(b, "memory", "pages", WASM_MAX_PAGES)?
+    c.memories += 1
+}
+
+priv fn WasmCheck.global_type(mut c: WasmCheck, b: [u8]) -> WasmGlobal fails { WasmBad } {
+    let kind: u8 = wasm_value_type(b, mut c.pos)?
+    let at: u64 = c.pos
+    let flag: u8 = wasm_u8(b, mut c.pos, "mutability")?
+    if flag > 1u8 { fail wasm_bad(at, "invalid mutability bit bitmap: ${flag}") }
+    WasmGlobal { kind, writable: flag == 1u8 }
+}
+
+priv fn WasmCheck.function_index(mut c: WasmCheck, b: [u8]) -> u64 fails { WasmBad } {
+    let at: u64 = c.pos
+    let f: u64 = wasm_u32(b, mut c.pos)?.to_u64()
+    if f >= c.funcs.len() { fail wasm_bad(at, "function index ${f} out of bounds (${c.funcs.len()} entries)") }
+    f
+}
+
+/// Note that `ref.func` may name function `f`.
+priv fn WasmCheck.declare(mut c: WasmCheck, f: u64) {
+    // One byte for each function that has a place in the import or function section, so these have paid for it
+    if c.declared.is_empty() {
+        c.declared.reserve(c.funcs.len())
+        for _ in 0u64..c.funcs.len() { c.declared.push(false) }
+    }
+    c.declared[f] = true
+}
+
+/// A constant expression that gives a `want`.
+priv fn WasmCheck.const_expr(mut c: WasmCheck, b: [u8], want: u8) fails { WasmBad } {
+    // Each instruction pushes at most one type, so the section pays for all
+    c.stack.clear()
+    loop {
+        let at: u64 = c.pos
+        let op: u8 = wasm_u8(b, mut c.pos, "opcode")?
+        match op {
+            0x0Bu8 => {
+                if c.stack.len() != 1u64 { fail wasm_bad(at, "expected 1 elements on the stack for constant expression, found ${c.stack.len()}") }
+                if c.stack[0u64] != want { fail wasm_bad(at, "type error in constant expression[0] (expected ${wasm_type_name(want)}, got ${wasm_type_name(c.stack[0u64])})") }
+                c.stack.clear()
+                return
+            },
+            0x41u8 => {
+                wasm_skip_signed(b, mut c.pos, 32u64)?
+                c.stack.push(WT_I32)
+            },
+            0x42u8 => {
+                wasm_skip_signed(b, mut c.pos, 64u64)?
+                c.stack.push(WT_I64)
+            },
+            0x43u8 | 0x44u8 => {
+                let n: u64 = if op == 0x43u8 { 4u64 } else { 8u64 }
+                if n > b.len() - c.pos { fail wasm_bad(c.pos, "expected ${n} bytes, fell off end") }
+                c.pos += n
+                c.stack.push(if op == 0x43u8 { WT_F32 } else { WT_F64 })
+            },
+            0x23u8 => {
+                let g: u64 = wasm_u32(b, mut c.pos)?.to_u64()
+                if g >= c.globals.len() { fail wasm_bad(at + 1u64, "Invalid global index: ${g}") }
+                if c.globals[g].writable { fail wasm_bad(at + 1u64, "mutable globals cannot be used in constant expressions") }
+                c.stack.push(c.globals[g].kind)
+            },
+            0xD0u8 => { c.stack.push(wasm_null_type(b, mut c.pos)?) },
+            0xD2u8 => {
+                let f: u64 = c.function_index(b)?
+                c.declare(f)
+                c.stack.push(WT_FUNC)
+            },
+            0x6Au8 | 0x6Bu8 | 0x6Cu8 | 0x7Cu8 | 0x7Du8 | 0x7Eu8 => {
+                let t: u8 = if op < 0x70u8 { WT_I32 } else { WT_I64 }
+                let n: u64 = c.stack.len()
+                if n < 2u64 { fail wasm_bad(at, "not enough arguments on the stack for a constant expression (need 2, got ${n})") }
+                if c.stack[n - 1u64] != t || c.stack[n - 2u64] != t { fail wasm_bad(at, "type error in constant expression (expected ${wasm_type_name(t)})") }
+                let _ = c.stack.pop() catch { NotFound { .. } => t }
+            },
+            _ => fail wasm_bad(at, "opcode 0x${wasm_hex(op)} is not allowed in constant expressions"),
+        }
+    }
+}
+
+priv fn WasmCheck.export_section(mut c: WasmCheck, b: [u8]) fails { WasmBad } {
+    let count: u64 = wasm_count(b, mut c.pos, "exports", WASM_MAX_LINKS, 3u64)?
+    let names: Vec<WasmSpan> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let (from, to) = wasm_name(b, mut c.pos, "field name")?
+        names.push(WasmSpan { at: from.to_u32(), n: (to - from).to_u32() })
+        let at: u64 = c.pos
+        let kind: u8 = wasm_u8(b, mut c.pos, "kind")?
+        if kind == 0u8 {
+            let f: u64 = c.function_index(b)?
+            c.declare(f)
+            continue
+        }
+        let i: u64 = wasm_u32(b, mut c.pos)?.to_u64()
+        let (what, has) = match kind {
+            1u8 => ("table", c.tables.len()),
+            2u8 => ("memory", c.memories),
+            3u8 => ("global", c.globals.len()),
+            4u8 => fail wasm_bad(at, "an exported tag is not supported (exceptions)"),
+            _ => fail wasm_bad(at, "invalid export kind 0x${wasm_hex(kind)}"),
+        }
+        if i >= has { fail wasm_bad(at + 1u64, "${what} index ${i} out of bounds (${has} entries)") }
+    }
+    // Sorted, equal names are neighbours
+    names.sort_by() { x, y => wasm_compare(b, x, y) }
+    for i in 1u64..std.num.max(1u64, count) {
+        if wasm_compare(b, names[i - 1u64], names[i]) is .Equal {
+            let s: WasmSpan = names[i]
+            fail wasm_bad(s.at.to_u64(), "Duplicate export name '${std.text.from_utf8_slice(b[s.at.to_u64()..s.at.to_u64() + s.n.to_u64()]) ?? ""}'")
+        }
+    }
+}
+
+priv fn wasm_compare(b: [u8], x: WasmSpan, y: WasmSpan) -> Ordering {
+    for i in 0u64..std.num.min(x.n, y.n).to_u64() {
+        let p: u8 = b[x.at.to_u64() + i]
+        let q: u8 = b[y.at.to_u64() + i]
+        if p != q { return if p < q { .Less } else { .Greater } }
+    }
+    if x.n < y.n { .Less } else if x.n > y.n { .Greater } else { .Equal }
+}
+
+priv fn WasmCheck.element_section(mut c: WasmCheck, b: [u8]) fails { WasmBad } {
+    let count: u64 = wasm_count(b, mut c.pos, "segment", WASM_MAX_TABLE, 2u64)?
+    c.elems.reserve(count)
+    for _ in 0u64..count {
+        let at: u64 = c.pos
+        let flags: u32 = wasm_u32(b, mut c.pos)?
+        if flags > 7u32 { fail wasm_bad(at, "illegal flag value ${flags}") }
+        let passive: bool = flags & 1u32 != 0u32
+        let exprs: bool = flags & 4u32 != 0u32
+        let table: u64 = 0u64
+        let table_at: u64 = c.pos
+        if !passive {
+            if flags & 2u32 != 0u32 { table = wasm_u32(b, mut c.pos)?.to_u64() }
+            if table >= c.tables.len() { fail wasm_bad(table_at, "out of bounds table index ${table}") }
+            c.const_expr(b, WT_I32)?
+        }
+        let kind: u8 = WT_FUNC
+        if flags & 3u32 != 0u32 {
+            if exprs { kind = wasm_ref_type(b, mut c.pos)? } else {
+                let kind_at: u64 = c.pos
+                let k: u8 = wasm_u8(b, mut c.pos, "element kind")?
+                if k != 0u8 { fail wasm_bad(kind_at, "illegal element kind 0x${wasm_hex(k)}. Must be 0x00") }
+            }
+        }
+        if !passive && c.tables[table] != kind { fail wasm_bad(table_at, "Element segment of type ${wasm_type_name(kind)} is not a subtype of referenced table ${table} (type ${wasm_type_name(c.tables[table])})") }
+        let n: u64 = wasm_count(b, mut c.pos, "elements", WASM_MAX_TABLE, 1u64)?
+        for _ in 0u64..n {
+            if exprs { c.const_expr(b, kind)? } else {
+                let f: u64 = c.function_index(b)?
+                c.declare(f)
+            }
+        }
+        c.elems.push(kind)
+    }
+}
+
+priv fn WasmCheck.data_section(mut c: WasmCheck, b: [u8]) fails { WasmBad } {
+    let count: u64 = wasm_count(b, mut c.pos, "data segments", WASM_MAX_SEGMENTS, 2u64)?
+    c.data_seen = true
+    if c.data_count is .Some(n) && n.to_u64() != count { fail wasm_bad(c.pos, "number of data segments (${count}) does not match data segment count (${n})") }
+    for _ in 0u64..count {
+        let at: u64 = c.pos
+        let flags: u32 = wasm_u32(b, mut c.pos)?
+        if flags > 2u32 { fail wasm_bad(at, "illegal flag value ${flags}") }
+        if flags != 1u32 {
+            let m: u64 = if flags == 2u32 { wasm_u32(b, mut c.pos)?.to_u64() } else { 0u64 }
+            if m >= c.memories { fail wasm_bad(at, "invalid memory index: ${m}") }
+            c.const_expr(b, WT_I32)?
+        }
+        let n: u64 = wasm_u32(b, mut c.pos)?.to_u64()
+        if n > b.len() - c.pos { fail wasm_bad(c.pos, "expected ${n} bytes, fell off end") }
+        c.pos += n
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Function bodies
+// ---------------------------------------------------------------------------
+
+/// Twice as much stack and twice as many open blocks when either could run out. False when that has to be paid first.
+priv fn WasmCheck.make_stacks(mut c: WasmCheck) -> bool {
+    if c.sp + WASM_PUSH_ROOM > c.stack.len() {
+        let n: u64 = std.num.max(4_096u64, (c.sp + WASM_PUSH_ROOM) * 2u64)
+        if !c.take(n) { return false }
+        let more: Vec<u8> = Vec.with_capacity(n)
+        for i in 0u64..n { more.push(if i < c.sp { c.stack[i] } else { WT_ANY }) }
+        c.room += c.stack.len()
+        c.stack = move more
+    }
+    if c.depth >= c.frames.len() {
+        let n: u64 = std.num.max(64u64, c.depth * 2u64)
+        if !c.take(n * WASM_FRAME_BYTES) { return false }
+        let more: Vec<WasmFrame> = Vec.with_capacity(n)
+        let none: WasmSpan = WasmSpan { at: 0u32, n: 0u32 }
+        for i in 0u64..n { more.push(if i < c.depth { c.frames[i] } else { WasmFrame { height: 0u64, params: none, results: none, op: 0u8, dead: false } }) }
+        c.room += c.frames.len() * WASM_FRAME_BYTES
+        c.frames = move more
+    }
+    true
+}
+
+priv const WASM_FRAME_BYTES: u64 = 32u64
+
+/// The header of the body at `pos`: its length and locals. False when these have to wait for memory.
+priv fn WasmCheck.open_body(mut c: WasmCheck, b: [u8]) -> bool fails { WasmBad } {
+    let pos: u64 = c.pos
+    let size: u64 = wasm_u32(b, mut pos)?.to_u64()
+    if size > WASM_MAX_BODY { fail wasm_bad(c.pos, "size ${size} > maximum function size ${WASM_MAX_BODY}") }
+    if size > b.len() - pos { fail wasm_bad(pos, "expected ${size} bytes, fell off end") }
+    let end: u64 = pos + size
+    let body: [u8] = b[..end]
+    let f: u64 = c.funcs.len() - c.bodies
+    let t: WasmType = c.types[c.funcs[f].to_u64()]
+    // Once to count them, once to write them down
+    let groups_at: u64 = pos
+    let groups: u32 = wasm_u32(body, mut pos)?
+    let params: u64 = t.params.to_u64()
+    let total: u64 = 0u64
+    for _ in 0u32..groups {
+        let at: u64 = pos
+        let n: u64 = wasm_u32(body, mut pos)?.to_u64()
+        let _ = wasm_value_type(body, mut pos)?
+        total += n
+        if params + total > WASM_MAX_LOCALS { fail wasm_bad(at, "local count too large") }
+    }
+    let count: u64 = params + total
+    if count > c.locals.len() {
+        let n: u64 = std.num.max(256u64, std.num.min(count * 2u64, WASM_MAX_LOCALS))
+        if !c.take(n) { return false }
+        c.room += c.locals.len()
+        let more: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0u64..n { more.push(WT_ANY) }
+        c.locals = move more
+    }
+    for i in 0u64..params { c.locals[i] = c.sig[t.at.to_u64() + i] }
+    pos = groups_at
+    let _ = wasm_u32(body, mut pos)?
+    let at: u64 = params
+    for _ in 0u32..groups {
+        let n: u64 = wasm_u32(body, mut pos)?.to_u64()
+        let kind: u8 = wasm_value_type(body, mut pos)?
+        for i in at..at + n { c.locals[i] = kind }
+        at += n
+    }
+    c.local_count = count
+    c.sp = 0
+    c.depth = 0
+    if !c.make_stacks() { return false }
+    let none: WasmSpan = WasmSpan { at: 0u32, n: 0u32 }
+    c.frames[0u64] = WasmFrame { height: 0u64, params: none, results: WasmSpan { at: t.at + t.params, n: t.results }, op: 0x02u8, dead: false }
+    c.depth = 1
+    c.work += 8u64 + (pos - c.pos) + total / 16u64
+    c.pos = pos
+    c.body_end = end
+    c.bodies -= 1
+    true
+}
+
+// How a plain instruction works, in the low byte of its entry. The next byte is the type it takes, the one above
+// the type it gives; loads and stores have the most their alignment can be in the top byte.
+priv const WP_ONE: u32 = 1u32       // takes one value, gives one
+priv const WP_TWO: u32 = 2u32       // takes two of one type, gives one
+priv const WP_LOAD: u32 = 3u32
+priv const WP_STORE: u32 = 4u32
+
+priv fn wasm_plain(how: u32, takes: u8, gives: u8, align: u32) -> u32 { how | takes.to_u32() << 8 | gives.to_u32() << 16 | align << 24 }
+
+/// For each first byte of an instruction the entry described above, 0 for those that need more than that.
+priv fn wasm_plain_ops() -> Vec<u32> {
+    let ops: Vec<u32> = Vec.with_capacity(256u64)
+    for op in 0u32..256u32 {
+        ops.push(match op.to_u8() {
+            0x28u8 => wasm_plain(WP_LOAD, WT_I32, WT_I32, 2u32),
+            0x29u8 => wasm_plain(WP_LOAD, WT_I32, WT_I64, 3u32),
+            0x2Au8 => wasm_plain(WP_LOAD, WT_I32, WT_F32, 2u32),
+            0x2Bu8 => wasm_plain(WP_LOAD, WT_I32, WT_F64, 3u32),
+            0x2Cu8 | 0x2Du8 => wasm_plain(WP_LOAD, WT_I32, WT_I32, 0u32),
+            0x2Eu8 | 0x2Fu8 => wasm_plain(WP_LOAD, WT_I32, WT_I32, 1u32),
+            0x30u8 | 0x31u8 => wasm_plain(WP_LOAD, WT_I32, WT_I64, 0u32),
+            0x32u8 | 0x33u8 => wasm_plain(WP_LOAD, WT_I32, WT_I64, 1u32),
+            0x34u8 | 0x35u8 => wasm_plain(WP_LOAD, WT_I32, WT_I64, 2u32),
+            0x36u8 => wasm_plain(WP_STORE, WT_I32, 0u8, 2u32),
+            0x37u8 => wasm_plain(WP_STORE, WT_I64, 0u8, 3u32),
+            0x38u8 => wasm_plain(WP_STORE, WT_F32, 0u8, 2u32),
+            0x39u8 => wasm_plain(WP_STORE, WT_F64, 0u8, 3u32),
+            0x3Au8 => wasm_plain(WP_STORE, WT_I32, 0u8, 0u32),
+            0x3Bu8 => wasm_plain(WP_STORE, WT_I32, 0u8, 1u32),
+            0x3Cu8 => wasm_plain(WP_STORE, WT_I64, 0u8, 0u32),
+            0x3Du8 => wasm_plain(WP_STORE, WT_I64, 0u8, 1u32),
+            0x3Eu8 => wasm_plain(WP_STORE, WT_I64, 0u8, 2u32),
+            0x45u8 => wasm_plain(WP_ONE, WT_I32, WT_I32, 0u32),
+            0x50u8 => wasm_plain(WP_ONE, WT_I64, WT_I32, 0u32),
+            x if x >= 0x46u8 && x <= 0x4Fu8 => wasm_plain(WP_TWO, WT_I32, WT_I32, 0u32),
+            x if x >= 0x51u8 && x <= 0x5Au8 => wasm_plain(WP_TWO, WT_I64, WT_I32, 0u32),
+            x if x >= 0x5Bu8 && x <= 0x60u8 => wasm_plain(WP_TWO, WT_F32, WT_I32, 0u32),
+            x if x >= 0x61u8 && x <= 0x66u8 => wasm_plain(WP_TWO, WT_F64, WT_I32, 0u32),
+            x if x >= 0x67u8 && x <= 0x69u8 => wasm_plain(WP_ONE, WT_I32, WT_I32, 0u32),
+            x if x >= 0x6Au8 && x <= 0x78u8 => wasm_plain(WP_TWO, WT_I32, WT_I32, 0u32),
+            x if x >= 0x79u8 && x <= 0x7Bu8 => wasm_plain(WP_ONE, WT_I64, WT_I64, 0u32),
+            x if x >= 0x7Cu8 && x <= 0x8Au8 => wasm_plain(WP_TWO, WT_I64, WT_I64, 0u32),
+            x if x >= 0x8Bu8 && x <= 0x91u8 => wasm_plain(WP_ONE, WT_F32, WT_F32, 0u32),
+            x if x >= 0x92u8 && x <= 0x98u8 => wasm_plain(WP_TWO, WT_F32, WT_F32, 0u32),
+            x if x >= 0x99u8 && x <= 0x9Fu8 => wasm_plain(WP_ONE, WT_F64, WT_F64, 0u32),
+            x if x >= 0xA0u8 && x <= 0xA6u8 => wasm_plain(WP_TWO, WT_F64, WT_F64, 0u32),
+            0xA7u8 => wasm_plain(WP_ONE, WT_I64, WT_I32, 0u32),
+            0xA8u8 | 0xA9u8 | 0xBCu8 => wasm_plain(WP_ONE, WT_F32, WT_I32, 0u32),
+            0xAAu8 | 0xABu8 => wasm_plain(WP_ONE, WT_F64, WT_I32, 0u32),
+            0xACu8 | 0xADu8 => wasm_plain(WP_ONE, WT_I32, WT_I64, 0u32),
+            0xAEu8 | 0xAFu8 => wasm_plain(WP_ONE, WT_F32, WT_I64, 0u32),
+            0xB0u8 | 0xB1u8 | 0xBDu8 => wasm_plain(WP_ONE, WT_F64, WT_I64, 0u32),
+            0xB2u8 | 0xB3u8 | 0xBEu8 => wasm_plain(WP_ONE, WT_I32, WT_F32, 0u32),
+            0xB4u8 | 0xB5u8 => wasm_plain(WP_ONE, WT_I64, WT_F32, 0u32),
+            0xB6u8 => wasm_plain(WP_ONE, WT_F64, WT_F32, 0u32),
+            0xB7u8 | 0xB8u8 => wasm_plain(WP_ONE, WT_I32, WT_F64, 0u32),
+            0xB9u8 | 0xBAu8 | 0xBFu8 => wasm_plain(WP_ONE, WT_I64, WT_F64, 0u32),
+            0xBBu8 => wasm_plain(WP_ONE, WT_F32, WT_F64, 0u32),
+            0xC0u8 | 0xC1u8 => wasm_plain(WP_ONE, WT_I32, WT_I32, 0u32),
+            0xC2u8 | 0xC3u8 | 0xC4u8 => wasm_plain(WP_ONE, WT_I64, WT_I64, 0u32),
+            _ => 0u32,
+        })
+    }
+    ops
+}
+
+/// Take a value of type `want` (`WT_ANY` for any) from the stack of the innermost block, and say what it was.
+priv fn WasmCheck.pop(mut c: WasmCheck, at: u64, want: u8) -> u8 fails { WasmBad } {
+    let f: WasmFrame = c.frames[c.depth - 1u64]
+    if c.sp == f.height {
+        if f.dead { return want }
+        fail wasm_bad(at, if want == WT_ANY { "not enough arguments on the stack" } else { "not enough arguments on the stack (expected ${wasm_type_name(want)})" })
+    }
+    let t: u8 = c.stack[c.sp - 1u64]
+    if t != want && t != WT_ANY && want != WT_ANY { fail wasm_bad(at, "expected type ${wasm_type_name(want)}, found type ${wasm_type_name(t)}") }
+    c.sp -= 1
+    if t == WT_ANY { want } else { t }
+}
+
+@inline(always)
+priv fn WasmCheck.push(mut c: WasmCheck, t: u8) {
+    c.stack[c.sp] = t
+    c.sp += 1
+}
+
+/// Does the innermost block have exactly these types on its stack?
+@inline(always)
+priv fn WasmCheck.holds(c: WasmCheck, s: WasmSpan) -> bool {
+    let n: u64 = s.n.to_u64()
+    if c.sp < c.frames[c.depth - 1u64].height + n { return false }
+    for i in 0u64..n { if c.stack[c.sp - n + i] != c.sig[s.at.to_u64() + i] { return false } }
+    true
+}
+
+@inline(always)
+priv fn WasmCheck.pop_all(mut c: WasmCheck, at: u64, s: WasmSpan) fails { WasmBad } {
+    if c.holds(s) { c.sp -= s.n.to_u64() } else { c.pop_each(at, s)? }
+}
+
+@inline(never)
+priv fn WasmCheck.pop_each(mut c: WasmCheck, at: u64, s: WasmSpan) fails { WasmBad } {
+    for i in 0u32..s.n { let _ = c.pop(at, c.sig[(s.at + (s.n - 1u32 - i)).to_u64()])? }
+}
+
+@inline(always)
+priv fn WasmCheck.push_all(mut c: WasmCheck, s: WasmSpan) {
+    for i in 0u64..s.n.to_u64() { c.stack[c.sp + i] = c.sig[s.at.to_u64() + i] }
+    c.sp += s.n.to_u64()
+}
+
+/// What follows cannot be reached.
+@inline(always)
+priv fn WasmCheck.leave(mut c: WasmCheck) {
+    c.sp = c.frames[c.depth - 1u64].height
+    c.frames[c.depth - 1u64].dead = true
+}
+
+/// The types that a jump to block `d`, counted from the innermost one, needs.
+@inline(always)
+priv fn WasmCheck.label(c: WasmCheck, at: u64, d: u32) -> WasmSpan fails { WasmBad } {
+    if d.to_u64() >= c.depth { fail wasm_bad(at, "invalid branch depth: ${d}") }
+    let f: WasmFrame = c.frames[c.depth - 1u64 - d.to_u64()]
+    if f.op == 0x03u8 { f.params } else { f.results }
+}
+
+/// The type of a block: what it takes and gives.
+priv fn wasm_block_type(c: WasmCheck, b: [u8], mut pos: u64) -> (WasmSpan, WasmSpan) fails { WasmBad } {
+    let none: WasmSpan = WasmSpan { at: 0u32, n: 0u32 }
+    if pos >= b.len() { fail wasm_bad(pos, "expected 1 byte (block type)") }
+    let x: u8 = b[pos]
+    if x == 0x40u8 {
+        pos += 1
+        return (none, none)
+    }
+    if x > 0x40u8 && x < 0x80u8 {
+        let t: u8 = wasm_value_type(b, mut pos)?
+        // `sig` starts with these
+        return (none, WasmSpan { at: if t >= WT_F64 { (WT_I32 - t).to_u32() } else if t == WT_FUNC { 4u32 } else { 5u32 }, n: 1u32 })
+    }
+    let at: u64 = pos
+    let i: i64 = wasm_signed_long(b, mut pos, 33u64)?
+    // V8 reads the longer forms of the empty type too
+    if i == -64i64 { return (none, none) }
+    if i < 0i64 { fail wasm_bad(at, "invalid block type ${i}") }
+    if i.to_u64() >= c.types.len() { fail wasm_bad(at, "block type index ${i} is not a signature definition") }
+    let t: WasmType = c.types[i.to_u64()]
+    (WasmSpan { at: t.at, n: t.params }, WasmSpan { at: t.at + t.params, n: t.results })
+}
+
+/// A block, loop or `if` begins.
+priv fn WasmCheck.open_block(mut c: WasmCheck, b: [u8], mut pos: u64, op: u8) fails { WasmBad } {
+    let at: u64 = pos - 1u64
+    let (params, results) = wasm_block_type(c, b, mut pos)?
+    if op == 0x04u8 { let _ = c.pop(at, WT_I32)? }
+    c.pop_all(at, params)?
+    c.frames[c.depth] = WasmFrame { height: c.sp, params, results, op, dead: false }
+    c.depth += 1
+    c.push_all(params)
+}
+
+/// The end of the innermost block, or of the first part of an `if`: its results are there and nothing else is.
+@inline(always)
+priv fn WasmCheck.close_arm(mut c: WasmCheck, at: u64) fails { WasmBad } {
+    let f: WasmFrame = c.frames[c.depth - 1u64]
+    if c.sp == f.height + f.results.n.to_u64() && c.holds(f.results) { return }
+    c.pop_each(at, f.results)?
+    if c.sp != f.height { fail wasm_bad(at, "expected ${f.results.n} elements on the stack for fallthru, found ${c.sp - f.height + f.results.n.to_u64()}") }
+    c.push_all(f.results)
+}
+
+priv fn WasmCheck.same_types(c: WasmCheck, x: WasmSpan, y: WasmSpan) -> bool {
+    if x.n != y.n { return false }
+    for i in 0u32..x.n { if c.sig[(x.at + i).to_u64()] != c.sig[(y.at + i).to_u64()] { return false } }
+    true
+}
+
+priv fn WasmCheck.table_index(c: WasmCheck, b: [u8], mut pos: u64) -> u8 fails { WasmBad } {
+    let at: u64 = pos
+    let t: u64 = wasm_u32(b, mut pos)?.to_u64()
+    if t >= c.tables.len() { fail wasm_bad(at, "table index ${t} out of range (${c.tables.len()} tables)") }
+    c.tables[t]
+}
+
+priv fn WasmCheck.need_memory(c: WasmCheck, at: u64) fails { WasmBad } {
+    if c.memories == 0u64 { fail wasm_bad(at, "memory index 0 exceeds number of declared memories (0)") }
+}
+
+/// The byte that stands for the one memory there can be.
+priv fn WasmCheck.memory_index(c: WasmCheck, b: [u8], mut pos: u64) fails { WasmBad } {
+    let at: u64 = pos
+    let m: u32 = wasm_u32(b, mut pos)?
+    if m != 0u32 { fail wasm_bad(at, "expected memory index 0, found ${m}") }
+    c.need_memory(at)?
+}
+
+/// Check the open body in `b`, which ends where the body does, from `c.pos` on. True at its end, false when the stacks
+/// have to grow or this has gone on for a while.
+priv fn wasm_check_body(mut c: WasmCheck, b: [u8]) -> bool fails { WasmBad } {
+    let pos: u64 = c.pos
+    let stop: u64 = pos + WASM_SLICE
+    while pos < b.len() {
+        if pos >= stop || c.sp + WASM_PUSH_ROOM > c.stack.len() || c.depth >= c.frames.len() {
+            c.pos = pos
+            return false
+        }
+        let at: u64 = pos
+        let op: u8 = b[pos]
+        pos += 1
+        let plain: u32 = c.plain[op.to_u64()]
+        if plain != 0u32 {
+            let takes: u8 = (plain >> 8 & 255u32).to_u8()
+            let gives: u8 = (plain >> 16 & 255u32).to_u8()
+            let how: u32 = plain & 255u32
+            if how >= WP_LOAD {
+                let align: u32 = wasm_u32(b, mut pos)?
+                if align > plain >> 24 { fail wasm_bad(at + 1u64, "invalid alignment; expected maximum alignment is ${plain >> 24}, actual alignment is ${align}") }
+                wasm_offset(b, mut pos)?
+                if c.memories == 0u64 { c.need_memory(at + 1u64)? }
+            }
+            // A block has at least what lies above its height, so the ordinary case needs no more than this
+            let base: u64 = c.frames[c.depth - 1u64].height
+            if how == WP_TWO {
+                if c.sp >= base + 2u64 && c.stack[c.sp - 1u64] == takes && c.stack[c.sp - 2u64] == takes { c.sp -= 2 } else {
+                    let _ = c.pop(at, takes)?
+                    let _ = c.pop(at, takes)?
+                }
+            } else {
+                if c.sp > base && c.stack[c.sp - 1u64] == takes { c.sp -= 1 } else { let _ = c.pop(at, takes)? }
+                if how == WP_STORE {
+                    let _ = c.pop(at, WT_I32)?
+                    continue
+                }
+            }
+            c.push(gives)
+            continue
+        }
+        match op {
+            0x20u8 | 0x21u8 | 0x22u8 => {
+                let i: u64 = wasm_u32(b, mut pos)?.to_u64()
+                if i >= c.local_count { fail wasm_bad(at + 1u64, "invalid local index: ${i}") }
+                let t: u8 = c.locals[i]
+                if op != 0x20u8 { let _ = c.pop(at, t)? }
+                if op != 0x21u8 { c.push(t) }
+            },
+            0x41u8 => {
+                wasm_skip_signed(b, mut pos, 32u64)?
+                c.push(WT_I32)
+            },
+            0x42u8 => {
+                wasm_skip_signed(b, mut pos, 64u64)?
+                c.push(WT_I64)
+            },
+            0x43u8 | 0x44u8 => {
+                let n: u64 = if op == 0x43u8 { 4u64 } else { 8u64 }
+                if n > b.len() - pos { fail wasm_bad(pos, "expected ${n} bytes, fell off end") }
+                pos += n
+                c.push(if op == 0x43u8 { WT_F32 } else { WT_F64 })
+            },
+            0x00u8 => c.leave(),
+            0x01u8 => {},
+            0x02u8 | 0x03u8 | 0x04u8 => c.open_block(b, mut pos, op)?,
+            0x05u8 => {
+                let f: WasmFrame = c.frames[c.depth - 1u64]
+                if f.op != 0x04u8 { fail wasm_bad(at, "else does not match an if") }
+                c.close_arm(at)?
+                c.sp = f.height
+                c.frames[c.depth - 1u64].op = op
+                c.frames[c.depth - 1u64].dead = false
+                c.push_all(f.params)
+            },
+            0x0Bu8 => {
+                c.close_arm(at)?
+                let f: WasmFrame = c.frames[c.depth - 1u64]
+                if f.op == 0x04u8 && !c.same_types(f.params, f.results) { fail wasm_bad(at, "type error in fallthru: an if without else has to give what it takes") }
+                c.depth -= 1
+                if c.depth == 0u64 {
+                    if pos != b.len() { fail wasm_bad(pos, "operators remaining after end of function") }
+                    c.pos = pos
+                    return true
+                }
+            },
+            0x0Cu8 => {
+                let d: u32 = wasm_u32(b, mut pos)?
+                c.pop_all(at, c.label(at + 1u64, d)?)?
+                c.leave()
+            },
+            0x0Du8 => {
+                let d: u32 = wasm_u32(b, mut pos)?
+                let s: WasmSpan = c.label(at + 1u64, d)?
+                let _ = c.pop(at, WT_I32)?
+                if s.n != 0u32 {
+                    c.pop_all(at, s)?
+                    c.push_all(s)
+                }
+            },
+            0x0Eu8 => {
+                wasm_br_table(mut c, b, mut pos)?
+                // It can compare many types for each of its bytes, so what waits is asked again after it
+                stop = pos
+            },
+            0x0Fu8 => {
+                c.pop_all(at, c.frames[0u64].results)?
+                c.leave()
+            },
+            0x10u8 | 0x11u8 => {
+                let i: u64 = wasm_u32(b, mut pos)?.to_u64()
+                let t: WasmType = if op == 0x10u8 {
+                    if i >= c.funcs.len() { fail wasm_bad(at + 1u64, "function index #${i} is out of bounds") }
+                    c.types[c.funcs[i].to_u64()]
+                } else {
+                    if i >= c.types.len() { fail wasm_bad(at + 1u64, "invalid signature index: #${i}") }
+                    let table_at: u64 = pos
+                    if c.table_index(b, mut pos)? != WT_FUNC { fail wasm_bad(table_at, "call_indirect: immediate table is not of function type") }
+                    let _ = c.pop(at, WT_I32)?
+                    c.types[i]
+                }
+                c.pop_all(at, WasmSpan { at: t.at, n: t.params })?
+                c.push_all(WasmSpan { at: t.at + t.params, n: t.results })
+                let many: u64 = (t.params + t.results).to_u64()
+                if many > 16u64 {
+                    c.work += many
+                    stop -= std.num.min(many, stop - at)
+                }
+            },
+            0x1Au8 => { let _ = c.pop(at, WT_ANY)? },
+            0x1Bu8 => {
+                let _ = c.pop(at, WT_I32)?
+                let x: u8 = c.pop(at, WT_ANY)?
+                let y: u8 = c.pop(at, x)?
+                if wasm_is_ref(x) || wasm_is_ref(y) { fail wasm_bad(at, "select without type is restricted to number and simd types") }
+                c.push(y)
+            },
+            0x1Cu8 => {
+                let n: u32 = wasm_u32(b, mut pos)?
+                if n != 1u32 { fail wasm_bad(at + 1u64, "Invalid number of types. Select accepts exactly one type") }
+                let t: u8 = wasm_value_type(b, mut pos)?
+                let _ = c.pop(at, WT_I32)?
+                let _ = c.pop(at, t)?
+                let _ = c.pop(at, t)?
+                c.push(t)
+            },
+            0x23u8 | 0x24u8 => {
+                let i: u64 = wasm_u32(b, mut pos)?.to_u64()
+                if i >= c.globals.len() { fail wasm_bad(at + 1u64, "Invalid global index: ${i}") }
+                let g: WasmGlobal = c.globals[i]
+                if op == 0x23u8 { c.push(g.kind) } else {
+                    if !g.writable { fail wasm_bad(at, "immutable global #${i} cannot be assigned") }
+                    let _ = c.pop(at, g.kind)?
+                }
+            },
+            0x25u8 => {
+                let t: u8 = c.table_index(b, mut pos)?
+                let _ = c.pop(at, WT_I32)?
+                c.push(t)
+            },
+            0x26u8 => {
+                let t: u8 = c.table_index(b, mut pos)?
+                let _ = c.pop(at, t)?
+                let _ = c.pop(at, WT_I32)?
+            },
+            0x3Fu8 | 0x40u8 => {
+                c.memory_index(b, mut pos)?
+                if op == 0x40u8 { let _ = c.pop(at, WT_I32)? }
+                c.push(WT_I32)
+            },
+            0xD0u8 => c.push(wasm_null_type(b, mut pos)?),
+            0xD1u8 => {
+                let t: u8 = c.pop(at, WT_ANY)?
+                if t != WT_ANY && !wasm_is_ref(t) { fail wasm_bad(at, "ref.is_null[0] expected reference type, found ${wasm_type_name(t)}") }
+                c.push(WT_I32)
+            },
+            0xD2u8 => {
+                let i: u64 = wasm_u32(b, mut pos)?.to_u64()
+                if i >= c.funcs.len() { fail wasm_bad(at + 1u64, "function index #${i} is out of bounds") }
+                if c.declared.is_empty() || !c.declared[i] { fail wasm_bad(at + 1u64, "undeclared reference to function #${i}") }
+                c.push(WT_FUNC)
+            },
+            0xFCu8 => wasm_check_long(mut c, b, mut pos)?,
+            _ => fail wasm_bad(at, wasm_no_such_op(op)),
+        }
+    }
+    c.pos = pos
+    fail wasm_bad(pos, "function body must end with \"end\" opcode")
+}
+
+priv fn wasm_no_such_op(op: u8) -> str {
+    let of: str = match op {
+        0x06u8 | 0x07u8 | 0x08u8 | 0x09u8 | 0x0Au8 | 0x18u8 | 0x19u8 | 0x1Fu8 => "exceptions",
+        0x12u8 | 0x13u8 => "tail calls",
+        0x14u8 | 0x15u8 | 0xD3u8 | 0xD4u8 | 0xD5u8 | 0xD6u8 => "typed references",
+        0xFBu8 => "garbage collection",
+        0xFDu8 => "SIMD",
+        0xFEu8 => "threads",
+        _ => return "invalid opcode 0x${wasm_hex(op)}",
+    }
+    "opcode 0x${wasm_hex(op)} is not supported (${of})"
+}
+
+/// `br_table`, with `pos` behind its opcode.
+@inline(never)
+priv fn wasm_br_table(mut c: WasmCheck, b: [u8], mut pos: u64) fails { WasmBad } {
+    let at: u64 = pos - 1u64
+    let n: u32 = wasm_u32(b, mut pos)?
+    if n > WASM_MAX_BR_TABLE { fail wasm_bad(at + 1u64, "invalid table count (> max br_table size): ${n}") }
+    if n.to_u64() >= b.len() - pos { fail wasm_bad(at + 1u64, "a br_table with ${n} targets does not fit into the function") }
+    let _ = c.pop(at, WT_I32)?
+    let arity: Option<u32> = .None
+    let last: Option<u32> = .None
+    for _ in 0u32..n + 1u32 {
+        let target_at: u64 = pos
+        let d: u32 = wasm_u32(b, mut pos)?
+        // Neighbours often go to the same place
+        if last == .Some(d) { continue }
+        last = .Some(d)
+        let s: WasmSpan = c.label(target_at, d)?
+        if (arity ?? s.n) != s.n { fail wasm_bad(target_at, "br_table: label arity inconsistent with previous ${arity ?? 0u32}") }
+        arity = .Some(s.n)
+        if s.n == 0u32 || c.holds(s) { continue }
+        // Take them only to look: below them the stack keeps what the next target sees
+        let sp: u64 = c.sp
+        c.work += s.n.to_u64()
+        c.pop_each(target_at, s)?
+        c.sp = sp
+    }
+    c.leave()
+}
+
+/// The instructions that start with 0xFC, with `pos` behind that byte.
+@inline(never)
+priv fn wasm_check_long(mut c: WasmCheck, b: [u8], mut pos: u64) fails { WasmBad } {
+    let at: u64 = pos - 1u64
+    let op: u32 = wasm_u32(b, mut pos)?
+    match op {
+        0u32 | 1u32 | 2u32 | 3u32 | 4u32 | 5u32 | 6u32 | 7u32 => {
+            let _ = c.pop(at, if op & 2u32 == 0u32 { WT_F32 } else { WT_F64 })?
+            c.push(if op < 4u32 { WT_I32 } else { WT_I64 })
+            return
+        },
+        8u32 | 9u32 => {
+            let i_at: u64 = pos
+            let i: u32 = wasm_u32(b, mut pos)?
+            let .Some(n) = c.data_count else { fail wasm_bad(i_at, "data count section required") }
+            if i >= n { fail wasm_bad(i_at, "invalid data segment index: ${i}") }
+            if op == 9u32 { return }
+            c.memory_index(b, mut pos)?
+        },
+        10u32 => {
+            c.memory_index(b, mut pos)?
+            c.memory_index(b, mut pos)?
+        },
+        11u32 => c.memory_index(b, mut pos)?,
+        12u32 | 13u32 => {
+            let i_at: u64 = pos
+            let i: u64 = wasm_u32(b, mut pos)?.to_u64()
+            if i >= c.elems.len() { fail wasm_bad(i_at, "invalid element segment index: ${i}") }
+            if op == 13u32 { return }
+            let t: u8 = c.table_index(b, mut pos)?
+            if t != c.elems[i] { fail wasm_bad(i_at, "table.init: type mismatch between table (${wasm_type_name(t)}) and element segment ${i} (${wasm_type_name(c.elems[i])})") }
+        },
+        14u32 => {
+            let to: u8 = c.table_index(b, mut pos)?
+            let from: u8 = c.table_index(b, mut pos)?
+            if to != from { fail wasm_bad(at, "table.copy: table of ${wasm_type_name(from)} is not a super-type of ${wasm_type_name(to)}") }
+        },
+        15u32 => {
+            let t: u8 = c.table_index(b, mut pos)?
+            let _ = c.pop(at, WT_I32)?
+            let _ = c.pop(at, t)?
+            c.push(WT_I32)
+            return
+        },
+        16u32 => {
+            let _ = c.table_index(b, mut pos)?
+            c.push(WT_I32)
+            return
+        },
+        17u32 => {
+            let t: u8 = c.table_index(b, mut pos)?
+            let _ = c.pop(at, WT_I32)?
+            let _ = c.pop(at, t)?
+            let _ = c.pop(at, WT_I32)?
+            return
+        },
+        _ => fail wasm_bad(at, "invalid numeric opcode 0xfc ${op}"),
+    }
+    // The bulk operations take three numbers
+    for _ in 0u64..3u64 { let _ = c.pop(at, WT_I32)? }
+}
