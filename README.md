@@ -565,7 +565,33 @@ With this option **you promise what the compiler cannot see**. If any of it is n
 
 The function that is called must take no arguments, call no other function, and compute one number from its own `var` variables. The others are checked for syntax but left out. The script can have at most 64 KB. **Loops are not metered:** a loop that never ends in the script never ends in the program, and nothing stops it.
 
-If there is no program, the exit code is 1, the output file stays as it was, and nothing has run. `bloodjs` does not try another way by itself. The start of stderr says why:
+`--fresh-node-timed` takes its place for scripts that do several things in order: call functions that call each other, print numbers with `console.error` anywhere and `console.log` outside of functions, read `performance.now()`, and stop with an `Error`:
+
+```js
+// steps.js
+var start = performance.now(), steps = {};
+steps.half = function (x) { if (x < 1) throw Error('too small'); return x / 2 };
+function run(n) { for (var i = 1; i < n; i++) console.error(steps.half(i)); return n }
+console.log(run(3));                       // 3, after 0.5 and 1 on stderr
+console.error(performance.now() - start);  // some milliseconds
+```
+
+```sh
+./bloodjs --aot-program --fresh-node-timed steps.js -o ../calc/main.blood
+```
+
+You promise all of the above, and more:
+
+- The global `Error` and how it captures a stack are untouched, and nothing handles or watches uncaught exceptions.
+- `performance.now`, `console.log`, and `console.error` are Node's own, and looking them up has no effect.
+- Both output streams work. If stderr cannot be written, **the program stops there with an error, while Node goes on**.
+- The clock of the system never goes back.
+
+The program differs from Node in two things you can see. `performance.now()` counts milliseconds from the start of the program, not of Node, and with another resolution, so only differences between two reads mean something. And for an uncaught `Error`, stderr gets `Error: ` and the message, without the place in the script and the stack. The exit code is 1, as in Node. The throw has to be `if (…) throw Error('text')` in a function.
+
+Loops and calls are not metered here either, so this too is **only for scripts you trust**. Use one of the two options, not both. `bloodjs` never tries the other, and each takes some scripts that the other refuses.
+
+With either option, if there is no program, the exit code is 1, the output file stays as it was, and nothing has run. `bloodjs` does not try another way by itself. The start of stderr says why:
 
 | Stderr starts with | Meaning |
 |---|---|
@@ -576,7 +602,7 @@ If there is no program, the exit code is 1, the output file stays as it was, and
 
 `AOT_SYNTAX` is only said with a proof that does not rest on the parser's refusal, and there are two: brackets that do not match, and one name that `let`, `const`, or `class` declares twice in the same block. A `/` that divides or starts a regular expression ends the search, because the parser can take one for the other: brackets count only before the first of them, and names only in a script without any.
 
-**Every other refusal by the parser is `AOT_UNCLASSIFIED`**, and that includes many real errors, such as a `break` outside of a loop. The parser knows only strict syntax, does not know all of the newest, and refuses HTML-like comments and code that is nested too deeply. Without `--fresh-node`, refusals have no such prefix.
+**Every other refusal by the parser is `AOT_UNCLASSIFIED`**, and that includes many real errors, such as a `break` outside of a loop. The parser knows only strict syntax, does not know all of the newest, and refuses HTML-like comments and code that is nested too deeply. Without one of the two options, refusals have no such prefix.
 
 Build the JIT for your machine and run its benchmarks:
 
