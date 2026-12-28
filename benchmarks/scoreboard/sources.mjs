@@ -92,6 +92,20 @@ export function kernelScript() {
 `;
 }
 
+export const buildControls = {BLOOD_OBJ_CACHE: '0', BLOOD_TOOLCHAIN: null, BLOOD_TOOLCHAIN_ACTIVE: null, BLOOD_CPU: null};
+
+export function pinnedBlood(cwd, command = 'blood') {
+  const env = {...process.env};
+  for (const [key, value] of Object.entries(buildControls)) {
+    if (value === null) delete env[key];
+    else env[key] = value;
+  }
+  const pin = /toolchain:\s*"([^"]+)"/.exec(workspace(['.']))[1];
+  const version = execFileSync(command, ['--version'], {cwd, env, encoding: 'utf8', timeout: 120000}).trim();
+  assert.equal(/^blood\s+(\S+)/.exec(version)?.[1], pin, `expected Blood ${pin}, got ${version}`);
+  return {env, version};
+}
+
 export function buildNative(work) {
   const bench = input('bench.blood');
   const seed = bench.slice(bench.indexOf('priv fn mk_aot_buf'), bench.indexOf('/// Time one compiled kernel'));
@@ -107,7 +121,7 @@ export function buildNative(work) {
   writeFileSync(join(work, 'package.blood'), 'Package { name: "bloodjs" }\n');
   writeFileSync(join(work, 'workspace.blood'), workspace(['.']));
   const args = ['build', 'bloodjs.main', '--opt', '3', '--lto', 'thin', '-o', './matched'];
-  execFileSync('blood', args, {cwd: work, stdio: ['ignore', 2, 2]});
-  return {blood: execFileSync('blood', ['--version'], {cwd: work, encoding: 'utf8'}).trim(),
-    args, driver: hash(driver), kernels: hash(kernels)};
+  const {env, version} = pinnedBlood(work);
+  execFileSync('blood', args, {cwd: work, env, stdio: ['ignore', 2, 2]});
+  return {blood: version, buildControls, args, driver: hash(driver), kernels: hash(kernels)};
 }
