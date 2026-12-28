@@ -419,7 +419,7 @@ The VM supports `new.target` and subclasses of typed arrays, `Map`, `Set`, `Weak
 - **Methods:** `Promise.withResolvers`, `Promise.try`, `Array.fromAsync`, and `Error.captureStackTrace`
 - **RegExp:** the `v` flag
 - **Left out for safety:** `eval`, `import()`, and making functions from text. `Function` exists for `instanceof`, `f.constructor`, and its prototype, but calling it, with or without `new`, throws an `EvalError`, as do the constructors of async functions and generators
-- **Left out because new code doesn't use them:** sloppy mode, `with`, `__defineGetter__` and its three relatives, `getYear`, `setYear`, and `toGMTString` of dates, `RegExp.$1`, `compile` of a RegExp, and the HTML methods of strings, such as `"text".bold()`
+- **Left out because new code doesn't use them:** sloppy mode, `with`, `__defineGetter__` and its three relatives, `getYear`, `setYear`, and `toGMTString` of dates, `compile` of a RegExp, and the HTML methods of strings, such as `"text".bold()`
 
 This list covers what we know about. Anything else added after ES2020 is probably missing too.
 
@@ -433,6 +433,7 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - Deleting keys from an object with many of them is slow, because the keys keep their order: with 20,000 keys, a delete takes about 100 times as long as in a `Map`. After a delete, finding keys in an object with 500 to 4,000 of them is slower too. Without deletes, objects are as fast as a `Map`, and about 300,000 short keys with numbers fit in the default 32 MB.
 - Without the `u` flag, a RegExp still treats an emoji as one character: `.` matches all of it, and `[\uD800-\uDFFF]` matches nothing.
 - `lastIndex` of a RegExp is a whole number: `re.lastIndex = -1` reads back as `0`, and an object converts to a number when it is assigned, not when the RegExp runs.
+- `RegExp.$1`, `RegExp.lastMatch` and the like can be of a later match if a program first reads one under a computed name (`RegExp['$' + n]`), or reads `input` through another name for `RegExp`, inside a compiled `for…of` loop over `matchAll` or after leaving it early. A snapshot does not hold them.
 - The state of a RegExp match counts towards the memory limit, about 300 bytes for each repeat of a group (`(?:a|b)*`). Repeating a single character or class (`[ab]*`) takes none. Groups can nest up to 255 deep.
 - `JSON.parse` throws a `RangeError` for data nested more than 500 deep, and so does making a prototype chain longer than 1,000 objects.
 - Every kind of object takes properties of your own, also functions, arrays, Maps, typed arrays, and promises. Where a built-in function would have to use such a property and can't, it throws a `TypeError`: resolving with a promise whose own `then` is not a function, and string methods given a RegExp with its own `exec`, `flags`, or flag such as `global`.
