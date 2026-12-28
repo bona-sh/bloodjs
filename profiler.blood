@@ -1,0 +1,483 @@
+namespace bloodjs
+
+// Profiles by sampling, which a trusted host starts: where a program allocates, and where its time goes. A script cannot
+// reach this, and without a profile nothing here runs and the hot loops test nothing more.
+//
+// While one is taken, the interpreter keeps every call in `vm.frames`: `go_plain` turns off the ways that do not. The rest
+// uses what is there already. For allocations `mem_trip` is 0, so no fast path has room and all go through `charge_mem`,
+// which `gc_stress` has call `gc_stressed`. `gc_mem_next` stays what it is, so a profile neither starts nor ends a
+// collection. For time there is a deadline that never comes, so the loops and machine code look at the clock.
+//
+// The interpreter loop holds `vm.protos` while it runs. So a sample notes numbers of functions, and what they are called is
+// looked up when the profile is taken, or when a function is about to be collected.
+
+/// Why the interpreter runs plain code: bits of `Vm.plain`
+pub const PLAIN_DEBUG: u8 = 1u8
+pub const PLAIN_HEAP: u8 = 2u8
+pub const PLAIN_CPU: u8 = 4u8
+
+/// `ProfileNode.fun` for time that no function had
+pub const FUN_ROOT: u32 = 0u32
+pub const FUN_PROGRAM: u32 = 1u32
+pub const FUN_IDLE: u32 = 2u32
+pub const FUN_GC: u32 = 3u32
+priv const FUN_FIRST: u32 = 4u32
+
+priv const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const MAX_NODES: u64 = 65_536u64
+priv const MAX_HEAP_SAMPLES: u64 = 65_536u64
+priv const MAX_CPU_SAMPLES: u64 = 4_194_304u64
+priv const HEAP_DEPTH: u64 = 128u64      // V8 looks at as many frames
+priv const CPU_DEPTH: u64 = 255u64
+
+pub struct ProfileFunction {
+    pub pid: u32 = NO_PID           // NO_PID: it is gone, or none
+    pub name: str = ""
+    pub url: str = ""
+    pub source: u32 = NO_PID        // its place in `Vm.sources`, while the function is there
+    pub line: i64 = -1i64           // from 0
+    pub col: i64 = -1i64
+    pub library: bool = false       // part of the engine that is written in JavaScript
+    given: Option<str> = .None
+    known: bool = false
+}
+
+@derive(Copy)
+pub struct ProfileNode {
+    pub parent: u32
+    pub fun: u32
+    pub own: u64                    // bytes, or samples
+}
+
+/// Node 0 is the root. A parent comes before its children.
+pub struct ProfileTree {
+    pub nodes: Vec<ProfileNode> = []
+    pub funs: Vec<ProfileFunction> = []
+    kids: Map<u64, u32> = Map.new()     // (parent << 32) | function -> node
+    fun_of: Vec<u32> = []               // by prototype; 0: not seen yet
+}
+
+@derive(Copy)
+pub struct ProfileSample {
+    pub node: u32
+    pub value: u64                  // bytes, or the time in nanoseconds
+}
+
+pub struct Profile {
+    pub nodes: Vec<ProfileNode> = []
+    pub funs: Vec<ProfileFunction> = []
+    pub samples: Vec<ProfileSample> = []
+    pub first_sample: u64 = 0u64    // so many came before those of an allocation profile
+    pub start_ns: u64 = 0u64
+    pub end_ns: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct Recording {
+    id: u32
+    from: u64                       // its first sample
+    start_ns: u64
+}
+
+@derive(Copy)
+priv struct Entered {
+    look: u32                       // `Profiler.looks` at that time
+    pid: u32
+    cid: u32
+}
+
+pub struct Profiler {
+    // Allocations
+    heap_on: bool = false
+    stressed: bool = false          // `gc_stress` was on already
+    mean: u64 = 0u64                // bytes between two samples, on average
+    left: u64 = 0u64                // bytes until the next one
+    seen: u64 = 0u64                // `memory_used` at the last look
+    pub seed: u64 = 0u64            // of the distances
+    heap: ProfileTree = ProfileTree {}
+    heap_samples: Vec<ProfileSample> = []
+    dropped: u64 = 0u64
+    // Time
+    cpu_on: bool = false
+    no_deadline: u64 = 0u64         // `deadline_ns` when there is no deadline
+    interval: u64 = 0u64
+    looks: u32 = 0u32
+    entered: Vec<Entered> = []      // by depth: what last ran there, see `cpu_look_native`
+    last: u64 = 0u64                // when the last sample was taken
+    cpu: ProfileTree = ProfileTree {}
+    cpu_samples: Vec<ProfileSample> = []
+    recordings: Vec<Recording> = []
+    next_id: u32 = 1u32
+    // What `go_plain` changed
+    kept_threshold: u32 = 0u32
+    kept_no_fast_paths: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Plain code
+// ---------------------------------------------------------------------------
+
+/// From now on every call has its frame, and with a debugger or an allocation profile there is no machine code.
+priv fn go_plain(mut vm: Vm, why: u8) {
+    if vm.plain == 0u8 {
+        vm.prof.kept_threshold = vm.jit_threshold
+        vm.prof.kept_no_fast_paths = vm.no_fast_paths
+    }
+    vm.plain = vm.plain | why
+    set_plain(mut vm)
+    for i in 0u64..vm.protos.len() { debug_plain(mut vm, i) }
+}
+
+priv fn end_plain(mut vm: Vm, why: u8) {
+    vm.plain = vm.plain & ~why
+    set_plain(mut vm)
+    for i in 0u64..vm.protos.len() {
+        drop_fast(mut vm, i)
+        if vm.plain != 0u8 || vm.protos[i].code.is_empty() { continue }
+        vm.protos[i].call_tree = code_is_call_tree(vm.protos[i].code)
+        let p: RuntimeProto = vm.protos[i]
+        if !p.call_tree && native_array_tree_info(p.code, p.consts, p.max_regs, p.param_count).is_some() { vm.protos[i].opt_flags = p.opt_flags | PFLAG_ARR_TREE }
+    }
+}
+
+priv fn set_plain(mut vm: Vm) {
+    vm.no_fast_paths = vm.plain != 0u8 || vm.prof.kept_no_fast_paths // also keeps out the loop backend
+    vm.jit_threshold = if vm.plain & (PLAIN_DEBUG | PLAIN_HEAP) != 0u8 { 0u32 } else { vm.prof.kept_threshold }
+}
+
+// ---------------------------------------------------------------------------
+// The tree
+// ---------------------------------------------------------------------------
+
+priv fn new_tree() -> ProfileTree {
+    let t: ProfileTree = ProfileTree {}
+    for name in ["(root)", "(program)", "(idle)", "(garbage collector)"] { t.funs.push(ProfileFunction { name: name.clone(), known: true }) }
+    t.nodes.push(ProfileNode { parent: NO_PID, fun: FUN_ROOT, own: 0u64 })
+    t
+}
+
+/// Where function `fun` is called from `parent`. A full tree counts it for `parent`.
+priv fn tree_child(mut t: ProfileTree, parent: u32, fun: u32) -> u32 {
+    let k: u64 = (parent.to_u64() << 32u64) | fun.to_u64()
+    if t.kids.get_cloned(k) is .Some(at) { return at }
+    if t.nodes.len() >= MAX_NODES { return parent }
+    let at: u32 = t.nodes.len().to_u32()
+    t.nodes.push(ProfileNode { parent, fun, own: 0u64 })
+    t.kids.insert(k, at)
+    at
+}
+
+/// The node of the calls that run now, of the innermost `depth`.
+priv fn tree_now(vm: Vm, mut t: ProfileTree, depth: u64) -> u32 {
+    let n: u64 = vm.frames.len()
+    let at: u32 = 0u32
+    for i in n - std.num.min(n, depth)..n {
+        let pid: u32 = vm.frames[i].proto_id
+        if t.nodes.len() >= MAX_NODES && (pid.to_u64() >= t.fun_of.len() || t.fun_of[pid.to_u64()] == 0u32) { continue }
+        at = tree_child(mut t, at, function_of(vm, mut t, pid, vm.frames[i].closure_id))
+    }
+    at
+}
+
+/// The function of `t` for prototype `proto`, which runs as closure `cid`.
+priv fn function_of(vm: Vm, mut t: ProfileTree, proto: u32, cid: u32) -> u32 {
+    let pid: u64 = proto.to_u64()
+    if t.fun_of.len() <= pid {
+        t.fun_of.reserve(vm.protos.len())
+        while t.fun_of.len() <= pid { t.fun_of.push(0u32) }
+    }
+    if t.fun_of[pid] == 0u32 {
+        t.fun_of[pid] = t.funs.len().to_u32()
+        let given: Option<str> = if cid.to_u64() < vm.closures.len() { given_name(vm, val_closure(cid)) } else { .None }
+        t.funs.push(ProfileFunction { pid: proto, given: move given })
+    }
+    t.fun_of[pid]
+}
+
+/// Look up what function `fun` is called, while it is there.
+priv fn name_function(mut vm: Vm, mut f: ProfileFunction) {
+    if f.known || f.pid.to_u64() >= vm.protos.len() { return }
+    let pid: u64 = f.pid.to_u64()
+    f.known = true
+    f.library = in_library(vm, f.pid)
+    let (name, url) = proto_name_and_url(vm, pid, f.given)
+    f.name = move name
+    f.url = if url == "<anonymous>" { "" } else { move url }
+    if pid >= vm.proto_text.len() || vm.proto_text[pid].source == NO_PID { return }
+    f.source = vm.proto_text[pid].source
+    let start: u32 = vm.proto_text[pid].span.start
+    if vm.proto_text[pid].span.head.is_empty() && f.source.to_u64() < vm.sources.len() {
+        start = params_start(vm.sources[f.source.to_u64()].text, start.to_u64()).to_u32()
+    }
+    let (line, col): (i64, i64) = line_and_col(mut vm, f.source, start + 1u32)
+    f.line = line - 1i64
+    f.col = col - 1i64
+}
+
+/// V8 says that a function starts at its parameters. The text of the function starts at `from`.
+priv fn params_start(text: str, from: u64) -> u64 {
+    let n: u64 = text.len()
+    let i: u64 = from
+    let brackets: u64 = 0u64
+    while i < n {
+        let c: u8 = text.byte(i)
+        if c == '/' && i + 1u64 < n && (text.byte(i + 1u64) == '/' || text.byte(i + 1u64) == '*') {
+            let close: str = if text.byte(i + 1u64) == '/' { "\n" } else { "*/" }
+            i = (text.find_from(close, i + 2u64) ?? n) + close.len()
+            continue
+        }
+        if (c == '"' || c == '\'' || c == '`') {
+            i += 1u64
+            while i < n && text.byte(i) != c { i += if text.byte(i) == '\\' { 2u64 } else { 1u64 } }
+        } else if c == '[' { brackets += 1u64 }
+        else if c == ']' && brackets > 0u64 { brackets -= 1u64 }
+        else if c == '(' && brackets == 0u64 { return i }
+        // `a => ..` and a class have none before their body, and a script is no function
+        else if (c == '=' || c == '{' || c == ';' || c == '}') && brackets == 0u64 { return from }
+        i += 1u64
+    }
+    from
+}
+
+/// Function `pid` is about to be collected, and its number is used again.
+@cold
+priv fn profile_forget(mut vm: Vm, pid: u64) {
+    let heap: ProfileTree = std.mem.replace(mut vm.prof.heap, ProfileTree {})
+    forget_in(mut vm, mut heap, pid)
+    vm.prof.heap = move heap
+    let cpu: ProfileTree = std.mem.replace(mut vm.prof.cpu, ProfileTree {})
+    forget_in(mut vm, mut cpu, pid)
+    vm.prof.cpu = move cpu
+}
+
+priv fn forget_in(mut vm: Vm, mut t: ProfileTree, pid: u64) {
+    if pid >= t.fun_of.len() || t.fun_of[pid] == 0u32 { return }
+    let at: u64 = t.fun_of[pid].to_u64()
+    name_function(mut vm, mut t.funs[at])
+    t.funs[at].pid = NO_PID
+    t.funs[at].source = NO_PID
+    t.fun_of[pid] = 0u32
+}
+
+/// The functions of `t` with their names, for a profile that goes out.
+priv fn named_functions(mut vm: Vm, mut t: ProfileTree) -> Vec<ProfileFunction> {
+    let out: Vec<ProfileFunction> = []
+    for i in 0u64..t.funs.len() {
+        name_function(mut vm, mut t.funs[i])
+        out.push(t.funs[i].clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Allocations
+// ---------------------------------------------------------------------------
+
+/// Note where the program allocates from now on, about once in `interval` bytes. Only for a host call, as `Vm.debug_start`.
+pub fn Vm.profile_heap_start(mut vm: Vm, interval: u64) fails { JsError } {
+    if vm.protos.is_empty() { fail js_runtime_err("a profile cannot start here") }
+    if vm.prof.heap_on { return }
+    vm.prof.heap = new_tree()
+    vm.prof.heap_samples = []
+    vm.prof.dropped = 0u64
+    vm.prof.mean = std.num.min(std.num.max(interval, 1u64), 1u64 << 48u64)
+    vm.prof.seed = std.perf.now_ns() | 1u64
+    vm.prof.left = next_distance(mut vm)
+    vm.prof.seen = vm.memory_used
+    vm.prof.stressed = vm.gc_stress
+    vm.prof.heap_on = true
+    vm.gc_stress = true
+    vm.mem_trip = 0u64
+    vm.jit_descs_dirty = true
+    go_plain(mut vm, PLAIN_HEAP)
+}
+
+pub fn Vm.profile_heap_running(vm: Vm) -> bool { vm.prof.heap_on }
+
+/// All that was allocated since the start, whether it is still in use or not.
+pub fn Vm.profile_heap_take(mut vm: Vm) -> Profile {
+    if !vm.prof.heap_on || vm.protos.is_empty() { return Profile {} }
+    let t: ProfileTree = std.mem.replace(mut vm.prof.heap, ProfileTree {})
+    let funs: Vec<ProfileFunction> = named_functions(mut vm, mut t)
+    let out: Profile = Profile { nodes: t.nodes.clone(), funs: move funs, samples: vm.prof.heap_samples.clone(), first_sample: vm.prof.dropped }
+    vm.prof.heap = move t
+    out
+}
+
+pub fn Vm.profile_heap_stop(mut vm: Vm) {
+    if !vm.prof.heap_on || vm.protos.is_empty() { return }
+    vm.prof.heap_on = false
+    vm.gc_stress = vm.prof.stressed
+    vm.mem_trip = vm.gc_mem_next
+    vm.jit_descs_dirty = true
+    vm.prof.heap = ProfileTree {}
+    vm.prof.heap_samples = []
+    end_plain(mut vm, PLAIN_HEAP)
+}
+
+/// `bytes` more are being charged. What went to `memory_used` directly since the last look counts too.
+@cold
+priv fn profile_allocated(mut vm: Vm, bytes: u64) {
+    let direct: u64 = if vm.memory_used > vm.prof.seen { vm.memory_used - vm.prof.seen } else { 0u64 }
+    vm.prof.seen = sat_add_u64(vm.memory_used, bytes)
+    let n: u64 = sat_add_u64(bytes, direct)
+    if n < vm.prof.left { vm.prof.left -= n; return }
+    vm.prof.left = next_distance(mut vm)
+    // A sample stands for all things of its size, of which few small ones are seen
+    let likely: f64 = 1.0 - (0.0 - n.to_f64() / vm.prof.mean.to_f64()).exp()
+    let stands_for: u64 = if likely > 0.0 { (n.to_f64() / likely + 0.5).to_u64() } else { vm.prof.mean }
+    let t: ProfileTree = std.mem.replace(mut vm.prof.heap, ProfileTree {})
+    let node: u32 = tree_now(vm, mut t, HEAP_DEPTH)
+    t.nodes[node.to_u64()].own = sat_add_u64(t.nodes[node.to_u64()].own, stands_for)
+    vm.prof.heap = move t
+    if vm.prof.heap_samples.len() >= 2u64 * MAX_HEAP_SAMPLES {
+        vm.prof.heap_samples = vm.prof.heap_samples.slice(MAX_HEAP_SAMPLES, 2u64 * MAX_HEAP_SAMPLES)
+        vm.prof.dropped += MAX_HEAP_SAMPLES
+    }
+    vm.prof.heap_samples.push(ProfileSample { node, value: stands_for })
+}
+
+/// Distances with the mean `prof.mean`, as if each byte had the same chance: a program that allocates in a steady rhythm
+/// would hide from equal ones.
+@overflow(wrap)
+priv fn next_distance(mut vm: Vm) -> u64 {
+    let x: u64 = vm.prof.seed
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    vm.prof.seed = x
+    let chance: f64 = ((x >> 11u64).to_f64() + 1.0) / 9007199254740993.0
+    std.num.max(((0.0 - chance.ln()) * vm.prof.mean.to_f64()).to_u64(), 8u64)
+}
+
+// ---------------------------------------------------------------------------
+// Time
+// ---------------------------------------------------------------------------
+
+/// Note about every `interval_ns` which functions run. Gives the number of the recording; there can be several at once, and
+/// the shortest interval holds for all. Only for a host call, as `Vm.debug_start`.
+pub fn Vm.profile_cpu_start(mut vm: Vm, interval_ns: u64) -> u32 fails { JsError } {
+    if vm.protos.is_empty() { fail js_runtime_err("a profile cannot start here") }
+    let now: u64 = std.perf.now_ns()
+    if !vm.prof.cpu_on {
+        vm.prof.cpu = new_tree()
+        vm.prof.cpu_samples = []
+        vm.prof.looks = 1u32
+        vm.prof.entered = []
+        vm.prof.interval = NEVER
+        vm.prof.cpu_on = true
+        vm.prof.no_deadline = NEVER
+        if vm.deadline_ns == 0u64 { vm.deadline_ns = NEVER }
+        go_plain(mut vm, PLAIN_CPU)
+    }
+    vm.prof.interval = std.num.min(vm.prof.interval, std.num.max(interval_ns, 1u64))
+    let id: u32 = vm.prof.next_id
+    vm.prof.next_id += 1u32
+    vm.prof.recordings.push(Recording { id, from: vm.prof.cpu_samples.len(), start_ns: now })
+    cpu_sample(mut vm, now)
+    id
+}
+
+/// End recording `id`. `.None` if there is none with this number.
+pub fn Vm.profile_cpu_stop(mut vm: Vm, id: u32) -> Option<Profile> {
+    if vm.protos.is_empty() { return .None }
+    let found: Option<Recording> = .None
+    let left: Vec<Recording> = []
+    for r in vm.prof.recordings { if r.id == id { found = .Some(r) } else { left.push(r) } }
+    let .Some(rec) = found else { return .None }
+    vm.prof.recordings = move left
+    let end_ns: u64 = std.perf.now_ns()
+    let t: ProfileTree = std.mem.replace(mut vm.prof.cpu, ProfileTree {})
+    let funs: Vec<ProfileFunction> = named_functions(mut vm, mut t)
+    let samples: Vec<ProfileSample> = vm.prof.cpu_samples.slice(rec.from, vm.prof.cpu_samples.len())
+    let nodes: Vec<ProfileNode> = t.nodes.clone()
+    for s in samples { nodes[s.node.to_u64()].own += 1u64 }
+    vm.prof.cpu = move t
+    if vm.prof.recordings.is_empty() {
+        vm.prof.cpu_on = false
+        vm.prof.no_deadline = 0u64
+        if vm.deadline_ns == NEVER { vm.deadline_ns = 0u64 }
+        vm.prof.cpu = ProfileTree {}
+        vm.prof.cpu_samples = []
+        end_plain(mut vm, PLAIN_CPU)
+    }
+    .Some(Profile { nodes: move nodes, funs: move funs, samples: move samples, start_ns: rec.start_ns, end_ns })
+}
+
+/// The host waited from `from` to `to`, times of `std.perf.now_ns`.
+pub fn Vm.profile_waited(mut vm: Vm, from: u64, to: u64) {
+    if vm.prof.cpu_on { cpu_other(mut vm, FUN_IDLE, from, to) }
+}
+
+/// The loops look here every few thousand steps.
+@cold
+priv fn cpu_look(mut vm: Vm, now: u64) {
+    if now >= vm.prof.last && now - vm.prof.last < vm.prof.interval { return }
+    cpu_sample(mut vm, now)
+}
+
+/// The same between instructions, and in what is built in. That looks before each function it calls and never while one
+/// runs, and a short function has no look of its own. So the time belongs to the one that it called since the last look.
+@cold
+priv fn cpu_look_native(mut vm: Vm, now: u64) {
+    let n: u64 = vm.frames.len()
+    if now < vm.prof.last || now - vm.prof.last >= vm.prof.interval {
+        cpu_sample(mut vm, now)
+        let was: Option<Entered> = if n < vm.prof.entered.len() { .Some(vm.prof.entered[n]) } else { .None }
+        if n > 0u64 && was is .Some(e) && e.look == vm.prof.looks && vm.prof.cpu_samples.len() < MAX_CPU_SAMPLES {
+            let at: u64 = vm.prof.cpu_samples.len() - 1u64
+            let t: ProfileTree = std.mem.replace(mut vm.prof.cpu, ProfileTree {})
+            if t.nodes.len() < MAX_NODES || (e.pid.to_u64() < t.fun_of.len() && t.fun_of[e.pid.to_u64()] != 0u32) {
+                let fun: u32 = function_of(vm, mut t, e.pid, e.cid)
+                vm.prof.cpu_samples[at].node = tree_child(mut t, vm.prof.cpu_samples[at].node, fun)
+            }
+            vm.prof.cpu = move t
+        }
+    }
+    vm.prof.looks = if vm.prof.looks == std.u32.MAX { 1u32 } else { vm.prof.looks + 1u32 }
+    if n > 0u64 { vm.profile_entered() }
+}
+
+/// The innermost function starts, or goes on.
+@cold
+pub fn Vm.profile_entered(mut vm: Vm) {
+    let at: u64 = vm.frames.len() - 1u64
+    if vm.prof.entered.len() <= at {
+        vm.prof.entered.reserve(at + 1u64)
+        while vm.prof.entered.len() <= at { vm.prof.entered.push(Entered { look: 0u32, pid: 0u32, cid: 0u32 }) }
+    }
+    vm.prof.entered[at] = Entered { look: vm.prof.looks, pid: vm.frames[at].proto_id, cid: vm.frames[at].closure_id }
+}
+
+priv fn cpu_sample(mut vm: Vm, now: u64) {
+    let t: ProfileTree = std.mem.replace(mut vm.prof.cpu, ProfileTree {})
+    let node: u32 = tree_now(vm, mut t, CPU_DEPTH)
+    if node == 0u32 { node = tree_child(mut t, 0u32, FUN_PROGRAM) }
+    vm.prof.cpu = move t
+    push_sample(mut vm, node, now)
+}
+
+/// Something that is no script took the time from `from` to `to`.
+@cold
+priv fn cpu_other(mut vm: Vm, fun: u32, from: u64, to: u64) {
+    if to < from || to - from < vm.prof.interval { return }
+    let node: u32 = tree_child(mut vm.prof.cpu, 0u32, fun)
+    push_sample(mut vm, node, std.num.max(from, vm.prof.last))
+    cpu_sample(mut vm, to)
+}
+
+/// With too many samples the last one keeps the rest of the time.
+priv fn push_sample(mut vm: Vm, node: u32, now: u64) {
+    vm.prof.last = now
+    if vm.prof.cpu_samples.len() < MAX_CPU_SAMPLES { vm.prof.cpu_samples.push(ProfileSample { node, value: now }) }
+}
+
+/// The deadline after a script with one of its own, when before it was `was`: a profile may have begun or ended since.
+priv fn deadline_after(vm: Vm, was: u64) -> u64 { if was == 0u64 || was == NEVER { vm.prof.no_deadline } else { was } }
+
+/// A collection that began at `start` is over.
+priv fn profile_collected(mut vm: Vm, start: u64) {
+    vm.prof.seen = vm.memory_used
+    vm.prof.entered.clear() // their numbers may be used again
+    if vm.prof.cpu_on { cpu_other(mut vm, FUN_GC, start, std.perf.now_ns()) }
+}
