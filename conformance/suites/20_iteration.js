@@ -104,6 +104,34 @@ export default {
       const A = Object.getPrototypeOf([].values()), next = A.next, run = () => { const o = [], src = [1, 2], [z] = src; for (const x of src) o.push(x); return [o, z, [...src]]; }, out = [run()];
       A.next = function () { const r = next.call(this); if (!r.done) r.value *= 10; return r; };
       try { out.push(run()); } finally { A.next = next; } out.push(run()); return out;`),
+    T("for_in_and_arguments_never_ask_for_an_iterator", `
+      const AP = Array.prototype, iter = AP[Symbol.iterator], IP = Object.getPrototypeOf([].values()), next = IP.next, slice = AP.slice, out = []; let asked = 0;
+      const cases = [
+        () => { let s = ""; for (const k in { a: 1, b: 2 }) s += k; return s; }, () => { let s = ""; for (var k in [5, 6]) s += k; return s; },
+        () => { let s = "", o = {}; for (o.k in "xy") s += o.k; return s; }, () => { let s = "none"; for (let k in null) s += k; return s; },
+        () => { let s = ""; for (const k in new Proxy({ p: 1, q: 2 }, {})) s += k; return s; }, () => { const f = {}; for (const k in { a: 1, b: 2 }) f[k] = () => k; return f.a() + f.b(); },
+        () => { let s = ""; const o = Object.create({ z: 1 }); o.a = o.b = o.c = 1; for (const k in o) { s += k; delete o.b; } return s; },
+        () => { let s = ""; a: for (const k in { a: 1, b: 2 }) for (const j in { x: 1, y: 2 }) { if (j === "y") continue a; try { s += k + j; } finally { s += "!"; } } return s; },
+        () => { const g = (function* () { for (const k in { a: 1, b: 2 }) yield k; })(); return g.next().value + g.next().value + g.next().done; },
+        () => { let n = 0; const o = { a: 1, b: 2, c: 3 }; for (let i = 0; i < 3000; i++) for (const k in o) n += o[k]; return n; },
+        () => (function (a, ...r) { return arguments.length + "" + r.length + r[1]; })(1, 2, 3), () => (function (a, ...r) { return () => r[0] + arguments[2]; })(1, 2, 3)(),
+        () => ((a, ...r) => r.length + "" + r[1])(1, 2, 3), () => ((s, ...v) => s.raw[0] + v[0] + v[1] + s[2])\`p\${1}q\${2}r\`,
+        () => new (class extends (class { constructor(a, b) { this.n = a + b; } }) {})(1, 2).n,
+      ];
+      const wrong = function () { asked++; return { next: () => ({ done: true }) }; };
+      const changes = [() => {}, () => { delete AP[Symbol.iterator]; delete IP.next; }, () => { AP[Symbol.iterator] = wrong; }, () => { IP.next = () => { asked++; return { done: true }; }; }, () => { AP.slice = wrong; }];
+      for (let i = 0; i < changes.length; i++) for (let j = 0; j < cases.length; j++) {
+        let r; changes[i](); try { r = cases[j](); } catch (e) { r = e.name; } finally { AP[Symbol.iterator] = iter; IP.next = next; AP.slice = slice; } out.push(r);
+      }
+      return [out, asked];`),
+    T("for_in_in_async_code_never_asks_for_an_iterator", `
+      const AP = Array.prototype, iter = AP[Symbol.iterator], out = [];
+      const f = async () => { let s = ""; for (const k in { a: 1, b: 2 }) { await 0; s += k; } return s; };
+      async function* g() { for (const k in { a: 1, b: 2 }) yield k; }
+      for (const change of [() => { delete AP[Symbol.iterator]; }, () => { AP[Symbol.iterator] = () => { L("asked"); return { next: () => ({ done: true }) }; }; }]) {
+        change(); let a, b; try { a = await f(); const it = g(); b = (await it.next()).value + (await it.next()).value + (await it.next()).done; } finally { AP[Symbol.iterator] = iter; } out.push(a, b);
+      }
+      return [out, log];`),
     T("iterating_while_changing", `
       const a = [1, 2, 3], o = []; for (const x of a) { o.push(x); if (x < 3) a.push(x * 10); if (o.length > 8) break; } const m = new Map([[1, 1]]), p = []; for (const [k] of m) { p.push(k); if (k < 4) { m.delete(k); m.set(k + 1, 1); } } return [o, p, [...m]];`),
   ],
