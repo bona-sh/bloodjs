@@ -416,7 +416,7 @@ The VM supports `new.target` and subclasses of typed arrays, `Map`, `Set`, `Weak
 
 - `import` and some subclasses of built-ins, including `Array` and `Promise`
 - `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `SharedArrayBuffer`, and `setTimeout`
-- **Methods:** `Promise.withResolvers`, `Promise.try`, `Array.fromAsync`, and `Error.captureStackTrace`
+- **Methods:** `Promise.withResolvers`, `Promise.try`, and `Error.captureStackTrace`
 - **RegExp:** the `v` flag
 - **Left out for safety:** `eval`, `import()`, and making functions from text. `Function` exists for `instanceof`, `f.constructor`, and its prototype, but calling it, with or without `new`, throws an `EvalError`, as do the constructors of async functions and generators
 - **Left out because new code doesn't use them:** sloppy mode, `with`, `__defineGetter__` and its three relatives, `getYear`, `setYear`, and `toGMTString` of dates, `compile` of a RegExp, and the HTML methods of strings, such as `"text".bold()`
