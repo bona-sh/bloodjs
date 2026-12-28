@@ -111,6 +111,13 @@ const run = (file) =>
     });
   });
 
+/**
+ * All of stderr when main.blood complains of a rejected promise and of nothing else. The text of the error may have
+ * several lines, such as a stack, but the first line that ends like the message has to be the last one. So a second
+ * message fails, and so does a text that could be taken for the end of the first.
+ */
+const ONLY_REJECTED = /^bloodjs error: JsError\.Runtime \{ msg: unhandled promise rejection: (?:(?! \}\r?\n|\nbloodjs error: )[^])* \}\n?$/;
+
 /** Refused before any of it ran? */
 const isEarly = (r) => (engine === "bloodjs" ? /^bloodjs error: JsError\.(Syntax|Compile) /m.test(r.stderr) : /SyntaxError/.test(r.stderr) && !r.stdout.includes("T262-started"));
 
@@ -145,8 +152,8 @@ async function runTest(file, source, meta, slot) {
   // host does about such a promise is its own affair (HostPromiseRejectionTracker in ECMA-262, which does nothing by
   // default). So it is no failure here, but only for a synchronous test whose last line has run, without a failed
   // assertion, and if this is all that the command complains of. Asynchronous tests never come here.
-  const rejected = engine === "bloodjs" && marked && r.code === 1 && r.stdout.includes(`${END}\n`) && !r.stdout.includes("T262-assert:")
-    && /^bloodjs error: JsError\.Runtime \{ msg: "?unhandled promise rejection: /.test(r.stderr);
+  const rejected = engine === "bloodjs" && marked && r.code === 1 && r.stdout.split("\n").includes(END)
+    && !r.stdout.includes("T262-assert:") && ONLY_REJECTED.test(r.stderr);
   if (rejected) return { ok: true, rejected };
   return { ok: r.code === 0 && (raw || r.stdout.includes(END)), why: isEarly(r) ? "refused" : "failed", said };
 }
@@ -193,7 +200,7 @@ console.log(`\nNot run: ${results.filter((r) => r.skip === "sloppy").length} tes
 console.log(`Crashes: ${ran.filter((r) => r.why === "crash").length}, runner timeouts (${TIMEOUT_MS / 1000} s): ${ran.filter((r) => r.why === "timeout").length}`);
 if (engine === "bloodjs") console.log(`Engine deadlines (${TIMEOUT_MS / 2000} s): ${ran.filter((r) => r.why === "deadline").length}`);
 const rejected = ran.filter((r) => r.rejected);
-if (rejected.length) console.log(`Passed, and left a rejected promise that nobody handles: ${rejected.map((r) => r.file).join(", ")}`);
+if (rejected.length) console.log(`Reclassified by the runner, which is no gain of the engine: ${rejected.length} that pass above although they left a rejected promise that nobody handles: ${rejected.map((r) => r.file).join(", ")}`);
 console.log(`${seconds} s`);
 
 if (check || update) {
