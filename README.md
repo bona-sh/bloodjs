@@ -592,6 +592,10 @@ Both modes also accept `visit(build(depth))` with a literal integer depth from 0
 
 A closed registry method can build and update local records with numeric fields and nullable links. All records share one layout of up to 16 fields. Assigning a record to another `var` preserves its identity. A link read from a field needs a local guard such as `if (p)` or `while (p !== null)` before dereference. Allocations are limited to 65,536 field slots per invocation and may repeat only in counted `for` loops. Traversal can rewire links, including cycles. As with other loops, termination is up to the script. Only a number can leave the method.
 
+Closed methods with recursive helpers can also build **immutable tagged records**. A record can hold single ASCII characters, numbers and earlier records. Each property has one type across all layouts. Nested helpers can share an initialized cursor and read ASCII strings by index, including a postfix increment, or convert a two-bound slice to a number. A tag switch can dispatch to returning branches. Helpers cannot escape, and a function whose locals are captured cannot reenter itself.
+
+Each invocation allows 64 active calls including the method, 1,048,576 helper or method entries and loop condition checks combined, 4,096 bytes per constructed string, and 65,536 field slots. Each allocation reserves the full layout of up to eight distinct properties. A missing character compares as `undefined`; missing numeric fields may enter arithmetic, where they convert to `NaN`. Dereferencing an absent child stops the program with `Error: missing private receiver`. Exceeding a limit also stops execution with exit code 1, preserving earlier output.
+
 **Compiled recursion limits:** ordinary nested recursion allows 64 simultaneous calls including the registry function. The depth limit alone leaves the total number of calls unbounded. Node can accept deeper calls.
 
 For the **private numeric array** case, each registry method invocation starts with fresh limits:
