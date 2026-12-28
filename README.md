@@ -542,7 +542,7 @@ Keep the package name `aot_program`, and let `rev` name the commit that your `bl
 
 - **What it takes:** a strict script of at most 8 KB, made of functions over numbers (inside them also constant objects of numbers), `const` numbers computed from them, and one `console.log(number)` at the end. The program prints what Node prints, `-0` included.
 - **Anything else is refused:** the command says why, exits with code 1, and leaves the output file as it was. It never runs the script, in the VM or otherwise. To run it in the VM, call `bloodjs` without this option.
-- **Only for scripts you trust:** the program has no step, memory, or time limit. So `--aot-program` takes no other option but `-o`, and refuses `--max-steps` and the like.
+- **Only for scripts you trust:** the program has no step, memory, or time limit. So `--aot-program` refuses `--max-steps` and every other limit, in all its modes. As shown here it takes only `-o`. You can add one of the two options below, `--fresh-node` or `--fresh-node-timed`, but not both.
 
 `--fresh-node` lets it take one more kind of script: functions put into an object, of which the last line calls one. The rest of the setup stays the same:
 
