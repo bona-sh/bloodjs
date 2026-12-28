@@ -1,0 +1,115 @@
+namespace bloodjs
+
+priv fn list_bind(mut p: ListEmitter, ast: Ast, scan: AotScan, b: u64, id: u32, trips: u64) fails { JsError } {
+    if id == NO_NODE { fail aot_err("uninitialized record local") }
+    let value = if ast.exprs[id.to_u64()] is .ObjectLit { .. } { list_allocate(mut p, ast, scan, id, trips)? }
+        else { list_value(mut p, ast, scan, id)? }
+    if p.kinds.lookup(b) is .Some(link) && link != value.link { fail aot_err("changed local type") }
+    p.kinds.insert(b, value.link)
+    if value.link {
+        let _ = p.links.insert(b)
+        if value.present { let _ = p.present.insert(b) } else { let _ = p.present.remove(b) }
+    } else {
+        let _ = p.g.ready.insert(b)
+    }
+    p.g.source.push("    v$b = ${value.code}\n")
+}
+
+priv fn list_write(mut p: ListEmitter, ast: Ast, scan: AotScan, id: u32, trips: u64) fails { JsError } {
+    let (left, op, right) = match ast.exprs[id.to_u64()] {
+        .Assign { left, op, right } if op is .Assign | .AddAssign | .SubAssign | .MulAssign | .DivAssign | .ModAssign => (left, op, right),
+        .Update { arg, is_inc, .. } => (arg, if is_inc { AssignOp.AddAssign } else { AssignOp.SubAssign }, NO_NODE),
+        _ => fail aot_err("expected record assignment"),
+    }
+    let dest = if scan.uses.lookup(left) is .Some(b) {
+        if op == .Assign { return list_bind(mut p, ast, scan, b, right, trips)? }
+        if !p.g.ready.contains(b) { fail aot_err("expected initialized number") }
+        ListValue { code: "v$b" }
+    } else { list_field(p, ast, scan, left)? }
+    let value = if op == .Assign {
+        let rhs = list_value(mut p, ast, scan, right)?
+        if rhs.link != dest.link { fail aot_err("changed field type") }
+        rhs.code
+    } else {
+        if dest.link { fail aot_err("arithmetic on link") }
+        let rhs = if right == NO_NODE { "1.0" } else { list_number(mut p, ast, scan, right)? }
+        flow_arithmetic(mut p.g, aot_assign_bin(op), dest.code, rhs)?
+    }
+    // Snapshot the RHS before borrowing any column for a write.
+    p.g.source.push("    let write$id = $value\n    ${dest.code} = write$id\n")
+}
+
+// Only a local can be refined: a store through an alias can change any
+// field. Equality of handles is JS identity, including null == null.
+priv fn list_guard(mut p: ListEmitter, ast: Ast, scan: AotScan, id: u32) -> str fails { JsError } {
+    let (lhs, rhs, equal) = match ast.exprs[id.to_u64()] {
+        .Ident { .. } => (id, NO_NODE, false),
+        .Binary { op, left, right } if op == .StrictEq || op == .StrictNe => (left, right, op == .StrictEq),
+        _ => fail aot_err("expected link guard"),
+    }
+    let .Some(b) = scan.uses.lookup(lhs) else { fail aot_err("expected link local") }
+    if !p.links.contains(b) { fail aot_err("uninitialized link guard") }
+    let other = if rhs == NO_NODE || ast.exprs[rhs.to_u64()] is .Null {
+        if !equal { let _ = p.present.insert(b) }
+        "0u64"
+    } else {
+        let .Some(c) = scan.uses.lookup(rhs) else { fail aot_err("expected identity operand") }
+        if !p.links.contains(c) { fail aot_err("uninitialized identity operand") }
+        "v$c"
+    }
+    let op = if equal { "==" } else { "!=" }
+    "v$b $op $other"
+}
+
+priv fn list_statement(mut p: ListEmitter, ast: Ast, scan: AotScan, sid: u32, trips: u64, depth: u64) fails { JsError } {
+    if depth >= FLOW_MAX_DEPTH { fail aot_err("deep record statement") }
+    match ast.stmts[sid.to_u64()] {
+        .Empty => {},
+        .Block { stmts } => {
+            for child in stmts { list_statement(mut p, ast, scan, child, trips, depth + 1)? }
+        },
+        .VarDecl { kind: .Var, items, .. } => {
+            let .Some(ids) = scan.declarations.get_view(sid) else { fail aot_err("missing record declarations") }
+            for i in 0..items.len() { list_bind(mut p, ast, scan, ids[i], items[i].init, trips)? }
+        },
+        .ExprStmt { expr } => list_write(mut p, ast, scan, expr, trips)?,
+        .For { init_stmt, body, .. } => {
+            let .Some(r) = dense_counted(DensePlan {}, ast, scan, sid, true) else { fail aot_err("unknown record loop count") }
+            if trips > DENSE_LIMIT / r.trips { fail aot_err("large record loop") }
+            list_statement(mut p, ast, scan, init_stmt, trips, depth + 1)?
+            p.g.source.push("    while v${r.counter} < ${r.end}.0 {\n")
+            list_region(mut p, ast, scan, body, NO_NODE, true, trips * r.trips, depth)?
+            p.g.source.push("    v${r.counter} = v${r.counter} + 1.0\n    }\n")
+        },
+        .While { cond, body } => {
+            // No allocations at or below an uncounted loop.
+            list_region(mut p, ast, scan, body, cond, true, 0, depth)?
+        },
+        .If { cond, cons, alt } if alt == NO_NODE => list_region(mut p, ast, scan, cons, cond, false, trips, depth)?,
+        _ => fail aot_err("unsupported record statement"),
+    }
+}
+
+// A body may run zero times. At a back edge only single-write bindings
+// initialized before the loop retain a non-null proof; test the cursor
+// again on every trip. A type, once chosen, cannot change on any path.
+priv fn list_region(mut p: ListEmitter, ast: Ast, scan: AotScan, body: u32, cond: u32, repeat: bool, trips: u64, depth: u64) fails { JsError } {
+    let numbers = p.g.ready.clone()
+    let links = p.links.clone()
+    let before = p.present.clone()
+    if repeat {
+        for b in before.items_view() {
+            if scan.bindings[b].writes != 1 { let _ = p.present.remove(b) }
+        }
+    }
+    if cond != NO_NODE {
+        let guard = list_guard(mut p, ast, scan, cond)?
+        let keyword = if repeat { "while" } else { "if" }
+        p.g.source.push("    $keyword $guard {\n")
+    }
+    list_statement(mut p, ast, scan, body, trips, depth + 1)?
+    if cond != NO_NODE { p.g.source.push("    }\n") }
+    p.g.ready = move numbers
+    p.links = move links
+    p.present = Set.intersection(move before, move p.present)
+}
