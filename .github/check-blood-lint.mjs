@@ -13,7 +13,7 @@ const expected = new Set([
   'warning unwired_export bloodjs.Vm.mark_worker_buffer',
   // Embedder opt-in and exact-range writes without lending shared storage.
   'warning unwired_export bloodjs.with_shared_blocks',
-  'warning unwired_export bloodjs.Vm.write_view_bytes',
+  'warning unwired_export bloodjs.Vm.encode_view_prefix',
   'warning unwired_export bloodjs.Vm.error_place',
   'warning unwired_export bloodjs.Vm.set_stack_formatter',
   'warning unwired_export bloodjs.Vm.debug_async',

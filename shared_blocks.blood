@@ -25,10 +25,12 @@ priv struct BlockSlot {
     next: u64
 }
 
-priv struct BlockGroup {
+priv linear struct BlockGroup {
     slots: Vec<BlockSlot>
     free: u64
     available: u64
+    queue: Vec<BlockWaiter>
+    serial: u64 = 0u64
 }
 
 // An internal store handle, outside the range of guest typed arrays,
@@ -56,27 +58,45 @@ priv fn is_block(v: u64) -> bool {
 /// and all its handles inside the callback.
 pub fn with_shared_blocks<R>(limit: u64, count: u64, run: (mut Vm) -> R from {} fails E) -> R fails { JsError, E } {
     let group = block_group(limit, count)
-    defer std.sync.Shared.release_mutex(move group)
+    defer release_group(move group)
     with_block_vm<R>(group, run)?
 }
 
 priv fn with_block_vm<R>(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, run: (mut Vm) -> R from {} fails E) -> R fails { JsError, E } {
     let vm = Vm.new()
+    let key = install_group(group)?
+    vm.block_key = key
+    defer close_group_vm(mut vm)
+    let _ = sab_proto(mut vm)?
+    run(mut vm)?
+}
+
+/// Like with_shared_blocks, with a sandbox host for synchronous bindings.
+pub fn with_shared_host<R>(limit: u64, count: u64, run: (mut SandboxHost) -> R from {} fails E) -> R fails { JsError, E } {
+    let group = block_group(limit, count)
+    defer release_group(move group)
+    let h = SandboxHost.new_default()
+    h.vm.block_key = install_group(group)?
+    defer close_group_vm(mut h.vm)
+    let _ = sab_proto(mut h.vm)?
+    run(mut h)?
+}
+
+priv fn install_group(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>) -> u64 fails { JsError } {
     let key: u64 = match std.hot.try_box_new(group.share()) {
         .Ok(k) => k,
         .Err(s) => {
-            std.sync.Shared.release_mutex(move s)
+            release_group(move s)
             fail js_runtime_err("cannot install shared block group")
         },
     }
-    vm.block_key = key
-    defer {
-        let s = std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<BlockGroup>>>(key)
-        for i in 0u64..vm.blocks.len() { if vm.blocks[i].alive { release_block(s, vm.blocks[i].id) } }
-        std.sync.Shared.release_mutex(move s)
-    }
-    let _ = sab_proto(mut vm)?
-    run(mut vm)?
+    key
+}
+
+priv fn close_group_vm(mut vm: Vm) {
+    let s = std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<BlockGroup>>>(vm.block_key)
+    for i in 0u64..vm.blocks.len() { if vm.blocks[i].alive { release_block(s, vm.blocks[i].id) } }
+    release_group(move s)
 }
 
 priv fn group_call<R>(key: u64, f: (mut std.sync.Shared<std.sync.Mutex<BlockGroup>>) -> R) -> R {
@@ -108,7 +128,12 @@ priv fn new_block_store(mut vm: Vm, length: u64, maximum: u64, growable: bool = 
 priv fn import_block_store(mut vm: Vm, id: BlockId) -> u64 fails { JsError } {
     for i in 0u64..vm.blocks.len() {
         let b = vm.blocks[i]
-        if b.alive && b.id.slot == id.slot && b.id.generation == id.generation { return block_store(i) }
+        if b.alive && b.id.slot == id.slot && b.id.generation == id.generation {
+            // Sweep no longer visits new roots. This leaf can come back
+            // through another agent after the old mark set was closed.
+            if vm.gc_phase == GC_SWEEP { vm.blocks[i].mark = vm.gc_epoch }
+            return block_store(i)
+        }
     }
     let key = vm.block_key
     let reservation = group_call<Option<u64>>(key) { mut g => retain_block(g, id) }
@@ -140,7 +165,7 @@ priv fn block_length(vm: Vm, i: u64) -> u64 {
 priv fn block_group(limit: u64, count: u64) -> std.sync.Shared<std.sync.Mutex<BlockGroup>> {
     let slots: Vec<BlockSlot> = Vec.with_capacity(count)
     for i in 0u64..count { slots.push(BlockSlot { bytes: BlockBytes { locked_octets: [] }, next: i + 1u64 }) }
-    std.sync.Shared.new_mutex(BlockGroup { slots: move slots, free: 0u64, available: limit })
+    std.sync.Shared.new_mutex(BlockGroup { slots: move slots, free: 0u64, available: limit, queue: Vec.with_capacity(WAIT_LIMIT) })
 }
 
 // Reserve both budgets before allocating bytes. A slot with no refs and
@@ -250,15 +275,19 @@ priv fn release_block(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: Bl
 // accesses of different widths. Conversions and boxing belong to the VM.
 priv fn block_access(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: BlockId, at: u64, width: u64, op: u32, operand: u64, replacement: u64) -> u64 {
     std.sync.Shared.with_mutex<BlockGroup, u64>(group) { mut g =>
-        let i = id.slot
-        assert g.slots[i].generation == id.generation && g.slots[i].refs > 0u64
-        assert at <= g.slots[i].length && width <= g.slots[i].length - at && width <= 8u64
-        let old = 0u64
-        for j in 0u64..width { old = old | (g.slots[i].bytes.locked_octets[at + j].to_u64() << (8u64 * j)) }
-        if op != NAT_AT_LOAD {
-            let bits = atomic_bits(op, old, operand, replacement)
-            for j in 0u64..width { g.slots[i].bytes.locked_octets[at + j] = (bits >> (8u64 * j)).to_u8() }
-        }
-        old
+        locked_access(mut g, id, at, width, op, operand, replacement)
     }
+}
+
+priv fn locked_access(mut g: BlockGroup, id: BlockId, at: u64, width: u64, op: u32, operand: u64, replacement: u64) -> u64 {
+    let i = id.slot
+    assert g.slots[i].generation == id.generation && g.slots[i].refs > 0u64
+    assert at <= g.slots[i].length && width <= g.slots[i].length - at && width <= 8u64
+    let old = 0u64
+    for j in 0u64..width { old = old | (g.slots[i].bytes.locked_octets[at + j].to_u64() << (8u64 * j)) }
+    if op != NAT_AT_LOAD {
+        let bits = atomic_bits(op, old, operand, replacement)
+        for j in 0u64..width { g.slots[i].bytes.locked_octets[at + j] = (bits >> (8u64 * j)).to_u8() }
+    }
+    old
 }

@@ -416,6 +416,8 @@ Worker sharing is disabled. The experimental shared storage backend orders scala
 
 Trusted hosts can use `bloodjs.with_shared_blocks(limit, count)` to run a fresh VM with a group byte limit and a block count limit. Keep the VM and its handles inside the callback. The group and each participating VM reserve the full `maxByteLength` once per block, including before growth. Views and `structuredClone` share the reservation; `slice` needs a separate block. Host reads copy the requested bytes. Mutable borrows reject external storage: encode privately and pass only the bytes written to `Vm.write_view_bytes`. A range copy consists of individual accesses and is not an atomic transaction.
 
+`Atomics.wait` on such a buffer needs a second opt-in, `vm.may_wait = true`, on a native thread that may sleep. `Atomics.notify` wakes the VMs of the group that wait on the same byte, in the order they came, through a view of any width. A group holds at most 256 waits at once, and each counts 128 bytes against the memory limit of its VM. An interrupt, the deadline or a cancelled task scope ends any wait within about 10 ms and takes it out of the queue. `Atomics.waitAsync` does not wait for other VMs yet.
+
 **Not supported**
 
 - `import` and some subclasses of built-ins, including `Array` and `Promise`
