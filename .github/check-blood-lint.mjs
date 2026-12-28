@@ -9,6 +9,8 @@ const expected = new Set([
   'warning unwired_export bloodjs.Vm.ask_for_jobs',
   'warning unwired_export bloodjs.Vm.capture_call_sites',
   'warning unwired_export bloodjs.Vm.compile_source_module',
+  // Pulse's worker serializer marks both ends of a copied shared buffer.
+  'warning unwired_export bloodjs.Vm.mark_worker_buffer',
   'warning unwired_export bloodjs.Vm.error_place',
   'warning unwired_export bloodjs.Vm.set_stack_formatter',
   'warning unwired_export bloodjs.Vm.debug_end',
