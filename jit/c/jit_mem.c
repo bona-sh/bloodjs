@@ -600,10 +600,12 @@ uint64_t bjs_jit_get64(uint64_t a) { return *(uint64_t *)(uintptr_t)a; }
 void bjs_jit_put64(uint64_t a, uint64_t v) { *(uint64_t *)(uintptr_t)a = v; }
 uint64_t bjs_jit_addr_bytes(uint8_t *p, size_t n) { (void)n; return (uint64_t)(uintptr_t)p; }
 #include <stdio.h>
+// Machine code for whole functions on Linux x86-64: on, unless BLOODJS_X64_UNITS is 0. The processor is
+// asked for separately, see bjs_jit_cpu and makes_units.
 int32_t bjs_jit_x64_units(void) {
 #if defined(__linux__) && defined(__x86_64__)
     const char *s = getenv("BLOODJS_X64_UNITS");
-    return s && strcmp(s, "1") == 0;
+    return !s || strcmp(s, "0") != 0;
 #else
     return 0;
 #endif
