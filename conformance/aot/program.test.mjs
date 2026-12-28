@@ -15,6 +15,7 @@ import { copyEngine, findBin, workspace } from './harness.mjs';
 
 const BIN = realpathSync(findBin());
 const REQUIRED_NATIVE = [
+  'quicksort_ints',
   'collatz', 'mandelbrot', 'destructure_spread', 'string_build', 'functional_chain', 'nqueens',
   'levenshtein', 'binary_trees', 'tak', 'crc32', 'vm_interpreter', 'spectral_norm', 'exceptions',
   'matmul_nested_arrays', 'fannkuch', 'linked_list', 'closures_compose', 'classes_and_methods', 'sort_records',
