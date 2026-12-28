@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { generalFresh, measure, probe, summarize } from './score.mjs';
 import { dir, fixtures, script } from './sources.mjs';
@@ -74,7 +75,10 @@ function standIn(path, body) {
   return path;
 }
 
-function attemptFresh(t, {emit = 'echo generated > "$5"', program = 'echo 40', build} = {}) {
+const pin = readFileSync(join(dir, '../../workspace.blood'), 'utf8').match(/toolchain:\s*"([^"]+)"/)[1];
+
+function attemptFresh(t, {emit = 'echo generated > "$5"', program = 'echo 40', build,
+  version = pin, rounds = 1} = {}) {
   const work = temp(t);
   writeFileSync(join(work, 'expected'), script('nqueens', false));
   const compiler = standIn(join(work, 'compiler'), `
@@ -84,11 +88,12 @@ test "$2" = --fresh-node
 test "$4" = -o
 cmp "$3" "$(dirname "$0")/expected"
 ${emit}`);
-  const pin = readFileSync(join(dir, '../../workspace.blood'), 'utf8').match(/toolchain:\s*"([\d.]+)"/)[1];
   const blood = standIn(join(work, 'blood'), `
 grep -Fq 'toolchain: "${pin}"' workspace.blood
-if [ "$1" = --version ]; then echo test-blood; exit 0; fi
-test "$1 $2" = 'build aot_program.main'
+test "$BLOOD_OBJ_CACHE" = 0
+test -z "\${BLOOD_TOOLCHAIN+x}\${BLOOD_TOOLCHAIN_ACTIVE+x}\${BLOOD_CPU+x}"
+if [ "$1" = --version ]; then echo 'blood ${version} (test)'; exit 0; fi
+test "$*" = 'build aot_program.main --opt 3 --lto thin -o ./program'
 test -f bloodjs/package.blood
 grep -q ../bloodjs app/package.blood
 test "$(cat app/main.blood)" = generated
@@ -97,13 +102,24 @@ ${build ?? `cat > program <<'EOF'
 ${program}
 EOF
 chmod +x program`}`);
-  return generalFresh(work, compiler, 'nqueens', 1, blood);
+  return generalFresh(work, compiler, 'nqueens', rounds, blood);
+}
+
+function withEnv(values, run) {
+  const previous = process.env;
+  try {
+    process.env = {...previous, ...values};
+    return run();
+  } finally {
+    process.env = previous;
+  }
 }
 
 test('the exact fresh script earns paired native samples only after a pinned build and preflight', t => {
-  const {aot, fresh} = attemptFresh(t);
+  const {aot, fresh} = withEnv({BLOOD_OBJ_CACHE: '1', BLOOD_TOOLCHAIN: '9.8.7',
+    BLOOD_TOOLCHAIN_ACTIVE: '1', BLOOD_CPU: 'generic'}, () => attemptFresh(t));
   assert.equal(aot.status, 'native-fresh');
-  assert.equal(aot.blood, 'test-blood');
+  assert.equal(aot.blood, `blood ${pin} (test)`);
   assert.equal(aot.emitRuns, 1);
   assert.equal(aot.buildRuns, 1);
   assert(aot.emitMs > 0 && aot.buildMs > 0);
@@ -112,6 +128,35 @@ test('the exact fresh script earns paired native samples only after a pinned bui
     assert(engine.times.every(ms => ms > 0));
     assert(Number.isFinite(engine.aaPct));
   }
+});
+
+test('reject a selected Blood version that only starts with the pin', t => {
+  assert.throws(() => attemptFresh(t, {version: `${pin}0`}), /expected Blood/);
+});
+
+test('report checkout and compiler identity separately from the frozen corpus and record build controls', t => {
+  const compiler = standIn(join(temp(t), 'compiler'), 'echo stop >&2; exit 2');
+  const result = spawnSync(process.execPath, [join(dir, 'score.mjs'), '--fresh-native', '--compiler', compiler],
+    {encoding: 'utf8'});
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /stop/);
+  const info = JSON.parse(result.stdout);
+  assert.equal(info.revision, fixtures.revision);
+  assert.equal(info.sourceRevision, execFileSync('git', ['rev-parse', 'HEAD'], {cwd: dir, encoding: 'utf8'}).trim());
+  assert.equal(info.compilerSha256, createHash('sha256').update(readFileSync(compiler)).digest('hex'));
+  assert.deepEqual(info.generalFresh.buildControls, {
+    BLOOD_OBJ_CACHE: '0', BLOOD_TOOLCHAIN: null, BLOOD_TOOLCHAIN_ACTIVE: null, BLOOD_CPU: null,
+  });
+});
+
+test('preflight precedes paired samples and the second round reverses engine order', t => {
+  const work = temp(t);
+  const trace = join(work, 'order');
+  const preload = join(work, 'trace.cjs');
+  writeFileSync(preload, `require('node:fs').appendFileSync(${JSON.stringify(trace)}, 'N')`);
+  withEnv({NODE_OPTIONS: `--require "${preload}"`}, () =>
+    attemptFresh(t, {rounds: 2, program: `printf A >> "${trace}"\necho 40`}));
+  assert.equal(readFileSync(trace, 'utf8'), 'NA' + 'NAAN' + 'ANNA');
 });
 
 test('each documented refusal keeps its reason and Node pair without a build or native time', t => {
@@ -127,11 +172,24 @@ test('each documented refusal keeps its reason and Node pair without a build or 
 
 test('compiler, artifact and build failures cannot become refusals or VM retries', t => {
   const refuse = 'echo AOT_UNSUPPORTED: >&2; exit 1';
-  for (const emit of ['exit 0', ': > "$5"', 'echo failure >&2; exit 1', 'echo AOT_SYNTAX: >&2; exit 2',
+  assert.throws(() => attemptFresh(t, {emit: ': > "$5"'}), /empty emission/);
+  assert.throws(() => attemptFresh(t, {emit: 'echo generated > "$5"; echo warning >&2'}), /warning/);
+  for (const emit of ['exit 0', 'echo failure >&2; exit 1', 'echo AOT_SYNTAX: >&2; exit 2',
     `echo stray; ${refuse}`, `echo partial > "$5"; ${refuse}`, `ln -s missing "$5"; ${refuse}`,
     `echo "// changed" >> "$3"; ${refuse}`])
     assert.throws(() => attemptFresh(t, {emit}), undefined, emit);
   for (const build of ['exit 1', 'exit 0']) assert.throws(() => attemptFresh(t, {build}));
+  assert.throws(() => attemptFresh(t, {build:
+    `printf '#!/bin/sh\\necho 40\\n' > program; chmod +x program; echo failed-link >&2; exit 1`}), /failed-link/);
+});
+
+test('raw parity distinguishes invalid bytes that decode to the same replacement character', () => {
+  const reference = {status: 0, out: Buffer.of(255), stderr: Buffer.of(254)};
+  const check = (out, err) => measure(js(`process.stdout.write(Buffer.of(${out}));process.stderr.write(Buffer.of(${err}))`),
+    'general', 'bytes', 'fresh', reference);
+  assert(check(255, 254) > 0);
+  assert.throws(() => check(254, 254), /stdout/);
+  assert.throws(() => check(255, 255), /stderr/);
 });
 
 test('reject mutations in preflight or the last measured process, even with the right number', t => {
@@ -163,7 +221,7 @@ test('native build uses the repository toolchain even when its pin changes', t =
   writeFileSync(join(root, 'blood'), `#!/bin/sh
 case "$1" in
   build) grep -q 'toolchain: "9.8.7"' workspace.blood ;;
-  --version) echo stand-in ;;
+  --version) echo blood 9.8.7 ;;
   *) exit 1 ;;
 esac
 `, {mode: 0o755});

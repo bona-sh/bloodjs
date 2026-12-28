@@ -94,12 +94,23 @@ Exit 1 with stderr starting `AOT_UNSUPPORTED:`, `AOT_UNCLASSIFIED:` or
 `unclassified` or `syntax` respectively. Keep all three counts separate
 and report native coverage out of 28. Other failures invalidate the run.
 
-The environment records the build arguments and process counts. Each
-general row records one compiler invocation (`emitMs`, including refusals)
-and zero or one Blood builds (`buildMs` when built), with source and
-emission digests and the Blood version when built. These are wall times
-in ms, excluding workspace setup. Compare execution costs per row only;
-never extrapolate an overall speedup from the supported subset.
+Run from a clean Git checkout. The environment distinguishes the checkout
+HEAD (`sourceRevision`) from the frozen corpus (`revision`) and identifies
+the supplied compiler by `compilerSha256`. HEAD omits uncommitted changes.
+`generalFresh` records build arguments, process counts and `buildControls`.
+For Blood version checks and builds, the runner sets `BLOOD_OBJ_CACHE=0`
+and unsets `BLOOD_TOOLCHAIN`, `BLOOD_TOOLCHAIN_ACTIVE` and `BLOOD_CPU`
+(`null` in JSON). It requires `blood --version` to match the workspace pin
+before building with `--opt 3 --lto thin`.
+
+Each general row records one compiler invocation (`emitMs`, including
+refusals) and zero or one Blood builds (`buildMs` when built), with source
+and emission digests and the Blood version when built. Both costs are
+single wall-time observations in ms, even in a nine-round run. They exclude
+workspace setup and version checks. OS file caches may be warm. Smoke
+checks correctness and sampling with one pair per engine; it cannot
+establish performance or build-time stability. Compare execution costs
+per row only; never extrapolate an overall speedup from the supported subset.
 
 ## Sampling
 

@@ -1,18 +1,18 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { cpus, release } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { copyEngine, workspace } from '../../conformance/aot/harness.mjs';
-import { buildNative, dir, fixtures, hash, kernelScript, script } from './sources.mjs';
+import { buildControls, buildNative, dir, fixtures, hash, kernelScript, pinnedBlood, script } from './sources.mjs';
 
 const log = row => console.log(JSON.stringify(row));
 
-function child(cmd, cwd) {
+function child(cmd, cwd, env) {
   const start = performance.now();
-  const r = spawnSync(cmd[0], cmd.slice(1), {cwd, timeout: 120000, maxBuffer: 4 << 20});
+  const r = spawnSync(cmd[0], cmd.slice(1), {cwd, env, timeout: 120000, maxBuffer: 4 << 20});
   const ms = performance.now() - start;
   if (r.error) throw r.error;
   assert(!r.signal, `${cmd[0]} killed by ${r.signal}`);
@@ -127,11 +127,9 @@ export function generalFresh(work, compiler, name, rounds, blood = 'blood') {
     deps: [Dep { name: "bloodjs", caps: [], source: .Path { path: "../bloodjs" } }]
 }
 `);
-    const version = child([blood, '--version'], cwd);
-    assert.equal(version.status, 0, version.err);
-    aot.blood = version.out.toString().trim();
-    assert(aot.blood, 'missing Blood version');
-    const build = child([blood, ...buildArgs], cwd);
+    const {env, version} = pinnedBlood(cwd, blood);
+    aot.blood = version;
+    const build = child([blood, ...buildArgs], cwd, env);
     assert.equal(build.status, 0, `${name}: ${build.out}${build.err}`);
     aot.buildRuns++;
     aot.buildMs = build.ms;
@@ -167,7 +165,10 @@ function run(work) {
   const kernels = join(work, 'kernels.cjs');
   writeFileSync(kernels, kernelScript());
   log({type: 'environment', revision: fixtures.revision, rounds, node: process.version,
-    ...(freshNative && {generalFresh: {buildArgs, preflightPerEngine: 1, samplesPerEngine: rounds * 2}}),
+    ...(freshNative && {
+      sourceRevision: execFileSync('git', ['rev-parse', 'HEAD'], {cwd: dir, encoding: 'utf8'}).trim(),
+      generalFresh: {buildArgs, buildControls, preflightPerEngine: 1, samplesPerEngine: rounds * 2},
+    }),
     v8: process.versions.v8, platform: [process.platform, release(), process.arch, cpus()[0]?.model],
     packages: JSON.parse(readFileSync(join(dir, 'package.json'))).dependencies,
     compilerSha256: compiler ? hash(readFileSync(compiler)) : null, native});
