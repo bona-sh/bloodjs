@@ -203,7 +203,7 @@ Native Blood embedders can wrap a script or a longer session in `bloodjs_jit.run
 
 ## Benchmarks
 
-Measured on rented Linux x86-64 machines (4 cores of an AMD EPYC) with `bloodjs` 0.5.0 and `bloodjs-jit` 0.4.0, using 19 small workloads written for this project, mostly game and number code. [`benchmarks/`](benchmarks/) has every row, the scripts to reproduce them, and corrections to numbers we published earlier.
+Measured on rented Linux x86-64 machines (4 cores of an AMD EPYC) with `bloodjs` 0.5.0 and `bloodjs-jit` 0.4.0, using 19 small workloads written for this project, mostly game and number code. The historical V8 results below used Node 22.22. [Current benchmarks](benchmarks/) use standalone d8 15.8.62 for V8 timings and Node 26.15.1 for output checks.
 
 **VM against other interpreters.** All engines run the same file and produce identical results. For ordinary programs, where the lead is smaller, see [compared with QuickJS](#compared-with-quickjs):
 

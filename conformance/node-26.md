@@ -1,6 +1,7 @@
 # BloodJS reference runtime: Node 26.15.1
 
-CI, benchmarks and the differential baseline use [`.node-version`](../.node-version).
+CI, benchmark orchestration, output checks and the differential baseline use [`.node-version`](../.node-version).
+V8 speed comparisons require [verified standalone d8 15.8.62](../benchmarks/README.md).
 `node tools/check-node.mjs` checks the installed version and V8 series. This
 development pin leaves the published packages' `engines` ranges and Pulse's
 separately versioned Node library alone.
