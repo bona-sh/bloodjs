@@ -69,7 +69,7 @@ const done = restored.step([{ promiseId: call.promiseId, ok: true, value: true }
 done.value; // "shipped"
 ```
 
-Snapshots use `BJSS`, a compact binary format that is checksummed and structurally verified on load. A small paused script takes about 6 KB. A snapshot only loads in a build that uses the same format version, so finish or discard paused scripts before you upgrade. The checksum catches corruption, not tampering, so sign snapshots that cross a trust boundary.
+Snapshots use `BJSS`, a compact binary format that is checksummed and structurally verified on load. A small paused script takes about 6 KB. A snapshot only loads in a build that uses the same format version, so finish or discard paused scripts before you upgrade. A snapshot cannot be taken after a `vm` context was made. The checksum catches corruption, not tampering, so sign snapshots that cross a trust boundary.
 
 ## For agentic engineering
 
