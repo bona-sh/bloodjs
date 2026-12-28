@@ -175,6 +175,26 @@ function deepest(name, floor, run) {
 }
 
 if (!jit) {
+  // Keep the native call live while converting its arguments. Forwarding to
+  // a script function directly would only exercise the VM frame limit.
+  for (const [name, invoke] of chosen({
+    nativeCall: 'Math.max.call(null, 1, x, 3)',
+    nativeReflect: 'Reflect.apply(Math.max, null, [1, x, 3])',
+  })) {
+    checked++;
+    writeFileSync(file, `
+      let depth = 0, caught = false;
+      const x = { valueOf() { depth++; return ${invoke}; } };
+      try { ${invoke}; } catch (e) {
+        caught = e instanceof RangeError && e.message === 'Maximum call stack size exceeded';
+      }
+      x.valueOf = () => 5;
+      caught && depth > 1 && ${invoke} === 5;
+    `);
+    const r = limited(bin, '--jitless', file);
+    if (r.status === 0 && r.stdout.trim() === 'true') console.log(`ok   ${name}: caught RangeError`);
+    else fail(name, said(r));
+  }
   for (const [name, make] of chosen(chains)) {
     checked++;
     writeFileSync(file, make(LONG));
