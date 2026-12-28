@@ -511,6 +511,39 @@ export const systems = [{
 
 The output is Blood source. Add it to a Blood package, call `aot_step` from a function you `@export`, and build it for any target Blood supports. We've built it for macOS, iOS, Linux x64, and Wasm.
 
+Compile a whole script into a program of its own (**experimental**, not in a release yet):
+
+```js
+// calc.js
+'use strict';
+function twice(x) { return x * 2; }
+const answer = twice(20) + 2;
+console.log(answer);
+```
+
+```sh
+# In your clone of BloodJS. The new package has to be outside of it.
+mkdir ../calc
+cat > ../calc/package.blood <<EOF
+Package {
+    name: "aot_program"
+    toolchain: "0.0.25"
+    deps: [Dep { name: "bloodjs", caps: [], source: .Git { url: "file://$PWD", rev: "$(git rev-parse HEAD)" } }]
+}
+EOF
+./bloodjs --aot-program calc.js -o ../calc/main.blood
+cd ../calc
+blood pkg lock                              # once, and after a change of `rev`
+blood build aot_program.main -o calc
+./calc                                      # 42
+```
+
+Keep the package name `aot_program`, and let `rev` name the commit that your `bloodjs` was built from: the program uses its code for printing numbers.
+
+- **What it takes:** a strict script of at most 8 KB, made of functions over numbers (inside them also constant objects of numbers), `const` numbers computed from them, and one `console.log(number)` at the end. The program prints what Node prints, `-0` included.
+- **Anything else is refused:** the command says why, exits with code 1, and leaves the output file as it was. It never runs the script, in the VM or otherwise. To run it in the VM, call `bloodjs` without this option.
+- **Only for scripts you trust:** the program has no step, memory, or time limit. So `--aot-program` takes no other option but `-o`, and refuses `--max-steps` and the like.
+
 Build the JIT for your machine and run its benchmarks:
 
 ```sh
