@@ -18,6 +18,7 @@ const REQUIRED_NATIVE = [
   'collatz', 'mandelbrot', 'destructure_spread', 'string_build', 'functional_chain', 'nqueens',
   'levenshtein', 'binary_trees', 'tak', 'crc32', 'vm_interpreter', 'spectral_norm', 'exceptions',
   'matmul_nested_arrays', 'fannkuch', 'linked_list', 'closures_compose', 'classes_and_methods', 'sort_records',
+  'object_dictionary',
 ];
 const GOOD = '"use strict"; function twice(x) { return x * 2 } const answer = twice(20) + 2; console.log(answer)';
 
@@ -464,6 +465,59 @@ test('numeric factories: aliasing and escaped state refuse without output', (t) 
     writeFileSync(join(dir, 'script.js'), src);
     for (const option of ['--fresh-node', '--fresh-node-timed']) {
       refuses(dir, '--aot-program', option, 'script.js', '-o', 'app/main.blood');
+    }
+  }
+});
+
+test('private dictionaries: unchanged object_dictionary matches Node fresh, timed and warm', (t) => {
+  const dir = project(t);
+  for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', false], ['--fresh-node-timed', true]]) {
+    writeFileSync(join(dir, 'script.js'), script('object_dictionary', warm));
+    build(dir, 'object_dictionary', option);
+    for (const command of [[join(dir, 'program')], [process.execPath, 'script.js']]) {
+      const { status, stdout, stderr } = start(dir, ...command);
+      assert.deepEqual({ status, stdout }, { status: 0, stdout: `${fixtures.general.object_dictionary}\n` });
+      assert.ok(warm ? isTime(stderr) : stderr === '', stderr);
+    }
+  }
+});
+
+test('private dictionaries: key order, updates, lazy defaults and calls match Node', (t) => {
+  const dir = project(t);
+  for (const body of [
+    `var d={},s=0;d['z']=1;d['10']=2;d[2]=3;d['01']=4;d['4294967295']=5;
+     d['4294967294']=6;d['z']=7;d[''+(-0)]=8;d['-0']=9;
+     for(const k in d)s=s*10+d[k];return s`,
+    `var d={},n=count(2);d['x']=0;d['y']=-0;d['z']=0/0;d['a']=9;
+     return (d['x']||n())*10000+(d['a']||n())*1000+(d['y']||n())*100+(d['z']||n())*10+(d['absent']||n())`,
+    `var d={},n=count(1),s=0;d['a'+n()]=n();d['a'+n()]=(d['a'+n()]||n())+n();
+     for(var k in d)s=s*10+d[k];return s*100+n()+(d['a1']||99)`,
+    `var d={},n=count(-3),s=0;for(var i=0;i<12;i++){let key='row'+(n()%4);d[key]=(d[key]||-2)+i}
+     for(let key in d)s=s*10+d[key];return s`,
+    `var d={},s=0;d['p'+(0/0)]=3;d['pNaN']=4;d['p'+(1/0)]=5;d['p'+(-0)]=6;d['p0']=7;
+     for(var k in d)s=s*10+d[k];return s`,
+    `var d={},n=count(134217729),s=0;d['x'+((n()*134217727-18014398509481984)|0)]=7;
+     d['x0']=d['x0']||3;d['y']=d['x0']||(d['skipped']=9);
+     for(var q in d)s=s*10+d[q];return s`,
+    `var d={},n=count(1);d['a']=2;if(d['a']||n())return (d['b']||n())?n():-1;return 0`,
+    `var d={},s=0;d['outer']=(d['inner']=5)+1;
+     for(const k in d)s=s*10+d[k];d['inner']=3;for(const k in d)s=s*10+d[k];return s`,
+  ]) {
+    const src = `function count(x){return function(){return x++}}var jobs={};jobs.run=function(){${body}};console.log(jobs.run())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    for (const option of ['--fresh-node', '--fresh-node-timed']) sameAsNode(dir, src, option);
+  }
+});
+
+test('private dictionaries: inherited properties refuse before emitting a program', (t) => {
+  const dir = project(t);
+  for (const name of Object.getOwnPropertyNames(Object.prototype)) {
+    const src = `var jobs={};jobs.run=function(){var d={},k=${JSON.stringify(name)};
+      return (d[k]||0)?1:0};console.log(jobs.run())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    assert.equal(start(dir, process.execPath, 'script.js').stdout, '1\n', name);
+    for (const option of ['--fresh-node', '--fresh-node-timed']) {
+      assert.match(refuses(dir, '--aot-program', option, 'script.js', '-o', 'app/main.blood'), /^AOT_UNSUPPORTED:/);
     }
   }
 });
