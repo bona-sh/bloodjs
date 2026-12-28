@@ -123,7 +123,6 @@ typedef struct {
 } BjsSlab;
 
 static BjsSlab g_slabs[BJS_MAX_SLABS];
-static _Thread_local BjsSlab tls_slab;
 #if defined(__APPLE__) || defined(__linux__)
 static pthread_mutex_t g_slab_mu = PTHREAD_MUTEX_INITIALIZER;
 #define BJS_SLAB_LOCK()   pthread_mutex_lock(&g_slab_mu)
@@ -218,20 +217,7 @@ uint64_t bjs_jit_slab_publish(const uint8_t *src, size_t len) {
     }
     size_t aligned = (len + 15u) & ~(size_t)15u;
 
-    // Lock-free thread-local primary slab fast path (zero mutex overhead).
-    if (tls_slab.rx == NULL) {
-        (void)bjs_slab_init(&tls_slab, (size_t)BJS_SLAB_SIZE);
-    }
-    if (tls_slab.rx != NULL && tls_slab.used + aligned <= tls_slab.cap) {
-        size_t off = tls_slab.used;
-        if (bjs_slab_write(&tls_slab, off, src, len) == 0) {
-            tls_slab.used = off + aligned;
-            tls_slab.live += 1u;
-            return (uint64_t)(uintptr_t)(tls_slab.rx + off);
-        }
-        return 0;
-    }
-
+    // One pool for all threads: a slab that belonged to a thread would stay mapped after its end.
     BJS_SLAB_LOCK();
     int slot = -1;
     int empty = -1;
@@ -254,6 +240,15 @@ uint64_t bjs_jit_slab_publish(const uint8_t *src, size_t len) {
             BJS_SLAB_UNLOCK();
             return 0;
         }
+#if !defined(__APPLE__)
+        // Writing would take the right to run away from the code that other threads have in the slab. Without a slab
+        // the caller maps pages for this code alone.
+        if (!g_slabs[empty].dual_mapped) {
+            bjs_slab_unmap(&g_slabs[empty]);
+            BJS_SLAB_UNLOCK();
+            return 0;
+        }
+#endif
         slot = empty;
     }
     BjsSlab *s = &g_slabs[slot];
@@ -271,18 +266,6 @@ uint64_t bjs_jit_slab_publish(const uint8_t *src, size_t len) {
 
 void bjs_jit_slab_free(uint64_t addr, uint64_t size) {
     if (addr == 0) return;
-
-    // Lock-free thread-local primary slab fast path.
-    if (tls_slab.rx != NULL) {
-        uintptr_t base = (uintptr_t)tls_slab.rx;
-        if ((uintptr_t)addr >= base && (uintptr_t)addr < base + tls_slab.cap) {
-            if (tls_slab.live > 0u) tls_slab.live -= 1u;
-            if (tls_slab.live == 0u) {
-                tls_slab.used = 0;
-            }
-            return;
-        }
-    }
 
     BJS_SLAB_LOCK();
     for (int i = 0; i < BJS_MAX_SLABS; i++) {
@@ -609,6 +592,13 @@ int32_t bjs_jit_x64_units(void) {
 #else
     return 0;
 #endif
+}
+
+// Whether a write to one word of a record leaves alone what was read from its other words: off, unless
+// BLOODJS_HEADER_WORDS is 1.
+int32_t bjs_jit_header_words(void) {
+    const char *s = getenv("BLOODJS_HEADER_WORDS");
+    return s && strcmp(s, "1") == 0;
 }
 
 int32_t bjs_jit_trace(void) { return getenv("JIT_TRACE") != NULL; }
