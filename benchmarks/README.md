@@ -1,6 +1,26 @@
 # BloodJS benchmarks
 
-The published tables below were measured on 25 December 2026 with `bloodjs` 0.5.0 and `bloodjs-jit` 0.4.0, on rented Linux x86-64 machines (4 cores of an AMD EPYC). Every table has a script that reproduces it. Times are in **µs**, lower is faster. A ratio below 1 means BloodJS was slower.
+Use Node 26.15.1 (V8 14.6.202.34-node.59) to drive the tools and check results.
+All new V8 speed comparisons use **standalone d8 15.8.62** on Linux x86-64.
+From the repository root:
+
+```sh
+node tools/check-node.mjs
+D8=$(bash benchmarks/install-d8.sh) || exit 1
+export D8
+```
+
+The installer verifies the official archive against its pinned SHA-256 before
+extracting a fresh directory. CI caches only the zip by digest. Keep `d8`,
+`snapshot_blob.bin` and `icudtl.dat` together; the runners verify all three
+and check `version()`. A wrong installation fails. With `D8` unset or on other
+platforms, multi-engine runs report the absence and omit V8 timings and ratios.
+The Wasm comparison requires d8. Node never supplies a speed sample.
+In new `results.json` artifacts, `oracle` identifies Node, `d8` records the
+shell version and digest or the reason for absence, and `engines.d8` holds
+the timings. Pulse host benchmarks have their own runtime requirements.
+
+The published tables and checked-in `results.json` are historical. The tables were measured on 25 December 2026 with `bloodjs` 0.5.0 and `bloodjs-jit` 0.4.0, on rented Linux x86-64 machines (4 cores of an AMD EPYC). Their Node 22.22 columns use V8 12.4. Times are in **µs**, lower is faster. A ratio below 1 means BloodJS was slower.
 
 The machines are shared, so ratios move with what else runs on them. For table 1, a second run gave 3.14× against QuickJS instead of 3.45×. A run while the machine was busy gave 5.36×, which we don't use.
 
@@ -10,7 +30,7 @@ The [Benchmarks workflow](../.github/workflows/bench.yml) runs on GitHub's own s
 |---|---|
 | `node benchmarks/run_compare.mjs --passes 6` | Tables 1 to 3. Writes [`results.json`](results.json). |
 | `node benchmarks/call_tiers.mjs VM,./bloodjs,--jitless,--jit-stats Native,./bloodjs,--jit-stats` | One million method calls. Rotate fresh processes, time the guest, and check the result and tier counters on every run. Includes compilation during the measured loop. |
-| `node benchmarks/general_tiers.mjs ./bloodjs` | All 28 ordinary programs against Node and the interpreter. Reports medians, the geometric mean of time ratios and per-program JIT coverage. Includes fallbacks. |
+| `node benchmarks/general_tiers.mjs ./bloodjs` | All 28 ordinary programs against d8 and the interpreter. Reports medians, the geometric mean of time ratios and per-program JIT coverage. Includes fallbacks. |
 | `node benchmarks/general_tiers.mjs ./bloodjs benchmarks/json_parse.js` | Parse records, nested values, numbers, escaped Unicode strings, and records with a reviver. Each process serializes its inputs once before warmup. Each timed call parses one string and reads part of the result. |
 | `node benchmarks/run_general.mjs` | [Ordinary programs](#ordinary-programs), against QuickJS-NG. |
 | `node benchmarks/run_big_program.mjs` | [A big program](#a-big-program) of many small functions, against QuickJS-NG. |
@@ -24,13 +44,13 @@ These are small synthetic loops written for this project, not an industry benchm
 
 ### Comparing the script tiers
 
-`node benchmarks/general_tiers.mjs ./bloodjs` runs the same scripts in Node, the interpreter and the native CLI. The default is 20 warmups followed by 21 timed calls per program and engine. The runner checks every return value, including warmup, against Node. It records each program's median in milliseconds and prints a JSON summary with the number of calls checked, the time ratios and the JIT counters.
+`node benchmarks/general_tiers.mjs ./bloodjs` times d8, the interpreter and the native CLI. The default is 20 warmups followed by 21 timed calls per program and engine. The runner checks every return value, including warmup, against an untimed Node run. It records each program's median in milliseconds and prints a JSON summary with the number of calls checked, the time ratios and the JIT counters.
 
 Use `WARMUPS` and `SAMPLES` to change the interval counts. With `BATCH=8`, each interval includes eight calls and the stores of their results. The reported time is per call. Keep the single-call and batched numbers separate because batching changes the warmup and what the timer covers.
 
 An optional second path supplies a different script suite. For example, run `node benchmarks/general_tiers.mjs ./bloodjs ./embedded.js` with the output of Pulse's embedded-module exporter. The suite defines `now()`, `say()` and `T.name = ...` for each zero-argument workload returning a primitive value. It must skip its own driver when `ONLY` is `"__none__"`. Loading the program is outside the timed intervals.
 
-Set `BASELINE` to a second BloodJS executable to time it alongside the other three engines. For example, to measure allocation removal on ARM64, build the two revisions with the same flags and run
+Set `BASELINE` to a second BloodJS executable to time it alongside the available engines. To measure allocation removal, build the two revisions with the same flags and run
 
 ```sh
 BASELINE=./before WARMUPS=40 SAMPLES=31 node benchmarks/general_tiers.mjs ./after benchmarks/temporary_values.js
@@ -215,7 +235,7 @@ An empty process takes 0.8 ms of each cold start. Version 0.5.0 is slower than 0
 
 ## 5. `--aot` compiled to Wasm
 
-This compares AOT kernels inside the Wasm module with the same JavaScript run directly by V8, both in one Node process. Scores after 5 frames must be identical, or the script fails.
+The historical table used one Node 22 process. The current script runs both Wasm and JavaScript inside one standalone d8 process. Both scores after 5 frames must match Node's result.
 
 | Workload | V8 JIT | Wasm `--aot` | Ratio |
 |---|---:|---:|---:|

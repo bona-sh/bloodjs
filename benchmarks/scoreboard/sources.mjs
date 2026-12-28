@@ -70,9 +70,9 @@ export function kernelScript() {
   const js = input('benchmarks/zomi_workloads.js');
   const end = js.indexOf('  var out = [];', js.indexOf('var benchmarks = ['));
   assert(end > 0);
-  return js.slice(0, end) + `
-  const b = benchmarks.find(row => row.name === process.argv[2]);
-  const fresh = process.argv[3] === 'fresh';
+  return 'var kernelArgs = typeof process === "undefined" ? arguments : process.argv.slice(2);\n' + js.slice(0, end) + `
+  const b = benchmarks.find(row => row.name === kernelArgs[0]);
+  const fresh = kernelArgs[1] === 'fresh';
   const warm = fresh ? 0 : 10, count = fresh ? 1 : 20;
   let score, checksum, elapsed = 0;
   for (let i = 0; i < warm + count; i++) {
