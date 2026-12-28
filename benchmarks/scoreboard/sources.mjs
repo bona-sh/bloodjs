@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { workspace } from '../../conformance/aot/harness.mjs';
 
 export const dir = import.meta.dirname;
 const root = join(dir, '../..');
@@ -104,7 +105,7 @@ export function buildNative(work) {
   writeFileSync(join(work, 'driver.blood'), driver);
   writeFileSync(join(work, 'kernels.blood'), kernels);
   writeFileSync(join(work, 'package.blood'), 'Package { name: "bloodjs" }\n');
-  writeFileSync(join(work, 'workspace.blood'), 'Workspace { members: ["."], toolchain: "0.0.25" }\n');
+  writeFileSync(join(work, 'workspace.blood'), workspace(['.']));
   const args = ['build', 'bloodjs.main', '--opt', '3', '--lto', 'thin', '-o', './matched'];
   execFileSync('blood', args, {cwd: work, stdio: ['ignore', 2, 2]});
   return {blood: execFileSync('blood', ['--version'], {cwd: work, encoding: 'utf8'}).trim(),

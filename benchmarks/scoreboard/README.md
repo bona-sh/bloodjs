@@ -1,7 +1,7 @@
 # AOT scoreboard
 
-From the repository root, use Node 22.22+ or 24, npm and the workspace's Blood
-0.0.25 toolchain. The standalone Node checks need only Node and npm.
+From the repository root, use Node 22.22+ or 24, npm and the Blood toolchain
+pinned in `workspace.blood`. The standalone Node checks need only Node and npm.
 
 ```sh
 npm ci --prefix benchmarks/scoreboard --ignore-scripts --no-audit --no-fund
@@ -64,7 +64,8 @@ the isolated Blood package live under `.work/` for the duration of a run.
   or array contents.
 
 `--compiler` probes only the one-shot general/tool sources with `--aot`.
-`refused` requires a syntax/compile diagnostic, exit 1 and no output artifact.
+`refused` requires a `JsError.Compile` diagnostic starting with `AOT:`, exit 1
+and no output artifact. Syntax errors and other compiler errors fail the run.
 Emission alone is `emitted-unverified`: there is no general executable path
 yet. Unrequested paths are `unprobed`. Only validated compiled kernels count
 as `native`. `fallback` stays zero because this runner never substitutes VM,
@@ -84,5 +85,6 @@ JIT or Node for AOT. No AOT timing is assigned to unsupported cases.
   Fixed repetition counts do not guarantee JIT stabilization.
 * Each round runs Node/native/native/Node, reversing the order on alternate
   rounds, or Node/Node when alone. `aaPct` is
-  `100 × abs(median(first / second per engine per round) − 1)`. This is a
-  repeatability diagnostic. One smoke pair cannot establish performance.
+  `100 × abs(median(first / second per engine per round) − 1)`.
+  `aaMedianAbsPct` is `100 × median(abs(first / second − 1))`, so opposite
+  swings remain visible. One smoke pair cannot establish performance.

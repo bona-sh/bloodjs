@@ -22,7 +22,7 @@ export function probe(compiler, file) {
   if (!compiler) return {status: 'unprobed'};
   const dest = file + '.blood';
   const {status, err, out} = child([compiler, '--aot', file, '-o', dest]);
-  if (status === 1 && /^bloodjs error: JsError\.(Compile|Syntax) /.test(err) && !existsSync(dest) && !out.length)
+  if (status === 1 && /^bloodjs error: JsError\.Compile \{ msg: AOT: .+ \}\n?$/.test(err) && !existsSync(dest) && !out.length)
     return {status: 'refused', reason: err.trim().slice(0, 240)};
   assert.equal(status, 0, err.slice(-500));
   assert(statSync(dest).size > 0, 'empty AOT emission');
@@ -65,6 +65,12 @@ function median(values) {
   return (sorted[Math.floor((sorted.length - 1) / 2)] + sorted[Math.floor(sorted.length / 2)]) / 2;
 }
 
+export function summarize(times) {
+  const ratios = times.filter((_, i) => i % 2 === 0).map((t, i) => t / times[2*i+1]);
+  return {median: median(times), aaPct: 100 * Math.abs(median(ratios) - 1),
+    aaMedianAbsPct: 100 * median(ratios.map(r => Math.abs(r - 1))), times};
+}
+
 function sample(suite, name, mode, commands, rounds) {
   const samples = Object.fromEntries(Object.keys(commands).map(engine => [engine, []]));
   for (let i = 0; i < rounds; i++) {
@@ -73,10 +79,7 @@ function sample(suite, name, mode, commands, rounds) {
     for (const engine of [...order, ...order.toReversed()])
       samples[engine].push(measure(commands[engine], suite, name, mode));
   }
-  return Object.fromEntries(Object.entries(samples).map(([engine, times]) => {
-    const ratios = times.filter((_, i) => i % 2 === 0).map((t, i) => t / times[2*i+1]);
-    return [engine, {median: median(times), aaPct: 100 * Math.abs(median(ratios) - 1), times}];
-  }));
+  return Object.fromEntries(Object.entries(samples).map(([engine, times]) => [engine, summarize(times)]));
 }
 
 function run(work) {
