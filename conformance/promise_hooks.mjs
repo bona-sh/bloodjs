@@ -91,6 +91,8 @@ const CASES = {
  subclassAdopted: `class P extends Promise{constructor(f){super(f); log('new')}} const p=P.resolve(1); new Promise(r=>r(p)).then(v=>log('v'+v));`,
  ctorThrowsLater: `let r; const p=new Promise(a=>r=a); Object.defineProperty(p,"constructor",{get(){throw 42}}); new Promise(a=>a(p)).catch(e=>log(e)); r(1);`,
  ctorWithoutHooks: `off(); const p=Promise.resolve(1); Object.defineProperty(p,"constructor",{get(){log('get'); throw 42}}); new Promise(r=>r(p)).catch(e=>log(e)); class P extends Promise{constructor(f){super(f); log('new')}} const q=P.resolve(1); new Promise(r=>r(q)).then(v=>log('v'+v));`,
+ speciesLater: `const p=Promise.resolve(1), q=new Promise(r=>r(p)); q.catch(e=>log(e)); Object.defineProperty(Promise,Symbol.species,{configurable:true,get(){log('species');throw 43}});`,
+ speciesLaterWithoutHooks: `off(); const p=Promise.resolve(1), q=new Promise(r=>r(p)); q.catch(e=>log(e)); Object.defineProperty(Promise,Symbol.species,{configurable:true,get(){log('species');throw 43}});`,
  keptThen: `const kept=[]; setHooks(p=>{kept.push(p)}); (async()=>{ await 5; try { await Promise.reject(3) } catch {} return 7 })(); let n=0; const w=()=>{ if(++n<20) return queueMicrotask(w); off(); kept.forEach((p,i)=>p.then(v=>log(i+':'+v),e=>log(i+'!'+e))) }; w();`,
  thenInHook: `let busy=false,n=0; setHooks(p=>{ if(busy) return; busy=true; const i=n++; p.then(v=>log(i+':'+v),e=>log(i+'!'+e)); busy=false }); (async()=>{ await 5; await Promise.resolve(6); return 7 })();`,
  manyAwaits: `const f=async function(i){ const own={i}; await i; if(own.i!==i||this.k!==i) log('lost') }; for(let i=0;i<200;i++) f.call({k:i},i);`,
