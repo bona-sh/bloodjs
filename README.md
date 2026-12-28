@@ -569,6 +569,8 @@ Both fresh modes support one closed registry function with directly self-recursi
 
 **Compiled host limit:** each registry invocation allows 64 simultaneous calls, counting the registry function itself and all active helpers. Node can accept deeper calls. Exceeding this limit stops the compiled program with exit code 1 and `Error: nested call depth exceeded` on stderr. Earlier output remains. There is no fallback to the VM and no replay.
 
+Runtime is unbounded. The depth limit counts active calls only. Branching recursion can make exponentially many calls without exceeding it.
+
 `--fresh-node-timed` takes its place for scripts that do several things in order: call functions that call each other, print numbers with `console.error` anywhere and `console.log` outside of functions, read `performance.now()`, and stop with an `Error`:
 
 ```js
