@@ -11,10 +11,11 @@
  * error on one or more tests in a batch. Executes suites concurrently for fast
  * CI feedback (< 2 seconds total).
  *
- * Zero external dependencies. Requires Node 20+.
+ * Zero external dependencies. Use the Node version pinned in .node-version.
  */
 
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -609,6 +610,16 @@ function deepCanonical(val) {
   return JSON.stringify(val);
 }
 
+// Some failures have identical-looking 120-character previews. Guard both complete
+// values so that a second bug in a known failing test still fails strict CI.
+function failureRecord(r) {
+  const record = { category: r.category, detail: r.detail };
+  if (r.expected?.length > 120 || r.actual?.length > 120) {
+    record.valuesSha256 = createHash("sha256").update(JSON.stringify([r.expected, r.actual])).digest("hex");
+  }
+  return record;
+}
+
 function compareResults(suiteId, test, oracle, actual) {
   if (!oracle || oracle.processError) {
     return {
@@ -846,6 +857,7 @@ function formatPct(passed, total) {
 function buildMarkdownSummary(report) {
   const lines = [];
   lines.push("## BloodJS ECMA-262 Differential Conformance Report");
+  lines.push(`Node ${report.meta.nodeVersion}, V8 ${report.meta.v8Version}`);
   lines.push("");
   lines.push(
     `**Total:** ${report.summary.passed}/${report.summary.total} passed (${formatPct(report.summary.passed, report.summary.total)}) | ` +
@@ -889,7 +901,7 @@ function buildMarkdownSummary(report) {
 
 function printConsoleReport(report, verbose) {
   console.log("");
-  console.log("BloodJS ECMA-262 Differential Conformance Suite (vs Node/V8 " + process.version + ")");
+  console.log(`BloodJS ECMA-262 Differential Conformance Suite (vs Node ${process.version}, V8 ${process.versions.v8})`);
   console.log("Binary: " + report.meta.bin);
   console.log("=".repeat(84));
   console.log(
@@ -1045,15 +1057,22 @@ async function main() {
   let baselineDiff = null;
   if (opts.baselinePath && fs.existsSync(opts.baselinePath) && !opts.updateBaseline) {
     const base = JSON.parse(fs.readFileSync(opts.baselinePath, "utf8"));
-    baselineKnown = new Set(Object.keys(base.knownFailures || {}));
+    const known = base.knownFailures || {};
     const currentFailIds = new Set();
     for (const s of suiteReports) {
       for (const r of s.results) {
-        if (!r.pass) currentFailIds.add(`${s.id}/${r.name}`);
+        if (r.pass) continue;
+        const id = `${s.id}/${r.name}`;
+        currentFailIds.add(id);
+        const prior = known[id];
+        const now = failureRecord(r);
+        if (prior && prior.category === now.category && prior.detail === now.detail && prior.valuesSha256 === now.valuesSha256) {
+          baselineKnown.add(id);
+        }
       }
     }
     const regressions = [...currentFailIds].filter((id) => !baselineKnown.has(id)).sort();
-    const newlyFixed = [...baselineKnown].filter((id) => !currentFailIds.has(id)).sort();
+    const newlyFixed = Object.keys(known).filter((id) => !currentFailIds.has(id)).sort();
     const stillFailing = [...currentFailIds].filter((id) => baselineKnown.has(id)).sort();
     baselineDiff = { regressions, newlyFixed, stillFailing };
   }
@@ -1062,6 +1081,7 @@ async function main() {
     meta: {
       generatedAt: new Date().toISOString(),
       nodeVersion: process.version,
+      v8Version: process.versions.v8,
       bin: opts.bin,
       maxSteps: opts.maxSteps,
     },
@@ -1078,21 +1098,21 @@ async function main() {
   };
 
   if (opts.updateBaseline) {
+    await import("../tools/check-node.mjs");
+    if (oracleErrors) throw new Error("Cannot update a baseline with oracle errors");
     const targetPath = opts.baselinePath || DEFAULT_BASELINE_PATH;
     const knownFailures = {};
     for (const s of suiteReports) {
       for (const r of s.results) {
         if (!r.pass && !r.oracleError) {
-          knownFailures[`${s.id}/${r.name}`] = {
-            category: r.category,
-            detail: r.detail,
-          };
+          knownFailures[`${s.id}/${r.name}`] = failureRecord(r);
         }
       }
     }
     const baselineObj = {
       generatedAt: report.meta.generatedAt,
       nodeVersion: report.meta.nodeVersion,
+      v8Version: report.meta.v8Version,
       summary: report.summary,
       knownFailures,
     };
