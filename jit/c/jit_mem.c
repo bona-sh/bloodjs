@@ -639,16 +639,21 @@ typedef struct {
     uint64_t a, b, n;
     uint64_t args[8];
     uint64_t answer;
-    uint64_t room;       // the code's own memory; two words in front of what x29 points to are for its end
+    uint64_t room;       // the code's own memory; two words in front of what x29 or rbp points to are for its end
     uint64_t shapes, regs;  // ST_KEYS, ST_REGS in the VM state
     uint64_t host[20];   // registers of the other side while one of them runs, from byte 128
     uint64_t own[20];    // from byte 288
 } jit_ask;
 
-// emit_code bounds each frame including its record and alignment.
+_Static_assert(offsetof(jit_ask, answer) == 96 && offsetof(jit_ask, host) == 128 && offsetof(jit_ask, own) == 288, "the code below names these places by number");
+
+// emit_code and emit_x64 bound each frame including its record and alignment.
 #define ASK_FRAME (16u * 1024u)
 
 #if defined(__aarch64__)
+
+#define ASK_OWN_FRAME 10
+#define ASK_OWN_PC 11
 
 #define ASK_SAVE \
     "stp x19, x20, [x9]\n" \
@@ -689,6 +694,49 @@ __attribute__((naked, noinline, used)) static void ask_end(uint64_t area) {
     __asm__ volatile("add x9, x0, #128\nmov x0, #0\n" ASK_TAKE "ret\n");
 }
 
+#elif defined(__x86_64__)
+
+#define ASK_OWN_FRAME 1
+#define ASK_OWN_PC 6
+
+// The registers that a call keeps, from `at` bytes behind rdi. No vector register is one.
+#define ASK_SAVE(at) \
+    "movq %rbx, " #at "(%rdi)\n" \
+    "movq %rbp, " #at "+8(%rdi)\n" \
+    "movq %r12, " #at "+16(%rdi)\n" \
+    "movq %r13, " #at "+24(%rdi)\n" \
+    "movq %r14, " #at "+32(%rdi)\n" \
+    "movq %r15, " #at "+40(%rdi)\n"
+#define ASK_TAKE(at) \
+    "movq " #at "(%rdi), %rbx\n" \
+    "movq " #at "+8(%rdi), %rbp\n" \
+    "movq " #at "+16(%rdi), %r12\n" \
+    "movq " #at "+24(%rdi), %r13\n" \
+    "movq " #at "+32(%rdi), %r14\n" \
+    "movq " #at "+40(%rdi), %r15\n"
+
+// Go on with the code. It runs right below the return address of this call, which is what the next `bjs_jit_ask`
+// or the end returns with: so nothing of the code is on the stack while the VM runs, and the processor sees a call
+// with its return. The 24 bytes make the stack pointer a multiple of 16 for the calls of the code, with 16 bytes
+// (X_SPARE) that parts of its instructions use. It finds the answer in rax, or its state in rdi when it starts.
+__attribute__((naked, noinline, used)) uint64_t bjs_jit_more(uint64_t area) {
+    __asm__ volatile(ASK_SAVE(128) ASK_TAKE(288) "movq 336(%rdi), %r11\nmovq 96(%rdi), %rax\nmovq %rax, %rdi\nsubq $24, %rsp\njmpq *%r11\n");
+}
+
+// Jumped to with the place to go on at in rsi.
+__attribute__((naked, noinline, used)) uint64_t bjs_jit_ask(uint64_t area) {
+    __asm__ volatile(ASK_SAVE(288) "movq %rsi, 336(%rdi)\n" ASK_TAKE(128) "movq (%rdi), %rax\naddq $24, %rsp\nretq\n");
+}
+
+// Jumped to at the end of the code.
+__attribute__((naked, noinline, used)) static void ask_end(uint64_t area) {
+    __asm__ volatile(ASK_TAKE(128) "xorl %eax, %eax\naddq $24, %rsp\nretq\n");
+}
+
+#endif
+
+#if defined(__aarch64__) || defined(__x86_64__)
+
 uint64_t bjs_jit_go(uint64_t fn, uint64_t *state, size_t n, uint64_t area, uint64_t depth) {
     jit_ask *q = (jit_ask *)(state + area);
     (void)n;
@@ -707,8 +755,8 @@ uint64_t bjs_jit_go(uint64_t fn, uint64_t *state, size_t n, uint64_t area, uint6
     uint64_t *f = (uint64_t *)(uintptr_t)((((uintptr_t)(room + 1) + 15) & ~(uintptr_t)15) + 16);
     f[-2] = (uint64_t)(uintptr_t)q;
     f[-1] = (uint64_t)(uintptr_t)ask_end;
-    q->own[10] = (uint64_t)(uintptr_t)f;
-    q->own[11] = fn;
+    q->own[ASK_OWN_FRAME] = (uint64_t)(uintptr_t)f;
+    q->own[ASK_OWN_PC] = fn;
     q->answer = (uint64_t)(uintptr_t)state;
     return bjs_jit_more((uint64_t)(uintptr_t)q);
 }
@@ -722,6 +770,8 @@ uint64_t bjs_jit_ask(uint64_t area) { (void)area; abort(); }
 #endif
 
 uint64_t bjs_jit_ask_at(void) { return (uint64_t)(uintptr_t)bjs_jit_ask; }
+// For a test that calls it with registers of its own choice.
+uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 
 // ---------------------------------------------------------------------------
 // Direct C fast-path helpers (called via BLR without coroutine stack switch)
