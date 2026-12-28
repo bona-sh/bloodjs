@@ -39,7 +39,7 @@ for (const root of ['.', ...(list ? process.argv.slice(3) : [])]) {
           ((fn === 'BlockBytes' && line.trim() === 'locked_octets: Vec<u8>') ||
            (['block_group', 'create_block', 'release_block'].includes(fn) &&
             /BlockBytes \{ locked_octets: (?:\[\]|std\.Vec\.filled\(maximum, 0u8\)) \}/.test(line)) ||
-           (fn === 'block_access' && /g\.slots\[i\]\.bytes\.locked_octets\[at \+ j\]/.test(line)));
+           (fn === 'locked_access' && /g\.slots\[i\]\.bytes\.locked_octets\[at \+ j\]/.test(line)));
         if (!allowed || line.match(/\blocked_octets\b/g).length !== 1) {
           throw new Error(`${file}:${i+1} unexpected shared byte access in ${fn}`);
         }
