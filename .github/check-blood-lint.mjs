@@ -17,6 +17,7 @@ const expected = new Set([
   'warning unwired_export bloodjs.Vm.debug_start',
   'warning unwired_export bloodjs.Vm.debug_step',
   'warning unwired_export bloodjs.Vm.debug_stop_each',
+  'warning unwired_export bloodjs.Vm.gc_collect_running',
   'warning unwired_export bloodjs.Vm.throw_call_sites',
   'warning unwired_export bloodjs_jit.CodeSlab.new',
   'warning unwired_export bloodjs_jit.CodeSlab.release',
