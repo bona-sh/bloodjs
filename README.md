@@ -542,7 +542,7 @@ Keep the package name `aot_program`, and let `rev` name the commit that your `bl
 
 - **What it takes:** a strict script of at most 8 KB, made of functions over numbers (inside them also constant objects of numbers), `const` numbers computed from them, and one `console.log(number)` at the end. The program prints what Node prints, `-0` included.
 - **Anything else is refused:** the command says why, exits with code 1, and leaves the output file as it was. It never runs the script, in the VM or otherwise. To run it in the VM, call `bloodjs` without this option.
-- **Only for scripts you trust:** the program has no step, memory, or time limit. So `--aot-program` takes no other option but `-o`, and refuses `--max-steps` and the like.
+- **Only for scripts you trust:** the program has no step, memory, or time limit. So `--aot-program` refuses `--max-steps` and every other limit, in all its modes. As shown here it takes only `-o`. You can add one of the two options below, `--fresh-node` or `--fresh-node-timed`, but not both.
 
 `--fresh-node` lets it take one more kind of script: functions put into an object, of which the last line calls one. The rest of the setup stays the same:
 
@@ -563,9 +563,41 @@ With this option **you promise what the compiler cannot see**. If any of it is n
 - Its top-level names are private to it: nothing on the global object or in a wrapper has the same names.
 - `console` and `performance` are those of Node, and reading them or their `log` and `now` has no effect. The built-in prototypes are unchanged.
 
-The function that is called must take no arguments, call no other function, and compute one number from its own `var` variables. The others are checked for syntax but left out. The script can have at most 64 KB. **Loops are not metered:** a loop that never ends in the script never ends in the program, and nothing stops it.
+The function that is called takes no arguments and computes one number from its own variables. The others are checked for syntax but left out. The script can have at most 64 KB. **Loops are not metered:** a loop that never ends in the script never ends in the program, and nothing stops it.
 
-If there is no program, the exit code is 1, the output file stays as it was, and nothing has run. `bloodjs` does not try another way by itself. The start of stderr says why:
+Both fresh modes support one closed registry function with directly self-recursive numeric helpers. Helpers may read immutable numbers from their enclosing functions. Mutual recursion is refused.
+
+**Compiled host limit:** each registry invocation allows 64 simultaneous calls, counting the registry function itself and all active helpers. Node can accept deeper calls. Exceeding this limit stops the compiled program with exit code 1 and `Error: nested call depth exceeded` on stderr. Earlier output remains. There is no fallback to the VM and no replay.
+
+Runtime is unbounded. The depth limit counts active calls only. Branching recursion can make exponentially many calls without exceeding it.
+
+`--fresh-node-timed` takes its place for scripts that do several things in order: call functions that call each other, print numbers with `console.error` anywhere and `console.log` outside of functions, read `performance.now()`, and stop with an `Error`:
+
+```js
+// steps.js
+var start = performance.now(), steps = {};
+steps.half = function (x) { if (x < 1) throw Error('too small'); return x / 2 };
+function run(n) { for (var i = 1; i < n; i++) console.error(steps.half(i)); return n }
+console.log(run(3));                       // 3, after 0.5 and 1 on stderr
+console.error(performance.now() - start);  // some milliseconds
+```
+
+```sh
+./bloodjs --aot-program --fresh-node-timed steps.js -o ../calc/main.blood
+```
+
+You promise all of the above, and more:
+
+- The global `Error` and how it captures a stack are untouched, and nothing handles or watches uncaught exceptions.
+- `performance.now`, `console.log`, and `console.error` are Node's own, and looking them up has no effect.
+- Both output streams work. If stderr cannot be written, **the program stops there with an error, while Node goes on**.
+- The clock of the system never goes back.
+
+The program differs from Node in two things you can see. `performance.now()` counts milliseconds from the start of the program, not of Node, and with another resolution, so only differences between two reads mean something. And for an uncaught `Error`, stderr gets `Error: ` and the message, without the place in the script and the stack. The exit code is 1, as in Node. The throw has to be `if (…) throw Error('text')` in a function.
+
+Loops and calls are not metered here either, so this too is **only for scripts you trust**. Use one of the two options, not both. `bloodjs` never tries the other, and each takes some scripts that the other refuses.
+
+With either option, if there is no program, the exit code is 1, the output file stays as it was, and nothing has run. `bloodjs` does not try another way by itself. The start of stderr says why:
 
 | Stderr starts with | Meaning |
 |---|---|
@@ -576,7 +608,7 @@ If there is no program, the exit code is 1, the output file stays as it was, and
 
 `AOT_SYNTAX` is only said with a proof that does not rest on the parser's refusal, and there are two: brackets that do not match, and one name that `let`, `const`, or `class` declares twice in the same block. A `/` that divides or starts a regular expression ends the search, because the parser can take one for the other: brackets count only before the first of them, and names only in a script without any.
 
-**Every other refusal by the parser is `AOT_UNCLASSIFIED`**, and that includes many real errors, such as a `break` outside of a loop. The parser knows only strict syntax, does not know all of the newest, and refuses HTML-like comments and code that is nested too deeply. Without `--fresh-node`, refusals have no such prefix.
+**Every other refusal by the parser is `AOT_UNCLASSIFIED`**, and that includes many real errors, such as a `break` outside of a loop. The parser knows only strict syntax, does not know all of the newest, and refuses HTML-like comments and code that is nested too deeply. Without one of the two options, refusals have no such prefix.
 
 Build the JIT for your machine and run its benchmarks:
 
