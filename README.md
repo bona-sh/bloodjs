@@ -432,6 +432,8 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - Plain calls can nest 10,000 deep. Calls that go through a built-in function, such as a callback of `map`, a getter, or `toString`, use the host's stack and nest far less: from about 20 deep on a small thread. Going over throws a `RangeError`, which a script can catch.
 - Deleting keys from an object with many of them is slow, because the keys keep their order: with 20,000 keys, a delete takes about 100 times as long as in a `Map`. After a delete, finding keys in an object with 500 to 4,000 of them is slower too. Without deletes, objects are as fast as a `Map`, and about 300,000 short keys with numbers fit in the default 32 MB.
 - Without the `u` flag, a RegExp still treats an emoji as one character: `.` matches all of it, and `[\uD800-\uDFFF]` matches nothing.
+- `match`, `replace`, `split` and the other string methods look for a method such as `Symbol.replace` only on objects, as ES2025 says. Node 22 also calls one that a program put on `String.prototype` or `Number.prototype`.
+- Every error has its own `stack`, an accessor, and `Error.prototype` has none. That is as in Node 22; the newer rule that Test262 checks puts it on `Error.prototype` only.
 - `lastIndex` of a RegExp is a whole number: `re.lastIndex = -1` reads back as `0`, and an object converts to a number when it is assigned, not when the RegExp runs.
 - The state of a RegExp match counts towards the memory limit, about 300 bytes for each repeat of a group (`(?:a|b)*`). Repeating a single character or class (`[ab]*`) takes none. Groups can nest up to 255 deep.
 - `JSON.parse` throws a `RangeError` for data nested more than 500 deep, and so does making a prototype chain longer than 1,000 objects.
@@ -568,6 +570,10 @@ The function that is called takes no arguments and computes one number from its 
 Loops can be `for`, `while`, and `do`, also without an end of their own, as in `for (;;)` and `while (true)`. `break` can leave the nearest loop, and `return` any of them. `continue`, labels, and a `break` from the middle of a `switch` clause are refused.
 
 Local arrays of numbers can be filled in a counted loop, several at once. Each index needs a proof that the element exists. The compiler finds it by following the integers that variables and array elements can hold, through arithmetic, conditions, and loops. So `a[b[i]]` compiles if everything that is ever stored in `b` is an index of `a`.
+
+In either fresh mode, a method can keep one private `new Map()` with ASCII string keys and numeric values. It can make up to 65,536 `set` calls, read with `get(key) || fallback`, and use `forEach` to update one numeric accumulator from the value and key length. Replacing a value keeps its original insertion order.
+
+Keys can come from splitting a short ASCII literal on a nonempty ASCII literal separator when the compiler can prove the index is in range. You promise that `Map`, its `get`, `set` and `forEach` methods, and `String.prototype.split` are the original built-ins. The separator’s prototype chain must also be unchanged: looking up `Symbol.split` on it must find no hook or getter on `String.prototype` or `Object.prototype`.
 
 Both fresh modes support one closed registry function with nested helper functions. Helpers may read immutable numbers from their enclosing functions.
 
