@@ -1,0 +1,597 @@
+namespace bloodjs
+
+// Integer ranges of local variables and of the elements of local arrays, to prove indices such as `a[b[i] + 1]`.
+//
+// The statements of a function run on ranges instead of Numbers. A variable without a range can hold anything. A
+// range says that the value is an integer between two bounds, both included, and thus neither NaN nor a fraction;
+// -0 counts as 0, as it does for an index. Conditions narrow ranges on each of their two ways out.
+//
+// Nothing is guessed. The state at the head of a loop may be widened on the way, but it is only used after a further
+// round has shown that it holds again at the head. In the same way one range stands for all elements of an array: it
+// is used only if a run over the whole function that assumed it stores nothing outside of it. Such a run is the only
+// one that leaves results in `DensePlan.bounds`.
+//
+// Reads of `undefined` need no care here: the emitter refuses each read of a variable that is not surely a Number,
+// and aot_dense each index that has no proof.
+
+@derive(Copy, Eq)
+priv struct Span {
+    lo: i64
+    hi: i64 // below `lo` for no value at all
+}
+
+/// Every integer up to here is a Number, and so is each sum of two of them that is kept
+priv const SPAN_LIMIT: i64 = 9007199254740992
+/// Where a bound that keeps moving goes first. A few steps beyond it still fit.
+priv const SPAN_WIDE: i64 = 1099511627776
+/// Expressions that are looked at for one function, with all repetitions
+priv const SPAN_WORK: u64 = 400000
+priv const SPAN_DEPTH: u64 = 128
+
+priv struct SpanWalk {
+    vars: Map<u64, Span> = Map.new()
+    live: bool = true // control can get here
+    exits: Vec<Option<Map<u64, Span>>> = [] // behind each loop around this point, from its `break`s
+    constants: Map<u64, u64>
+    elements: Map<u64, Span> = Map.new() // assumed of each array that is known here
+    stored: Map<u64, Span> = Map.new() // what this run stored
+    unknown: Set<u64> = Set.new() // arrays with other elements
+    bounds: Map<u32, Span> = Map.new()
+    keep: bool = true // not on trial inside of a loop
+    failed: bool = false
+    work: u64 = 0
+    depth: u64 = 0
+}
+
+priv fn span_known(x: Span) -> bool { x.lo <= x.hi }
+
+priv fn span_hull(a: Span, b: Span) -> Span {
+    if !span_known(a) { return b }
+    if !span_known(b) { return a }
+    Span { lo: std.num.min(a.lo, b.lo), hi: std.num.max(a.hi, b.hi) }
+}
+
+priv fn span_within(a: Span, b: Span) -> bool { !span_known(a) || (a.lo >= b.lo && a.hi <= b.hi) }
+
+priv fn span_make(lo: i64, hi: i64) -> Option<Span> {
+    if lo < -SPAN_LIMIT || hi > SPAN_LIMIT { return .None }
+    .Some(Span { lo, hi })
+}
+
+// What holds on both ways.
+priv fn span_join(move a: Option<Map<u64, Span>>, move b: Option<Map<u64, Span>>) -> Option<Map<u64, Span>> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return .Some(move x) }
+    let both: Map<u64, Span> = Map.new()
+    for id in x.keys_view() {
+        if x.lookup(id) is .Some(p) && y.lookup(id) is .Some(q) { both.insert(id, span_hull(p, q)) }
+    }
+    .Some(move both)
+}
+
+// Whether each state that `a` describes is one that `b` describes too.
+priv fn span_implies(a: Option<Map<u64, Span>>, b: Map<u64, Span>) -> bool {
+    if a is .None { return true }
+    if a is .Some(x) {
+        for id in b.keys_view() {
+            let .Some(q) = b.lookup(id) else { continue }
+            let .Some(p) = x.lookup(id) else { return false }
+            if !span_within(p, q) { return false }
+        }
+    }
+    true
+}
+
+priv fn span_binary(op: BinOp, x: Option<Span>, y: Option<Span>) -> Option<Span> {
+    if x is .Some(a) && !span_known(a) { return x }
+    if y is .Some(b) && !span_known(b) { return y }
+    // The operands become integers of 32 bits, whatever they are
+    if flow_bitwise(op) {
+        if op == .UShr { return .Some(Span { lo: 0, hi: 4294967295 }) }
+        if op == .BitAnd {
+            let top: i64 = -1
+            for side in [x, y] {
+                if side is .Some(m) && m.lo >= 0 && m.hi <= 2147483647 { top = if top < 0 { m.hi } else { std.num.min(top, m.hi) } }
+            }
+            if top >= 0 { return .Some(Span { lo: 0, hi: top }) }
+        }
+        if op == .Shr && x is .Some(a) && a.lo >= -2147483648 && a.hi <= 2147483647 {
+            if y is .Some(by) && by.lo == by.hi && by.lo >= 0 && by.lo < 32 {
+                let part: i64 = 1
+                for _ in 0..by.lo { part *= 2 }
+                // Towards negative infinity, as the shift does
+                return .Some(Span { lo: span_floor(a.lo, part), hi: span_floor(a.hi, part) })
+            }
+            return .Some(Span { lo: std.num.min(a.lo, 0), hi: std.num.max(a.hi, 0) })
+        }
+        return .Some(Span { lo: -2147483648, hi: 2147483647 })
+    }
+    let .Some(a) = x else { return .None }
+    let .Some(b) = y else { return .None }
+    match op {
+        .Add => span_make(a.lo + b.lo, a.hi + b.hi),
+        .Sub => span_make(a.lo - b.hi, a.hi - b.lo),
+        .Mul => {
+            for n in [a.lo, a.hi, b.lo, b.hi] { if n < -67108864 || n > 67108864 { return .None } }
+            let all = Span { lo: a.lo * b.lo, hi: a.lo * b.lo }
+            for n in [a.lo * b.hi, a.hi * b.lo, a.hi * b.hi] { all = span_hull(all, Span { lo: n, hi: n }) }
+            .Some(all)
+        },
+        // The sign is that of the dividend. A divisor of zero would give NaN
+        .Mod if b.lo >= 1 => {
+            let most = b.hi - 1
+            .Some(Span {
+                lo: if a.lo >= 0 { 0 } else { std.num.max(a.lo, -most) },
+                hi: if a.hi <= 0 { 0 } else { std.num.min(a.hi, most) },
+            })
+        },
+        _ => .None,
+    }
+}
+
+priv fn span_floor(n: i64, by: i64) -> i64 { if n >= 0 { n / by } else { -((-n + by - 1) / by) } }
+
+// Without an end of its own: `for (;;)`, `while (true)` and `while (1)`.
+priv fn flow_endless(ast: Ast, cond: u32) -> bool {
+    if cond == NO_NODE { return true }
+    match ast.exprs[cond.to_u64()] {
+        .Bool { val } => val,
+        .Int { val } => val != 0,
+        _ => false,
+    }
+}
+
+priv fn span_pure(ast: Ast, id: u32) -> bool {
+    let todo: Vec<Part> = [own_expr(id)]
+    while todo.try_pop() is .Some(at) {
+        if at.is_stmt || ast.exprs[at.id.to_u64()] is .Assign { .. } | .Update { .. } | .Call { .. } { return false }
+        push_below(ast, at, mut todo)
+    }
+    true
+}
+
+priv fn SpanWalk.state(s: SpanWalk) -> Option<Map<u64, Span>> { if s.live { .Some(s.vars.clone()) } else { .None } }
+
+priv fn SpanWalk.enter(mut s: SpanWalk, move state: Option<Map<u64, Span>>) {
+    s.live = state.is_some()
+    s.vars = state.unwrap_or(Map.new())
+}
+
+// Closures share a captured variable with others, so nothing is known of it here.
+priv fn SpanWalk.set(mut s: SpanWalk, facts: AotScan, b: u64, value: Option<Span>) {
+    if value is .Some(v) && !facts.bindings[b].captured { s.vars.insert(b, v) } else { let _ = s.vars.remove(b) }
+}
+
+priv fn SpanWalk.store(mut s: SpanWalk, b: u64, value: Option<Span>) {
+    if !s.keep || !s.live { return }
+    let .Some(v) = value else {
+        let _ = s.unknown.insert(b)
+        return
+    }
+    s.stored.insert(b, span_hull(v, s.stored.lookup(b) ?? v))
+}
+
+priv fn SpanWalk.index(mut s: SpanWalk, ast: Ast, facts: AotScan, id: u32) {
+    let value = s.expr(ast, facts, id)
+    if !s.keep || !s.live { return }
+    let all = Span { lo: -SPAN_LIMIT, hi: SPAN_LIMIT }
+    let v = value ?? all
+    if !span_known(v) { v = all }
+    s.bounds.insert(id, span_hull(v, s.bounds.lookup(id) ?? v))
+}
+
+// The array of `a[i]`, after `i` ran. A row of a rectangular array has elements that are not followed.
+priv fn SpanWalk.element(mut s: SpanWalk, ast: Ast, facts: AotScan, id: u32) -> Option<u64> {
+    let .Index { obj, idx, optional: false } = ast.exprs[id.to_u64()] else { s.failed = true; return .None }
+    let array: Option<u64> = facts.uses.lookup(obj)
+    if array.is_none() {
+        if !(ast.exprs[obj.to_u64()] is .Index { .. }) { s.failed = true; return .None }
+        let _ = s.element(ast, facts, obj)
+        s.index(ast, facts, idx)
+        return .None
+    }
+    s.index(ast, facts, idx)
+    array
+}
+
+priv fn SpanWalk.content(s: SpanWalk, array: Option<u64>) -> Option<Span> {
+    let .Some(b) = array else { return .None }
+    if s.unknown.contains(b) { return .None }
+    s.elements.lookup(b)
+}
+
+priv fn SpanWalk.expr(mut s: SpanWalk, ast: Ast, facts: AotScan, id: u32) -> Option<Span> {
+    s.work += 1
+    s.depth += 1
+    if id == NO_NODE || s.work > SPAN_WORK || s.depth > SPAN_DEPTH { s.failed = true }
+    let value: Option<Span> = if s.failed || !s.live { .None } else { s.value(ast, facts, id) }
+    s.depth -= 1
+    value
+}
+
+priv fn SpanWalk.value(mut s: SpanWalk, ast: Ast, facts: AotScan, id: u32) -> Option<Span> {
+    match ast.exprs[id.to_u64()] {
+        .Int { val } => .Some(Span { lo: val.to_i64(), hi: val.to_i64() }),
+        .Num { val } => {
+            if !(val.abs() <= SPAN_LIMIT.to_f64()) || val.trunc() != val { return .None }
+            .Some(Span { lo: val.to_i64(), hi: val.to_i64() })
+        },
+        .Ident { .. } => {
+            let .Some(b) = facts.uses.lookup(id) else { return .None }
+            // An array that is a value goes to a helper, which can store anything
+            if s.elements.contains(b) { let _ = s.unknown.insert(b); return .None }
+            if s.vars.lookup(b) is .Some(v) { return .Some(v) }
+            if s.constants.lookup(b) is .Some(n) { return .Some(Span { lo: n.to_i64(), hi: n.to_i64() }) }
+            .None
+        },
+        .Unary { op: .Pos, arg } => s.expr(ast, facts, arg),
+        .Unary { op: .Neg, arg } => {
+            let .Some(v) = s.expr(ast, facts, arg) else { return .None }
+            if span_known(v) { .Some(Span { lo: -v.hi, hi: -v.lo }) } else { .Some(v) }
+        },
+        .Unary { op: .BitNot, arg } => {
+            let _ = s.expr(ast, facts, arg)
+            .Some(Span { lo: -2147483648, hi: 2147483647 })
+        },
+        .Unary { op: .Not, .. } | .Binary { op: .And | .Or, .. } => {
+            let (yes, no) = s.branch(ast, facts, id)
+            s.enter(span_join(move yes, move no))
+            .None
+        },
+        .Binary { op, left, right } => {
+            let a = s.expr(ast, facts, left)
+            let b = s.expr(ast, facts, right)
+            span_binary(op, a, b)
+        },
+        .Cond { cond, cons, alt } => {
+            let (yes, no) = s.branch(ast, facts, cond)
+            s.enter(move yes)
+            let a: Option<Span> = if s.live { s.expr(ast, facts, cons) } else { .Some(Span { lo: 1, hi: 0 }) }
+            let after = s.state()
+            s.enter(move no)
+            let b: Option<Span> = if s.live { s.expr(ast, facts, alt) } else { .Some(Span { lo: 1, hi: 0 }) }
+            let last = s.state()
+            s.enter(span_join(move after, move last))
+            let .Some(x) = a else { return .None }
+            let .Some(y) = b else { return .None }
+            .Some(span_hull(x, y))
+        },
+        .Comma { left, right } => {
+            let _ = s.expr(ast, facts, left)
+            s.expr(ast, facts, right)
+        },
+        .ArrayLit { elems } => {
+            for elem in elems { let _ = s.expr(ast, facts, elem) }
+            .None
+        },
+        .Index { .. } => {
+            let array = s.element(ast, facts, id)
+            s.content(array)
+        },
+        // No array of a program that is not refused is longer
+        .Member { obj, prop, optional: false } if prop == "length" => {
+            if ast.exprs[obj.to_u64()] is .Index { .. } { let _ = s.element(ast, facts, obj) }
+            .Some(Span { lo: 0, hi: DENSE_LIMIT.to_i64() })
+        },
+        .Assign { op, left, right } => {
+            if op is .AndAssign | .OrAssign | .NullishAssign { s.failed = true; return .None }
+            let place: Option<u64> = facts.uses.lookup(left)
+            let array: Option<u64> = if place.is_none() { s.element(ast, facts, left) } else { .None }
+            let old: Option<Span> = if op == .Assign { .None } else if place.is_some() { s.expr(ast, facts, left) } else { s.content(array) }
+            let value = s.expr(ast, facts, right)
+            if op != .Assign { value = span_binary(aot_assign_bin(op), old, value) }
+            if place is .Some(b) { s.set(facts, b, value) } else if array is .Some(b) { s.store(b, value) }
+            value
+        },
+        .Update { is_inc, is_prefix, arg } => {
+            let place: Option<u64> = facts.uses.lookup(arg)
+            let array: Option<u64> = if place.is_none() { s.element(ast, facts, arg) } else { .None }
+            let old = if place.is_some() { s.expr(ast, facts, arg) } else { s.content(array) }
+            let value = span_binary(if is_inc { .Add } else { .Sub }, old, .Some(Span { lo: 1, hi: 1 }))
+            if place is .Some(b) { s.set(facts, b, value) } else if array is .Some(b) { s.store(b, value) }
+            if is_prefix { value } else { old }
+        },
+        .Call { args, .. } => {
+            if callback_push(ast, id) is .Some((array, added)) {
+                let value = s.expr(ast, facts, added)
+                if facts.uses.lookup(array) is .Some(b) { s.store(b, value) } else { s.failed = true }
+                return .None
+            }
+            if grid_push(ast, id) is .Some((row, added)) {
+                let _ = s.element(ast, facts, row)
+                let _ = s.expr(ast, facts, added)
+                return .None
+            }
+            if callback_chain(ast, id) is .Some(chain) {
+                // The callbacks only compute. Of their parameters nothing is known
+                let _ = s.expr(ast, facts, chain.start)
+                for stage in chain.stages { let _ = s.expr(ast, facts, stage.result) }
+                return .None
+            }
+            // No function can write a variable of another one
+            for arg in args { let _ = s.expr(ast, facts, arg) }
+            .None
+        },
+        _ => {
+            s.failed = true
+            .None
+        },
+    }
+}
+
+// The states in which `id` is true and false.
+priv fn SpanWalk.branch(mut s: SpanWalk, ast: Ast, facts: AotScan, id: u32) -> (Option<Map<u64, Span>>, Option<Map<u64, Span>>) {
+    if !s.live { return (.None, .None) }
+    if flow_endless(ast, id) { return (s.state(), .None) }
+    match ast.exprs[id.to_u64()] {
+        .Unary { op: .Not, arg } => {
+            let (yes, no) = s.branch(ast, facts, arg)
+            return (move no, move yes)
+        },
+        .Binary { op, left, right } if op == .And || op == .Or => {
+            let (yes, no) = s.branch(ast, facts, left)
+            if op == .And {
+                s.enter(move yes)
+                let (both, second) = s.branch(ast, facts, right)
+                return (move both, span_join(move no, move second))
+            }
+            s.enter(move no)
+            let (second, neither) = s.branch(ast, facts, right)
+            return (span_join(move yes, move second), move neither)
+        },
+        .Binary { op, left, right } if op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe => {
+            let a = s.expr(ast, facts, left)
+            let b = s.expr(ast, facts, right)
+            // An operand that writes could change the other one after it was read. The value of `++i` is that of `i`
+            // from there on
+            let named = if ast.exprs[left.to_u64()] is .Update { is_prefix: true, arg, .. } && facts.uses.contains(arg) { arg } else { left }
+            if !span_pure(ast, named) || !span_pure(ast, right) { return (s.state(), s.state()) }
+            let x: Option<u64> = facts.uses.lookup(named)
+            let y: Option<u64> = facts.uses.lookup(right)
+            if op is .Eq | .StrictEq | .Ne | .StrictNe {
+                let same = s.equal(facts, x, a, y, b)
+                let other = s.unequal(facts, x, a, y, b)
+                return if op == .Eq || op == .StrictEq { (move same, move other) } else { (move other, move same) }
+            }
+            // `a < b` is false for NaN too, so its contrary needs two integers
+            return match op {
+                .Lt => (s.below(facts, x, a, y, b, 1), s.below(facts, y, b, x, a, 0)),
+                .Le => (s.below(facts, x, a, y, b, 0), s.below(facts, y, b, x, a, 1)),
+                .Gt => (s.below(facts, y, b, x, a, 1), s.below(facts, x, a, y, b, 0)),
+                _ => (s.below(facts, y, b, x, a, 0), s.below(facts, x, a, y, b, 1)),
+            }
+        },
+        _ => {},
+    }
+    let value = s.expr(ast, facts, id)
+    let zero = Span { lo: 0, hi: 0 }
+    if !span_pure(ast, id) { return (s.state(), s.state()) }
+    let x: Option<u64> = facts.uses.lookup(id)
+    let no: Option<u64> = .None
+    // Without a range it could be NaN, which is false
+    let falsy = if value.is_some() { s.equal(facts, x, value, no, .Some(zero)) } else { s.state() }
+    (s.unequal(facts, x, value, no, .Some(zero)), move falsy)
+}
+
+// The present state with a tighter range for a variable, or none if no value is left.
+priv fn span_meet(move state: Option<Map<u64, Span>>, facts: AotScan, b: Option<u64>, limit: Span) -> Option<Map<u64, Span>> {
+    let .Some(vars) = state else { return .None }
+    if !span_known(limit) { return .None }
+    if b is .Some(id) && !facts.bindings[id].captured {
+        let now = vars.lookup(id) ?? limit
+        let next = Span { lo: std.num.max(now.lo, limit.lo), hi: std.num.min(now.hi, limit.hi) }
+        if span_known(now) {
+            if !span_known(next) { return .None }
+            vars.insert(id, next)
+        }
+    }
+    .Some(move vars)
+}
+
+// `a + by <= b`
+priv fn SpanWalk.below(s: SpanWalk, facts: AotScan, x: Option<u64>, a: Option<Span>, y: Option<u64>, b: Option<Span>, by: i64) -> Option<Map<u64, Span>> {
+    let .Some(p) = a else { return s.state() }
+    let .Some(q) = b else { return s.state() }
+    if !span_known(p) || !span_known(q) { return s.state() }
+    let low = span_meet(s.state(), facts, x, Span { lo: p.lo, hi: std.num.min(p.hi, q.hi - by) })
+    span_meet(move low, facts, y, Span { lo: std.num.max(q.lo, p.lo + by), hi: q.hi })
+}
+
+// Equal to an integer is to be one.
+priv fn SpanWalk.equal(s: SpanWalk, facts: AotScan, x: Option<u64>, a: Option<Span>, y: Option<u64>, b: Option<Span>) -> Option<Map<u64, Span>> {
+    let p = a ?? (b ?? Span { lo: 1, hi: 0 })
+    let q = b ?? p
+    if !span_known(p) || !span_known(q) { return s.state() }
+    let both = Span { lo: std.num.max(p.lo, q.lo), hi: std.num.min(p.hi, q.hi) }
+    let first = span_meet(s.state(), facts, x, both)
+    span_meet(move first, facts, y, both)
+}
+
+priv fn SpanWalk.unequal(s: SpanWalk, facts: AotScan, x: Option<u64>, a: Option<Span>, y: Option<u64>, b: Option<Span>) -> Option<Map<u64, Span>> {
+    let .Some(p) = a else { return s.state() }
+    let .Some(q) = b else { return s.state() }
+    if !span_known(p) || !span_known(q) { return s.state() }
+    let first = span_meet(s.state(), facts, x, span_without(p, q))
+    span_meet(move first, facts, y, span_without(q, p))
+}
+
+priv fn span_without(a: Span, b: Span) -> Span {
+    if b.lo != b.hi { return a }
+    Span { lo: if a.lo == b.lo { a.lo + 1 } else { a.lo }, hi: if a.hi == b.lo { a.hi - 1 } else { a.hi } }
+}
+
+priv fn SpanWalk.stmts(mut s: SpanWalk, ast: Ast, facts: AotScan, ids: [u32]) {
+    for id in ids { s.stmt(ast, facts, id) }
+}
+
+priv fn SpanWalk.stmt(mut s: SpanWalk, ast: Ast, facts: AotScan, id: u32) {
+    if s.failed || !s.live { return }
+    match ast.stmts[id.to_u64()] {
+        .Empty => {},
+        .Block { stmts } => s.stmts(ast, facts, stmts),
+        .ExprStmt { expr } => { let _ = s.expr(ast, facts, expr) },
+        .VarDecl { kind, items, .. } => {
+            let .Some(ids) = facts.declarations.get_view(id) else { s.failed = true; return }
+            for i in 0..items.len() {
+                if items[i].init == NO_NODE {
+                    if kind != .Var { s.set(facts, ids[i], .None) }
+                    continue
+                }
+                if s.elements.contains(ids[i]) && ast.exprs[items[i].init.to_u64()] is .ArrayLit { elems } {
+                    for elem in elems {
+                        let value = s.expr(ast, facts, elem)
+                        s.store(ids[i], value)
+                    }
+                    continue
+                }
+                let value = s.expr(ast, facts, items[i].init)
+                s.set(facts, ids[i], value)
+            }
+        },
+        .Return { arg } => {
+            let _ = s.expr(ast, facts, arg)
+            s.enter(.None)
+        },
+        .Throw { .. } => s.enter(.None),
+        .Break => {
+            let .Some(before) = s.exits.try_pop() else { s.failed = true; return }
+            s.exits.push(span_join(move before, s.state()))
+            s.enter(.None)
+        },
+        .If { cond, cons, alt } => {
+            let (yes, no) = s.branch(ast, facts, cond)
+            s.enter(move yes)
+            s.stmt(ast, facts, cons)
+            let after = s.state()
+            s.enter(move no)
+            if alt != NO_NODE { s.stmt(ast, facts, alt) }
+            let last = s.state()
+            s.enter(span_join(move after, move last))
+        },
+        .Switch { disc, .. } => {
+            let .Ok(arms) = try switch_arms(ast, id) else { s.failed = true; return }
+            let _ = s.expr(ast, facts, disc)
+            let before = s.state()
+            let after: Option<Map<u64, Span>> = .None
+            let whole = false
+            // The emitter refuses a `break` in an arm that would leave the switch from its middle
+            for arm in arms {
+                s.enter(before.clone())
+                s.stmts(ast, facts, arm.body)
+                after = span_join(move after, s.state())
+                whole = whole || arm.is_default
+            }
+            if !whole { after = span_join(move after, move before) }
+            s.enter(move after)
+        },
+        .While { cond, body } => s.repeat(ast, facts, cond, NO_NODE, body, false),
+        .DoWhile { cond, body } => s.repeat(ast, facts, cond, NO_NODE, body, true),
+        .For { init_stmt, cond, update, body } => {
+            if init_stmt != NO_NODE { s.stmt(ast, facts, init_stmt) }
+            s.repeat(ast, facts, cond, update, body, false)
+        },
+        _ => s.failed = true,
+    }
+}
+
+// One round from the present state. Gives the state at the next head and leaves with the one behind the loop.
+priv fn SpanWalk.round(mut s: SpanWalk, ast: Ast, facts: AotScan, cond: u32, update: u32, body: u32, first: bool) -> Option<Map<u64, Span>> {
+    let out: Option<Map<u64, Span>> = .None
+    if !first {
+        let (yes, no) = s.branch(ast, facts, cond)
+        s.enter(move yes)
+        out = move no
+    }
+    s.exits.push(.None)
+    s.stmt(ast, facts, body)
+    let left = s.exits.try_pop() ?? .None
+    if update != NO_NODE && s.live { let _ = s.expr(ast, facts, update) }
+    let next = s.state()
+    if first {
+        let (yes, no) = s.branch(ast, facts, cond)
+        next = move yes
+        out = move no
+    }
+    s.enter(span_join(move out, move left))
+    next
+}
+
+// `first`: the body comes before the first test.
+priv fn SpanWalk.repeat(mut s: SpanWalk, ast: Ast, facts: AotScan, cond: u32, update: u32, body: u32, first: bool) {
+    if !s.live { return }
+    let start = s.vars.clone()
+    let head = s.vars.clone()
+    let keep = s.keep
+    s.keep = false
+    let tries: u64 = 0
+    let next: Option<Map<u64, Span>> = .None
+    while !s.failed {
+        s.enter(.Some(head.clone()))
+        next = s.round(ast, facts, cond, update, body, first)
+        if span_implies(next, head) { break }
+        let .Some(joined) = span_join(.Some(head.clone()), next.clone()) else { break }
+        for id in head.keys_view().to_vec() {
+            let .Some(old) = head.lookup(id) else { continue }
+            let .Some(new) = joined.lookup(id) else { let _ = head.remove(id); continue }
+            if new == old { continue }
+            if tries < 3 {
+                head.insert(id, new)
+            } else if tries < 5 && new.lo >= -SPAN_WIDE && new.hi <= SPAN_WIDE {
+                head.insert(id, Span { lo: if new.lo < old.lo { -SPAN_WIDE } else { old.lo }, hi: if new.hi > old.hi { SPAN_WIDE } else { old.hi } })
+            } else {
+                let _ = head.remove(id)
+            }
+        }
+        tries += 1
+    }
+    // A widened head can be more than what a round leads back to. Take that if it holds as well
+    for _ in 0u64..2 {
+        if s.failed || tries <= 3 { break }
+        let .Some(less) = span_join(.Some(start.clone()), next.clone()) else { break }
+        s.enter(.Some(less.clone()))
+        let again = s.round(ast, facts, cond, update, body, first)
+        if !span_implies(again, less) { break }
+        head = move less
+        next = move again
+    }
+    s.keep = keep
+    s.enter(.Some(move head))
+    let _ = s.round(ast, facts, cond, update, body, first)
+}
+
+// Leaves the ranges of all indices in `p.bounds`, or nothing at all.
+priv fn span_function(mut p: DensePlan, ast: Ast, facts: AotScan, f: u64) {
+    let .Block { stmts } = ast.stmts[facts.functions[f].body.to_u64()] else { return }
+    let elements: Map<u64, Span> = Map.new()
+    for sid in stmts {
+        let .VarDecl { kind: .Var, items, .. } = ast.stmts[sid.to_u64()] else { continue }
+        let .Some(ids) = facts.declarations.get_view(sid) else { continue }
+        for i in 0..items.len() {
+            if items[i].init != NO_NODE && ast.exprs[items[i].init.to_u64()] is .ArrayLit { .. } { elements.insert(ids[i], Span { lo: 1, hi: 0 }) }
+        }
+    }
+    let unknown: Set<u64> = Set.new()
+    let work: u64 = 0
+    for tries in 0u64..64 {
+        let s = SpanWalk { constants: p.constants.clone(), elements: elements.clone(), unknown: unknown.clone(), work }
+        s.stmts(ast, facts, stmts)
+        if s.failed { return }
+        let holds = s.unknown.len() == unknown.len()
+        for b in s.stored.keys_view() {
+            let .Some(v) = s.stored.lookup(b) else { continue }
+            let old = elements.lookup(b) ?? v
+            if s.unknown.contains(b) || span_within(v, old) { continue }
+            holds = false
+            let new = span_hull(old, v)
+            if tries >= 6 { let _ = s.unknown.insert(b) }
+            if tries >= 3 { new = Span { lo: if new.lo < old.lo { -SPAN_WIDE } else { old.lo }, hi: if new.hi > old.hi { SPAN_WIDE } else { old.hi } } }
+            elements.insert(b, new)
+        }
+        if holds {
+            for id in s.bounds.keys_view() { if s.bounds.lookup(id) is .Some(v) { p.bounds.insert(id, v) } }
+            return
+        }
+        unknown = s.unknown.clone()
+        work = s.work
+    }
+}
