@@ -92,7 +92,7 @@ const LEFT_OUT = new Set(`Temporal ShadowRealm decorators explicit-resource-mana
   cross-realm IsHTMLDDA host-gc-required proxy-missing-checks
   dynamic-import import.meta import-attributes import-defer import-text import-bytes json-modules source-phase-imports
   source-phase-imports-module-source top-level-await export-star-as-namespace-from-module
-  resizable-arraybuffer arraybuffer-transfer immutable-arraybuffer align-detached-buffer-semantics-with-web-reality Float16Array uint8array-base64
+  resizable-arraybuffer arraybuffer-transfer immutable-arraybuffer align-detached-buffer-semantics-with-web-reality uint8array-base64
   Array.fromAsync await-dictionary promise-try promise-with-resolvers Error.isError error-stack-accessor
   joint-iteration iterator-sequencing iterator-chunking iterator-includes Iterator.prototype.join upsert Math.sumPrecise
   json-parse-with-source regexp-modifiers regexp-v-flag regexp-duplicate-named-groups RegExp.escape legacy-regexp

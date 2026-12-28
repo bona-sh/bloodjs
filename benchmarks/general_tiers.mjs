@@ -14,7 +14,8 @@ const programs = Array.from(source.matchAll(/^T\.(\w+)\s*=/gm), m => m[1]);
 assert.equal(new Set(programs).size, programs.length);
 assert(programs.length > 0);
 const engines = [
-  ['v8', process.execPath, []],
+  // V8 is the one of D8, the path of a d8, and without that the one in this Node
+  ['v8', resolve(process.env.D8 || process.execPath), []],
   ['vm', bin, ['--unlimited','--jitless','--jit-stats']],
   ...(process.env.BASELINE ? [['before', resolve(process.env.BASELINE), ['--unlimited','--jit-stats']]] : []),
   ['native', bin, ['--unlimited','--jit-stats']],
@@ -33,6 +34,7 @@ const record = batch === 1
   ? 'recordResult(value);'
   : 'for(var iter=0;iter<' + batch + ';iter++) recordResult(value[iter]);';
 const rows = [];
+const v8Version = process.env.D8 ? spawnSync(resolve(process.env.D8), ['-e','print(version())'], {encoding:'utf8'}).stdout.trim() : process.versions.v8;
 const dir = mkdtempSync(join(tmpdir(), 'bloodjs-general-tiers-'));
 const file = join(dir, 'guest.js');
 try {
@@ -80,11 +82,11 @@ try {
       (row.native / row.v8).toFixed(2).padStart(7) + 'x', 'hits', row.hits, 'entries', row.entries);
   }
   const mean = (a,b) => Math.exp(rows.reduce((sum,r)=>sum+Math.log(r[a]/r[b]),0)/rows.length);
-  console.log(JSON.stringify({node:process.version, v8:process.versions.v8, warm, n, batch, checked: rows.length*engines.length*(warm+n)*batch,
+  console.log(JSON.stringify({node:process.version, v8:v8Version, warm, n, batch, checked: rows.length*engines.length*(warm+n)*batch,
     nativeOverV8:mean('native','v8'), vmOverNative:mean('vm','native'),
     beforeOverNative:process.env.BASELINE ? mean('before','native') : undefined, rows}));
   console.log(rows.length, 'matched,', rows.filter(r=>r.hits>0 || r.entries>0).length, 'used the JIT,',
-    rows.filter(r=>r.native<r.v8).length, 'ahead of V8. Geomean time vs V8',
+    rows.filter(r=>r.native<r.v8).length, 'ahead of V8. Geomean time vs V8 ' + v8Version,
     mean('native','v8').toFixed(2) + 'x. Speedup vs VM',mean('vm','native').toFixed(2)+'x.');
 } finally {
   rmSync(dir, {recursive:true,force:true});
