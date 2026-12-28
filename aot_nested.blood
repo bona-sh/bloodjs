@@ -1,0 +1,145 @@
+namespace bloodjs
+
+// All indices are local to scan. Body, use and call IDs still address the
+// caller's AST. Only the private declaration for entry has a synthetic ID.
+priv struct AotNested {
+    scan: AotScan
+    entry: u64
+    reachable: Set<u64> = Set.new()
+    recursive_components: Set<u64> = Set.new() // empty iff the entire reachable graph is acyclic
+    extra: Vec<Vec<u64>> = [] // immutable Number binding IDs, after explicit args
+    // Per caller, argument calls before their consumer. Both conditional
+    // arms are represented; this is NOT an unconditional execution schedule.
+    calls: Vec<Vec<AotDirectCall>> = []
+}
+
+// Caller has selected an ordinary, simple-parameter function in a validated
+// script and guarantees exact Number arguments. As in link_registry, project
+// only that body. No outer bindings, receiver, arguments, eval, block functions
+// or mode-sensitive effects survive. This proves neither work nor termination.
+priv fn aot_nested(ast: Ast, body: u32, params: [str]) -> AotNested fails { JsError } {
+    if ast.exprs.len() + ast.stmts.len() > 16384 { fail aot_err("large nested unit") }
+    let unit = ast.clone()
+    let decl = unit.add_stmt(.FuncDecl {
+        name: ":entry", params: [p.clone() for p in params], body, exported: false,
+        is_async: false, is_gen: false, has_rest: false,
+    })
+    unit.root_stmts = [decl]
+    unit.sloppy = false
+    let scan = aot_scan(unit)?
+    let .Some(ids) = scan.declarations.get_view(decl) else { fail aot_err("missing entry") }
+    let .Some(entry) = scan.bindings[ids[0]].target else { fail aot_err("missing entry target") }
+    let n = scan.functions.len()
+    if n > 33 || scan.calls.len() > 1024 { fail aot_err("large nested graph") }
+    let plan = AotNested { scan, entry }
+    let arity: Vec<u64> = []
+    for f in plan.scan.functions {
+        if f.escapes { fail aot_err("escaping nested function") }
+        arity.push(0)
+        plan.calls.push([])
+        plan.extra.push([id for id in f.free if plan.scan.bindings[id].kind != .Function])
+    }
+    for b in plan.scan.bindings {
+        if b.name.starts_with(TMP_PREFIX) || b.writes > (if b.kind == .Var { 1 } else { 0 }) {
+            fail aot_err("mutable nested binding")
+        }
+        if b.kind == .Parameter { arity[b.owner] += 1 }
+    }
+    for f in 1..n {
+        if arity[f] + plan.extra[f].len() > 16 { fail aot_err("too many nested arguments") }
+    }
+    let sites: Map<u32, AotDirectCall> = Map.new()
+    for edge in plan.scan.calls { sites.insert(edge.expr, edge) }
+    // A sibling call can require a binding absent from the caller's lexical
+    // captures. Stop at its defining frame, including on cycles.
+    let _ = plan.reachable.insert(entry)
+    for _ in 0..n {
+        let changed = false
+        for edge in plan.scan.calls {
+            if plan.reachable.contains(edge.caller) && plan.reachable.insert(edge.target) { changed = true }
+            for i in 0..plan.extra[edge.target].len() {
+                let id = plan.extra[edge.target][i]
+                if plan.scan.bindings[id].owner != edge.caller && !plan.extra[edge.caller].contains(id) {
+                    if arity[edge.caller] + plan.extra[edge.caller].len() >= 16 { fail aot_err("too many forwarded captures") }
+                    plan.extra[edge.caller].push(id)
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+    for f in 1..n {
+        if !plan.reachable.contains(f) { continue }
+        let fn_info = plan.scan.functions[f]
+        if fn_info.recursive { let _ = plan.recursive_components.insert(fn_info.component) }
+        let frame = NestedFrame { owner: f }
+        for id in plan.extra[f] { let _ = frame.ready.insert(id) }
+        for id in 0..plan.scan.bindings.len() {
+            let b = plan.scan.bindings[id]
+            if b.owner == f && b.kind == .Parameter { let _ = frame.ready.insert(id) }
+        }
+        let .Block { stmts } = ast.stmts[fn_info.body.to_u64()] else { fail aot_err("missing nested body") }
+        let returned = false
+        for sid in stmts {
+            match ast.stmts[sid.to_u64()] {
+                .Empty | .FuncDecl { .. } => {},
+                .VarDecl { items, .. } if !returned => {
+                    let .Some(bindings) = plan.scan.declarations.get_view(sid) else { fail aot_err("missing nested declaration") }
+                    for i in 0..items.len() {
+                        frame.number(ast, plan, sites, arity, items[i].init, false, 0)?
+                        if !frame.ready.insert(bindings[i]) { fail aot_err("redeclared nested binding") }
+                    }
+                },
+                .Return { arg } if !returned => {
+                    frame.number(ast, plan, sites, arity, arg, false, 0)?
+                    returned = true
+                },
+                _ => fail aot_err("unsupported nested statement"),
+            }
+        }
+        if !returned { fail aot_err("missing nested return") }
+        plan.calls[f] = move frame.calls
+    }
+    plan
+}
+
+priv struct NestedFrame {
+    owner: u64
+    ready: Set<u64> = Set.new()
+    calls: Vec<AotDirectCall> = []
+}
+
+priv fn NestedFrame.number(mut s: NestedFrame, ast: Ast, plan: AotNested, sites: Map<u32, AotDirectCall>, arity: [u64], id: u32, test_position: bool, depth: u64) fails { JsError } {
+    if id == NO_NODE || depth >= 48 { fail aot_err("missing or deep nested value") }
+    match ast.exprs[id.to_u64()] {
+        .Num { .. } | .Int { .. } => {},
+        .Ident { .. } => {
+            let .Some(b) = plan.scan.uses.lookup(id) else { fail aot_err("unknown nested read") }
+            if !s.ready.contains(b) { fail aot_err("early nested read") }
+        },
+        .Unary { op, arg } if op is .Pos | .Neg | .BitNot => s.number(ast, plan, sites, arity, arg, false, depth + 1)?,
+        .Binary { op, left, right } => {
+            let comparison = op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe
+            if !(op is .Add | .Sub | .Mul | .Div | .Mod) && !flow_bitwise(op) && !(test_position && comparison) {
+                fail aot_err("unsupported nested operator")
+            }
+            s.number(ast, plan, sites, arity, left, false, depth + 1)?
+            s.number(ast, plan, sites, arity, right, false, depth + 1)?
+        },
+        .Cond { cond, cons, alt } => {
+            s.number(ast, plan, sites, arity, cond, true, depth + 1)?
+            s.number(ast, plan, sites, arity, cons, false, depth + 1)?
+            s.number(ast, plan, sites, arity, alt, false, depth + 1)?
+        },
+        .Call { args, .. } => {
+            let .Some(edge) = sites.lookup(id) else { fail aot_err("missing nested call") }
+            if edge.caller != s.owner || args.len() != arity[edge.target] { fail aot_err("invalid nested call") }
+            for arg in args { s.number(ast, plan, sites, arity, arg, false, depth + 1)? }
+            for b in plan.extra[edge.target] {
+                if !s.ready.contains(b) { fail aot_err("early nested capture") }
+            }
+            s.calls.push(edge)
+        },
+        _ => fail aot_err("unsupported nested value"),
+    }
+}
