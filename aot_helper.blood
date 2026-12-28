@@ -1,0 +1,168 @@
+namespace bloodjs
+
+// A registry method whose nested functions call each other without recursion, and may hand each other its dense
+// arrays (aot_dense). The functions are lifted out. A captured Number goes along by value, an array by reference.
+//
+// By value is exact: only its own declaration writes a captured variable, and that function waits for the call to
+// return. An array is never captured, so each one that a function can reach is a parameter or its own. No call gets
+// the same array twice, so by induction over the calls two parameters are never the same array.
+priv struct AotHelpers {
+    scan: AotScan
+    entry: u64
+    order: Vec<u64> = [] // functions that a call can reach, each behind all of its callers
+    extra: Vec<Vec<u64>> = [] // captured bindings, after explicit args
+    results: Set<u32> = Set.new() // bodies of functions with a call whose value is used
+}
+
+priv fn aot_helpers(ast: Ast, body: u32) -> AotHelpers fails { JsError } {
+    if ast.exprs.len() + ast.stmts.len() > 16384 { fail aot_err("large helper unit") }
+    let unit = ast.clone()
+    let decl = unit.add_stmt(.FuncDecl {
+        name: ":entry", params: [], body, exported: false,
+        is_async: false, is_gen: false, has_rest: false,
+    })
+    unit.root_stmts = [decl]
+    unit.sloppy = false
+    let scan = scan_unit(unit, true)?
+    let .Some(ids) = scan.declarations.get_view(decl) else { fail aot_err("missing entry") }
+    let .Some(entry) = scan.bindings[ids[0]].target else { fail aot_err("missing entry target") }
+    let n = scan.functions.len()
+    if n > 33 || scan.calls.len() > 1024 { fail aot_err("large helper graph") }
+    for f in scan.functions { if f.escapes { fail aot_err("escaping helper") } }
+    helper_stable(unit, scan)?
+    let arity: Vec<u64> = [0 for _ in 0..n]
+    for b in scan.bindings { if b.kind == .Parameter { arity[b.owner] += 1 } }
+    let (reachable, extra) = nested_captures(scan, arity, entry)?
+    let plan = AotHelpers { scan, entry, extra }
+    // Take a function once all of its callers are there
+    let waiting: Vec<u64> = [0 for _ in 0..n]
+    for edge in plan.scan.calls { if reachable.contains(edge.caller) { waiting[edge.target] += 1 } }
+    let free: Vec<u64> = [entry]
+    if waiting[entry] != 0 { fail aot_err("recursive helper") }
+    while free.try_pop() is .Some(f) {
+        plan.order.push(f)
+        for edge in plan.scan.calls {
+            if edge.caller != f { continue }
+            waiting[edge.target] -= 1
+            if waiting[edge.target] == 0 { free.push(edge.target) }
+        }
+    }
+    if plan.order.len() != reachable.len() { fail aot_err("recursive helper") }
+    // Only a call that is a whole statement has a value that nobody reads
+    let dropped: Set<u32> = Set.new()
+    let todo: Vec<Part> = [own_stmt(body)]
+    while todo.try_pop() is .Some(at) {
+        if at.is_stmt && ast.stmts[at.id.to_u64()] is .ExprStmt { expr } { let _ = dropped.insert(expr) }
+        push_below(ast, at, mut todo)
+    }
+    let _ = plan.results.insert(body)
+    for edge in plan.scan.calls {
+        if !dropped.contains(edge.expr) { let _ = plan.results.insert(plan.scan.functions[edge.target].body) }
+    }
+    plan
+}
+
+// Assignments are counted by binding, wherever they stand. So one write and one declaration with a value are the same.
+priv fn helper_stable(ast: Ast, scan: AotScan) fails { JsError } {
+    let declared: Set<u64> = Set.new()
+    for sid in scan.declarations.keys_view() {
+        let .VarDecl { items, .. } = ast.stmts[sid.to_u64()] else { continue }
+        let .Some(ids) = scan.declarations.get_view(sid) else { continue }
+        for i in 0..items.len() { if items[i].init != NO_NODE { let _ = declared.insert(ids[i]) } }
+    }
+    for id in 0..scan.bindings.len() {
+        let b = scan.bindings[id]
+        if !b.captured || b.writes == 0 { continue }
+        if b.kind != .Var || b.writes != 1 || !declared.contains(id) { fail aot_err("changing capture") }
+    }
+}
+
+priv fn helper_emit(mut ast: Ast, move plan: AotHelpers) -> ScalarEmitter fails { JsError } {
+    let edges: Vec<AotDirectCall> = [AotDirectCall { expr: NO_NODE, caller: 0, target: plan.entry }]
+    let gen = ScalarEmitter { calls: Map.new(), ready: Set.new(), entry: 0, source: "", fresh: true, lifted: true, extra: move plan.extra, results: move plan.results }
+    for edge in plan.scan.calls {
+        if !plan.order.contains(edge.caller) { continue }
+        edges.push(edge)
+        gen.calls.insert(edge.expr, edge.target)
+    }
+    scalar_bound_calls(plan.scan.functions.len(), edges)?
+    for f in plan.order {
+        let id = plan.scan.functions[f].body
+        let .Block { stmts } = ast.stmts[id.to_u64()] else { fail aot_err("missing helper body") }
+        let live = [sid for sid in stmts if !(ast.stmts[sid.to_u64()] is .Empty | .FuncDecl { .. })]
+        ast.stmts[id.to_u64()] = .Block { stmts: live }
+    }
+    gen.dense = dense_functions(ast, plan.scan, plan.order, gen.calls)?
+    for f in plan.order {
+        gen.ready.clear()
+        gen.open.clear()
+        scalar_function(mut gen, ast, plan.scan, f, true)?
+    }
+    gen
+}
+
+// What a call hands to the parameters of its target. Every call has to agree on which of them are arrays. A
+// parameter is as long as the shortest array that it stands for: `loose` if that need not be its exact length.
+priv fn helper_arguments(mut p: DensePlan, facts: AotScan, target: u64, args: [u32]) -> Vec<u32> fails { JsError } {
+    let formals = p.formals[target].clone()
+    if args.len() != formals.len() { fail aot_err("wrong helper arity") }
+    let numbers: Vec<u32> = []
+    let given: Set<u64> = Set.new()
+    for i in 0..args.len() {
+        let param = formals[i]
+        let array = facts.uses.lookup(args[i])
+        let len: Option<u64> = if array is .Some(b) { p.lengths.lookup(b) } else { .None }
+        if len is .Some(n) && array is .Some(b) {
+            if !given.insert(b) { fail aot_err("one array for two parameters") }
+            if p.scalars.contains(param) || facts.bindings[param].captured { fail aot_err("unsupported array parameter") }
+            let known = p.lengths.lookup(param) ?? n
+            if known != n || p.loose.contains(b) { let _ = p.loose.insert(param) }
+            p.lengths.insert(param, std.num.min(known, n))
+            let _ = p.params.insert(param)
+            let _ = p.receivers.insert(args[i])
+            p.refs.insert(args[i], param)
+            p.passed.push((b, param))
+        } else {
+            if p.params.contains(param) { fail aot_err("Number for an array parameter") }
+            let _ = p.scalars.insert(param)
+            numbers.push(args[i])
+        }
+    }
+    numbers
+}
+
+// Parameters that a function writes to, also through the functions it calls. Callers were planned first.
+priv fn helper_written(mut p: DensePlan) {
+    for target in p.targets.items_view() {
+        if p.accesses.lookup(target) is .Some(b) { let _ = p.written.insert(b) }
+    }
+    let i = p.passed.len()
+    while i > 0 {
+        i -= 1
+        let (array, param) = p.passed[i]
+        if p.written.contains(param) { let _ = p.written.insert(array) }
+    }
+}
+
+// `Math.sqrt(x)` or `Math.round(x)`. The scan proves that no local is called `Math`, the check of script names that no
+// global is, and the host promises the original object.
+priv fn helper_math(ast: Ast, id: u32) -> Option<(bool, u32)> {
+    let .Call { callee, args } = ast.exprs[id.to_u64()] else { return .None }
+    let .Member { obj, prop, optional: false } = ast.exprs[callee.to_u64()] else { return .None }
+    if args.len() != 1 || !(ast.exprs[obj.to_u64()] is .Ident { name } && name == "Math") { return .None }
+    if prop == "sqrt" { return .Some((false, args[0])) }
+    if prop == "round" { return .Some((true, args[0])) }
+    .None
+}
+
+/// Halves go up. The difference to the integer below is exact, unlike `x + 0.5`.
+priv const HELPER_ROUND: str = """
+
+    @inline
+    priv fn round(x: f64) -> f64 {
+        if x == 0.0 || !(x.abs() < 4503599627370496.0) { return x }
+        if x < 0.0 && x >= -0.5 { return -0.0 }
+        let low = x.floor()
+        if x - low < 0.5 { low } else { low + 1.0 }
+    }
+"""
