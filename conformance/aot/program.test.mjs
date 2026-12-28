@@ -391,6 +391,73 @@ test('--fresh-node-timed: what the other compilers take is refused if this one d
   }
 });
 
+test('numeric factories: direct calls retain independent state, order and lazy branches', (t) => {
+  const dir = project(t);
+  const factories = `
+    function shift(start,delta){
+      var value=start;
+      return function(){value+=delta;return value};
+    }
+    function add(x){return function(y){x+=y;return x}}`;
+  const run = `
+    var value=11, left=shift(value,2), right=shift(value,-1), plus=add(1);
+    var n=left()*100+right()*10+left();
+    if (0 && left()) n=-1;
+    if (1 || right()) n+=right() ? left() : right();
+    {let left=shift(90,4);n+=left();}
+    return n+plus(plus(2))*100+plus(3)+left()-right()`;
+  const src = `var jobs={};jobs.run=function(){${run}};${factories}console.log(jobs.run())`;
+  writeFileSync(join(dir, 'script.js'), src);
+  const result = sameAsNode(dir, src, '--fresh-node');
+  const timed = `${src};
+    jobs.other=function(){var inc=shift(1,3);return inc()+inc()};
+    function call(){return jobs.run()}
+    var expected=call();
+    function repeat(n){for(var i=0;i<n;i++)if(call()!==expected)throw Error("shared state")}
+    repeat(6);console.log(jobs.other());console.log(call())`;
+  writeFileSync(join(dir, 'script.js'), timed);
+  assert.equal(sameAsNode(dir, timed, '--fresh-node-timed'), `${result}11\n${result}`);
+});
+
+test('numeric factories: binary64 before bitwise conversion and new environments on loop entry', (t) => {
+  const dir = project(t);
+  for (const [factory, body] of [
+    [`function change(n){var x=n|0;return function(){x=(x*1664525+1013904223)&2147483647;return x}}`,
+     `var f=change(73),a=[];for(var i=0;i<17;i++)a.push(f()%100003);
+      return a[0]+a[16]*100000+f()`],
+    [`function scale(n){return function(){n=(n*134217727-18014398509481984)|0;return n}}`,
+     `var f=scale(134217729);return f()`],
+    [`function evolve(s){var x=s,y=1;return function(){var old=x;x+=y;y=old;return x}}`,
+     `var total=0;for(var i=0;i<5;i++){var next=evolve(i);total=total*10+next()+next()}return total`],
+    [`function choose(z){return function(k){if(k)return ++z;return z--}}`,
+     `var x=choose(2);var y=choose(x(0));return x(1)*100+y(0)*10+x(0)`],
+    [`function advance(x){return function(){return x++}}`,
+     `var next=advance(3),g=[];for(var i=0;i<2;i++){g[i]=[];for(var j=0;j<3;j++)g[i][j]=next()}
+      return g[0][2]*100+g[1][0]*10+next()`],
+    [`function collect(a,b){return function(x,y){a=a*10+x;b=b*10+y;return a*100+b}}`,
+     `var i=1,f=collect(i++,i++);return f(i++,i++)`],
+    [`function offset(n){var n=n+2;return function(k){var k=k+1;return n+=k}}`,
+     `var x=4,f=offset(x);return f(x)*100+f(x)+x`],
+  ]) {
+    const src = `${factory}var jobs={};jobs.run=function(){${body}};console.log(jobs.run())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    for (const option of ['--fresh-node', '--fresh-node-timed']) sameAsNode(dir, src, option);
+  }
+});
+
+test('numeric factories: aliasing and escaped state refuse without output', (t) => {
+  const dir = project(t);
+  for (const body of ['var g=f;return g()', 'return f', 'f=make(2);return f()', 'return [f][0]()']) {
+    const src = `function make(i){return function(){return ++i}}
+      var a={};a.run=function(){var f=make(1);${body}};console.log(a.run())`;
+    assert.ok(isScript(src));
+    writeFileSync(join(dir, 'script.js'), src);
+    for (const option of ['--fresh-node', '--fresh-node-timed']) {
+      refuses(dir, '--aot-program', option, 'script.js', '-o', 'app/main.blood');
+    }
+  }
+});
+
 test('mutable records: unchanged linked_list matches Node once and warm', (t) => {
   const dir = project(t);
   for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', true]]) {
