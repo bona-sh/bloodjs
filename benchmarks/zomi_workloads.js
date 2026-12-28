@@ -1,5 +1,5 @@
 // Portable ES6 benchmark suite for comparing JS engines:
-// BloodJS VM, QuickJS-NG, Meta Hermes (-O), Apple JSC (--useJIT=false), Node (V8 JIT), Bun (JSC JIT).
+// BloodJS VM, QuickJS-NG, Meta Hermes (-O), Apple JSC (--useJIT=false), standalone d8, Bun (JSC JIT).
 // The BloodJS VM runs this same file. `score` and `checksum` (the sum of the entity transforms after
 // PARITY_FRAMES frames) must be equal in every engine.
 
@@ -890,6 +890,10 @@
     var parityScore = b.create()(b.suite === "zomi" ? PARITY_FRAMES : 1);
     var checksum = 0;
     if (seeded) for (var ci = 0; ci < seeded.length; ci++) checksum += seeded[ci];
+    if (typeof process !== "undefined" && process.argv[2] === "--parity-only") {
+      out.push({name: b.name, score: parityScore, checksum: checksum});
+      continue;
+    }
     var trials = 5;
     var samples = [];
     var batch = 0;

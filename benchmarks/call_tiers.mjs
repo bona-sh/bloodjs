@@ -3,6 +3,7 @@
 // node benchmarks/call_tiers.mjs VM,./bloodjs,--jitless,--jit-stats Native,./bloodjs,--jit-stats
 import { spawnSync } from 'node:child_process';
 import { strict as assert } from 'node:assert';
+import {d8, oracle, v8} from './d8.mjs';
 
 const body = `class Counter { constructor(){this.x=0;} add(i){this.x=(this.x+i)&65535;} }
 const c = new Counter();
@@ -17,12 +18,14 @@ const run = (bin, args) => {
   return p;
 };
 const opts = process.argv.slice(2);
-const cases = [
-  ['V8', process.execPath, []],
-  ['V8-no-inline', process.execPath, ['--no-turbo-inlining']],
-  ['V8-baseline', process.execPath, ['--max-opt=1']],
-  ['V8-jitless', process.execPath, ['--jitless']],
-];
+const checksumOracle = run(process.execPath, ['-e', `${body}\nconsole.log(c.x)`]).stdout.trim();
+assert.equal(checksumOracle, '59104');
+const cases = d8 ? [
+  ['d8', d8, []],
+  ['d8-no-inline', d8, ['--no-turbo-inlining']],
+  ['d8-baseline', d8, ['--max-opt=1']],
+  ['d8-jitless', d8, ['--jitless']],
+] : [];
 for (const pair of opts) {
   const [name, bin, ...args] = pair.split(',');
   assert(bin, 'Use label,binary[,flag,...]. BloodJS binaries must accept -e.');
@@ -42,13 +45,13 @@ for (let i=0; i<count+3; i++) {
       assert.deepEqual(m.slice(1).map(Number), expected, name);
     }
     const [checksum, time, ...other] = p.stdout.trim().split(/\s+/);
-    assert.equal(checksum, '59104', name);
+    assert.equal(checksum, checksumOracle, name);
     if (other.length) assert.deepEqual(other, ['undefined'], name); // The BloodJS CLI prints the value of -e.
     assert(Number.isFinite(+time) && +time>0, name);
     if (i>=3) samples[name].push(+time);
   }
 }
-console.log(JSON.stringify({v8:process.versions.v8,node:process.version,checksum:59104, samples}));
+console.log(JSON.stringify({oracle,d8:v8,checksum:59104,samples}));
 for (const [name, values] of Object.entries(samples)) {
   const sorted = values.slice().sort((a,b)=>a-b);
   const q = p => sorted[Math.floor((count-1)*p)].toFixed(4);
