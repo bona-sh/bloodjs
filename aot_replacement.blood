@@ -1,0 +1,190 @@
+namespace bloodjs
+
+// A private vector is built once, then replaced at the end of each trip by
+// a fresh vector of the same size. The only surviving reference is the
+// destination: the source is initialized anew before any use on the next
+// trip, and is never read after the loop. This makes a move sufficient even
+// for function-scoped `var`. No storage is shared during construction.
+priv struct Replacement {
+    dense: DensePlan
+    old: u64
+    building: u64
+    live: bool = false
+    size: u64 = 0
+    counters: Map<u64, Span> = Map.new()
+    work: u64 = 4_194_304 // remaining loop iterations, summed across all levels
+}
+
+priv fn replacement_fold(ast: Ast, body: u32) -> u32 {
+    let .Block { stmts } = ast.stmts[body.to_u64()] else { return NO_NODE }
+    if stmts.len() < 3 || !(ast.stmts[stmts[stmts.len()-2].to_u64()] is .For { .. }) { return NO_NODE }
+    let .Return { arg } = ast.stmts[stmts[stmts.len()-1].to_u64()] else { return NO_NODE }
+    if arg != NO_NODE && callback_chain(ast, arg) is .Some(chain) && chain.stages.len() == 1 { return arg }
+    NO_NODE
+}
+
+// Only exact integer expressions of immutable constants and live induction
+// variables. In particular % retains the dividend's sign, including for
+// negative offsets. All original operands still execute in scalar flow.
+priv fn Replacement.range(p: Replacement, ast: Ast, facts: AotScan, id: u32, depth: u64) -> Span fails { JsError } {
+    if id == NO_NODE || depth >= 32 { fail aot_err("missing or deep array bound") }
+    if dense_integer(p.dense, ast, facts, id) is .Some(n) { return Span { lo: n.to_i64(), hi: n.to_i64() } }
+    if facts.uses.lookup(id) is .Some(b) && p.counters.lookup(b) is .Some(r) { return r }
+    if ast.exprs[id.to_u64()] is .Unary { op: .Neg, arg } {
+        let x = p.range(ast, facts, arg, depth + 1)?
+        return Span { lo: -x.hi, hi: -x.lo }
+    }
+    if ast.exprs[id.to_u64()] is .Binary { op, left, right } && op is .Add | .Sub | .Mul | .Mod {
+        let a = p.range(ast, facts, left, depth + 1)?
+        let b = p.range(ast, facts, right, depth + 1)?
+        if span_binary(op, .Some(a), .Some(b)) is .Some(r) { return r }
+    }
+    fail aot_err("unknown replacement range")
+}
+
+// The initializer and increment account for every write. Constant endpoints
+// give an exact push count, even through several nested loops.
+priv fn Replacement.enter(mut p: Replacement, ast: Ast, facts: AotScan, sid: u32) -> (u64, u64) fails { JsError } {
+    let .For { init_stmt, cond, update, .. } = ast.stmts[sid.to_u64()] else { fail aot_err("expected counted loop") }
+    if init_stmt == NO_NODE || cond == NO_NODE || update == NO_NODE { fail aot_err("incomplete counted loop") }
+    let .VarDecl { kind, items, .. } = ast.stmts[init_stmt.to_u64()] else { fail aot_err("expected counter declaration") }
+    let .Some(ids) = facts.declarations.get_view(init_stmt) else { fail aot_err("unknown counter") }
+    if items.len() != 1 || facts.bindings[ids[0]].writes != (if kind == .Var { 2 } else { 1 }) {
+        fail aot_err("changed replacement counter")
+    }
+    let counter = ids[0]
+    let .Binary { op, left, right } = ast.exprs[cond.to_u64()] else { fail aot_err("expected counter comparison") }
+    let .Update { is_inc: true, arg, .. } = ast.exprs[update.to_u64()] else { fail aot_err("expected increment") }
+    if (op != .Lt && op != .Le) || facts.uses.lookup(left) != .Some(counter) || facts.uses.lookup(arg) != .Some(counter) {
+        fail aot_err("inconsistent counter")
+    }
+    let start = p.range(ast, facts, items[0].init, 0)?
+    let limit = if p.building != p.old && ast.exprs[right.to_u64()] is .Member { obj, prop, optional: false }
+        && prop == "length" && facts.uses.lookup(obj) == .Some(p.old) {
+        let n = (p.dense.lengths.lookup(p.old) ?? 0).to_i64()
+        p.dense.accesses.insert(right, p.old)
+        let _ = p.dense.receivers.insert(obj)
+        Span { lo: n, hi: n }
+    } else { p.range(ast, facts, right, 0)? }
+    let end = if op == .Le { limit.hi + 1 } else { limit.hi }
+    if start.lo != start.hi || limit.lo != limit.hi || start.lo < -65536 || end > 65536 || start.lo >= end {
+        fail aot_err("variable or excessive replacement trips")
+    }
+    p.counters.insert(counter, Span { lo: start.lo, hi: end - 1 })
+    (counter, (end - start.lo).to_u64())
+}
+
+// `times` counts executions per vector, `rounds` counts vectors. Conditional
+// scalar computations are fine, but no conditional push or early exit can
+// change the length proof. Scalar flow checks initialization and evaluation
+// order, including closure calls and short-circuit arms.
+priv fn Replacement.walk(mut p: Replacement, ast: Ast, facts: AotScan, root: Part, times: u64, rounds: u64, conditional: bool, depth: u64) fails { JsError } {
+    if depth > FLOW_MAX_DEPTH { fail aot_err("deep replacement control flow") }
+    let todo: Vec<Part> = [root]
+    while todo.try_pop() is .Some(at) {
+        if at.is_stmt {
+            match ast.stmts[at.id.to_u64()] {
+                .For { body, .. } => {
+                    let (counter, count) = p.enter(ast, facts, at.id)?
+                    if count > p.work / rounds / times { fail aot_err("replacement work limit") }
+                    p.work -= count * times * rounds
+                    p.walk(ast, facts, own_stmt(body), times * count, rounds, conditional, depth + 1)?
+                    let _ = p.counters.remove(counter)
+                    continue
+                },
+                .If { cond, cons, alt } => {
+                    todo.push(own_expr(cond))
+                    p.walk(ast, facts, own_stmt(cons), times, rounds, true, depth + 1)?
+                    if alt != NO_NODE { p.walk(ast, facts, own_stmt(alt), times, rounds, true, depth + 1)? }
+                    continue
+                },
+                .ExprStmt { expr } => {
+                    if callback_push(ast, expr) is .Some((obj, value)) {
+                        if conditional || !p.live || facts.uses.lookup(obj) != .Some(p.building) || times > DENSE_LIMIT - p.size {
+                            fail aot_err("unproved replacement push")
+                        }
+                        p.size += times
+                        p.dense.appends.insert(expr, p.building)
+                        let _ = p.dense.receivers.insert(obj)
+                        todo.push(own_expr(value))
+                        continue
+                    }
+                },
+                .Empty | .Block { .. } | .VarDecl { .. } => {},
+                _ => fail aot_err("unsupported replacement control flow"),
+            }
+        } else {
+            match ast.exprs[at.id.to_u64()] {
+                .Assign { left, .. } | .Update { arg: left, .. } if ast.exprs[left.to_u64()] is .Index { .. } =>
+                    fail aot_err("indexed replacement write"),
+                .Index { obj, idx, optional: false } => {
+                    if p.building == p.old || facts.uses.lookup(obj) != .Some(p.old) { fail aot_err("read of incomplete array") }
+                    let r = p.range(ast, facts, idx, 0)?
+                    if r.lo < 0 || r.hi >= (p.dense.lengths.lookup(p.old) ?? 0).to_i64() { fail aot_err("replacement index out of bounds") }
+                    p.dense.accesses.insert(at.id, p.old)
+                    let _ = p.dense.receivers.insert(obj)
+                },
+                .Member { obj, prop, optional: false } if prop == "length" && p.building != p.old && facts.uses.lookup(obj) == .Some(p.old) => {
+                    p.dense.accesses.insert(at.id, p.old)
+                    let _ = p.dense.receivers.insert(obj)
+                },
+                _ => {},
+            }
+        }
+        push_below(ast, at, mut todo)
+    }
+}
+
+priv fn Replacement.build(mut p: Replacement, ast: Ast, facts: AotScan, stmts: [u32], rounds: u64) fails { JsError } {
+    p.size = 0
+    p.live = false
+    for sid in stmts {
+        if ast.stmts[sid.to_u64()] is .VarDecl { items, .. } {
+            let .Some(ids) = facts.declarations.get_view(sid) else { fail aot_err("missing array declaration") }
+            for i in 0..items.len() {
+                if ids[i] != p.building || items[i].init == NO_NODE { continue }
+                let .ArrayLit { elems } = ast.exprs[items[i].init.to_u64()] else { fail aot_err("expected fresh vector") }
+                if p.live || elems.len() > DENSE_LIMIT { fail aot_err("repeated vector initializer") }
+                for e in elems { if e == NO_NODE { fail aot_err("replacement array hole") } }
+                p.size = elems.len()
+                p.live = true
+            }
+        }
+        p.walk(ast, facts, own_stmt(sid), 1, rounds, false, 0)?
+    }
+    if !p.live || p.size > DENSE_LIMIT / 2 { fail aot_err("replacement storage limit") }
+    p.dense.lengths.insert(p.building, p.size)
+}
+
+priv fn replacement_plan(ast: Ast, facts: AotScan, body: u32, fold: u32) -> DensePlan fails { JsError } {
+    let .Some(chain) = callback_chain(ast, fold) else { fail aot_err("expected final reduction") }
+    let .Some(old) = facts.uses.lookup(chain.array) else { fail aot_err("unknown reduction array") }
+    let stmts = grid_body(ast, body)
+    let loop_id = stmts[stmts.len()-2]
+    let .For { body: inner, .. } = ast.stmts[loop_id.to_u64()] else { fail aot_err("missing replacement loop") }
+    let steps = grid_body(ast, inner)
+    let .Some(last) = steps.try_pop() else { fail aot_err("empty replacement loop") }
+    let .ExprStmt { expr } = ast.stmts[last.to_u64()] else { fail aot_err("missing replacement") }
+    let .Assign { op: .Assign, left, right } = ast.exprs[expr.to_u64()] else { fail aot_err("expected array assignment") }
+    let .Some(next) = facts.uses.lookup(right) else { fail aot_err("unknown replacement array") }
+    if old == next || facts.uses.lookup(left) != .Some(old) { fail aot_err("wrong replacement destination") }
+    for b in [old, next] {
+        let binding = facts.bindings[b]
+        let writes: u64 = if binding.kind == .Var { 1 } else { 0 }
+        if binding.captured || binding.writes != (if b == old { writes + 1 } else { writes }) { fail aot_err("shared array binding") }
+    }
+    let p = Replacement { old, building: old, dense: DensePlan { transfer: expr, constants: dense_constants(ast, facts) } }
+    p.build(ast, facts, stmts.slice(0, stmts.len()-2), 1)?
+    p.building = next
+    let (_, rounds) = p.enter(ast, facts, loop_id)?
+    if rounds > p.work { fail aot_err("too many replacements") }
+    p.work -= rounds
+    p.build(ast, facts, steps, rounds)?
+    if p.dense.lengths.lookup(old) != .Some(p.size) { fail aot_err("changing vector size") }
+    p.dense.chains.insert(fold, old)
+    for id in facts.uses.keys_view() {
+        if id == left || id == right || id == chain.array || p.dense.receivers.contains(id) { continue }
+        if facts.uses.lookup(id) is .Some(b) && (b == old || b == next) { fail aot_err("observable replacement alias") }
+    }
+    move p.dense
+}
