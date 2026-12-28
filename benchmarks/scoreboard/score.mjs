@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { cpus, release } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,11 +35,17 @@ function positive(n) {
   return n;
 }
 
+function warmTime(err) {
+  assert(/^\d+(\.\d+)?(e[+-]?\d+)?\n$/i.test(err), 'invalid warm stderr');
+  return positive(positive(Number(err)) / 1000);
+}
+
 export function measure(cmd, suite, name, mode, reference) {
   const {ms, status, out, err, stderr} = child(cmd);
   if (reference) {
     assert.equal(status, reference.status, `${name}: ${cmd[0]} exit`);
     assert(out.equals(reference.out), `${name}: ${cmd[0]} stdout`);
+    if (mode === 'warm') return warmTime(err);
     assert(stderr.equals(reference.stderr), `${name}: ${cmd[0]} stderr`);
     return positive(ms);
   }
@@ -58,10 +64,7 @@ export function measure(cmd, suite, name, mode, reference) {
   } else {
     const expected = suite === 'tools' ? fixtures.tools[name].stdout : hash(`${fixtures.general[name]}\n`);
     assert.equal(hash(out), expected, `${name}: wrong stdout (${out.length} bytes)`);
-    if (mode === 'warm') {
-      assert(/^\d+(\.\d+)?(e[+-]?\d+)?\n$/i.test(err), err);
-      return positive(Number(err)) / 1000;
-    }
+    if (mode === 'warm') return warmTime(err);
     assert.equal(err, '');
   }
   return positive(ms);
@@ -92,26 +95,63 @@ function sample(suite, name, mode, commands, rounds, reference) {
 const buildArgs = ['build', 'aot_program.main', '--opt', '3', '--lto', 'thin', '-o', './program'];
 
 export function generalFresh(work, compiler, name, rounds, blood = 'blood') {
+  return generalProgram(work, compiler, name, rounds, blood, 'fresh');
+}
+
+const counts = {warmupCalls: 100, timedCalls: 200, warmupChecks: 99, timedChecks: 200};
+
+// Snapshot independent reports before running any compiler or benchmark process.
+export function loadEvidence(directory) {
+  assert(statSync(directory).isDirectory());
+  const evidence = new Map();
+  for (const name of Object.keys(fixtures.general)) {
+    const path = join(directory, `${name}.json`);
+    if (!existsSync(path)) continue;
+    const bytes = readFileSync(path);
+    const report = JSON.parse(bytes);
+    const trace = readFileSync(join(directory, `${name}.trace`));
+    assert(trace.length > 0, `${name}: empty trace`);
+    assert.deepEqual(report, {
+      schema: 'warm-trace-v1', name, sourceSha256: hash(script(name, true)),
+      executableSha256: report.executableSha256, traceSha256: hash(trace), ...counts,
+    }, `${name}: invalid warm evidence`);
+    assert(typeof report.executableSha256 === 'string' && /^[0-9a-f]{64}$/.test(report.executableSha256));
+    evidence.set(name, {...report, reportSha256: hash(bytes)});
+  }
+  return evidence;
+}
+
+export function generalWarm(work, compiler, name, rounds, options = {}, blood = 'blood') {
+  return generalProgram(work, compiler, name, rounds, blood, 'warm', options);
+}
+
+function generalProgram(work, compiler, name, rounds, blood, mode, {evidence, exportDir} = {}) {
+  const warm = mode === 'warm';
+  const report = evidence?.get(name);
   const cwd = mkdtempSync(join(work, `${name}-`));
   const file = join(cwd, 'script.cjs');
-  const source = Buffer.from(script(name, false));
+  const source = Buffer.from(script(name, warm));
+  if (report) assert.equal(report.sourceSha256, hash(source), `${name}: stale source evidence`);
   writeFileSync(file, source);
   const commands = {node: [process.execPath, file]};
   const reference = child(commands.node);
   assert.equal(reference.status, 0, reference.err);
-  assert.equal(reference.stderr.length, 0);
+  if (warm) warmTime(reference.err);
+  else assert.equal(reference.stderr.length, 0);
   assert(reference.out.equals(Buffer.from(`${fixtures.general[name]}\n`)), `${name}: Node fixture mismatch`);
 
   const app = join(cwd, 'app');
   mkdirSync(app);
   const dest = join(app, 'main.blood');
-  const emit = child([compiler, '--aot-program', '--fresh-node', file, '-o', dest]);
+  const emit = child([compiler, '--aot-program', warm ? '--fresh-node-timed' : '--fresh-node', file, '-o', dest]);
   assert(readFileSync(file).equals(source), `${name}: compiler changed input`);
   assert.equal(emit.out.length, 0, `${name}: compiler stdout`);
   const aot = {sourceSha256: hash(source), emitMs: emit.ms, emitRuns: 1, buildRuns: 0};
   const refusal = /^AOT_(UNSUPPORTED|UNCLASSIFIED|SYNTAX):/.exec(emit.err);
   const artifact = lstatSync(dest, {throwIfNoEntry: false});
+  const executable = join(cwd, 'program');
   if (emit.status === 1 && refusal && !artifact) {
+    assert(!report, `${name}: stale evidence for refused program`);
     aot.status = refusal[1].toLowerCase();
     aot.reason = emit.err.trim().slice(0, 240);
   } else {
@@ -133,26 +173,50 @@ export function generalFresh(work, compiler, name, rounds, blood = 'blood') {
     assert.equal(build.status, 0, `${name}: ${build.out}${build.err}`);
     aot.buildRuns++;
     aot.buildMs = build.ms;
-    const executable = join(cwd, 'program');
     assert(lstatSync(executable).isFile(), `${name}: missing executable`);
-    commands.native = [executable];
-    measure(commands.native, 'general', name, 'fresh', reference); // untimed parity gate
-    aot.status = 'native-fresh';
+    aot.executableSha256 = hash(readFileSync(executable));
+    if (report) assert.equal(report.executableSha256, aot.executableSha256, `${name}: stale executable evidence`);
+    measure([executable], 'general', name, mode, reference); // discard preflight time
+    if (warm && !report) {
+      aot.status = 'work-unverified';
+    } else {
+      if (report) aot.evidence = report;
+      commands.native = [executable];
+      aot.status = `native-${mode}`;
+    }
   }
-  const fresh = sample('general', name, 'fresh', commands, rounds, reference);
+  const results = sample('general', name, mode, commands, rounds, reference);
   assert(readFileSync(file).equals(source), `${name}: input changed`);
+  if (aot.buildRuns) {
+    assert.equal(hash(readFileSync(executable)), aot.executableSha256, `${name}: executable changed`);
+    if (exportDir) {
+      const target = join(exportDir, name);
+      mkdirSync(target);
+      copyFileSync(file, join(target, 'script.cjs'));
+      copyFileSync(executable, join(target, 'program'));
+    }
+  }
   rmSync(cwd, {recursive: true});
-  return {aot, fresh};
+  return warm ? {warmAot: aot, warm: results} : {aot, fresh: results};
 }
 
 function run(work) {
   const {values: options} = parseArgs({options: {
     smoke: {type: 'boolean'}, native: {type: 'boolean'}, compiler: {type: 'string'},
     'fresh-native': {type: 'boolean'},
+    'warm-native': {type: 'boolean'}, 'warm-export': {type: 'string'}, 'warm-evidence': {type: 'string'},
   }});
   const compiler = options.compiler && resolve(options.compiler);
   const freshNative = options['fresh-native'];
   assert(!freshNative || compiler, '--fresh-native requires --compiler');
+  const warmNative = options['warm-native'];
+  const exportDir = options['warm-export'];
+  const evidenceDir = options['warm-evidence'];
+  assert(!warmNative || compiler, '--warm-native requires --compiler');
+  assert(!(exportDir || evidenceDir) || warmNative, 'warm options require --warm-native');
+  assert(!(exportDir && evidenceDir), 'export and evidence require separate runs');
+  if (exportDir) mkdirSync(exportDir);
+  const evidence = evidenceDir && loadEvidence(evidenceDir);
   const rounds = options.smoke ? 1 : 9;
   if (compiler && options.native) {
     const regen = join(work, 'regenerated.txt');
@@ -165,16 +229,19 @@ function run(work) {
   const kernels = join(work, 'kernels.cjs');
   writeFileSync(kernels, kernelScript());
   log({type: 'environment', revision: fixtures.revision, rounds, node: process.version,
-    ...(freshNative && {
+    ...((freshNative || warmNative) && {
       sourceRevision: execFileSync('git', ['rev-parse', 'HEAD'], {cwd: dir, encoding: 'utf8'}).trim(),
-      generalFresh: {buildArgs, buildControls, preflightPerEngine: 1, samplesPerEngine: rounds * 2},
     }),
+    ...(freshNative && {generalFresh: {buildArgs, buildControls, preflightPerEngine: 1, samplesPerEngine: rounds * 2}}),
+    ...(warmNative && {generalWarm: {buildArgs, buildControls, counts, preflightPerEngine: 1,
+      samplesPerVerifiedEngine: rounds * 2, evidenceReports: evidence?.size ?? 0}}),
     v8: process.versions.v8, platform: [process.platform, release(), process.arch, cpus()[0]?.model],
     packages: JSON.parse(readFileSync(join(dir, 'package.json'))).dependencies,
     compilerSha256: compiler ? hash(readFileSync(compiler)) : null, native});
   let total = 0;
   const coverage = {native: 0, refused: 0, fallback: 0, unprobed: 0, 'emitted-unverified': 0};
   if (freshNative) Object.assign(coverage, {'native-fresh': 0, unsupported: 0, unclassified: 0, syntax: 0});
+  const warmCoverage = {'native-warm': 0, 'work-unverified': 0, unsupported: 0, unclassified: 0, syntax: 0};
   for (const suite of ['general', 'tools', 'kernels']) {
     for (const name of Object.keys(fixtures[suite])) {
       const kernel = suite === 'kernels';
@@ -182,6 +249,11 @@ function run(work) {
       for (const mode of ['fresh', 'warm']) {
         if (freshNative && suite === 'general' && mode === 'fresh') {
           Object.assign(row, generalFresh(work, compiler, name, rounds));
+          continue;
+        }
+        if (warmNative && suite === 'general' && mode === 'warm') {
+          Object.assign(row, generalWarm(work, compiler, name, rounds, {exportDir, evidence}));
+          warmCoverage[row.warmAot.status]++;
           continue;
         }
         const commands = {};
@@ -205,7 +277,8 @@ function run(work) {
   assert.equal(total, 40);
   if (freshNative)
     assert.equal(coverage['native-fresh'] + coverage.unsupported + coverage.unclassified + coverage.syntax, 28);
-  log({type: 'complete', total, coverage});
+  if (warmNative) assert.equal(Object.values(warmCoverage).reduce((a, b) => a + b), 28);
+  log({type: 'complete', total, coverage, ...(warmNative && {warmCoverage})});
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
