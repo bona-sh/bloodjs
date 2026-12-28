@@ -140,6 +140,14 @@ async function runTest(file, source, meta, slot) {
     const ok = r.code === 0 && r.stdout.includes("Test262:AsyncTestComplete") && !r.stdout.includes("Test262:AsyncTestFailure");
     return { ok, why: isEarly(r) ? "refused" : "failed", said: /Test262:AsyncTestFailure:.*/.exec(r.stdout)?.[0].slice(0, 300) ?? said };
   }
+  // The command fails for a rejected promise that nobody handles, as Node does. Test262 does not ask for that: a test
+  // passes when "execution completes without generating an exception" (INTERPRETING.md, "Test Results"), and what a
+  // host does about such a promise is its own affair (HostPromiseRejectionTracker in ECMA-262, which does nothing by
+  // default). So it is no failure here, but only for a synchronous test whose last line has run, without a failed
+  // assertion, and if this is all that the command complains of. Asynchronous tests never come here.
+  const rejected = engine === "bloodjs" && marked && r.code === 1 && r.stdout.includes(`${END}\n`) && !r.stdout.includes("T262-assert:")
+    && /^bloodjs error: JsError\.Runtime \{ msg: "?unhandled promise rejection: /.test(r.stderr);
+  if (rejected) return { ok: true, rejected };
   return { ok: r.code === 0 && (raw || r.stdout.includes(END)), why: isEarly(r) ? "refused" : "failed", said };
 }
 
@@ -162,7 +170,7 @@ await Promise.all(
       else if (meta.flags.includes("module")) results.push({ ...base, skip: "module" });
       else {
         const result = await runTest(file, source, meta, slot);
-        results.push({ ...base, ...(result.ok ? { ok: true } : result) });
+        results.push({ ...base, ...(result.ok ? { ok: true, ...(result.rejected && { rejected: true }) } : result) });
       }
       if (++done % 5000 === 0) console.error(`${done} of ${files.length}, ${Math.round((performance.now() - from) / 1000)} s`);
     }
@@ -184,6 +192,8 @@ console.log(`without absent features  ${count(core.filter((r) => !r.features.som
 console.log(`\nNot run: ${results.filter((r) => r.skip === "sloppy").length} tests of sloppy mode, ${results.filter((r) => r.skip === "module").length} of modules`);
 console.log(`Crashes: ${ran.filter((r) => r.why === "crash").length}, runner timeouts (${TIMEOUT_MS / 1000} s): ${ran.filter((r) => r.why === "timeout").length}`);
 if (engine === "bloodjs") console.log(`Engine deadlines (${TIMEOUT_MS / 2000} s): ${ran.filter((r) => r.why === "deadline").length}`);
+const rejected = ran.filter((r) => r.rejected);
+if (rejected.length) console.log(`Passed, and left a rejected promise that nobody handles: ${rejected.map((r) => r.file).join(", ")}`);
 console.log(`${seconds} s`);
 
 if (check || update) {
