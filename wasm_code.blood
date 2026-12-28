@@ -1,0 +1,751 @@
+namespace bloodjs
+
+// Register code for the functions of a checked WebAssembly module: what an interpreter runs instead of the bytes.
+// Nothing here knows the VM, and like the check it works in steps that the caller pays for (see wasm_check.blood).
+//
+// A frame has a slot of 64 bits for each local, and behind these one for each place of the operand stack, its home.
+// Code reads locals and small numbers where they are: they stay `waiting` until something needs them at home. A call
+// leaves its arguments at home, where they are the first locals of the called function, which leaves its results there.
+//
+// An instruction is one word: 10 bits for what it does, then `a`, `b` and `c` of 18 bits, or `a` and 32 bits from bit
+// 32. A plain instruction of WebAssembly keeps its number. Some have a second word.
+
+priv const WR_IMM: u64 = 256u64          // added to a calculation: `c` is a number. Added to a load or store: the offset is in the next word
+priv const WR_JUMP: u64 = 512u64         // added to a comparison: jump by `c` words if it holds. With WR_IMM, `b` is a number
+priv const WR_TRAP: u64 = 0u64           // unreachable
+priv const WR_MOVE: u64 = 1u64           // a = b
+priv const WR_MOVES: u64 = 2u64          // `c` slots from `b` to `a`, which is below, in ascending order
+priv const WR_CONST: u64 = 3u64          // a = 32 bits
+priv const WR_CONST64: u64 = 4u64        // a = next word
+priv const WR_ZERO: u64 = 5u64           // slots from `a` to before `b` are 0
+priv const WR_NULLS: u64 = 6u64          // ... or null
+priv const WR_BR: u64 = 7u64             // to the word in the upper 32 bits
+priv const WR_BR_IF: u64 = 8u64          // ... if a is not 0
+priv const WR_BR_UNLESS: u64 = 9u64
+priv const WR_BR_TABLE: u64 = 10u64      // a chooses one of the words behind it, at most the last. Each is a place
+priv const WR_RETURN: u64 = 11u64        // the results are in the first slots
+priv const WR_CALL: u64 = 12u64          // function in the upper 32 bits, its frame starts at a
+priv const WR_CALL_INDIRECT: u64 = 13u64 // a: frame, b: which element. Next word: type, and the table in its upper half
+priv const WR_SELECT: u64 = 14u64        // a = next word ? b : c
+priv const WR_GLOBAL_GET: u64 = 15u64    // a, and the number in the upper 32 bits
+priv const WR_GLOBAL_SET: u64 = 16u64
+priv const WR_TABLE_GET: u64 = 17u64     // a = table[b], next word: table
+priv const WR_TABLE_SET: u64 = 18u64     // table[a] = b
+priv const WR_REF_IS_NULL: u64 = 19u64   // a = b is null
+priv const WR_REF_NULL: u64 = 20u64
+priv const WR_REF_FUNC: u64 = 21u64      // a, and the function in the upper 32 bits
+priv const WR_MEMORY_SIZE: u64 = 22u64   // a
+priv const WR_MEMORY_GROW: u64 = 23u64   // a = grow by b
+priv const WR_LONG: u64 = 197u64         // plus the number behind 0xFC, 197 to 214. Those with operands at home have them from `a`, and what else they name in the next word
+
+priv const WR_FIELD: u64 = 0x3FFFFu64
+/// A frame may have so many slots. V8 has no stack for larger ones either.
+priv const WR_MAX_SLOTS: u64 = 0x3FFFFu64
+priv const WR_NO_PLACE: u32 = 0xFFFF_FFFFu32
+
+// What waits, by its two upper bits
+priv const WV_HOME: u32 = 0u32
+priv const WV_LOCAL: u32 = 0x4000_0000u32
+priv const WV_NUMBER: u32 = 0x8000_0000u32
+priv const WV_MASK: u32 = 0xC000_0000u32
+/// So many values wait at most, a power of two: a changed local looks at each.
+priv const WV_ROOM: u64 = 16u64
+/// More words than any instruction makes, without the table of a `br_table`.
+priv const WR_ROOM: u64 = 64u64
+
+/// A block that is open. `height` counts the operands below it, without its parameters.
+@derive(Copy)
+priv struct WasmLabel { height: u64, params: u32, results: u32, op: u8, start: u32, jumps: u32, other: u32 }
+
+/// The state of a translation. The buffers serve one function after the other.
+priv struct WasmGen {
+    code: Vec<u64> = []
+    pos: u64 = 0u64
+    end: u64 = 0u64
+    locals: u64 = 0u64
+    results: u32 = 0u32
+    sp: u64 = 0u64
+    /// The most operands at one time
+    top: u64 = 0u64
+    /// Operands from here on may wait, those below are at home
+    low: u64 = 0u64
+    waiting: Vec<u32> = []
+    labels: Vec<WasmLabel> = []
+    /// Jumps to places ahead: the word that jumps, and the next in this list
+    jumps: Vec<(u32, u32)> = []
+    /// Code before this word can be reached from elsewhere, so the word before stays as it is
+    fixed: u64 = 0u64
+    /// Comparisons that jump are too short for this function
+    plain_jumps: bool = false
+    too_far: bool = false
+    need: u64 = 0u64
+    room: u64 = 0u64
+}
+
+priv fn new_wasm_gen() -> WasmGen {
+    let waiting: Vec<u32> = []
+    for _ in 0u64..WV_ROOM { waiting.push(WV_HOME) }
+    WasmGen { waiting: move waiting }
+}
+
+@inline(always)
+priv fn wr_word(op: u64, a: u64, b: u64, c: u64) -> u64 { op | a << 10 | b << 28 | c << 46 }
+
+@inline(always)
+priv fn wr_wide(op: u64, a: u64, n: u32) -> u64 { op | a << 10 | n.to_u64() << 32 }
+
+/// Start with function `f` (counted from the first with a body), whose body with its length is at `at`.
+priv fn wasm_gen_start(mut g: WasmGen, c: WasmCheck, b: [u8], f: u64, at: u64) fails { WasmBad } {
+    let t: WasmType = c.types[c.funcs[c.imported_funcs + f].to_u64()]
+    let pos: u64 = at
+    let size: u64 = wasm_u32(b, mut pos)?.to_u64()
+    g.end = pos + size
+    g.code.clear()
+    g.jumps.clear()
+    g.labels.clear()
+    g.sp = 0
+    g.top = 0
+    g.low = 0
+    g.fixed = 0
+    g.too_far = false
+    g.results = t.results
+    let slot: u64 = t.params.to_u64()
+    let groups: u32 = wasm_u32(b, mut pos)?
+    // Locals start as 0 or null. Groups next to each other that start alike take one instruction
+    let from: u64 = slot
+    let nulls: bool = false
+    for _ in 0u32..groups {
+        let n: u64 = wasm_u32(b, mut pos)?.to_u64()
+        let is_ref: bool = wasm_is_ref(wasm_value_type(b, mut pos)?)
+        if n == 0u64 { continue }
+        if is_ref != nulls {
+            if slot > from { g.code.push(wr_word(if nulls { WR_NULLS } else { WR_ZERO }, from, slot, 0u64)) }
+            from = slot
+            nulls = is_ref
+        }
+        slot += n
+    }
+    if slot > from { g.code.push(wr_word(if nulls { WR_NULLS } else { WR_ZERO }, from, slot, 0u64)) }
+    g.locals = slot
+    g.pos = pos
+    g.fixed = g.code.len()
+    g.labels.push(WasmLabel { height: 0u64, params: 0u32, results: t.results, op: 2u8, start: 0u32, jumps: WR_NO_PLACE, other: WR_NO_PLACE })
+}
+
+/// How many slots a frame of the finished function has.
+priv fn wasm_gen_slots(g: WasmGen) -> u64 { std.num.max(g.locals + g.top, g.results.to_u64()) }
+
+@inline(always)
+priv fn wg_emit(mut g: WasmGen, word: u64) { g.code.push(word) }
+
+@inline(always)
+priv fn wg_home(g: WasmGen, i: u64) -> u64 { g.locals + i }
+
+@inline(always)
+priv fn wg_what(g: WasmGen, i: u64) -> u32 { if i < g.low { WV_HOME } else { g.waiting[i & (WV_ROOM - 1u64)] } }
+
+/// Bring operand `i` home.
+@inline(always)
+priv fn wg_settle(mut g: WasmGen, i: u64) {
+    let v: u32 = wg_what(g, i)
+    if v == WV_HOME { return }
+    wg_settle_to(mut g, wg_home(g, i), v)
+    g.waiting[i & (WV_ROOM - 1u64)] = WV_HOME
+}
+
+/// slot = what waits as `v`
+priv fn wg_settle_to(mut g: WasmGen, slot: u64, v: u32) {
+    if v & WV_MASK == WV_LOCAL { wg_emit(mut g, wr_word(WR_MOVE, slot, (v & ~WV_MASK).to_u64(), 0u64)) } else {
+        let n: u64 = (v & ~WV_MASK).to_u64()
+        if n < 0x20000u64 { wg_emit(mut g, wr_wide(WR_CONST, slot, n.to_u32())) } else {
+            // The numbers below 0 have all 64 bits, for calculations with i64
+            wg_emit(mut g, wr_word(WR_CONST64, slot, 0u64, 0u64))
+            wg_emit(mut g, n | ~WR_FIELD)
+        }
+    }
+}
+
+/// Bring all operands home.
+priv fn wg_settle_all(mut g: WasmGen) {
+    for i in g.low..g.sp { wg_settle(mut g, i) }
+    g.low = g.sp
+}
+
+@inline(always)
+priv fn wg_push(mut g: WasmGen, v: u32) {
+    if g.sp - g.low == WV_ROOM {
+        wg_settle(mut g, g.low)
+        g.low += 1
+    }
+    g.waiting[g.sp & (WV_ROOM - 1u64)] = v
+    g.sp += 1
+    if g.sp > g.top { g.top = g.sp }
+}
+
+/// Push a value that is at home, and say where that is.
+@inline(always)
+priv fn wg_push_home(mut g: WasmGen) -> u64 {
+    wg_push(mut g, WV_HOME)
+    wg_home(g, g.sp - 1u64)
+}
+
+@inline(always)
+priv fn wg_drop(mut g: WasmGen, n: u64) {
+    g.sp -= n
+    if g.low > g.sp { g.low = g.sp }
+}
+
+/// Take the last operand, and say which slot has it.
+@inline(always)
+priv fn wg_pop(mut g: WasmGen) -> u64 {
+    let v: u32 = wg_what(g, g.sp - 1u64)
+    if v & WV_MASK == WV_LOCAL {
+        wg_drop(mut g, 1u64)
+        return (v & ~WV_MASK).to_u64()
+    }
+    wg_settle(mut g, g.sp - 1u64)
+    wg_drop(mut g, 1u64)
+    wg_home(g, g.sp)
+}
+
+/// Does the last word put its result into slot `home`, and nothing else look at it?
+@inline(always)
+priv fn wg_made(g: WasmGen, home: u64) -> bool {
+    let n: u64 = g.code.len()
+    if n <= g.fixed { return false }
+    let w: u64 = g.code[n - 1u64]
+    let op: u64 = w & 1023u64
+    // Only calculations, loads and copies of one word. A second word can look like anything, so those set `fixed`
+    let plain: u64 = op & 255u64
+    (op == WR_MOVE || op == WR_CONST || op < WR_JUMP && plain >= 0x28u64 && plain < 0xC5u64 && !(plain >= 0x36u64 && plain <= 0x40u64)) && w >> 10 & WR_FIELD == home
+}
+
+/// The last word is a comparison whose result is only in `home`. Then its number.
+@inline(always)
+priv fn wg_compared(g: WasmGen, home: u64) -> u64 {
+    if g.plain_jumps || !wg_made(g, home) { return 0u64 }
+    let op: u64 = g.code[g.code.len() - 1u64] & 1023u64
+    let plain: u64 = op & 255u64
+    if plain >= 0x46u64 && plain <= 0x66u64 && plain != 0x50u64 { op } else { 0u64 }
+}
+
+/// The comparison of whole numbers that holds when `op` does not, 0 for the others: a NaN makes both false.
+priv fn wr_opposite(op: u64) -> u64 {
+    match op & 255u64 {
+        0x46u64 | 0x51u64 => op + 1u64,
+        0x47u64 | 0x52u64 => op - 1u64,
+        // lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u: less is not greater or equal, greater is not less or equal
+        0x48u64 | 0x49u64 | 0x53u64 | 0x54u64 => op + 6u64,
+        0x4Au64 | 0x4Bu64 | 0x55u64 | 0x56u64 => op + 2u64,
+        0x4Cu64 | 0x4Du64 | 0x57u64 | 0x58u64 => op - 2u64,
+        0x4Eu64 | 0x4Fu64 | 0x59u64 | 0x5Au64 => op - 6u64,
+        _ => 0u64,
+    }
+}
+
+/// Take a number from the stack and jump if it is 0 (`unless`) or is not. The place comes later: says which word jumps.
+priv fn wg_jump_on(mut g: WasmGen, unless: bool) -> u32 {
+    let v: u32 = wg_what(g, g.sp - 1u64)
+    let slot: u64 = wg_pop(mut g)
+    if v == WV_HOME {
+        // `x == 0` is the same the other way round
+        while wg_made(g, slot) {
+            let w: u64 = g.code[g.code.len() - 1u64]
+            if w & 1023u64 != 0x45u64 { break }
+            g.code.truncate(g.code.len() - 1u64)
+            slot = w >> 28 & WR_FIELD
+            unless = !unless
+        }
+        let op: u64 = wg_compared(g, slot)
+        if op != 0u64 && unless { op = wr_opposite(op) }
+        if op != 0u64 {
+            let w: u64 = g.code[g.code.len() - 1u64]
+            g.code[g.code.len() - 1u64] = wr_word(op + WR_JUMP, w >> 28 & WR_FIELD, w >> 46, 0u64)
+            g.fixed = g.code.len()
+            return g.code.len().to_u32() - 1u32
+        }
+    }
+    wg_emit(mut g, wr_wide(if unless { WR_BR_UNLESS } else { WR_BR_IF }, slot, 0u32))
+    g.fixed = g.code.len()
+    g.code.len().to_u32() - 1u32
+}
+
+/// Make the jump in word `at` go to word `to`. A word of a table is only the place.
+priv fn wg_aim(mut g: WasmGen, at: u32, to: u32) {
+    let w: u64 = g.code[at.to_u64()]
+    let op: u64 = w & 1023u64
+    if op >= WR_JUMP {
+        let by: i64 = to.to_i64() - at.to_i64()
+        if by >= 0x20000i64 || by < -0x20000i64 {
+            g.too_far = true
+            return
+        }
+        g.code[at.to_u64()] = w & 0x3FFF_FFFF_FFFFu64 | (std.i64.cast_unsigned(by) & WR_FIELD) << 46
+    } else { g.code[at.to_u64()] = w & 0xFFFF_FFFFu64 | to.to_u64() << 32 }
+}
+
+/// Word `at` jumps to block `d`, counted from the innermost one.
+priv fn wg_link(mut g: WasmGen, at: u32, d: u32) {
+    let i: u64 = g.labels.len() - 1u64 - d.to_u64()
+    if g.labels[i].op == 3u8 {
+        wg_aim(mut g, at, g.labels[i].start)
+        return
+    }
+    g.jumps.push((at, g.labels[i].jumps))
+    g.labels[i].jumps = g.jumps.len().to_u32() - 1u32
+}
+
+/// All jumps in the list `head` go to the next word.
+priv fn wg_land(mut g: WasmGen, head: u32) {
+    let next: u32 = head
+    while next != WR_NO_PLACE {
+        let j: (u32, u32) = g.jumps[next.to_u64()]
+        wg_aim(mut g, j.0, g.code.len().to_u32())
+        next = j.1
+    }
+    g.fixed = g.code.len()
+}
+
+/// How many values a jump to block `d` takes along, and to which slot.
+priv fn wg_takes(g: WasmGen, d: u32) -> (u64, u64) {
+    let l: WasmLabel = g.labels[g.labels.len() - 1u64 - d.to_u64()]
+    ((if l.op == 3u8 { l.params } else { l.results }).to_u64(), wg_home(g, l.height))
+}
+
+/// Put the last `n` operands into the slots from `to` on, without taking them from the stack.
+priv fn wg_carry(mut g: WasmGen, n: u64, to: u64) {
+    if n == 0u64 { return }
+    if n == 1u64 {
+        let v: u32 = wg_what(g, g.sp - 1u64)
+        if v != WV_HOME { wg_settle_to(mut g, to, v) } else if wg_home(g, g.sp - 1u64) != to { wg_emit(mut g, wr_word(WR_MOVE, to, wg_home(g, g.sp - 1u64), 0u64)) }
+        return
+    }
+    for i in g.sp - n..g.sp { wg_settle(mut g, i) }
+    let from: u64 = wg_home(g, g.sp - n)
+    if from != to { wg_emit(mut g, wr_word(WR_MOVES, to, from, n)) }
+}
+
+/// Results to the first slots, and back to the caller.
+priv fn wg_return(mut g: WasmGen) {
+    wg_carry(mut g, g.results.to_u64(), 0u64)
+    wg_emit(mut g, WR_RETURN)
+    g.fixed = g.code.len()
+}
+
+/// Whatever waits because it is in local `x` goes home, as `x` changes. False when nothing did.
+priv fn wg_free_local(mut g: WasmGen, x: u64) -> bool {
+    let found: bool = false
+    for i in g.low..g.sp {
+        if g.waiting[i & (WV_ROOM - 1u64)] == WV_LOCAL | x.to_u32() {
+            wg_settle(mut g, i)
+            found = true
+        }
+    }
+    found
+}
+
+/// Skip what follows opcode `op`, in code that is never reached.
+priv fn wg_skip(b: [u8], mut pos: u64, op: u8) fails { WasmBad } {
+    match op {
+        0x02u8 | 0x03u8 | 0x04u8 | 0x42u8 => { let _ = wasm_signed_long(b, mut pos, 64u64)? },
+        0x41u8 => { let _ = wasm_signed_long(b, mut pos, 32u64)? },
+        0x43u8 => { pos += 4 },
+        0x44u8 => { pos += 8 },
+        0x0Eu8 => { for _ in 0u32..wasm_u32(b, mut pos)? + 1u32 { let _ = wasm_u32(b, mut pos)? } },
+        0x1Cu8 => { pos += 2 },
+        0x11u8 => {
+            let _ = wasm_u32(b, mut pos)?
+            let _ = wasm_u32(b, mut pos)?
+        },
+        0x0Cu8 | 0x0Du8 | 0x10u8 | 0x20u8 | 0x21u8 | 0x22u8 | 0x23u8 | 0x24u8 | 0x25u8 | 0x26u8 | 0x3Fu8 | 0x40u8 | 0xD2u8 => { let _ = wasm_u32(b, mut pos)? },
+        0xD0u8 => { pos += 1 },
+        0xFCu8 => {
+            let long: u32 = wasm_u32(b, mut pos)?
+            if long < 8u32 { return }
+            let _ = wasm_u32(b, mut pos)?
+            if long == 8u32 || long == 10u32 || long == 12u32 || long == 14u32 { let _ = wasm_u32(b, mut pos)? }
+        },
+        x if x >= 0x28u8 && x <= 0x3Eu8 => {
+            let _ = wasm_u32(b, mut pos)?
+            wasm_offset(b, mut pos)?
+        },
+        _ => {},
+    }
+}
+
+/// Nothing reaches what follows: go on at the `else` or `end` of the innermost block.
+priv fn wg_skip_dead(mut g: WasmGen, b: [u8]) fails { WasmBad } {
+    let depth: u64 = 0u64
+    let pos: u64 = g.pos
+    loop {
+        let op: u8 = b[pos]
+        if depth == 0u64 && (op == 0x0Bu8 || op == 0x05u8) { break }
+        pos += 1
+        if op == 0x0Bu8 { depth -= 1 } else if op >= 0x02u8 && op <= 0x04u8 { depth += 1 }
+        wg_skip(b, mut pos, op)?
+    }
+    g.pos = pos
+    // The values that this end expects, wherever they come from
+    let l: WasmLabel = g.labels[g.labels.len() - 1u64]
+    g.sp = l.height + l.results.to_u64()
+    g.low = g.sp
+    if g.sp > g.top { g.top = g.sp }
+}
+
+/// Room for `n` more words, or ask for it.
+priv fn wg_reserve(mut g: WasmGen, n: u64) -> bool {
+    if g.code.len() + n <= g.code.items.cap() { return true }
+    let more: u64 = std.num.max((g.code.len() + n) * 2u64, 256u64)
+    if g.room < more * 8u64 {
+        g.need = more * 8u64 - g.room
+        return false
+    }
+    // The old words stay until the new ones are there
+    let old: u64 = g.code.items.cap() * 8u64
+    let next: Vec<u64> = Vec.with_capacity(more)
+    for w in g.code { next.push(w) }
+    g.code = move next
+    g.room -= more * 8u64
+    g.room += old
+    true
+}
+
+/// Go on with the translation. True when the function is finished; false when `need` has to be paid, or after a while.
+priv fn wasm_gen_step(mut g: WasmGen, c: WasmCheck, b: [u8]) -> bool fails { WasmBad } {
+    let stop: u64 = g.pos + WASM_SLICE
+    while g.pos < stop {
+        if !wg_reserve(mut g, WR_ROOM) { return false }
+        let start: u64 = g.pos
+        let op: u8 = b[start]
+        g.pos += 1
+        let plain: u32 = c.plain[op.to_u64()]
+        if plain != 0u32 {
+            wg_plain(mut g, b, op.to_u64(), plain & 255u32)?
+            continue
+        }
+        match op {
+            0x20u8 => wg_push(mut g, WV_LOCAL | wasm_u32(b, mut g.pos)?),
+            0x21u8 | 0x22u8 => wg_set_local(mut g, wasm_u32(b, mut g.pos)?.to_u64(), op == 0x22u8),
+            0x41u8 => {
+                let v: i64 = wasm_signed_long(b, mut g.pos, 32u64)?
+                // Numbers of 32 bits have 0 above them in their slot
+                if v >= 0i64 && v < 0x20000i64 { wg_push(mut g, WV_NUMBER | v.to_u32()) } else {
+                    let home: u64 = wg_push_home(mut g)
+                    wg_emit(mut g, wr_wide(WR_CONST, home, (std.i64.cast_unsigned(v) & 0xFFFF_FFFFu64).to_u32()))
+                }
+            },
+            0x42u8 => {
+                let v: i64 = wasm_signed_long(b, mut g.pos, 64u64)?
+                if v >= -0x20000i64 && v < 0x20000i64 { wg_push(mut g, WV_NUMBER | (std.i64.cast_unsigned(v) & WR_FIELD).to_u32()) } else { wg_const64(mut g, std.i64.cast_unsigned(v)) }
+            },
+            0x43u8 => {
+                let home: u64 = wg_push_home(mut g)
+                wg_emit(mut g, wr_wide(WR_CONST, home, wg_bytes(b, mut g.pos, 4u64).to_u32()))
+            },
+            0x44u8 => wg_const64(mut g, wg_bytes(b, mut g.pos, 8u64)),
+            0x01u8 => {},
+            0x00u8 => {
+                wg_emit(mut g, WR_TRAP)
+                wg_skip_dead(mut g, b)?
+            },
+            0x02u8 | 0x03u8 | 0x04u8 => {
+                let (params, results) = wasm_block_type(c, b, mut g.pos)?
+                let other: u32 = WR_NO_PLACE
+                if op == 0x04u8 {
+                    // What the condition compares may wait, but the rest has to be at home on both ways
+                    wg_settle(mut g, g.sp - 1u64)
+                    for i in g.low..g.sp - 1u64 { if wg_what(g, i) != WV_HOME { wg_settle(mut g, i) } }
+                    other = wg_jump_on(mut g, true)
+                    g.low = g.sp
+                } else { wg_settle_all(mut g) }
+                g.fixed = g.code.len()
+                g.labels.push(WasmLabel { height: g.sp - params.n.to_u64(), params: params.n, results: results.n, op, start: g.code.len().to_u32(), jumps: WR_NO_PLACE, other })
+            },
+            0x05u8 => {
+                let i: u64 = g.labels.len() - 1u64
+                wg_settle_all(mut g)
+                wg_emit(mut g, WR_BR)
+                g.jumps.push((g.code.len().to_u32() - 1u32, g.labels[i].jumps))
+                g.labels[i].jumps = g.jumps.len().to_u32() - 1u32
+                wg_aim(mut g, g.labels[i].other, g.code.len().to_u32())
+                g.fixed = g.code.len()
+                g.labels[i].other = WR_NO_PLACE
+                g.sp = g.labels[i].height + g.labels[i].params.to_u64()
+                g.low = g.sp
+            },
+            0x0Bu8 => {
+                wg_settle_all(mut g)
+                let l: WasmLabel = g.labels.pop() catch { NotFound { .. } => fail wasm_bad(start, "no block to end") }
+                if l.other != WR_NO_PLACE { wg_aim(mut g, l.other, g.code.len().to_u32()) }
+                wg_land(mut g, l.jumps)
+                if g.labels.is_empty() {
+                    wg_return(mut g)
+                    return true
+                }
+            },
+            0x0Cu8 => {
+                wg_branch(mut g, wasm_u32(b, mut g.pos)?)
+                wg_skip_dead(mut g, b)?
+            },
+            0x0Du8 => {
+                let d: u32 = wasm_u32(b, mut g.pos)?
+                let (n, to) = wg_takes(g, d)
+                // The condition is the last operand, the values are below it
+                let in_place: bool = n == 0u64 || wg_home(g, g.sp - 1u64 - n) == to
+                if n > 0u64 {
+                    wg_settle(mut g, g.sp - 1u64)
+                    for i in g.sp - 1u64 - n..g.sp - 1u64 { if wg_what(g, i) != WV_HOME { wg_settle(mut g, i) } }
+                }
+                if in_place { wg_link(mut g, wg_jump_on(mut g, false), d) } else {
+                    let past: u32 = wg_jump_on(mut g, true)
+                    wg_branch(mut g, d)
+                    wg_aim(mut g, past, g.code.len().to_u32())
+                }
+                g.fixed = g.code.len()
+            },
+            0x0Eu8 => {
+                if !wg_table(mut g, b)? {
+                    g.pos = start
+                    return false
+                }
+            },
+            0x0Fu8 => {
+                wg_return(mut g)
+                wg_skip_dead(mut g, b)?
+            },
+            0x10u8 | 0x11u8 => {
+                let i: u32 = wasm_u32(b, mut g.pos)?
+                let t: WasmType = c.types[if op == 0x10u8 { c.funcs[i.to_u64()].to_u64() } else { i.to_u64() }]
+                let which: u64 = 0u64
+                let table: u64 = 0u64
+                if op == 0x11u8 {
+                    table = wasm_u32(b, mut g.pos)?.to_u64()
+                    which = wg_pop(mut g)
+                }
+                // Below the arguments something may go on waiting: a call changes no local of this function. But the
+                // results are at home, and only the last values may wait
+                wg_settle_all(mut g)
+                wg_drop(mut g, t.params.to_u64())
+                let frame: u64 = wg_home(g, g.sp)
+                if op == 0x10u8 { wg_emit(mut g, wr_wide(WR_CALL, frame, i)) } else {
+                    wg_emit(mut g, wr_word(WR_CALL_INDIRECT, frame, which, 0u64))
+                    wg_emit(mut g, i.to_u64() | table << 32)
+                }
+                g.fixed = g.code.len()
+                g.sp += t.results.to_u64()
+                g.low = g.sp
+                if g.sp > g.top { g.top = g.sp }
+            },
+            0x1Au8 => wg_drop(mut g, 1u64),
+            0x1Bu8 | 0x1Cu8 => {
+                if op == 0x1Cu8 { g.pos += 2 }
+                let cond: u64 = wg_pop(mut g)
+                let y: u64 = wg_pop(mut g)
+                let x: u64 = wg_pop(mut g)
+                let home: u64 = wg_push_home(mut g)
+                wg_emit(mut g, wr_word(WR_SELECT, home, x, y))
+                wg_emit(mut g, cond)
+                g.fixed = g.code.len()
+            },
+            0x23u8 => {
+                let i: u32 = wasm_u32(b, mut g.pos)?
+                let home: u64 = wg_push_home(mut g)
+                wg_emit(mut g, wr_wide(WR_GLOBAL_GET, home, i))
+            },
+            0x24u8 => {
+                let i: u32 = wasm_u32(b, mut g.pos)?
+                wg_emit(mut g, wr_wide(WR_GLOBAL_SET, wg_pop(mut g), i))
+            },
+            0x25u8 => {
+                let t: u32 = wasm_u32(b, mut g.pos)?
+                let at: u64 = wg_pop(mut g)
+                let home: u64 = wg_push_home(mut g)
+                wg_two(mut g, wr_word(WR_TABLE_GET, home, at, 0u64), t.to_u64())
+            },
+            0x26u8 => {
+                let t: u32 = wasm_u32(b, mut g.pos)?
+                let v: u64 = wg_pop(mut g)
+                let at: u64 = wg_pop(mut g)
+                wg_two(mut g, wr_word(WR_TABLE_SET, at, v, 0u64), t.to_u64())
+            },
+            0x3Fu8 => {
+                let _ = wasm_u32(b, mut g.pos)?
+                let home: u64 = wg_push_home(mut g)
+                wg_emit(mut g, wr_word(WR_MEMORY_SIZE, home, 0u64, 0u64))
+            },
+            0x40u8 => {
+                let _ = wasm_u32(b, mut g.pos)?
+                let by: u64 = wg_pop(mut g)
+                let home: u64 = wg_push_home(mut g)
+                wg_emit(mut g, wr_word(WR_MEMORY_GROW, home, by, 0u64))
+            },
+            0xD0u8 => {
+                g.pos += 1
+                let home: u64 = wg_push_home(mut g)
+                wg_emit(mut g, wr_word(WR_REF_NULL, home, 0u64, 0u64))
+            },
+            0xD1u8 => {
+                let v: u64 = wg_pop(mut g)
+                let home: u64 = wg_push_home(mut g)
+                wg_emit(mut g, wr_word(WR_REF_IS_NULL, home, v, 0u64))
+            },
+            0xD2u8 => {
+                let f: u32 = wasm_u32(b, mut g.pos)?
+                let home: u64 = wg_push_home(mut g)
+                wg_emit(mut g, wr_wide(WR_REF_FUNC, home, f))
+            },
+            0xFCu8 => wg_long(mut g, b)?,
+            _ => fail wasm_bad(start, wasm_no_such_op(op)),
+        }
+    }
+    false
+}
+
+/// An instruction with a second word, which could be taken for one itself.
+@inline(always)
+priv fn wg_two(mut g: WasmGen, word: u64, next: u64) {
+    wg_emit(mut g, word)
+    wg_emit(mut g, next)
+    g.fixed = g.code.len()
+}
+
+priv fn wg_const64(mut g: WasmGen, v: u64) {
+    let home: u64 = wg_push_home(mut g)
+    wg_two(mut g, wr_word(WR_CONST64, home, 0u64, 0u64), v)
+}
+
+priv fn wg_bytes(b: [u8], mut pos: u64, n: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..n { v |= b[pos + i].to_u64() << (i * 8u64) }
+    pos += n
+    v
+}
+
+/// Calculations, loads and stores: `how` is one of WP_ONE and the others.
+@inline(always)
+priv fn wg_plain(mut g: WasmGen, b: [u8], op: u64, how: u32) fails { WasmBad } {
+    if how == WP_TWO {
+        let v: u32 = wg_what(g, g.sp - 1u64)
+        // Whole numbers take a small one as it is: comparisons, and what lies between counting bits and floats
+        let whole: bool = op <= 0x5Au64 || op >= 0x6Au64 && op <= 0x78u64 || op >= 0x7Cu64 && op <= 0x8Au64
+        if whole && v & WV_MASK == WV_NUMBER {
+            wg_drop(mut g, 1u64)
+            let x: u64 = wg_pop(mut g)
+            let home: u64 = wg_push_home(mut g)
+            wg_emit(mut g, wr_word(op + WR_IMM, home, x, (v & ~WV_MASK).to_u64()))
+            return
+        }
+        let y: u64 = wg_pop(mut g)
+        let x: u64 = wg_pop(mut g)
+        let home: u64 = wg_push_home(mut g)
+        wg_emit(mut g, wr_word(op, home, x, y))
+        return
+    }
+    let offset: u64 = 0u64
+    if how >= WP_LOAD {
+        let _ = wasm_u32(b, mut g.pos)?
+        offset = wasm_offset_value(b, mut g.pos)?
+    }
+    let wide: bool = offset > WR_FIELD
+    let kind: u64 = if wide { op + WR_IMM } else { op }
+    let c: u64 = if wide { 0u64 } else { offset }
+    if how == WP_STORE {
+        let v: u64 = wg_pop(mut g)
+        let at: u64 = wg_pop(mut g)
+        wg_emit(mut g, wr_word(kind, at, v, c))
+    } else {
+        let x: u64 = wg_pop(mut g)
+        let home: u64 = wg_push_home(mut g)
+        wg_emit(mut g, wr_word(kind, home, x, c))
+    }
+    if wide {
+        wg_emit(mut g, offset)
+        g.fixed = g.code.len()
+    }
+}
+
+priv fn wasm_offset_value(b: [u8], mut pos: u64) -> u64 fails { WasmBad } {
+    let from: u64 = pos
+    wasm_offset(b, mut pos)?
+    let v: u64 = 0u64
+    // At most 32 bits: the bytes behind the fifth only say 0
+    for i in from..std.num.min(pos, from + 5u64) { v |= (b[i] & 0x7Fu8).to_u64() << ((i - from) * 7u64) }
+    v
+}
+
+priv fn wg_set_local(mut g: WasmGen, x: u64, keep: bool) {
+    let v: u32 = wg_what(g, g.sp - 1u64)
+    if v == WV_LOCAL | x.to_u32() {
+        if !keep { wg_drop(mut g, 1u64) }
+        return
+    }
+    let home: u64 = wg_home(g, g.sp - 1u64)
+    wg_drop(mut g, 1u64)
+    let freed: bool = wg_free_local(mut g, x)
+    if v == WV_HOME {
+        // The last instruction can write to the local at once, unless a copy of the old value had to come between
+        if !freed && wg_made(g, home) {
+            let n: u64 = g.code.len() - 1u64
+            g.code[n] = g.code[n] & ~(WR_FIELD << 10) | x << 10
+        } else { wg_emit(mut g, wr_word(WR_MOVE, x, home, 0u64)) }
+    } else { wg_settle_to(mut g, x, v) }
+    // A number goes on waiting as itself. The local would do as well, but this one can become a part of an instruction
+    if keep { wg_push(mut g, if v & WV_MASK == WV_NUMBER { v } else { WV_LOCAL | x.to_u32() }) }
+    g.fixed = g.code.len()
+}
+
+/// Jump to block `d` with the values it takes.
+priv fn wg_branch(mut g: WasmGen, d: u32) {
+    if d.to_u64() == g.labels.len() - 1u64 {
+        wg_return(mut g)
+        return
+    }
+    let (n, to) = wg_takes(g, d)
+    wg_carry(mut g, n, to)
+    wg_emit(mut g, WR_BR)
+    wg_link(mut g, g.code.len().to_u32() - 1u32, d)
+    g.fixed = g.code.len()
+}
+
+/// `br_table`, with `pos` behind its opcode. False when its words have to wait for memory.
+priv fn wg_table(mut g: WasmGen, b: [u8]) -> bool fails { WasmBad } {
+    let n: u64 = wasm_u32(b, mut g.pos)?.to_u64() + 1u64
+    // One word each, and up to three where values have to move first
+    if !wg_reserve(mut g, n * 4u64 + WR_ROOM) { return false }
+    wg_settle_all(mut g)
+    let on: u64 = wg_pop(mut g)
+    wg_emit(mut g, wr_wide(WR_BR_TABLE, on, n.to_u32()))
+    let first: u64 = g.code.len()
+    for _ in 0u64..n { wg_emit(mut g, 0u64) }
+    for i in 0u64..n {
+        let d: u32 = wasm_u32(b, mut g.pos)?
+        let word: u32 = (first + i).to_u32()
+        let (many, to) = wg_takes(g, d)
+        if d.to_u64() < g.labels.len() - 1u64 && (many == 0u64 || wg_home(g, g.sp - many) == to) { wg_link(mut g, word, d) } else {
+            wg_aim(mut g, word, g.code.len().to_u32())
+            wg_branch(mut g, d)
+        }
+    }
+    g.fixed = g.code.len()
+    wg_skip_dead(mut g, b)?
+    true
+}
+
+/// The instructions that start with 0xFC, with `pos` behind that byte.
+priv fn wg_long(mut g: WasmGen, b: [u8]) fails { WasmBad } {
+    let op: u64 = wasm_u32(b, mut g.pos)?.to_u64()
+    if op < 8u64 {
+        let v: u64 = wg_pop(mut g)
+        let home: u64 = wg_push_home(mut g)
+        wg_emit(mut g, wr_word(WR_LONG + op, home, v, 0u64))
+        return
+    }
+    let first: u64 = wasm_u32(b, mut g.pos)?.to_u64()
+    let second: u64 = if op == 8u64 || op == 10u64 || op == 12u64 || op == 14u64 { wasm_u32(b, mut g.pos)?.to_u64() } else { 0u64 }
+    wg_settle_all(mut g)
+    let takes: u64 = if op == 9u64 || op == 13u64 || op == 16u64 { 0u64 } else if op == 15u64 { 2u64 } else { 3u64 }
+    wg_drop(mut g, takes)
+    let from: u64 = wg_home(g, g.sp)
+    if op == 15u64 || op == 16u64 { let _ = wg_push_home(mut g) }
+    wg_two(mut g, wr_word(WR_LONG + op, from, 0u64, 0u64), first | second << 32)
+}
