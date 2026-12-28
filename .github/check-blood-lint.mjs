@@ -4,6 +4,7 @@
 import { spawnSync } from 'node:child_process';
 
 const expected = new Set([
+  'warning unwired_export bloodjs.SandboxHost.allow_direct_eval',
   'warning unwired_export bloodjs.SandboxHost.eval_deferred_cached',
   'warning unwired_export bloodjs.lex',
   'warning unwired_export bloodjs.Vm.ask_for_jobs',
