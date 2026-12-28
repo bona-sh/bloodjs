@@ -1,0 +1,182 @@
+namespace bloodjs
+
+// Expressions always snapshot their result before the next operand or a
+// recursive call can change a captured cell. Handles refer to immutable rows.
+priv fn tag_expr(mut g: TagEmitter, ast: Ast, scan: AotScan, id: u32, depth: u64) -> TagKind fails { JsError } {
+    if id == NO_NODE || depth >= 40 { fail aot_err("missing or deep private expression") }
+    let (k, value) = tag_value(mut g, ast, scan, id, depth + 1)?
+    if g.final_pass && k == .Unknown { fail aot_err("unknown private expression type") }
+    g.code.push("    let t$id: ${tag_type(k)} = $value\n")
+    k
+}
+
+// A read-only parameter is stable even when evaluating the index calls a
+// sibling. For every other receiver take the ordinary left-to-right snapshot.
+priv fn tag_text(mut g: TagEmitter, ast: Ast, scan: AotScan, obj: u32, depth: u64) -> str fails { JsError } {
+    if scan.uses.lookup(obj) is .Some(b) && scan.bindings[b].kind == .Parameter
+        && scan.bindings[b].writes == 0 && g.vars.lookup(b) == .Some(.Text) {
+        return tag_var(scan, b)
+    }
+    tag_require(tag_expr(mut g, ast, scan, obj, depth)?, .Text)?
+    "t$obj"
+}
+
+priv fn tag_value(mut g: TagEmitter, ast: Ast, scan: AotScan, id: u32, depth: u64) -> (TagKind, str) fails { JsError } {
+    match ast.exprs[id.to_u64()] {
+        .Int { val } => (TagKind.Number, "${val}.0"),
+        .Num { val } => (TagKind.Number, "std.f64.from_bits(${val.to_bits()}u64)"),
+        .Str { val } => {
+            let text = ascii_constant(val)?
+            if val.len() == 1 { return (TagKind.Character, "${val.byte(0)}u64") }
+            (TagKind.Text, text)
+        },
+        .Ident { .. } => {
+            let .Some(b) = scan.uses.lookup(id) else { fail aot_err("unknown private name") }
+            if scan.bindings[b].owner == g.owner && !g.ready.contains(b) { fail aot_err("uninitialized private local") }
+            let k = g.vars.lookup(b) ?? TagKind.Unknown
+            let name = tag_var(scan, b)
+            (k, if k == .Text { "$name.clone()" } else { name })
+        },
+        .Update { arg, is_inc, is_prefix } => {
+            let .Some(b) = scan.uses.lookup(arg) else { fail aot_err("unknown private counter") }
+            tag_require(tag_expr(mut g, ast, scan, arg, depth)?, .Number)?
+            let op = if is_inc { "+" } else { "-" }
+            tag_write(mut g, scan, b, .Number, "t$arg $op 1.0")?
+            (TagKind.Number, if is_prefix { tag_var(scan, b) } else { "t$arg" })
+        },
+        .Index { obj, idx, optional: false } => {
+            let text = tag_text(mut g, ast, scan, obj, depth)?
+            tag_require(tag_expr(mut g, ast, scan, idx, depth)?, .Number)?
+            (TagKind.Character, "tag_at($text, t$idx)")
+        },
+        .Member { obj, prop, optional: false } => {
+            if prop == "length" && scan.uses.lookup(obj) is .Some(b) && g.vars.lookup(b) == .Some(.Text) {
+                let text = tag_text(mut g, ast, scan, obj, depth)?
+                return (TagKind.Number, "$text.len().to_f64()")
+            }
+            let base = tag_expr(mut g, ast, scan, obj, depth)?
+            if base == .Unknown { return (TagKind.Unknown, "") }
+            if base == .Text && prop == "length" { return (TagKind.Number, "t$obj.len().to_f64()") }
+            tag_require(base, .Record)?
+            let .Some(slot) = g.fields.lookup(prop) else { fail aot_err("unknown private property") }
+            let k = g.kinds.lookup(slot) ?? TagKind.Unknown
+            let read = "tag_get(arena.rows, t$obj, $slot)?"
+            if tag_number(k) { return (TagKind.MaybeNumber, "$read.n") }
+            if k == .Character { return (k, "$read.ch") }
+            (k, "$read.child")
+        },
+        .ObjectLit { props } => {
+            let values: Map<u64, str> = Map.new()
+            for prop in props {
+                let .Some(slot) = g.fields.lookup(prop.key) else { fail aot_err("missing private slot") }
+                let k = tag_expr(mut g, ast, scan, prop.val, depth)?
+                if tag_merge(mut g.kinds, slot, k)? { g.changed = true }
+                let field = match k {
+                    .Number | .MaybeNumber => "n", .Character => "ch", .Record | .Unknown => "child",
+                    _ => fail aot_err("unsupported private field"),
+                }
+                values.insert(slot, "Cell { $field: t${prop.val} }")
+            }
+            g.code.push("    if arena.rows.len() > 65536 - ${g.fields.len()} { fail ScriptError { message: \"private record limit exceeded\" } }\n")
+            g.code.push("    let handle$id = arena.rows.len() + 1\n")
+            for i in 0..g.fields.len() {
+                let cell = values.lookup(i) ?? "Cell {}"
+                g.code.push("    arena.rows.push($cell)\n")
+            }
+            (TagKind.Record, "handle$id")
+        },
+        .Unary { op, arg } if op is .Pos | .Neg => {
+            let a = tag_expr(mut g, ast, scan, arg, depth)?
+            let v = if a == .Text { "bloodjs.str_to_number_es(t$arg)" } else {
+                tag_require(a, .Number)?
+                "t$arg"
+            }
+            (TagKind.Number, if op == .Neg { "-$v" } else { v })
+        },
+        .Binary { op, left, right } => tag_binary(mut g, ast, scan, op, left, right, depth)?,
+        .Call { callee, args } => {
+            if ast.exprs[callee.to_u64()] is .Member { obj, prop, optional: false } {
+                if prop != "slice" || args.len() != 2 { fail aot_err("expected two slice bounds") }
+                let text = tag_text(mut g, ast, scan, obj, depth)?
+                tag_require(tag_expr(mut g, ast, scan, args[0], depth)?, .Number)?
+                let end = tag_expr(mut g, ast, scan, args[1], depth)?
+                // slice(start, undefined) uses the length, unlike NaN.
+                if end == .MaybeNumber { fail aot_err("possibly absent slice end") }
+                tag_require(end, .Number)?
+                (TagKind.Text, "tag_slice($text, t${args[0]}, t${args[1]})")
+            } else {
+                let .Some(b) = scan.uses.lookup(callee) else { fail aot_err("unknown private call") }
+                let .Some(f) = scan.bindings[b].target else { fail aot_err("indirect private call") }
+                let actual: Vec<str> = ["mut arena", "remaining - 1"]
+                let count: u64 = 0
+                for i in 0..scan.bindings.len() {
+                    let binding = scan.bindings[i]
+                    // Check at every exit from this frame, including calls
+                    // which forward access to a sibling through recursion.
+                    if binding.owner == g.owner && binding.captured && binding.kind != .Function && !g.ready.contains(i) {
+                        fail aot_err("unready captured cell")
+                    }
+                    if binding.owner == f && binding.kind == .Parameter {
+                        if count >= args.len() { fail aot_err("missing private argument") }
+                        let k = tag_expr(mut g, ast, scan, args[count], depth)?
+                        if tag_merge(mut g.vars, i, k)? { g.changed = true }
+                        actual.push("t${args[count]}")
+                        count += 1
+                    }
+                }
+                if count != args.len() { fail aot_err("extra private argument") }
+                (g.results.lookup(f) ?? TagKind.Unknown, "tagged_${g.body}_$f(${std.text.join(actual, ", ")})?")
+            }
+        },
+        _ => fail aot_err("unsupported private expression"),
+    }
+}
+
+priv fn tag_binary(mut g: TagEmitter, ast: Ast, scan: AotScan, op: BinOp, left: u32, right: u32, depth: u64) -> (TagKind, str) fails { JsError } {
+    let a = tag_expr(mut g, ast, scan, left, depth)?
+    if op is .And | .Or {
+        tag_require(a, .Truth)?
+        let guard = if op == .And { "t$left" } else { "!t$left" }
+        g.code.push("    let lazy$left = if $guard {\n")
+        tag_require(tag_expr(mut g, ast, scan, right, depth)?, .Truth)?
+        g.code.push("    t$right\n    } else { t$left }\n")
+        return (TagKind.Truth, "lazy$left")
+    }
+    let b = tag_expr(mut g, ast, scan, right, depth)?
+    if op is .Lt | .Le | .Gt | .Ge | .StrictEq | .StrictNe {
+        let symbol = flow_symbol(op)?
+        if a == .Unknown || b == .Unknown { return (TagKind.Truth, "") }
+        let equal = op is .StrictEq | .StrictNe
+        if a == .Character && b == .Character {
+            let valid = if equal { "" } else { "t$left < 128 && t$right < 128 && " }
+            return (TagKind.Truth, "${valid}t$left $symbol t$right")
+        }
+        if !tag_number(a) || !tag_number(b) || (equal && (a == .MaybeNumber || b == .MaybeNumber)) {
+            fail aot_err("ambiguous private comparison")
+        }
+        return (TagKind.Truth, "t$left $symbol t$right")
+    }
+    if op == .Add {
+        if a == .Unknown || b == .Unknown { return (TagKind.Unknown, "") }
+        if a == .Text || b == .Text {
+            let x = tag_string(a, left)?
+            let y = tag_string(b, right)?
+            return (TagKind.Text, "tag_concat($x, $y)?")
+        }
+    }
+    tag_require(a, .Number)?
+    tag_require(b, .Number)?
+    let value = match op {
+        .Add => "t$left + t$right", .Sub => "t$left - t$right",
+        .Mul => "factory_product(t$left, t$right)", .Div => "t$left / t$right",
+        .Mod => "remainder(t$left, t$right)",
+        _ => fail aot_err("unsupported private operation"),
+    }
+    (TagKind.Number, value)
+}
+
+priv fn tag_string(k: TagKind, id: u32) -> str fails { JsError } {
+    if k == .Text { return "t$id" }
+    if k == .Number { return "bloodjs.num_to_js_str(t$id)" }
+    fail aot_err("unsupported string conversion")
+}
