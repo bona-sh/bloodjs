@@ -1,0 +1,157 @@
+namespace bloodjs
+
+// A closed numeric method catches every call into an acyclic helper graph.
+// The only observable part of a thrown object is its own message's length.
+priv struct CaughtErrors {
+    active: bool = false
+    lengths: Map<u32, u32> = Map.new() // member expression -> enclosing try
+    messages: Map<u32, (str, u32)> = Map.new() // literal prefix and optional Number
+}
+
+priv fn caught_entry(ast: Ast, body: u32) -> bool {
+    let todo: Vec<Part> = [own_stmt(body)]
+    while todo.try_pop() is .Some(at) {
+        if !at.is_stmt || ast.stmts[at.id.to_u64()] is .FuncDecl { .. } { continue }
+        if ast.stmts[at.id.to_u64()] is .Try { .. } { return true }
+        push_below(ast, at, mut todo)
+    }
+    false
+}
+
+priv fn caught_message(ast: Ast, arg: u32) -> (str, u32) fails { JsError } {
+    let .NewExpr { callee, args } = ast.exprs[arg.to_u64()] else { fail aot_err("expected new Error") }
+    if !(ast.exprs[callee.to_u64()] is .Ident { name } && name == "Error") || args.len() != 1 {
+        fail aot_err("expected new Error(message)")
+    }
+    let literal = args[0]
+    let number = NO_NODE
+    if ast.exprs[literal.to_u64()] is .Binary { op: .Add, left, right } {
+        literal = left
+        number = right
+    }
+    let .Str { val } = ast.exprs[literal.to_u64()] else { fail aot_err("expected literal message prefix") }
+    if str_has_js_escape(val) || val.len() > 1024 { fail aot_err("unsupported caught message") }
+    (val.clone(), number)
+}
+
+// Project only the scanner's private copy. Keep all calls, reads and writes
+// in the scalar scan, including the expression evaluated on the throw edge.
+priv fn caught_region(mut unit: Ast, mut errors: CaughtErrors, mut protected: Set<u32>, site: u32) fails { JsError } {
+    let .Try { body, catch_body, catch_name, finally_body } = unit.stmts[site.to_u64()] else { fail aot_err("missing try") }
+    if catch_body == NO_NODE || catch_name.is_empty() || catch_name.starts_with(TMP_PREFIX)
+        || catch_name == "Error" || catch_name == "eval" || catch_name == "arguments" {
+        fail aot_err("expected simple catch binding")
+    }
+    let blocks: Vec<u32> = [body, catch_body]
+    if finally_body != NO_NODE { blocks.push(finally_body) }
+    let before = protected.len()
+    for block in blocks {
+        let todo: Vec<Part> = [own_stmt(block)]
+        while todo.try_pop() is .Some(at) {
+            if at.is_stmt {
+                // No return, break, nested handler, declaration or rethrow.
+                if !(unit.stmts[at.id.to_u64()] is .Block { .. } | .If { .. } | .ExprStmt { .. } | .Empty) {
+                    fail aot_err("unsupported completion in error region")
+                }
+            } else if unit.exprs[at.id.to_u64()] is .Call { .. } {
+                if block != body { fail aot_err("unprotected handler call") }
+                let _ = protected.insert(at.id)
+            } else if block == catch_body && unit.exprs[at.id.to_u64()] is .Member { obj, prop, optional: false }
+                && prop == "length" && unit.exprs[obj.to_u64()] is .Member { obj: receiver, prop: key, optional: false }
+                && key == "message" && unit.exprs[receiver.to_u64()] is .Ident { name } && name == catch_name {
+                errors.lengths.insert(at.id, site)
+                unit.exprs[at.id.to_u64()] = .Num { val: 0.0 }
+                continue
+            }
+            push_below(unit, at, mut todo)
+        }
+    }
+    if before == protected.len() { fail aot_err("missing protected call") }
+    unit.stmts[site.to_u64()] = .Block { stmts: blocks }
+}
+
+priv fn caught_plan(move unit: Ast, decl: u32, body: u32) -> AotNested fails { JsError } {
+    let errors = CaughtErrors { active: true }
+    let protected: Set<u32> = Set.new()
+    let names: Set<str> = Set.new()
+    let bytes: u64 = 0
+    let todo: Vec<Part> = [own_stmt(body)]
+    while todo.try_pop() is .Some(at) {
+        if at.is_stmt {
+            match unit.stmts[at.id.to_u64()] {
+                .Try { catch_name, .. } if !at.nested => {
+                    let _ = names.insert(catch_name.clone())
+                    caught_region(mut unit, mut errors, mut protected, at.id)?
+                    continue
+                },
+                .Throw { arg } if at.nested => {
+                    let msg = caught_message(unit, arg)?
+                    bytes += msg.0.len()
+                    if bytes > 4096 { fail aot_err("large caught messages") }
+                    unit.stmts[at.id.to_u64()] = if msg.1 == NO_NODE { .Empty } else { .ExprStmt { expr: msg.1 } }
+                    errors.messages.insert(at.id, move msg)
+                },
+                _ => {},
+            }
+        }
+        push_below(unit, at, mut todo)
+    }
+    // No array/callback projections or dynamic callees. A catch use that
+    // wasn't an approved read above must remain unbound and fail scanning.
+    let scan = scan_unit(unit, false)?
+    let .Some(ids) = scan.declarations.get_view(decl) else { fail aot_err("missing method") }
+    let .Some(entry) = scan.bindings[ids[0]].target else { fail aot_err("missing method target") }
+    if scan.functions.len() > 33 || scan.calls.len() > 1024 { fail aot_err("large throwing graph") }
+    let arity: Vec<u64> = [0 for _ in scan.functions]
+    for b in scan.bindings {
+        if b.name == "Error" || names.contains(b.name) || (b.captured && b.kind != .Function) {
+            fail aot_err("shadowed or captured error binding")
+        }
+        if b.kind == .Parameter { arity[b.owner] += 1 }
+    }
+    let plan = AotNested { entry, scan, caught: move errors }
+    for f in 0..plan.scan.functions.len() {
+        let info = plan.scan.functions[f]
+        if info.escapes || info.recursive { fail aot_err("escaping or recursive throwing helper") }
+        if f != 0 { let _ = plan.reachable.insert(f) }
+        plan.calls.push([])
+        plan.extra.push([])
+    }
+    for edge in plan.scan.calls {
+        let .Call { args, .. } = unit.exprs[edge.expr.to_u64()] else { fail aot_err("missing helper call") }
+        if args.len() != arity[edge.target] || (edge.caller == entry && !protected.contains(edge.expr)) {
+            fail aot_err("wrong arity or unprotected call")
+        }
+        plan.calls[edge.caller].push(edge)
+    }
+    plan
+}
+
+priv fn caught_throw(mut g: ScalarEmitter, ast: Ast, facts: AotScan, sid: u32) fails { JsError } {
+    let .Some(msg) = g.caught.messages.lookup(sid) else { fail aot_err("missing throw proof") }
+    let bytes = ["$b" for b in std.bytes.of_str(msg.0)]
+    g.source.push("    let text$sid: str = std.text.from_utf8([${std.text.join(bytes, ",")}]) ?? \"\"\n")
+    if msg.1 != NO_NODE {
+        let value = scalar_expr(mut g, ast, facts, msg.1, 0)?
+        g.source.push("    text$sid.push(bloodjs.num_to_js_str($value))\n")
+    }
+    g.source.push("    fail ScriptError { message: text$sid }\n")
+}
+
+priv fn caught_emit(mut g: ScalarEmitter, ast: Ast, facts: AotScan, sid: u32, depth: u64) -> bool fails { JsError } {
+    let .Try { body, catch_body, finally_body, .. } = ast.stmts[sid.to_u64()] else { fail aot_err("missing handler") }
+    let before = g.ready.clone()
+    g.source.push("    let attempt$sid: Result<(), ScriptError> = try {\n")
+    let _ = flow_statement(mut g, ast, facts, body, depth + 1)?
+    // A throw can precede any assignment. Keep the actual local writes but
+    // make no new initialization assumptions on entry to the handler.
+    let normal = std.mem.replace(mut g.ready, move before)
+    g.source.push("    }\n    if attempt$sid is .Err(error$sid) {\n")
+    g.source.push("    let units$sid: f64 = 0.0\n    for cp in error$sid.message.chars() {\n        units$sid += if cp > 65535 { 2.0 } else { 1.0 }\n    }\n")
+    let _ = flow_statement(mut g, ast, facts, catch_body, depth + 1)?
+    g.source.push("    }\n")
+    g.ready = Set.intersection(move normal, g.ready.clone())
+    // Both paths fall through: handler calls and abrupt exits are refused.
+    if finally_body != NO_NODE { return flow_statement(mut g, ast, facts, finally_body, depth + 1)? }
+    true
+}
