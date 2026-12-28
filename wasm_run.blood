@@ -1,0 +1,1330 @@
+namespace bloodjs
+
+// Runs the register code of wasm_code.blood. `wasm_go` knows nothing of the VM: it works on borrowed slots, memory and
+// code, and comes back when it is done or needs something (WasmStop). Its caller, `wasm_invoke`, pays, looks at the limits
+// and calls it again, so a limit of the VM is never a trap, and a trap never a limit.
+//
+// Calls from WebAssembly to WebAssembly have their frames in `WasmRuntime.calls` and not on the native stack.
+
+priv const WASM_TRAP_NONE: u32 = 0u32
+priv const WASM_TRAP_UNREACHABLE: u32 = 1u32
+priv const WASM_TRAP_MEMORY: u32 = 2u32
+priv const WASM_TRAP_DIVIDE: u32 = 3u32
+priv const WASM_TRAP_REMAINDER: u32 = 4u32
+priv const WASM_TRAP_OVERFLOW: u32 = 5u32
+
+/// What Node says.
+priv fn wasm_trap_text(trap: u32) -> str {
+    match trap {
+        WASM_TRAP_UNREACHABLE => "unreachable",
+        WASM_TRAP_MEMORY => "memory access out of bounds",
+        WASM_TRAP_DIVIDE => "divide by zero",
+        WASM_TRAP_REMAINDER => "remainder by zero",
+        WASM_TRAP_OVERFLOW => "divide result unrepresentable",
+        _ => "unknown trap",
+    }
+}
+
+/// So many words of code run before the VM looks at its limits.
+priv const WASM_FUEL: i64 = 4_096i64
+/// The most slots for all calls together, 32 MB, and with how many it starts.
+priv const WASM_MAX_SLOTS: u64 = 4_194_304u64
+priv const WASM_FIRST_SLOTS: u64 = 1_024u64
+priv const WASM_CALL_BYTES: u64 = 16u64
+priv const WASM_FN_BYTES: u64 = 32u64
+priv const WASM_PAGE: u64 = 65_536u64
+
+/// A function with a body: its code, empty until the first call, where its body is, and how many slots a call takes.
+priv struct WasmFn { code: Vec<u64> = [], at: u32, slots: u32 = 0u32 }
+
+/// A caller that waits: go on at `pc` of function `func`, whose slots start at `base`.
+@derive(Copy)
+priv struct WasmCall { inst: u32, func: u32, pc: u32, base: u32 }
+
+priv struct WasmModule { c: WasmCheck, bytes: u64, fns: Vec<WasmFn>, held: u64 }
+
+/// `memory` is the Uint8Array behind the memory, VAL_UNDEFINED without one.
+priv struct WasmInst { module: u64, memory: u64, globals: Vec<u64> }
+
+/// All that the VM has of WebAssembly. `top` slots and `depth` calls are in use.
+priv struct WasmRuntime {
+    modules: Vec<WasmModule> = []
+    insts: Vec<WasmInst> = []
+    slots: Vec<u64> = []
+    calls: Vec<WasmCall> = []
+    top: u64 = 0u64
+    depth: u64 = 0u64
+}
+
+/// Why `wasm_go` came back. All but the first two leave `pc` where the same instruction is tried again.
+@derive(Copy, Eq)
+priv enum WasmStop {
+    Done
+    /// `WasmState.arg` says which trap
+    Trap
+    /// The fuel is used up
+    Pause
+    /// More slots: `arg` in all
+    Slots
+    /// Room for one more call
+    Calls
+    /// The code of function `arg`, counted from the first with a body
+    Code
+    /// Function `arg` is imported
+    Host
+    /// Instruction `arg` cannot run yet
+    Missing
+}
+
+/// Where the running function is.
+@derive(Copy)
+priv struct WasmState {
+    inst: u64
+    /// Counted from the first with a body
+    func: u64
+    pc: u64 = 0u64
+    base: u64
+    depth: u64
+    fuel: i64 = WASM_FUEL
+    arg: u64 = 0u64
+}
+
+/// The lower `bits` bits of `x` as a number with a sign.
+@inline(always)
+priv fn wr_sext(x: u64, bits: u64) -> u64 { std.i64.cast_unsigned(std.u64.cast_signed(x << (64u64 - bits)) >> (64u64 - bits).to_i64()) }
+
+/// Run until the call at depth `floor` returns, or something is needed. The numbers above 0x28 are those of WebAssembly,
+/// with 0x100 (WR_IMM) and 0x200 (WR_JUMP) added.
+@overflow(wrap)
+priv fn wasm_go(fns: [WasmFn], imported: u64, mut t: WasmState, mut s: [u64], mut calls: [WasmCall], mut mem: [u8], mut globals: [u64], floor: u64) -> WasmStop {
+    let code: [u64] = fns[t.func].code
+    let base: u64 = t.base
+    let pc: u64 = t.pc
+    // Words from here on are not paid yet
+    let from: u64 = pc
+    let fuel: i64 = t.fuel
+    let trap: u32 = WASM_TRAP_NONE
+    let stop: WasmStop = WasmStop.Trap
+    loop {
+        let w: u64 = code[pc]
+        pc += 1
+        let to: u64 = pc
+        // The operands as slots, and the last one as a number. In a jump the number is in the place of `b`
+        let a: u64 = base + (w >> 10 & WR_FIELD)
+        let b: u64 = base + (w >> 28 & WR_FIELD)
+        let c: u64 = base + (w >> 46)
+        let n: u64 = std.i64.cast_unsigned(std.u64.cast_signed(w) >> 46i64)
+        // Whatever jumps goes on behind the `match`, the others with the next word
+        let m: u64 = std.i64.cast_unsigned(std.u64.cast_signed(w << 18) >> 46i64)
+        match w & 1023u64 {
+            WR_TRAP => {
+                trap = WASM_TRAP_UNREACHABLE
+                break
+            },
+            WR_MOVE => {
+                s[a] = s[b]
+                continue
+            },
+            WR_MOVES => {
+                for i in 0u64..w >> 46 { s[a + i] = s[b + i] }
+                fuel -= (w >> 48).to_i64()
+                continue
+            },
+            WR_CONST => {
+                s[a] = w >> 32
+                continue
+            },
+            WR_CONST64 => {
+                s[a] = code[pc]
+                pc += 1
+                continue
+            },
+            WR_ZERO => {
+                for i in a..b { s[i] = 0u64 }
+                fuel -= ((w >> 28 & WR_FIELD) / 8u64).to_i64()
+                continue
+            },
+            WR_BR => { to = w >> 32 },
+            WR_BR_IF => {
+                if s[a].to_u32() == 0u32 { continue }
+                to = w >> 32
+            },
+            WR_BR_UNLESS => {
+                if s[a].to_u32() != 0u32 { continue }
+                to = w >> 32
+            },
+            WR_BR_TABLE => { to = code[pc + std.num.min(s[a].to_u32().to_u64(), (w >> 32) - 1u64)] >> 32 },
+            WR_POLL => {},
+            WR_RETURN => {
+                if t.depth == floor {
+                    stop = .Done
+                    break
+                }
+                t.depth -= 1
+                let back: WasmCall = calls[t.depth]
+                fuel -= (pc - from).to_i64()
+                t.func = back.func.to_u64()
+                code = fns[t.func].code
+                base = back.base.to_u64()
+                pc = back.pc.to_u64()
+                from = pc
+                if fuel > 0i64 { continue }
+                stop = .Pause
+                break
+            },
+            WR_CALL => {
+                let f: u64 = w >> 32
+                if f < imported {
+                    pc -= 1
+                    t.arg = f
+                    stop = .Host
+                    break
+                }
+                let next: u64 = a
+                let slots: u64 = fns[f - imported].slots.to_u64()
+                // Not translated yet: then it has no slots
+                if slots == 0u64 {
+                    pc -= 1
+                    t.arg = f - imported
+                    stop = .Code
+                    break
+                }
+                if next + slots > s.len() {
+                    pc -= 1
+                    t.arg = next + slots
+                    stop = .Slots
+                    break
+                }
+                if t.depth >= calls.len() {
+                    pc -= 1
+                    stop = .Calls
+                    break
+                }
+                calls[t.depth] = WasmCall { inst: t.inst.to_u32(), func: t.func.to_u32(), pc: pc.to_u32(), base: base.to_u32() }
+                t.depth += 1
+                fuel -= (pc - from).to_i64() + 4i64
+                t.func = f - imported
+                code = fns[t.func].code
+                base = next
+                pc = 0
+                from = 0
+                if fuel > 0i64 { continue }
+                stop = .Pause
+                break
+            },
+            WR_SELECT => {
+                s[a] = if s[base + code[pc]].to_u32() != 0u32 { s[b] } else { s[c] }
+                pc += 1
+                continue
+            },
+            WR_GLOBAL_GET => {
+                s[a] = globals[w >> 32]
+                continue
+            },
+            WR_GLOBAL_SET => {
+                globals[w >> 32] = s[a]
+                continue
+            },
+            WR_MEMORY_SIZE => {
+                s[a] = mem.len() / WASM_PAGE
+                continue
+            },
+            0x246u64 => { if !(s[a].to_u32() == s[b].to_u32()) { continue } },
+            0x346u64 => { if !(s[a].to_u32() == m.to_u32()) { continue } },
+            0x247u64 => { if !(s[a].to_u32() != s[b].to_u32()) { continue } },
+            0x347u64 => { if !(s[a].to_u32() != m.to_u32()) { continue } },
+            0x248u64 => { if !(std.u32.cast_signed(s[a].to_u32()) < std.u32.cast_signed(s[b].to_u32())) { continue } },
+            0x348u64 => { if !(std.u32.cast_signed(s[a].to_u32()) < std.u32.cast_signed(m.to_u32())) { continue } },
+            0x249u64 => { if !(s[a].to_u32() < s[b].to_u32()) { continue } },
+            0x349u64 => { if !(s[a].to_u32() < m.to_u32()) { continue } },
+            0x24Au64 => { if !(std.u32.cast_signed(s[a].to_u32()) > std.u32.cast_signed(s[b].to_u32())) { continue } },
+            0x34Au64 => { if !(std.u32.cast_signed(s[a].to_u32()) > std.u32.cast_signed(m.to_u32())) { continue } },
+            0x24Bu64 => { if !(s[a].to_u32() > s[b].to_u32()) { continue } },
+            0x34Bu64 => { if !(s[a].to_u32() > m.to_u32()) { continue } },
+            0x24Cu64 => { if !(std.u32.cast_signed(s[a].to_u32()) <= std.u32.cast_signed(s[b].to_u32())) { continue } },
+            0x34Cu64 => { if !(std.u32.cast_signed(s[a].to_u32()) <= std.u32.cast_signed(m.to_u32())) { continue } },
+            0x24Du64 => { if !(s[a].to_u32() <= s[b].to_u32()) { continue } },
+            0x34Du64 => { if !(s[a].to_u32() <= m.to_u32()) { continue } },
+            0x24Eu64 => { if !(std.u32.cast_signed(s[a].to_u32()) >= std.u32.cast_signed(s[b].to_u32())) { continue } },
+            0x34Eu64 => { if !(std.u32.cast_signed(s[a].to_u32()) >= std.u32.cast_signed(m.to_u32())) { continue } },
+            0x24Fu64 => { if !(s[a].to_u32() >= s[b].to_u32()) { continue } },
+            0x34Fu64 => { if !(s[a].to_u32() >= m.to_u32()) { continue } },
+            0x251u64 => { if !(s[a] == s[b]) { continue } },
+            0x351u64 => { if !(s[a] == m) { continue } },
+            0x252u64 => { if !(s[a] != s[b]) { continue } },
+            0x352u64 => { if !(s[a] != m) { continue } },
+            0x253u64 => { if !(std.u64.cast_signed(s[a]) < std.u64.cast_signed(s[b])) { continue } },
+            0x353u64 => { if !(std.u64.cast_signed(s[a]) < std.u64.cast_signed(m)) { continue } },
+            0x254u64 => { if !(s[a] < s[b]) { continue } },
+            0x354u64 => { if !(s[a] < m) { continue } },
+            0x255u64 => { if !(std.u64.cast_signed(s[a]) > std.u64.cast_signed(s[b])) { continue } },
+            0x355u64 => { if !(std.u64.cast_signed(s[a]) > std.u64.cast_signed(m)) { continue } },
+            0x256u64 => { if !(s[a] > s[b]) { continue } },
+            0x356u64 => { if !(s[a] > m) { continue } },
+            0x257u64 => { if !(std.u64.cast_signed(s[a]) <= std.u64.cast_signed(s[b])) { continue } },
+            0x357u64 => { if !(std.u64.cast_signed(s[a]) <= std.u64.cast_signed(m)) { continue } },
+            0x258u64 => { if !(s[a] <= s[b]) { continue } },
+            0x358u64 => { if !(s[a] <= m) { continue } },
+            0x259u64 => { if !(std.u64.cast_signed(s[a]) >= std.u64.cast_signed(s[b])) { continue } },
+            0x359u64 => { if !(std.u64.cast_signed(s[a]) >= std.u64.cast_signed(m)) { continue } },
+            0x25Au64 => { if !(s[a] >= s[b]) { continue } },
+            0x35Au64 => { if !(s[a] >= m) { continue } },
+            0x46u64 => {
+                s[a] = if s[b].to_u32() == s[c].to_u32() { 1u64 } else { 0u64 }
+                continue
+            },
+            0x146u64 => {
+                s[a] = if s[b].to_u32() == n.to_u32() { 1u64 } else { 0u64 }
+                continue
+            },
+            0x47u64 => {
+                s[a] = if s[b].to_u32() != s[c].to_u32() { 1u64 } else { 0u64 }
+                continue
+            },
+            0x147u64 => {
+                s[a] = if s[b].to_u32() != n.to_u32() { 1u64 } else { 0u64 }
+                continue
+            },
+            0x48u64 => {
+                s[a] = if std.u32.cast_signed(s[b].to_u32()) < std.u32.cast_signed(s[c].to_u32()) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x148u64 => {
+                s[a] = if std.u32.cast_signed(s[b].to_u32()) < std.u32.cast_signed(n.to_u32()) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x49u64 => {
+                s[a] = if s[b].to_u32() < s[c].to_u32() { 1u64 } else { 0u64 }
+                continue
+            },
+            0x149u64 => {
+                s[a] = if s[b].to_u32() < n.to_u32() { 1u64 } else { 0u64 }
+                continue
+            },
+            0x4Au64 => {
+                s[a] = if std.u32.cast_signed(s[b].to_u32()) > std.u32.cast_signed(s[c].to_u32()) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x14Au64 => {
+                s[a] = if std.u32.cast_signed(s[b].to_u32()) > std.u32.cast_signed(n.to_u32()) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x4Bu64 => {
+                s[a] = if s[b].to_u32() > s[c].to_u32() { 1u64 } else { 0u64 }
+                continue
+            },
+            0x14Bu64 => {
+                s[a] = if s[b].to_u32() > n.to_u32() { 1u64 } else { 0u64 }
+                continue
+            },
+            0x4Cu64 => {
+                s[a] = if std.u32.cast_signed(s[b].to_u32()) <= std.u32.cast_signed(s[c].to_u32()) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x14Cu64 => {
+                s[a] = if std.u32.cast_signed(s[b].to_u32()) <= std.u32.cast_signed(n.to_u32()) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x4Du64 => {
+                s[a] = if s[b].to_u32() <= s[c].to_u32() { 1u64 } else { 0u64 }
+                continue
+            },
+            0x14Du64 => {
+                s[a] = if s[b].to_u32() <= n.to_u32() { 1u64 } else { 0u64 }
+                continue
+            },
+            0x4Eu64 => {
+                s[a] = if std.u32.cast_signed(s[b].to_u32()) >= std.u32.cast_signed(s[c].to_u32()) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x14Eu64 => {
+                s[a] = if std.u32.cast_signed(s[b].to_u32()) >= std.u32.cast_signed(n.to_u32()) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x4Fu64 => {
+                s[a] = if s[b].to_u32() >= s[c].to_u32() { 1u64 } else { 0u64 }
+                continue
+            },
+            0x14Fu64 => {
+                s[a] = if s[b].to_u32() >= n.to_u32() { 1u64 } else { 0u64 }
+                continue
+            },
+            0x51u64 => {
+                s[a] = if s[b] == s[c] { 1u64 } else { 0u64 }
+                continue
+            },
+            0x151u64 => {
+                s[a] = if s[b] == n { 1u64 } else { 0u64 }
+                continue
+            },
+            0x52u64 => {
+                s[a] = if s[b] != s[c] { 1u64 } else { 0u64 }
+                continue
+            },
+            0x152u64 => {
+                s[a] = if s[b] != n { 1u64 } else { 0u64 }
+                continue
+            },
+            0x53u64 => {
+                s[a] = if std.u64.cast_signed(s[b]) < std.u64.cast_signed(s[c]) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x153u64 => {
+                s[a] = if std.u64.cast_signed(s[b]) < std.u64.cast_signed(n) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x54u64 => {
+                s[a] = if s[b] < s[c] { 1u64 } else { 0u64 }
+                continue
+            },
+            0x154u64 => {
+                s[a] = if s[b] < n { 1u64 } else { 0u64 }
+                continue
+            },
+            0x55u64 => {
+                s[a] = if std.u64.cast_signed(s[b]) > std.u64.cast_signed(s[c]) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x155u64 => {
+                s[a] = if std.u64.cast_signed(s[b]) > std.u64.cast_signed(n) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x56u64 => {
+                s[a] = if s[b] > s[c] { 1u64 } else { 0u64 }
+                continue
+            },
+            0x156u64 => {
+                s[a] = if s[b] > n { 1u64 } else { 0u64 }
+                continue
+            },
+            0x57u64 => {
+                s[a] = if std.u64.cast_signed(s[b]) <= std.u64.cast_signed(s[c]) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x157u64 => {
+                s[a] = if std.u64.cast_signed(s[b]) <= std.u64.cast_signed(n) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x58u64 => {
+                s[a] = if s[b] <= s[c] { 1u64 } else { 0u64 }
+                continue
+            },
+            0x158u64 => {
+                s[a] = if s[b] <= n { 1u64 } else { 0u64 }
+                continue
+            },
+            0x59u64 => {
+                s[a] = if std.u64.cast_signed(s[b]) >= std.u64.cast_signed(s[c]) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x159u64 => {
+                s[a] = if std.u64.cast_signed(s[b]) >= std.u64.cast_signed(n) { 1u64 } else { 0u64 }
+                continue
+            },
+            0x5Au64 => {
+                s[a] = if s[b] >= s[c] { 1u64 } else { 0u64 }
+                continue
+            },
+            0x15Au64 => {
+                s[a] = if s[b] >= n { 1u64 } else { 0u64 }
+                continue
+            },
+            0x45u64 => {
+                s[a] = if s[b].to_u32() == 0u32 { 1u64 } else { 0u64 }
+                continue
+            },
+            0x50u64 => {
+                s[a] = if s[b] == 0u64 { 1u64 } else { 0u64 }
+                continue
+            },
+            0x6Au64 => {
+                s[a] = (s[b].to_u32() + s[c].to_u32()).to_u64()
+                continue
+            },
+            0x6Bu64 => {
+                s[a] = (s[b].to_u32() - s[c].to_u32()).to_u64()
+                continue
+            },
+            0x6Cu64 => {
+                s[a] = (s[b].to_u32() * s[c].to_u32()).to_u64()
+                continue
+            },
+            0x6Du64 => {
+                let x: u32 = s[b].to_u32()
+                let y: u32 = s[c].to_u32()
+                if y == 0u32 {
+                    trap = WASM_TRAP_DIVIDE
+                    break
+                }
+                if y == std.u32.MAX && x == 1u32 << 31 {
+                    trap = WASM_TRAP_OVERFLOW
+                    break
+                }
+                s[a] = std.i32.cast_unsigned(std.u32.cast_signed(x) / std.u32.cast_signed(y)).to_u64()
+                continue
+            },
+            0x6Eu64 => {
+                let x: u32 = s[b].to_u32()
+                let y: u32 = s[c].to_u32()
+                if y == 0u32 {
+                    trap = WASM_TRAP_DIVIDE
+                    break
+                }
+                s[a] = (x / y).to_u64()
+                continue
+            },
+            0x6Fu64 => {
+                let x: u32 = s[b].to_u32()
+                let y: u32 = s[c].to_u32()
+                if y == 0u32 {
+                    trap = WASM_TRAP_REMAINDER
+                    break
+                }
+                // The smallest number by -1 has no quotient, but a remainder
+                s[a] = if y == std.u32.MAX { 0u64 } else { std.i32.cast_unsigned(std.u32.cast_signed(x) % std.u32.cast_signed(y)).to_u64() }
+                continue
+            },
+            0x70u64 => {
+                let x: u32 = s[b].to_u32()
+                let y: u32 = s[c].to_u32()
+                if y == 0u32 {
+                    trap = WASM_TRAP_REMAINDER
+                    break
+                }
+                s[a] = (x % y).to_u64()
+                continue
+            },
+            0x71u64 => {
+                s[a] = (s[b].to_u32() & s[c].to_u32()).to_u64()
+                continue
+            },
+            0x72u64 => {
+                s[a] = (s[b].to_u32() | s[c].to_u32()).to_u64()
+                continue
+            },
+            0x73u64 => {
+                s[a] = (s[b].to_u32() ^ s[c].to_u32()).to_u64()
+                continue
+            },
+            0x74u64 => {
+                s[a] = (s[b].to_u32() << (s[c].to_u32() & 31u32)).to_u64()
+                continue
+            },
+            0x75u64 => {
+                s[a] = std.i32.cast_unsigned(std.u32.cast_signed(s[b].to_u32()) >> (s[c].to_u32() & 31u32).to_i32()).to_u64()
+                continue
+            },
+            0x76u64 => {
+                s[a] = (s[b].to_u32() >> (s[c].to_u32() & 31u32)).to_u64()
+                continue
+            },
+            0x77u64 => {
+                s[a] = std.u32.rotate_left(s[b].to_u32(), s[c].to_u32() & 31u32).to_u64()
+                continue
+            },
+            0x78u64 => {
+                s[a] = std.u32.rotate_right(s[b].to_u32(), s[c].to_u32() & 31u32).to_u64()
+                continue
+            },
+            0x16Au64 => {
+                s[a] = (s[b].to_u32() + n.to_u32()).to_u64()
+                continue
+            },
+            0x16Bu64 => {
+                s[a] = (s[b].to_u32() - n.to_u32()).to_u64()
+                continue
+            },
+            0x16Cu64 => {
+                s[a] = (s[b].to_u32() * n.to_u32()).to_u64()
+                continue
+            },
+            0x16Du64 => {
+                let x: u32 = s[b].to_u32()
+                let y: u32 = n.to_u32()
+                if y == 0u32 {
+                    trap = WASM_TRAP_DIVIDE
+                    break
+                }
+                if y == std.u32.MAX && x == 1u32 << 31 {
+                    trap = WASM_TRAP_OVERFLOW
+                    break
+                }
+                s[a] = std.i32.cast_unsigned(std.u32.cast_signed(x) / std.u32.cast_signed(y)).to_u64()
+                continue
+            },
+            0x16Eu64 => {
+                let x: u32 = s[b].to_u32()
+                let y: u32 = n.to_u32()
+                if y == 0u32 {
+                    trap = WASM_TRAP_DIVIDE
+                    break
+                }
+                s[a] = (x / y).to_u64()
+                continue
+            },
+            0x16Fu64 => {
+                let x: u32 = s[b].to_u32()
+                let y: u32 = n.to_u32()
+                if y == 0u32 {
+                    trap = WASM_TRAP_REMAINDER
+                    break
+                }
+                // The smallest number by -1 has no quotient, but a remainder
+                s[a] = if y == std.u32.MAX { 0u64 } else { std.i32.cast_unsigned(std.u32.cast_signed(x) % std.u32.cast_signed(y)).to_u64() }
+                continue
+            },
+            0x170u64 => {
+                let x: u32 = s[b].to_u32()
+                let y: u32 = n.to_u32()
+                if y == 0u32 {
+                    trap = WASM_TRAP_REMAINDER
+                    break
+                }
+                s[a] = (x % y).to_u64()
+                continue
+            },
+            0x171u64 => {
+                s[a] = (s[b].to_u32() & n.to_u32()).to_u64()
+                continue
+            },
+            0x172u64 => {
+                s[a] = (s[b].to_u32() | n.to_u32()).to_u64()
+                continue
+            },
+            0x173u64 => {
+                s[a] = (s[b].to_u32() ^ n.to_u32()).to_u64()
+                continue
+            },
+            0x174u64 => {
+                s[a] = (s[b].to_u32() << (n.to_u32() & 31u32)).to_u64()
+                continue
+            },
+            0x175u64 => {
+                s[a] = std.i32.cast_unsigned(std.u32.cast_signed(s[b].to_u32()) >> (n.to_u32() & 31u32).to_i32()).to_u64()
+                continue
+            },
+            0x176u64 => {
+                s[a] = (s[b].to_u32() >> (n.to_u32() & 31u32)).to_u64()
+                continue
+            },
+            0x177u64 => {
+                s[a] = std.u32.rotate_left(s[b].to_u32(), n.to_u32() & 31u32).to_u64()
+                continue
+            },
+            0x178u64 => {
+                s[a] = std.u32.rotate_right(s[b].to_u32(), n.to_u32() & 31u32).to_u64()
+                continue
+            },
+            0x7Cu64 => {
+                s[a] = s[b] + s[c]
+                continue
+            },
+            0x7Du64 => {
+                s[a] = s[b] - s[c]
+                continue
+            },
+            0x7Eu64 => {
+                s[a] = s[b] * s[c]
+                continue
+            },
+            0x7Fu64 => {
+                let x: u64 = s[b]
+                let y: u64 = s[c]
+                if y == 0u64 {
+                    trap = WASM_TRAP_DIVIDE
+                    break
+                }
+                if y == std.u64.MAX && x == 1u64 << 63 {
+                    trap = WASM_TRAP_OVERFLOW
+                    break
+                }
+                s[a] = std.i64.cast_unsigned(std.u64.cast_signed(x) / std.u64.cast_signed(y))
+                continue
+            },
+            0x80u64 => {
+                let x: u64 = s[b]
+                let y: u64 = s[c]
+                if y == 0u64 {
+                    trap = WASM_TRAP_DIVIDE
+                    break
+                }
+                s[a] = (x / y)
+                continue
+            },
+            0x81u64 => {
+                let x: u64 = s[b]
+                let y: u64 = s[c]
+                if y == 0u64 {
+                    trap = WASM_TRAP_REMAINDER
+                    break
+                }
+                // The smallest number by -1 has no quotient, but a remainder
+                s[a] = if y == std.u64.MAX { 0u64 } else { std.i64.cast_unsigned(std.u64.cast_signed(x) % std.u64.cast_signed(y)) }
+                continue
+            },
+            0x82u64 => {
+                let x: u64 = s[b]
+                let y: u64 = s[c]
+                if y == 0u64 {
+                    trap = WASM_TRAP_REMAINDER
+                    break
+                }
+                s[a] = (x % y)
+                continue
+            },
+            0x83u64 => {
+                s[a] = (s[b] & s[c])
+                continue
+            },
+            0x84u64 => {
+                s[a] = (s[b] | s[c])
+                continue
+            },
+            0x85u64 => {
+                s[a] = (s[b] ^ s[c])
+                continue
+            },
+            0x86u64 => {
+                s[a] = (s[b] << (s[c] & 63u64))
+                continue
+            },
+            0x87u64 => {
+                s[a] = std.i64.cast_unsigned(std.u64.cast_signed(s[b]) >> (s[c] & 63u64).to_i64())
+                continue
+            },
+            0x88u64 => {
+                s[a] = (s[b] >> (s[c] & 63u64))
+                continue
+            },
+            0x89u64 => {
+                s[a] = std.u64.rotate_left(s[b], s[c] & 63u64)
+                continue
+            },
+            0x8Au64 => {
+                s[a] = std.u64.rotate_right(s[b], s[c] & 63u64)
+                continue
+            },
+            0x17Cu64 => {
+                s[a] = s[b] + n
+                continue
+            },
+            0x17Du64 => {
+                s[a] = s[b] - n
+                continue
+            },
+            0x17Eu64 => {
+                s[a] = s[b] * n
+                continue
+            },
+            0x17Fu64 => {
+                let x: u64 = s[b]
+                let y: u64 = n
+                if y == 0u64 {
+                    trap = WASM_TRAP_DIVIDE
+                    break
+                }
+                if y == std.u64.MAX && x == 1u64 << 63 {
+                    trap = WASM_TRAP_OVERFLOW
+                    break
+                }
+                s[a] = std.i64.cast_unsigned(std.u64.cast_signed(x) / std.u64.cast_signed(y))
+                continue
+            },
+            0x180u64 => {
+                let x: u64 = s[b]
+                let y: u64 = n
+                if y == 0u64 {
+                    trap = WASM_TRAP_DIVIDE
+                    break
+                }
+                s[a] = (x / y)
+                continue
+            },
+            0x181u64 => {
+                let x: u64 = s[b]
+                let y: u64 = n
+                if y == 0u64 {
+                    trap = WASM_TRAP_REMAINDER
+                    break
+                }
+                // The smallest number by -1 has no quotient, but a remainder
+                s[a] = if y == std.u64.MAX { 0u64 } else { std.i64.cast_unsigned(std.u64.cast_signed(x) % std.u64.cast_signed(y)) }
+                continue
+            },
+            0x182u64 => {
+                let x: u64 = s[b]
+                let y: u64 = n
+                if y == 0u64 {
+                    trap = WASM_TRAP_REMAINDER
+                    break
+                }
+                s[a] = (x % y)
+                continue
+            },
+            0x183u64 => {
+                s[a] = (s[b] & n)
+                continue
+            },
+            0x184u64 => {
+                s[a] = (s[b] | n)
+                continue
+            },
+            0x185u64 => {
+                s[a] = (s[b] ^ n)
+                continue
+            },
+            0x186u64 => {
+                s[a] = (s[b] << (n & 63u64))
+                continue
+            },
+            0x187u64 => {
+                s[a] = std.i64.cast_unsigned(std.u64.cast_signed(s[b]) >> (n & 63u64).to_i64())
+                continue
+            },
+            0x188u64 => {
+                s[a] = (s[b] >> (n & 63u64))
+                continue
+            },
+            0x189u64 => {
+                s[a] = std.u64.rotate_left(s[b], n & 63u64)
+                continue
+            },
+            0x18Au64 => {
+                s[a] = std.u64.rotate_right(s[b], n & 63u64)
+                continue
+            },
+            0x67u64 => {
+                s[a] = std.u32.leading_zeros(s[b].to_u32()).to_u64()
+                continue
+            },
+            0x68u64 => {
+                s[a] = std.u32.trailing_zeros(s[b].to_u32()).to_u64()
+                continue
+            },
+            0x69u64 => {
+                s[a] = std.u32.popcount(s[b].to_u32()).to_u64()
+                continue
+            },
+            0x79u64 => {
+                s[a] = std.u64.leading_zeros(s[b])
+                continue
+            },
+            0x7Au64 => {
+                s[a] = std.u64.trailing_zeros(s[b])
+                continue
+            },
+            0x7Bu64 => {
+                s[a] = std.u64.popcount(s[b])
+                continue
+            },
+            0xA7u64 => {
+                s[a] = s[b].to_u32().to_u64()
+                continue
+            },
+            0xADu64 => {
+                s[a] = s[b]
+                continue
+            },
+            0xACu64 => {
+                s[a] = wr_sext(s[b], 32u64)
+                continue
+            },
+            0xC0u64 => {
+                s[a] = wr_sext(s[b], 8u64) & 0xFFFF_FFFFu64
+                continue
+            },
+            0xC1u64 => {
+                s[a] = wr_sext(s[b], 16u64) & 0xFFFF_FFFFu64
+                continue
+            },
+            0xC2u64 => {
+                s[a] = wr_sext(s[b], 8u64)
+                continue
+            },
+            0xC3u64 => {
+                s[a] = wr_sext(s[b], 16u64)
+                continue
+            },
+            0xC4u64 => {
+                s[a] = wr_sext(s[b], 32u64)
+                continue
+            },
+            0xBCu64 => {
+                s[a] = s[b]
+                continue
+            },
+            0xBDu64 => {
+                s[a] = s[b]
+                continue
+            },
+            0xBEu64 => {
+                s[a] = s[b]
+                continue
+            },
+            0xBFu64 => {
+                s[a] = s[b]
+                continue
+            },
+            0x28u64 | 0x2Au64 | 0x35u64 => {
+                let at: u64 = s[b].to_u32().to_u64() + (w >> 46)
+                if at + 4u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = std.bytes.load_u32_le(mem, at).to_u64()
+                continue
+            },
+            0x29u64 | 0x2Bu64 => {
+                let at: u64 = s[b].to_u32().to_u64() + (w >> 46)
+                if at + 8u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = std.bytes.load_u64_le(mem, at)
+                continue
+            },
+            0x2Cu64 => {
+                let at: u64 = s[b].to_u32().to_u64() + (w >> 46)
+                if at + 1u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = wr_sext(mem[at].to_u64(), 8u64) & 0xFFFF_FFFFu64
+                continue
+            },
+            0x2Du64 | 0x31u64 => {
+                let at: u64 = s[b].to_u32().to_u64() + (w >> 46)
+                if at + 1u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = mem[at].to_u64()
+                continue
+            },
+            0x2Eu64 => {
+                let at: u64 = s[b].to_u32().to_u64() + (w >> 46)
+                if at + 2u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = wr_sext(std.bytes.load_u16_le(mem, at).to_u64(), 16u64) & 0xFFFF_FFFFu64
+                continue
+            },
+            0x2Fu64 | 0x33u64 => {
+                let at: u64 = s[b].to_u32().to_u64() + (w >> 46)
+                if at + 2u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = std.bytes.load_u16_le(mem, at).to_u64()
+                continue
+            },
+            0x30u64 => {
+                let at: u64 = s[b].to_u32().to_u64() + (w >> 46)
+                if at + 1u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = wr_sext(mem[at].to_u64(), 8u64)
+                continue
+            },
+            0x32u64 => {
+                let at: u64 = s[b].to_u32().to_u64() + (w >> 46)
+                if at + 2u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = wr_sext(std.bytes.load_u16_le(mem, at).to_u64(), 16u64)
+                continue
+            },
+            0x34u64 => {
+                let at: u64 = s[b].to_u32().to_u64() + (w >> 46)
+                if at + 4u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = wr_sext(std.bytes.load_u32_le(mem, at).to_u64(), 32u64)
+                continue
+            },
+            0x36u64 | 0x38u64 | 0x3Eu64 => {
+                let at: u64 = s[a].to_u32().to_u64() + (w >> 46)
+                if at + 4u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                std.bytes.store_u32_le_slice(mut mem, at, s[b].to_u32())
+                continue
+            },
+            0x37u64 | 0x39u64 => {
+                let at: u64 = s[a].to_u32().to_u64() + (w >> 46)
+                if at + 8u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                std.bytes.store_u64_le_slice(mut mem, at, s[b])
+                continue
+            },
+            0x3Au64 | 0x3Cu64 => {
+                let at: u64 = s[a].to_u32().to_u64() + (w >> 46)
+                if at + 1u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                mem[at] = s[b].to_u8()
+                continue
+            },
+            0x3Bu64 | 0x3Du64 => {
+                let at: u64 = s[a].to_u32().to_u64() + (w >> 46)
+                if at + 2u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                std.bytes.store_u16_le_slice(mut mem, at, s[b].to_u16())
+                continue
+            },
+            0x128u64 | 0x12Au64 | 0x135u64 => {
+                let off: u64 = code[pc]
+                pc += 1
+                let at: u64 = s[b].to_u32().to_u64() + off
+                if at + 4u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = std.bytes.load_u32_le(mem, at).to_u64()
+                continue
+            },
+            0x129u64 | 0x12Bu64 => {
+                let off: u64 = code[pc]
+                pc += 1
+                let at: u64 = s[b].to_u32().to_u64() + off
+                if at + 8u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = std.bytes.load_u64_le(mem, at)
+                continue
+            },
+            0x12Cu64 => {
+                let off: u64 = code[pc]
+                pc += 1
+                let at: u64 = s[b].to_u32().to_u64() + off
+                if at + 1u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = wr_sext(mem[at].to_u64(), 8u64) & 0xFFFF_FFFFu64
+                continue
+            },
+            0x12Du64 | 0x131u64 => {
+                let off: u64 = code[pc]
+                pc += 1
+                let at: u64 = s[b].to_u32().to_u64() + off
+                if at + 1u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = mem[at].to_u64()
+                continue
+            },
+            0x12Eu64 => {
+                let off: u64 = code[pc]
+                pc += 1
+                let at: u64 = s[b].to_u32().to_u64() + off
+                if at + 2u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = wr_sext(std.bytes.load_u16_le(mem, at).to_u64(), 16u64) & 0xFFFF_FFFFu64
+                continue
+            },
+            0x12Fu64 | 0x133u64 => {
+                let off: u64 = code[pc]
+                pc += 1
+                let at: u64 = s[b].to_u32().to_u64() + off
+                if at + 2u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = std.bytes.load_u16_le(mem, at).to_u64()
+                continue
+            },
+            0x130u64 => {
+                let off: u64 = code[pc]
+                pc += 1
+                let at: u64 = s[b].to_u32().to_u64() + off
+                if at + 1u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = wr_sext(mem[at].to_u64(), 8u64)
+                continue
+            },
+            0x132u64 => {
+                let off: u64 = code[pc]
+                pc += 1
+                let at: u64 = s[b].to_u32().to_u64() + off
+                if at + 2u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = wr_sext(std.bytes.load_u16_le(mem, at).to_u64(), 16u64)
+                continue
+            },
+            0x134u64 => {
+                let off: u64 = code[pc]
+                pc += 1
+                let at: u64 = s[b].to_u32().to_u64() + off
+                if at + 4u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                s[a] = wr_sext(std.bytes.load_u32_le(mem, at).to_u64(), 32u64)
+                continue
+            },
+            0x136u64 | 0x138u64 | 0x13Eu64 => {
+                let off: u64 = code[pc]
+                pc += 1
+                let at: u64 = s[a].to_u32().to_u64() + off
+                if at + 4u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                std.bytes.store_u32_le_slice(mut mem, at, s[b].to_u32())
+                continue
+            },
+            0x137u64 | 0x139u64 => {
+                let off: u64 = code[pc]
+                pc += 1
+                let at: u64 = s[a].to_u32().to_u64() + off
+                if at + 8u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                std.bytes.store_u64_le_slice(mut mem, at, s[b])
+                continue
+            },
+            0x13Au64 | 0x13Cu64 => {
+                let off: u64 = code[pc]
+                pc += 1
+                let at: u64 = s[a].to_u32().to_u64() + off
+                if at + 1u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                mem[at] = s[b].to_u8()
+                continue
+            },
+            0x13Bu64 | 0x13Du64 => {
+                let off: u64 = code[pc]
+                pc += 1
+                let at: u64 = s[a].to_u32().to_u64() + off
+                if at + 2u64 > mem.len() {
+                    trap = WASM_TRAP_MEMORY
+                    break
+                }
+                std.bytes.store_u16_le_slice(mut mem, at, s[b].to_u16())
+                continue
+            },
+            x => {
+                pc -= 1
+                t.arg = x
+                stop = .Missing
+                break
+            },
+        }
+        // A comparison that holds jumps by as many words as its upper bits say
+        if w & WR_JUMP != 0u64 { to = (pc - 1u64) + n }
+        fuel -= (pc - from).to_i64()
+        pc = to
+        from = to
+        if fuel <= 0i64 {
+            stop = .Pause
+            break
+        }
+    }
+    if trap != WASM_TRAP_NONE { t.arg = trap.to_u64() }
+    t.fuel = fuel - (pc - from).to_i64()
+    t.pc = pc
+    t.base = base
+    stop
+}
+
+/// Bytes that a checked module takes for as long as it lives, without the code of its functions.
+priv fn wasm_held(c: WasmCheck, fns: u64) -> u64 {
+    WASM_CHECK_BYTES + c.types.len() * 12u64 + c.sig.len() + c.funcs.len() * 4u64 + c.declared.len() + c.tables.len() + c.globals.len() * 2u64 + c.elems.len() + fns * WASM_FN_BYTES
+}
+
+/// What all of WebAssembly has charged, except for the memories, which are Uint8Arrays.
+priv fn wasm_memory(vm: Vm) -> u64 {
+    let n: u64 = vm.wasm.slots.len() * 8u64 + vm.wasm.calls.len() * WASM_CALL_BYTES
+    for m in vm.wasm.modules {
+        n += wasm_held(m.c, m.fns.len())
+        for f in m.fns { n += f.code.len() * 8u64 }
+    }
+    for i in vm.wasm.insts { n += i.globals.len() * 8u64 + 64u64 }
+    n
+}
+
+/// Check the module in the Uint8Array `bytes` and keep what a call of its functions needs. The text says why it is none.
+priv fn wasm_load(mut vm: Vm, bytes: u64) -> Result<u64, str> fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(bytes)
+    let paid: u64 = 0u64
+    defer release_mem(mut vm, paid)
+    let c: WasmCheck = new_wasm_check()
+    if wasm_check_with(mut vm, bytes, mut c, mut paid)? is .Some(why) { return .Err(why) }
+    // What only the check needs goes. `paid` is given back at the end, so for a moment the rest is paid twice
+    c.stack = []
+    c.frames = []
+    c.locals = []
+    c.names = []
+    c.sorted = []
+    let n: u64 = c.funcs.len() - c.imported_funcs
+    let held: u64 = wasm_held(c, n)
+    vm.charge_mem(held)?
+    errdefer release_mem(mut vm, held)
+    let fns: Vec<WasmFn> = Vec.with_capacity(n)
+    let t: u64 = as_id(bytes).to_u64()
+    let pos: u64 = c.first_body
+    for i in 0u64..n {
+        if i % 4_096u64 == 4_095u64 { charge_steps(mut vm, 1_024u64)? }
+        fns.push(WasmFn { at: pos.to_u32() })
+        let size: u32 = wasm_u32(vm.u8_arrays[t].view_of(), mut pos) catch { WasmBad.At { at, msg } => fail wasm_broken(at, msg) }
+        pos += size.to_u64()
+    }
+    vm.wasm.modules.push(WasmModule { c: move c, bytes, fns: move fns, held })
+    .Ok(vm.wasm.modules.len() - 1u64)
+}
+
+/// An instance with nothing but a memory of its own.
+priv fn wasm_make(mut vm: Vm, module: u64) -> u64 fails { JsError } {
+    let memory: u64 = VAL_UNDEFINED
+    if vm.wasm.modules[module].c.memories > 0u64 {
+        let bytes: u64 = vm.wasm.modules[module].c.memory.least.to_u64() * WASM_PAGE
+        charge_steps(mut vm, bytes / 1_024u64)?
+        vm.check_room(bytes + 32u64)?
+        memory = vm.make_uint8_array(Vec.filled(bytes, 0u8))?
+    }
+    vm.temp_roots.push(memory)
+    let globals: u64 = vm.wasm.modules[module].c.globals.len()
+    let r: Result<(), JsError> = try vm.charge_mem(globals * 8u64 + 64u64)
+    vm.temp_roots.truncate(vm.temp_roots.len() - 1u64)
+    r?
+    vm.wasm.insts.push(WasmInst { module, memory, globals: Vec.filled(globals, 0u64) })
+    vm.wasm.insts.len() - 1u64
+}
+
+/// Translate function `f` of the module, at its first call.
+priv fn wasm_translate(mut vm: Vm, module: u64, f: u64) fails { JsError } {
+    let t: u64 = as_id(vm.wasm.modules[module].bytes).to_u64()
+    let g: WasmGen = new_wasm_gen()
+    let paid: u64 = 0u64
+    defer release_mem(mut vm, paid)
+    loop {
+        wasm_gen_start(mut g, vm.wasm.modules[module].c, vm.u8_arrays[t].view_of(), f, vm.wasm.modules[module].fns[f].at.to_u64()) catch { WasmBad.At { at, msg } => fail wasm_broken(at, msg) }
+        loop {
+            let done: bool = wasm_gen_step(mut g, vm.wasm.modules[module].c, vm.u8_arrays[t].view_of()) catch { WasmBad.At { at, msg } => fail wasm_broken(at, msg) }
+            charge_steps(mut vm, 1u64 + g.work / 4u64)?
+            g.work = 0
+            if done { break }
+            if g.need > 0u64 {
+                vm.charge_mem(g.need)?
+                paid += g.need
+                g.room += g.need
+                g.need = 0
+            }
+        }
+        if !g.too_far { break }
+        // Some jump is longer than a comparison can say, so once more with jumps of their own
+        g.plain_jumps = true
+    }
+    let n: u64 = g.code.len()
+    vm.charge_mem(n * 8u64)?
+    errdefer release_mem(mut vm, n * 8u64)
+    let code: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if i % 65_536u64 == 65_535u64 { charge_steps(mut vm, 2_048u64)? }
+        code.push(g.code[i])
+    }
+    vm.wasm.modules[module].fns[f].slots = std.num.max(wasm_gen_slots(g), 1u64).to_u32()
+    vm.wasm.modules[module].fns[f].code = move code
+}
+
+/// At least `n` slots. What they hold stays.
+priv fn wasm_more_slots(mut vm: Vm, n: u64) fails { JsError } {
+    let have: u64 = vm.wasm.slots.len()
+    if n <= have { return }
+    if n > WASM_MAX_SLOTS { fail stack_overflow(mut vm) }
+    let want: u64 = std.num.min(std.num.max(std.num.max(n, have * 2u64), WASM_FIRST_SLOTS), WASM_MAX_SLOTS)
+    charge_steps(mut vm, want / 256u64)?
+    // Both are there while the old ones are copied
+    vm.check_room(want * 8u64)?
+    let more: Vec<u64> = Vec.filled(want, 0u64)
+    for i in 0u64..vm.wasm.slots.len() { more[i] = vm.wasm.slots[i] }
+    vm.charge_mem((want - have) * 8u64)?
+    vm.wasm.slots = move more
+}
+
+/// Room for more calls, or the error for too many. They count together with those of JavaScript.
+priv fn wasm_more_calls(mut vm: Vm) fails { JsError } {
+    let have: u64 = vm.wasm.calls.len()
+    let most: u64 = if vm.max_call_depth > vm.frames.len() { vm.max_call_depth - vm.frames.len() } else { 0u64 }
+    if have >= most { fail stack_overflow(mut vm) }
+    let want: u64 = std.num.min(std.num.max(have * 2u64, 64u64), most)
+    vm.check_room(want * WASM_CALL_BYTES)?
+    let more: Vec<WasmCall> = Vec.with_capacity(want)
+    for i in 0u64..want { more.push(if i < have { vm.wasm.calls[i] } else { WasmCall { inst: 0u32, func: 0u32, pc: 0u32, base: 0u32 } }) }
+    vm.charge_mem((want - have) * WASM_CALL_BYTES)?
+    vm.wasm.calls = move more
+}
+
+/// Call function `f` (with the imported ones) of an instance. `args` are as in slots, and so are the results. None is a
+/// trap, whose number is then in `trap`.
+priv fn wasm_invoke(mut vm: Vm, inst: u64, f: u64, args: [u64], mut trap: u32) -> Option<Vec<u64>> fails { JsError } {
+    vm.enter_native(RUN_STACK)?
+    defer vm.native_used -= RUN_STACK
+    let module: u64 = vm.wasm.insts[inst].module
+    let imported: u64 = vm.wasm.modules[module].c.imported_funcs
+    if f < imported { fail js_runtime_err("an imported WebAssembly function cannot run yet") }
+    let top: u64 = vm.wasm.top
+    let floor: u64 = vm.wasm.depth
+    // However this ends, the frames of this call are gone
+    defer {
+        vm.wasm.top = top
+        vm.wasm.depth = floor
+    }
+    if vm.frames.len() + floor >= vm.max_call_depth { fail stack_overflow(mut vm) }
+    if vm.wasm.modules[module].fns[f - imported].code.is_empty() { wasm_translate(mut vm, module, f - imported)? }
+    wasm_more_slots(mut vm, top + vm.wasm.modules[module].fns[f - imported].slots.to_u64())?
+    for i in 0u64..args.len() { vm.wasm.slots[top + i] = args[i] }
+    let memory: Option<u64> = if vm.wasm.insts[inst].memory == VAL_UNDEFINED { .None } else { .Some(as_id(vm.wasm.insts[inst].memory).to_u64()) }
+    let t: WasmState = WasmState { inst, func: f - imported, base: top, depth: floor }
+    let none: [u8; 0] = []
+    loop {
+        // Only borrowed until it comes back: nothing here can move or free what it works on
+        let stop: WasmStop = if memory is .Some(m) {
+            wasm_go(vm.wasm.modules[module].fns, imported, mut t, mut vm.wasm.slots, mut vm.wasm.calls, mut vm.u8_arrays[m], mut vm.wasm.insts[inst].globals, floor)
+        } else { wasm_go(vm.wasm.modules[module].fns, imported, mut t, mut vm.wasm.slots, mut vm.wasm.calls, mut none, mut vm.wasm.insts[inst].globals, floor) }
+        // First what the VM allows, then why it came back
+        charge_steps(mut vm, 1u64 + (WASM_FUEL - t.fuel).to_u64() / 4u64)?
+        t.fuel = WASM_FUEL
+        match stop {
+            .Done => { break },
+            .Trap => {
+                trap = t.arg.to_u32()
+                return .None
+            },
+            .Pause => {},
+            .Slots => wasm_more_slots(mut vm, t.arg)?,
+            .Calls => wasm_more_calls(mut vm)?,
+            .Code => wasm_translate(mut vm, module, t.arg)?,
+            .Host => fail js_runtime_err("an imported WebAssembly function cannot run yet"),
+            .Missing => fail js_runtime_err("WebAssembly instruction 0x${wasm_hex((t.arg >> 8).to_u8())}${wasm_hex(t.arg.to_u8())} cannot run yet"),
+        }
+    }
+    let ty: WasmType = vm.wasm.modules[module].c.types[vm.wasm.modules[module].c.funcs[f].to_u64()]
+    let out: Vec<u64> = []
+    for i in 0u64..ty.results.to_u64() { out.push(vm.wasm.slots[top + i]) }
+    .Some(move out)
+}
