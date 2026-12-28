@@ -410,7 +410,11 @@ BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020*
 
 Some newer functions work too: `toSorted`, `toReversed`, `toSpliced`, and `with` of arrays, the `Set` methods such as `union`, `Object.groupBy`, `Map.groupBy`, and `structuredClone`. Every host has the same built-ins: the command, an engine in your program, and the npm package. The one exception is the 16-bit floats above, which a host has to turn on. The code behind some of them loads when a script first uses it, and counts towards the memory limit from then on. To load it ahead of time, call `host.vm.install_library()`.
 
-The VM supports `new.target` and subclasses of typed arrays, `Map`, `Set`, `WeakMap`, and `WeakSet`. On ordinary integer typed arrays, `Atomics` reads, writes, exchanges, and read-modify-write operations use the visible range of the view. The VM has no shared memory. On valid non-shared inputs `notify` returns zero and both wait methods throw a `TypeError`. As in Node 26, `isLockFree` checks the exact numeric width.
+The VM supports `new.target` and subclasses of typed arrays, `Map`, `Set`, `WeakMap`, and `WeakSet`. On ordinary integer typed arrays, `Atomics` reads, writes, exchanges, and read-modify-write operations use the visible range of the view. On valid non-shared inputs `notify` returns zero and both wait methods throw a `TypeError`.
+
+Worker sharing is disabled. The experimental shared storage backend orders scalar accesses and entire atomic operations with one mutex per group. `Atomics.isLockFree` reports `true` only for the required width of 4 bytes, consistently across agents. Node 26.15.1 also reports 1, 2 and 8 on Linux x64. The required result for 4 does not imply native lock-free progress. Snapshots reject live external blocks; the default VM's local `SharedArrayBuffer` stores still restore as local copies.
+
+Trusted hosts can use `bloodjs.with_shared_blocks(limit, count)` to run a fresh VM with a group byte limit and a block count limit. Keep the VM and its handles inside the callback. The group and each participating VM reserve the full `maxByteLength` once per block, including before growth. Views and `structuredClone` share the reservation; `slice` needs a separate block. Host reads copy the requested bytes. Mutable borrows reject external storage: encode privately and pass only the bytes written to `Vm.write_view_bytes`. A range copy consists of individual accesses and is not an atomic transaction.
 
 **Not supported**
 

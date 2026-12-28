@@ -1,0 +1,264 @@
+namespace bloodjs
+
+// The host bounds both total bytes and the number of blocks (including
+// zero-length ones). Allocate the free list before the group is published.
+// A BlockId is local to its group. Only the host can pass a retained id.
+@derive(Copy)
+priv struct BlockId {
+    slot: u64
+    generation: u64
+}
+
+// Deliberately no indexing or slice interface. Moving a whole allocation
+// in/out is distinct from accessing its contents under the group lock.
+priv struct BlockBytes {
+    locked_octets: Vec<u8>
+}
+
+priv struct BlockSlot {
+    bytes: BlockBytes
+    maximum: u64 = 0u64
+    growable: bool = false
+    length: u64 = 0u64
+    refs: u64 = 0u64
+    generation: u64 = 0u64
+    next: u64
+}
+
+priv struct BlockGroup {
+    slots: Vec<BlockSlot>
+    free: u64
+    available: u64
+}
+
+// An internal store handle, outside the range of guest typed arrays,
+// collections and symbols. It must never appear as a guest element kind.
+priv const BLOCK_STORE: u64 = 17u64
+
+@derive(Copy)
+priv struct LocalBlock {
+    id: BlockId
+    maximum: u64
+    alive: bool = true
+    mark: u8 = GC_NEW
+}
+
+priv fn block_store(i: u64) -> u64 { TAG_TA | (BLOCK_STORE << 32u64) | i }
+
+priv fn is_block(v: u64) -> bool {
+    (v & 0xFFFF_FFFF_0000_0000u64) == (TAG_TA | (BLOCK_STORE << 32u64))
+}
+
+// Scope the group to the whole life of the VM. No thread shares a VM or
+// its hot box. The only object shared by agents is the group mutex.
+/// Run a fresh VM with external SharedArrayBuffer storage. Both budgets
+/// belong to this invocation. No worker transport is enabled. Keep the VM
+/// and all its handles inside the callback.
+pub fn with_shared_blocks<R>(limit: u64, count: u64, run: (mut Vm) -> R from {} fails E) -> R fails { JsError, E } {
+    let group = block_group(limit, count)
+    defer std.sync.Shared.release_mutex(move group)
+    with_block_vm<R>(group, run)?
+}
+
+priv fn with_block_vm<R>(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, run: (mut Vm) -> R from {} fails E) -> R fails { JsError, E } {
+    let vm = Vm.new()
+    let key: u64 = match std.hot.try_box_new(group.share()) {
+        .Ok(k) => k,
+        .Err(s) => {
+            std.sync.Shared.release_mutex(move s)
+            fail js_runtime_err("cannot install shared block group")
+        },
+    }
+    vm.block_key = key
+    defer {
+        let s = std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<BlockGroup>>>(key)
+        for i in 0u64..vm.blocks.len() { if vm.blocks[i].alive { release_block(s, vm.blocks[i].id) } }
+        std.sync.Shared.release_mutex(move s)
+    }
+    let _ = sab_proto(mut vm)?
+    run(mut vm)?
+}
+
+priv fn group_call<R>(key: u64, f: (mut std.sync.Shared<std.sync.Mutex<BlockGroup>>) -> R) -> R {
+    let result = std.hot.try_with_box_mut<std.sync.Shared<std.sync.Mutex<BlockGroup>>, R>(key, f)
+    let .Some(r) = result else { assert false }
+    r
+}
+
+priv fn local_block(mut vm: Vm, id: BlockId, maximum: u64) -> u64 {
+    let i = 0u64
+    while i < vm.blocks.len() && vm.blocks[i].alive { i += 1u64 }
+    let b = LocalBlock { id, maximum }
+    if i == vm.blocks.len() { vm.blocks.push(b) } else { vm.blocks[i] = b }
+    let store = block_store(i)
+    vm.gc_young.push(store)
+    store
+}
+
+priv fn new_block_store(mut vm: Vm, length: u64, maximum: u64, growable: bool = false) -> u64 fails { JsError } {
+    vm.charge_mem(maximum)?
+    let id = group_call<Option<BlockId>>(vm.block_key) { mut g => create_block(g, length, maximum, growable) }
+    let .Some(block) = id else {
+        release_mem(mut vm, maximum)
+        fail js_runtime_err("shared block quota exceeded")
+    }
+    local_block(mut vm, block, maximum)
+}
+
+priv fn import_block_store(mut vm: Vm, id: BlockId) -> u64 fails { JsError } {
+    for i in 0u64..vm.blocks.len() {
+        let b = vm.blocks[i]
+        if b.alive && b.id.slot == id.slot && b.id.generation == id.generation { return block_store(i) }
+    }
+    let key = vm.block_key
+    let reservation = group_call<Option<u64>>(key) { mut g => retain_block(g, id) }
+    let .Some(maximum) = reservation else { fail js_runtime_err("invalid shared block") }
+    errdefer group_call<()>(key) { mut g => release_block(g, id) }
+    vm.charge_mem(maximum)?
+    local_block(mut vm, id, maximum)
+}
+
+priv fn free_block_store(mut vm: Vm, i: u64) {
+    let b = vm.blocks[i]
+    vm.blocks[i].alive = false
+    release_mem(mut vm, b.maximum)
+    group_call<()>(vm.block_key) { mut g => release_block(g, b.id) }
+}
+
+priv fn access_store(vm: Vm, store: u64, at: u64, width: u64, op: u32, operand: u64, replacement: u64) -> u64 {
+    let id = vm.blocks[as_id(store).to_u64()].id
+    group_call<u64>(vm.block_key) { mut g => block_access(g, id, at, width, op, operand, replacement) }
+}
+
+priv fn block_length(vm: Vm, i: u64) -> u64 {
+    let id = vm.blocks[i].id
+    group_call<u64>(vm.block_key) { mut group =>
+        std.sync.Shared.with_mutex<BlockGroup, u64>(group) { mut g => g.slots[id.slot].length }
+    }
+}
+
+priv fn block_group(limit: u64, count: u64) -> std.sync.Shared<std.sync.Mutex<BlockGroup>> {
+    let slots: Vec<BlockSlot> = Vec.with_capacity(count)
+    for i in 0u64..count { slots.push(BlockSlot { bytes: BlockBytes { locked_octets: [] }, next: i + 1u64 }) }
+    std.sync.Shared.new_mutex(BlockGroup { slots: move slots, free: 0u64, available: limit })
+}
+
+// Reserve both budgets before allocating bytes. A slot with no refs and
+// off the free list is private to the creator until it publishes the bytes.
+priv fn create_block(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, length: u64, maximum: u64, growable: bool = false) -> Option<BlockId> {
+    if length > maximum { return .None }
+    let reservation = std.sync.Shared.with_mutex<BlockGroup, Option<BlockId>>(group) { mut g =>
+        let i = g.free
+        if i >= g.slots.len() || maximum > g.available { return .None }
+        g.free = g.slots[i].next
+        g.available -= maximum
+        g.slots[i].generation += 1u64
+        .Some(BlockId { slot: i, generation: g.slots[i].generation })
+    }
+    let .Some(id) = reservation else { return .None }
+    let bytes = BlockBytes { locked_octets: std.Vec.filled(maximum, 0u8) }
+    std.sync.Shared.with_mutex<BlockGroup, ()>(group) { mut g =>
+        std.mem.swap(mut g.slots[id.slot].bytes, mut bytes)
+        g.slots[id.slot].maximum = maximum
+        g.slots[id.slot].growable = growable
+        g.slots[id.slot].length = length
+        g.slots[id.slot].refs = 1u64
+    }
+    .Some(id)
+}
+
+priv fn block_growable(vm: Vm, store: u64) -> bool {
+    if !is_block(store) { return false }
+    let id = vm.blocks[as_id(store).to_u64()].id
+    group_call<bool>(vm.block_key) { mut group =>
+        std.sync.Shared.with_mutex<BlockGroup, bool>(group) { mut g => g.slots[id.slot].growable }
+    }
+}
+
+priv const NAT_SAB_GROW: u32 = 480u32
+priv const NAT_SAB_GROWABLE: u32 = 481u32
+priv const NAT_SAB_MAX: u32 = 482u32
+
+priv fn install_block_methods(mut vm: Vm, proto: u32) fails { JsError } {
+    add_hidden(mut vm, proto, "grow", val_native(NAT_SAB_GROW))?
+    for (key, op) in [("growable", NAT_SAB_GROWABLE), ("maxByteLength", NAT_SAB_MAX)] {
+        let desc = OwnProp { accessor: true, value: VAL_UNDEFINED, get: val_native(op), set: VAL_UNDEFINED, writable: false, enumerable: false, configurable: true }
+        let kid = vm.intern_checked(key)?
+        store_property(mut vm, val_obj(proto), kid, desc, .None)?
+    }
+}
+
+priv fn block_method(mut vm: Vm, op: u32, receiver: u64, arg: u64) -> u64 fails { JsError } {
+    let store = buffer_store(vm, receiver) ?? VAL_UNDEFINED
+    if !is_block(store) { fail vm_throw_type_err(mut vm, "Expected a SharedArrayBuffer") }
+    let b = vm.blocks[as_id(store).to_u64()]
+    if op == NAT_SAB_MAX { return val_f64(b.maximum.to_f64()) }
+    let growable = block_growable(vm, store)
+    if op == NAT_SAB_GROWABLE { return val_bool(growable) }
+    if !growable { fail vm_throw_type_err(mut vm, "SharedArrayBuffer is not growable") }
+    let root = vm.temp_roots.len()
+    vm.temp_roots.push(receiver)
+    defer vm.temp_roots.truncate(root)
+    let n = whole_num(mut vm, arg)?
+    if n < 0.0 || n > b.maximum.to_f64() { fail vm_throw_range_err(mut vm, "Invalid shared buffer length") }
+    let length = n.to_u64()
+    // All capacity was zeroed on creation. Another agent may have grown
+    // it while we were converting the argument, so compare under the lock.
+    let ok = group_call<bool>(vm.block_key) { mut group =>
+        std.sync.Shared.with_mutex<BlockGroup, bool>(group) { mut g =>
+            if length < g.slots[b.id.slot].length { return false }
+            g.slots[b.id.slot].length = length
+            true
+        }
+    }
+    if !ok { fail vm_throw_range_err(mut vm, "Cannot shrink a SharedArrayBuffer") }
+    VAL_UNDEFINED
+}
+
+// On success the returned maximum is stable until the caller releases
+// this reference. This also pins the allocation across a collecting charge.
+priv fn retain_block(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: BlockId) -> Option<u64> {
+    std.sync.Shared.with_mutex<BlockGroup, Option<u64>>(group) { mut g =>
+        let i = id.slot
+        if i >= g.slots.len() || g.slots[i].generation != id.generation
+            || g.slots[i].refs == 0u64 || g.slots[i].refs == std.u64.MAX { return .None }
+        g.slots[i].refs += 1u64
+        .Some(g.slots[i].maximum)
+    }
+}
+
+priv fn release_block(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: BlockId) {
+    // Move the allocation out. Its destructor runs after with_mutex returns.
+    let retired = std.sync.Shared.with_mutex<BlockGroup, BlockBytes>(group) { mut g =>
+        let i = id.slot
+        assert g.slots[i].generation == id.generation && g.slots[i].refs > 0u64
+        g.slots[i].refs -= 1u64
+        let empty = BlockBytes { locked_octets: [] }
+        if g.slots[i].refs != 0u64 { return empty }
+        g.available += g.slots[i].maximum
+        if g.slots[i].generation < std.u64.MAX {
+            g.slots[i].next = g.free
+            g.free = i
+        }
+        std.mem.swap(mut g.slots[i].bytes, mut empty)
+        move empty
+    }
+    let _ = retired
+}
+
+// One critical section for an entire scalar, including overlapping
+// accesses of different widths. Conversions and boxing belong to the VM.
+priv fn block_access(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: BlockId, at: u64, width: u64, op: u32, operand: u64, replacement: u64) -> u64 {
+    std.sync.Shared.with_mutex<BlockGroup, u64>(group) { mut g =>
+        let i = id.slot
+        assert g.slots[i].generation == id.generation && g.slots[i].refs > 0u64
+        assert at <= g.slots[i].length && width <= g.slots[i].length - at && width <= 8u64
+        let old = 0u64
+        for j in 0u64..width { old = old | (g.slots[i].bytes.locked_octets[at + j].to_u64() << (8u64 * j)) }
+        if op != NAT_AT_LOAD {
+            let bits = atomic_bits(op, old, operand, replacement)
+            for j in 0u64..width { g.slots[i].bytes.locked_octets[at + j] = (bits >> (8u64 * j)).to_u8() }
+        }
+        old
+    }
+}
