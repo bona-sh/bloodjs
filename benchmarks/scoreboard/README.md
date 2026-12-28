@@ -160,7 +160,11 @@ In a separate reviewed directory, retain the nonempty raw trace as
 node benchmarks/scoreboard/score.mjs --compiler ./.cache/score-bloodjs --warm-native --warm-evidence .cache/reviewed > .cache/warm.jsonl
 ```
 
-Export and evidence require separate runs. Reports are loaded before
+Export and evidence require separate runs, `--warm-native`, and nonempty
+paths. The evidence directory is read at the top level only. Entries other
+than recognized general row reports and their matching traces (including
+orphan traces) are ignored and listed in `generalWarm.ignoredEntries` in
+the environment record. Reports are loaded before
 execution. The runner trusts their provenance and interpretation; it checks
 hashes and counts but cannot authenticate reviewers or interpret raw traces.
 Run without tracing or instrumentation. Each candidate is rebuilt; even a

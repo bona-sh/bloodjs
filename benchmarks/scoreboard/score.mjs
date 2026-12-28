@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { cpus, release } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -101,12 +101,14 @@ export function generalFresh(work, compiler, name, rounds, blood = 'blood') {
 const counts = {warmupCalls: 100, timedCalls: 200, warmupChecks: 99, timedChecks: 200};
 
 // Snapshot independent reports before running any compiler or benchmark process.
-export function loadEvidence(directory) {
+export function loadEvidence(directory, ignored = []) {
   assert(statSync(directory).isDirectory());
+  const entries = new Set(readdirSync(directory).sort());
   const evidence = new Map();
   for (const name of Object.keys(fixtures.general)) {
     const path = join(directory, `${name}.json`);
-    if (!existsSync(path)) continue;
+    if (!entries.delete(`${name}.json`)) continue;
+    entries.delete(`${name}.trace`);
     const bytes = readFileSync(path);
     const report = JSON.parse(bytes);
     const trace = readFileSync(join(directory, `${name}.trace`));
@@ -118,6 +120,7 @@ export function loadEvidence(directory) {
     assert(typeof report.executableSha256 === 'string' && /^[0-9a-f]{64}$/.test(report.executableSha256));
     evidence.set(name, {...report, reportSha256: hash(bytes)});
   }
+  ignored.push(...entries);
   return evidence;
 }
 
@@ -212,11 +215,14 @@ function run(work) {
   const warmNative = options['warm-native'];
   const exportDir = options['warm-export'];
   const evidenceDir = options['warm-evidence'];
+  assert(evidenceDir !== '', '--warm-evidence requires a nonempty path');
+  assert(exportDir !== '', '--warm-export requires a nonempty path');
   assert(!warmNative || compiler, '--warm-native requires --compiler');
   assert(!(exportDir || evidenceDir) || warmNative, 'warm options require --warm-native');
   assert(!(exportDir && evidenceDir), 'export and evidence require separate runs');
   if (exportDir) mkdirSync(exportDir);
-  const evidence = evidenceDir && loadEvidence(evidenceDir);
+  const ignoredEntries = [];
+  const evidence = evidenceDir && loadEvidence(evidenceDir, ignoredEntries);
   const rounds = options.smoke ? 1 : 9;
   if (compiler && options.native) {
     const regen = join(work, 'regenerated.txt');
@@ -234,7 +240,7 @@ function run(work) {
     }),
     ...(freshNative && {generalFresh: {buildArgs, buildControls, preflightPerEngine: 1, samplesPerEngine: rounds * 2}}),
     ...(warmNative && {generalWarm: {buildArgs, buildControls, counts, preflightPerEngine: 1,
-      samplesPerVerifiedEngine: rounds * 2, evidenceReports: evidence?.size ?? 0}}),
+      samplesPerVerifiedEngine: rounds * 2, evidenceReports: evidence?.size ?? 0, ignoredEntries}}),
     v8: process.versions.v8, platform: [process.platform, release(), process.arch, cpus()[0]?.model],
     packages: JSON.parse(readFileSync(join(dir, 'package.json'))).dependencies,
     compilerSha256: compiler ? hash(readFileSync(compiler)) : null, native});

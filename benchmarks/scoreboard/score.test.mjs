@@ -78,7 +78,7 @@ function standIn(path, body) {
 const pin = readFileSync(join(dir, '../../workspace.blood'), 'utf8').match(/toolchain:\s*"([^"]+)"/)[1];
 
 function attemptFresh(t, {emit = 'echo generated > "$5"', program = 'echo 40', build,
-  version = pin, rounds = 1, warmOptions, name = 'nqueens'} = {}) {
+  version = pin, rounds = 1, warmOptions, name = 'nqueens', nodeTimer = 2000} = {}) {
   const work = temp(t);
   writeFileSync(join(work, 'expected'), script(name, !!warmOptions));
   const compiler = standIn(join(work, 'compiler'), `
@@ -106,7 +106,7 @@ chmod +x program`}`);
     const preload = join(work, 'node.cjs');
     writeFileSync(preload, `const fs = require('node:fs');
       if (!fs.readFileSync(process.argv[1]).equals(fs.readFileSync(__dirname + '/expected'))) process.exit(2);
-      console.log(${fixtures.general[name]}); console.error(2000); process.exit(0);`);
+      console.log(${fixtures.general[name]}); console.error(${nodeTimer}); process.exit(0);`);
     return withEnv({NODE_OPTIONS: `--require "${preload}"`}, () =>
       generalWarm(work, compiler, name, rounds, warmOptions, blood));
   }
@@ -134,10 +134,11 @@ test('combined CLI preserves 40 rows and independent fresh and warm coverage', t
   const work = temp(t);
   const preload = join(work, 'process-double.mjs');
   const compiler = standIn(join(work, 'compiler'), 'exit 2');
+  standIn(join(work, 'blood'), `test "$1" = --version; echo blood ${pin}`);
   writeFileSync(preload, `
 import cp from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
-import {readFileSync} from 'node:fs';
+import {readFileSync, writeFileSync} from 'node:fs';
 import {basename} from 'node:path';
 import {fixtures, hash, script} from ${JSON.stringify(new URL('./sources.mjs', import.meta.url))};
 const programs = new Map();
@@ -148,12 +149,23 @@ for (const tool of Object.values(fixtures.tools)) tool.stdout = hash('tool');
 function result(out, err, status = 0) {
   return {status, stdout: Buffer.from(out), stderr: Buffer.from(err)};
 }
-cp.spawnSync = (cmd, [file, id, mode]) => {
+const spawn = cp.spawnSync;
+cp.spawnSync = (cmd, args, options) => {
+  const [file, id, mode] = args;
+  if (cmd === 'blood') {
+    writeFileSync(options.cwd + '/program', ${JSON.stringify(`#!/bin/sh\n${warmProgram}\n`)}, {mode: 0o755});
+    return result('', '');
+  }
+  if (cmd.endsWith('/program')) return spawn(cmd, args, options);
   if (cmd === ${JSON.stringify(compiler)}) {
     if (file === '--aot') return result('', 'bloodjs error: JsError.Compile { msg: AOT: tool }', 1);
     const expected = programs.get(readFileSync(mode, 'utf8'));
     if (file !== '--aot-program' || id !== (expected.stderr.length ? '--fresh-node-timed' : '--fresh-node'))
       throw Error('wrong compiler input');
+    if (readFileSync(mode, 'utf8') === script('nqueens', true)) {
+      writeFileSync(args[4], 'generated');
+      return result('', '');
+    }
     return result('', id === '--fresh-node' ? 'AOT_SYNTAX: fresh' : 'AOT_UNSUPPORTED: warm', 1);
   }
   if (id) return result('', [id, ...fixtures.kernels[id], mode === 'warm' ? '10 20' : '0 1', 1000].join(' '));
@@ -161,9 +173,12 @@ cp.spawnSync = (cmd, [file, id, mode]) => {
   return programs.get(readFileSync(file, 'utf8'));
 };
 syncBuiltinESMExports();`);
-  const output = execFileSync(process.execPath, ['--import', preload, join(dir, 'score.mjs'),
-    '--fresh-native', '--warm-native', '--compiler', compiler, '--smoke'], {encoding: 'utf8'});
-  const rows = output.trim().split('\n').map(line => JSON.parse(line));
+  const run = (...flags) => execFileSync(process.execPath, ['--import', preload, join(dir, 'score.mjs'),
+    '--fresh-native', '--warm-native', '--compiler', compiler, '--smoke', ...flags],
+    {encoding: 'utf8', env: {...process.env, PATH: `${work}:${process.env.PATH}`}})
+    .trim().split('\n').map(line => JSON.parse(line));
+  const target = join(work, 'export');
+  const rows = run('--warm-export', target);
   const complete = rows.pop();
   assert.equal(rows.shift().generalWarm.evidenceReports, 0);
   assert.equal(rows.length, 40);
@@ -171,18 +186,62 @@ syncBuiltinESMExports();`);
   assert.equal(complete.coverage.syntax, 28);
   assert.equal(complete.coverage.refused, 3);
   assert.equal(complete.coverage.unprobed, 9);
-  assert.equal(complete.warmCoverage.unsupported, 28);
+  assert.equal(complete.warmCoverage.unsupported, 27);
+  assert.equal(complete.warmCoverage['work-unverified'], 1);
   assert.equal(complete.warmCoverage['native-warm'], 0);
   const general = rows.filter(row => row.warmAot);
   assert.equal(general.length, 28);
   assert.deepEqual(general.map(row => row.name), Object.keys(fixtures.general));
   for (const {name, warmAot, warm} of general) {
     assert.equal(warmAot.sourceSha256, digest(script(name, true)));
-    assert.equal(warmAot.reason, 'AOT_UNSUPPORTED: warm');
-    assert.equal(warmAot.buildRuns, 0);
+    if (name === 'nqueens') {
+      assert.equal(digest(readFileSync(join(target, name, 'program'))), warmAot.executableSha256);
+      assert.equal(readFileSync(join(target, name, 'script.cjs'), 'utf8'), script(name, true));
+    } else {
+      assert.equal(warmAot.reason, 'AOT_UNSUPPORTED: warm');
+      assert.equal(warmAot.buildRuns, 0);
+    }
     assert.deepEqual(warm.node.times, [1, 1]);
     assert(!('native' in warm));
   }
+  const {directory} = traceFixture(t);
+  for (const extra of ['tak.trace', 'unknown.json']) writeFileSync(join(directory, extra), 'ignored');
+  const verified = run('--warm-evidence', directory);
+  assert.equal(verified[0].generalWarm.evidenceReports, 1);
+  assert.deepEqual(verified[0].generalWarm.ignoredEntries, ['tak.trace', 'unknown.json']);
+  assert.equal(verified.at(-1).warmCoverage['native-warm'], 1);
+  assert.deepEqual(verified.find(row => row.name === 'nqueens').warm.native.times, [1.5, 1.5]);
+});
+
+test('warm CLI rejects incompatible flags and empty paths before execution', () => {
+  for (const [flags, reason] of [
+    [['--warm-native'], /requires --compiler/],
+    [['--warm-export=x'], /require --warm-native/],
+    [['--warm-evidence=x'], /require --warm-native/],
+    [['--warm-native', '--compiler=x', '--warm-export=x', '--warm-evidence=y'], /separate runs/],
+    [['--warm-native', '--compiler=x', '--warm-evidence='], /nonempty path/],
+    [['--warm-native', '--compiler=x', '--warm-export='], /nonempty path/],
+  ]) {
+    const result = spawnSync(process.execPath, [join(dir, 'score.mjs'), ...flags], {encoding: 'utf8'});
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, reason);
+    assert.equal(result.stdout, '');
+  }
+});
+
+test('warm gate rejects invalid Node preflight, empty trace, refused evidence and binary mutation', t => {
+  assert.throws(() => attemptWarm(t, {nodeTimer: 0, emit: 'exit 2'}), /invalid time/);
+  const {directory} = traceFixture(t);
+  const evidence = loadEvidence(directory);
+  assert.throws(() => attemptWarm(t, {emit: 'echo AOT_UNSUPPORTED: detail >&2; exit 1'}, {evidence}),
+    /stale evidence for refused/);
+  writeFileSync(join(directory, 'nqueens.trace'), '');
+  assert.throws(() => loadEvidence(directory), /empty trace/);
+  const program = `echo x >> "$0.count"
+if [ "$(wc -l < "$0.count")" -eq 3 ]; then echo '# changed' >> "$0"; fi
+${warmProgram}`;
+  assert.throws(() => attemptWarm(t, {program}, {evidence: loadEvidence(traceFixture(t, program).directory)}),
+    /executable changed/);
 });
 
 test('even perfect output earns only a preflight without independent work evidence', t => {
