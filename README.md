@@ -69,7 +69,7 @@ const done = restored.step([{ promiseId: call.promiseId, ok: true, value: true }
 done.value; // "shipped"
 ```
 
-Snapshots use `BJSS`, a compact binary format that is checksummed and structurally verified on load. A small paused script takes about 6 KB. A snapshot only loads in a build that uses the same format version, so finish or discard paused scripts before you upgrade. The checksum catches corruption, not tampering, so sign snapshots that cross a trust boundary.
+Snapshots use `BJSS`, a compact binary format that is checksummed and structurally verified on load. A small paused script takes about 6 KB. A snapshot only loads in a build that uses the same format version, so finish or discard paused scripts before you upgrade. A snapshot cannot be taken after a `vm` context was made. The checksum catches corruption, not tampering, so sign snapshots that cross a trust boundary.
 
 ## For agentic engineering
 
@@ -564,6 +564,10 @@ With this option **you promise what the compiler cannot see**. If any of it is n
 - `console` and `performance` are those of Node, and reading them or their `log` and `now` has no effect. The built-in prototypes are unchanged.
 
 The function that is called takes no arguments and computes one number from its own variables. The others are checked for syntax but left out. The script can have at most 64 KB. **Loops are not metered:** a loop that never ends in the script never ends in the program, and nothing stops it.
+
+Loops can be `for`, `while`, and `do`, also without an end of their own, as in `for (;;)` and `while (true)`. `break` can leave the nearest loop, and `return` any of them. `continue`, labels, and a `break` from the middle of a `switch` clause are refused.
+
+Local arrays of numbers can be filled in a counted loop, several at once. Each index needs a proof that the element exists. The compiler finds it by following the integers that variables and array elements can hold, through arithmetic, conditions, and loops. So `a[b[i]]` compiles if everything that is ever stored in `b` is an index of `a`.
 
 Both fresh modes support one closed registry function with nested helper functions. Helpers may read immutable numbers from their enclosing functions.
 
