@@ -435,8 +435,8 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - `match`, `replace`, `split` and the other string methods look for a method such as `Symbol.replace` only on objects, as ES2025 says. Node 22 also calls one that a program put on `String.prototype` or `Number.prototype`.
 - Every error has its own `stack`, an accessor, and `Error.prototype` has none. That is as in Node 22; the newer rule that Test262 checks puts it on `Error.prototype` only.
 - `lastIndex` of a RegExp is a whole number: `re.lastIndex = -1` reads back as `0`, and an object converts to a number when it is assigned, not when the RegExp runs.
-- `RegExp.$1`, `RegExp.lastMatch` and the like can be of a later match if a program first reads one under a computed name (`RegExp['$' + n]`), or reads `input` through another name for `RegExp`, inside a compiled `for…of` loop over `matchAll` or after leaving it early. A snapshot does not hold them.
-- The state of a RegExp match counts towards the memory limit, about 300 bytes for each repeat of a group (`(?:a|b)*`). Repeating a single character or class (`[ab]*`) takes none. Groups can nest up to 255 deep.
+- A snapshot does not hold `RegExp.$1`, `RegExp.lastMatch` and the like.
+- The state of a RegExp match counts towards the memory limit, about 300 bytes for each repeat of a group (`(?:a|b)*`). Repeating a single character or class (`[ab]*`) takes none. Groups can nest up to 255 deep. What `RegExp.$1` and the like need of the last match, less than 700 bytes in each vm context, doesn't count, but its text does.
 - `JSON.parse` throws a `RangeError` for data nested more than 500 deep, and so does making a prototype chain longer than 1,000 objects.
 - Every kind of object takes properties of your own, also functions, arrays, Maps, typed arrays, and promises. Where a built-in function would have to use such a property and can't, it throws a `TypeError`: resolving with a promise whose own `then` is not a function.
 - `localeCompare` and the `toLocale…` methods follow the rules of English. A locale with other rules throws an error: `es` for sorting, `tr` for upper case, `de` for numbers.
