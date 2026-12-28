@@ -1,6 +1,6 @@
 # AOT scoreboard
 
-From the repository root, use Node 22.22+ or 24, npm and the Blood toolchain
+From the repository root, use Node 26.15.1 (V8 14.6), npm and the Blood toolchain
 pinned in `workspace.blood`. The standalone Node checks need only Node and npm.
 
 ```sh

@@ -2,7 +2,7 @@
 // `--aot` kernels compiled to Wasm SIMD128 against the same JavaScript run directly by V8, in one process.
 // Uses the workloads and Wasm build that ship in cf-worker/ and packages/bloodjs, so it needs no Cloudflare account.
 //
-//   node benchmarks/run_wasm_aot.mjs     (Node 22.18+, which can import the .ts workload file)
+//   node benchmarks/run_wasm_aot.mjs     (use the Node release in .node-version)
 
 import { readFileSync } from "node:fs";
 import { WORKLOADS } from "../cf-worker/src/zomi_workloads.ts";
@@ -38,6 +38,7 @@ const perFrame = (run, build) => {
 
 let failed = false;
 const ratios = [];
+console.log(`Node ${process.version}, V8 ${process.versions.v8}`);
 console.log("workload".padEnd(22), "V8 JIT µs".padStart(10), "Wasm AOT µs".padStart(12), "ratio".padStart(7));
 for (const spec of WORKLOADS) {
   const aotRun = (frames) => exp.bjs_bench_aot(spec.id, frames);

@@ -49,6 +49,8 @@ const engines = {
 };
 
 const results = {
+  nodeVersion: process.version,
+  v8Version: process.versions.v8,
   platform: `${process.platform}-${process.arch}`,
   passes,
   missing: Object.keys(engines).filter((id) => !engines[id].bin),

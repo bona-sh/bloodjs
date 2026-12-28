@@ -3,10 +3,9 @@
 //
 //   node conformance/float16.mjs [--bin ./bloodjs]
 //
-// Node 22 only has them with --js-float16array. The programs run in the interpreter, with machine code, and with a
+// Node 26 enables these by default. The programs run in the interpreter, with machine code, and with a
 // collection at every step. All 65,536 values are read, and each of them is written, with the numbers halfway to its
-// neighbours and those just beside them. Left out, because Node 22 has them wrong for this type: sorting negative
-// numbers, which it takes for large ones, searching for 0 where -0 is, and Atomics, which crash it.
+// neighbours and those just beside them.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -81,6 +80,13 @@ const PROGRAMS = {
     const t = (f) => { try { const r = f(); return ArrayBuffer.isView(r) ? r.constructor.name + '[' + r.join() + ']' : String(r); } catch (e) { return e.name + ': ' + e.message; } };
     const a = () => new Float16Array([1.1, -0, NaN, 70000, 3, 2.5]);
     const show = (x) => [...x].map((v) => Object.is(v, -0) ? '-0' : String(v)).join();
+    const signed = new Float16Array([1.5, -0, NaN, -Infinity, 0, -2]);
+    console.log(show(signed.toSorted()), signed.indexOf(0), signed.lastIndexOf(-0), show(signed.sort()));
+    const zero = Float16Array.of(-0);
+    console.log(zero.indexOf(0), zero.lastIndexOf(0), zero.includes(0));
+    for (const op of ['load', 'store', 'add', 'sub', 'and', 'or', 'xor', 'exchange', 'compareExchange', 'wait', 'waitAsync', 'notify']) {
+      try { console.log(op, Atomics[op](signed, 0, 1, 2)); } catch (e) { console.log(op, e.name); }
+    }
     console.log(show(a()), show(a().fill(9, 1, 2).sort()), show(a().fill(9, 1, 2).toSorted()), show(a().reverse()), show(a().toReversed()), show(a().with(1, 0.1)), show(a().map((x) => x / 3)), show(a().filter((x) => x > 2)));
     console.log(show(a().fill(0.1)), show(a().fill(0.1, 2, 4)), show(a().slice(1, 4)), show(a().subarray(2)), show(a().copyWithin(0, 3)), a().includes(NaN), a().indexOf(NaN), a().indexOf(1.1), a().indexOf(Math.f16round(1.1)), a().lastIndexOf(3), a().includes(3));
     const s = a(); s.set([0.1, '7', null, true], 1); console.log(show(s)); s.set(new Float32Array([1 / 3, 1e9])); console.log(show(s)); s.set(new Uint8Array([255, 1]), 4); console.log(show(s)); s.set(s.subarray(0, 4), 2); console.log(show(s));
@@ -88,7 +94,9 @@ const PROGRAMS = {
     console.log(a().reduce((x, y) => x + (y || 0), 0), a().at(-1), a().findLast((x) => x < 3), a().join('|'), String(a()), JSON.stringify(a()), a().length, a().byteLength, Object.keys(a()).join());
     const d = (o, k) => { const p = Object.getOwnPropertyDescriptor(o, k); return p && [typeof p.value, p.value?.name, p.value?.length, p.writable, p.enumerable, p.configurable].join(); };
     console.log(d(globalThis, 'Float16Array'), d(Math, 'f16round'), d(DataView.prototype, 'getFloat16'), d(DataView.prototype, 'setFloat16'), d(Float16Array, 'BYTES_PER_ELEMENT'), d(Float16Array.prototype, 'BYTES_PER_ELEMENT'), d(Float16Array.prototype, 'constructor'));
-    console.log(Object.keys(globalThis).includes('Float16Array'), Object.keys(Math).length, Object.keys(DataView.prototype).length, Object.getOwnPropertyNames(DataView.prototype).slice(-2).join(), Object.getOwnPropertyNames(Math).at(-1), Object.getPrototypeOf(Float16Array) === Object.getPrototypeOf(Uint8Array), Object.prototype.toString.call(a()), a() instanceof Float16Array, a() instanceof Float32Array);
+    // BloodJS installs these on host request; V8 creates them with the other numeric methods.
+    // Compare the names themselves independently of the installation order.
+    console.log(Object.keys(globalThis).includes('Float16Array'), Object.keys(Math).length, Object.keys(DataView.prototype).length, Object.getOwnPropertyNames(DataView.prototype).filter(k => k.endsWith('Float16')).join(), Object.getOwnPropertyNames(Math).includes('f16round'), Object.getPrototypeOf(Float16Array) === Object.getPrototypeOf(Uint8Array), Object.prototype.toString.call(a()), a() instanceof Float16Array, a() instanceof Float32Array);
     const b = new ArrayBuffer(5), v = new DataView(b);
     console.log([() => Float16Array(1), () => new Float16Array(b), () => new Float16Array(b, 1), () => new Float16Array(b, 2, 9), () => new Float16Array(b, 2, 1), () => new Float16Array(-1), () => new Float16Array(new BigInt64Array(1)), () => new BigInt64Array(new Float16Array(1)), () => new Float16Array([1n]), () => { const x = a(); x[0] = 1n; }, () => { const x = a(); x[0] = Symbol(); }, () => Math.f16round(1n), () => Math.f16round(Symbol()), () => v.getFloat16(4), () => v.setFloat16(-1, 1), () => v.setFloat16(0, 1n), () => v.setFloat16(3, 1.1), () => v.getFloat16(3), () => v.getFloat16(3, true), () => a().set([1], 9), () => a().set(new BigInt64Array(1))].map(t).join('\\n'));
     class Sub extends Float16Array { sum() { return this.reduce((x, y) => x + y, 0); } }
@@ -134,7 +142,7 @@ try {
   for (const [name, source] of Object.entries(PROGRAMS)) {
     const file = path.join(dir, "program.js");
     writeFileSync(file, `"use strict";\n${source}`);
-    const want = run(process.execPath, ["--js-float16array", file]);
+    const want = run(process.execPath, [file]);
     const limits = ["--max-steps", "20000000000", "--max-mem", String(name === "memory comes back" ? 2_000_000 : 256 * 1024 * 1024), "--deadline-ms", "500000"];
     const ways = [["--jitless"], [], ...(name === "methods" ? [["--gc-stress"]] : [])];
     for (const way of ways) assert.equal(run(bin, [...way, ...limits, file]), want, `${name} ${way}`);

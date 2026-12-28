@@ -1,5 +1,7 @@
 # BloodJS benchmarks
 
+Use Node 26.15.1 (V8 14.6.202.34-node.59) for new comparisons. Verify it with `node tools/check-node.mjs`. The historical Node 22.22 results below use V8 12.4; their patch versions were not recorded.
+
 The published tables below were measured on 25 December 2026 with `bloodjs` 0.5.0 and `bloodjs-jit` 0.4.0, on rented Linux x86-64 machines (4 cores of an AMD EPYC). Every table has a script that reproduces it. Times are in **µs**, lower is faster. A ratio below 1 means BloodJS was slower.
 
 The machines are shared, so ratios move with what else runs on them. For table 1, a second run gave 3.14× against QuickJS instead of 3.45×. A run while the machine was busy gave 5.36×, which we don't use.
