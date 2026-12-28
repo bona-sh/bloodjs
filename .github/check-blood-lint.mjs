@@ -8,6 +8,7 @@ const expected = new Set([
   'warning unwired_export bloodjs.lex',
   'warning unwired_export bloodjs.Vm.ask_for_jobs',
   'warning unwired_export bloodjs.Vm.capture_call_sites',
+  'warning unwired_export bloodjs.Vm.compile_source_module',
   'warning unwired_export bloodjs.Vm.error_place',
   'warning unwired_export bloodjs.Vm.set_stack_formatter',
   'warning unwired_export bloodjs.Vm.debug_end',
