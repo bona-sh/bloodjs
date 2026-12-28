@@ -25,6 +25,14 @@ export function workspace(members) {
   return `Workspace {\n    members: ${JSON.stringify(members)}\n    toolchain: "${pin}"\n}\n`;
 }
 
+/** Put a package `bloodjs` in the folder `to`. Blood finds a path dependency only inside one workspace, so it is a copy. */
+export function copyEngine(to) {
+  for (const f of readdirSync(ROOT)) {
+    if (/.\.blood$/.test(f) && !/^(package|workspace)\.blood$|_tests\.blood$/.test(f)) copyFileSync(join(ROOT, f), join(to, f));
+  }
+  writeFileSync(join(to, 'package.blood'), 'Package {\n    name: "bloodjs"\n}\n');
+}
+
 async function pool(items, width, fn) {
   const out = new Array(items.length);
   let next = 0;
@@ -261,15 +269,11 @@ async function runWasm(kernels, dir, blood, opt) {
 export async function check(kernels, { bin, dir, blood = 'blood', opt = '3', wasm = false, keep = false }) {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(join(dir, 'js'), { recursive: true });
-  // Blood finds a path dependency only inside one workspace, so the engine's sources are copied in
   const engine = join(dir, 'bloodjs');
   const pkg = join(dir, 'aotcheck');
   mkdirSync(engine);
   mkdirSync(pkg);
-  for (const f of readdirSync(ROOT)) {
-    if (/.\.blood$/.test(f) && !/^(package|workspace)\.blood$|_tests\.blood$/.test(f)) copyFileSync(join(ROOT, f), join(engine, f));
-  }
-  writeFileSync(join(engine, 'package.blood'), 'Package {\n    name: "bloodjs"\n}\n');
+  copyEngine(engine);
   writeFileSync(join(dir, 'workspace.blood'), workspace(['bloodjs', 'aotcheck']));
   const width = Math.max(2, Math.min(8, cpus().length >> 1));
   const refused = [];
