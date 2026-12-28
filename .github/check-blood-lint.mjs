@@ -13,6 +13,7 @@ const expected = new Set([
   'warning unwired_export bloodjs.Vm.mark_worker_buffer',
   'warning unwired_export bloodjs.Vm.error_place',
   'warning unwired_export bloodjs.Vm.set_stack_formatter',
+  'warning unwired_export bloodjs.Vm.debug_async',
   'warning unwired_export bloodjs.Vm.debug_end',
   'warning unwired_export bloodjs.Vm.debug_find',
   'warning unwired_export bloodjs.Vm.debug_frame',
