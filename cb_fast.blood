@@ -156,10 +156,7 @@ priv fn short_array_cb(mut vm: Vm, protos: [RuntimeProto], recv: u64, key: u32, 
     let pid: u64 = vm.closures[cid].proto_id.to_u64()
     if pid >= protos.len() { return VAL_TDZ }
     let p: view RuntimeProto = protos[pid]
-    if p.opt_flags & PFLAG_CB_OK == 0u8 {
-        return forwarded_array_cb(vm, protos, p, recv, key, args, len)
-    }
-    if p.has_rest || p.is_async || p.gen != GEN_NONE
+    if p.opt_flags & PFLAG_CB_OK == 0u8 || p.has_rest || p.is_async || p.gen != GEN_NONE
         || !p.captured_params.is_empty() || p.code.len() > MAX_INLINE_CB || p.max_regs > 16u8 { return VAL_TDZ }
     for w in p.code { if dec_op(w) == OP_SET_UPVAL { return VAL_TDZ } }
     let reduce: bool = key == vm.wk.reduce
@@ -185,58 +182,50 @@ priv fn short_array_cb(mut vm: Vm, protos: [RuntimeProto], recv: u64, key: u32, 
     if reduce { acc } else { val_bool(!some) }
 }
 
-/// A callback that forwards its parameters to a function and returns the
-/// result. Decode the register moves just once, without retaining a target:
-/// the function and its captured cells may be different at every index.
+/// Decode parameter moves once per job. Commit each result before fetching
+/// the next arguments. On refusal those arguments are ready for the ordinary
+/// callback frame, even if an earlier element came from a getter.
 @inline(never)
-priv fn forwarded_array_cb(vm: Vm, protos: [RuntimeProto], p: RuntimeProto, recv: u64, key: u32, args: [u64], len: u64) -> u64 {
-    if p.opt_flags & PFLAG_PLAIN == 0u8 || p.gen != GEN_NONE || p.max_regs > 16u8 || p.code.len() > MAX_INLINE_CB
-        || vm.step_budget != 0u64 || vm.deadline_ns != 0u64 || vm.interrupt_fn.is_some()
-        || vm.frames.len() + 1u64 >= vm.frame_limit { return VAL_TDZ }
+priv fn forwarded_array_cb(mut vm: Vm, pid: u64, cid: u64, mut job: CbJob, mut args: [u64; 4]) -> bool fails { JsError } {
+    if vm.no_fast_paths || vm.gc_stress || vm.closures[cid].vm_ctx_id != NO_PID
+        || vm.protos[pid].opt_flags & PFLAG_PLAIN == 0u8 || vm.protos[pid].gen != GEN_NONE
+        || vm.protos[pid].max_regs > 16u8 || vm.protos[pid].code.len() > MAX_INLINE_CB { return false }
     let src: [u64; 16] = [4u64; 16]
-    for i in 0u64..std.num.min(p.param_count.to_u64(), 4u64) { src[i] = i }
-    for pc in 0u64..p.code.len() {
-        let ins: u64 = p.code[pc]
+    for i in 0u64..std.num.min(vm.protos[pid].param_count.to_u64(), 4u64) { src[i] = i }
+    for pc in 0u64..vm.protos[pid].code.len() {
+        let ins: u64 = vm.protos[pid].code[pc]
         let (a, b) = (dec_a(ins), dec_b(ins))
-        if a >= 16u64 || b >= 16u64 { return VAL_TDZ }
+        if a >= 16u64 || b >= 16u64 { return false }
         if dec_op(ins) == OP_MOVE { src[a] = src[b]; continue }
-        if dec_op(ins) != OP_CALL || pc + 1u64 >= p.code.len() { return VAL_TDZ }
-        let ret: u64 = p.code[pc + 1u64]
+        if dec_op(ins) != OP_CALL || pc + 1u64 >= vm.protos[pid].code.len() { return false }
+        let ret: u64 = vm.protos[pid].code[pc + 1u64]
         let (start, argc) = (dec_imm(ins).to_u64(), dec_c(ins))
-        if dec_op(ret) != OP_RET || dec_a(ret) != a || start + argc > 16u64 { return VAL_TDZ }
-        let reduce: bool = key == vm.wk.reduce
-        let some: bool = key == vm.wk.some
-        let acc: u64 = if args.len() > 1u64 { args[1] } else { VAL_TDZ }
-        let aid: u64 = as_id(recv).to_u64()
-        for i in 0u64..len {
-            let item: u64 = vm.arrays[aid].elems[i]
-            if item == VAL_TDZ { return VAL_TDZ }
-            if reduce && acc == VAL_TDZ { acc = item; continue }
-            let inputs: [u64; 5] = if reduce { [acc, item, val_int(i.to_i32()), recv, VAL_UNDEFINED] }
-                else { [item, val_int(i.to_i32()), recv, VAL_UNDEFINED, VAL_UNDEFINED] }
-            let value: u64 = array_leaf(vm, protos, inputs[src[b]], inputs, src[start..start + argc])
-            if value == VAL_TDZ { return VAL_TDZ }
-            if reduce { acc = value } else if vm.is_truthy(value) == some { return val_bool(some) }
+        if dec_op(ret) != OP_RET || dec_a(ret) != a || start + argc > 16u64 || src[b] >= 4u64 { return false }
+        while vm.step_budget == 0u64 && vm.deadline_ns == 0u64 && vm.interrupt_fn.is_none()
+            && vm.frames.len() + 1u64 < vm.frame_limit {
+            let value: u64 = array_leaf(vm, args[src[b]], args, src[start..start + argc])
+            if value == VAL_TDZ { return false }
+            if take_result(mut vm, mut job, value) || next_args(mut vm, mut job, mut args)? == 0u64 { return true }
         }
-        return if reduce { acc } else { val_bool(!some) }
+        return false
     }
-    VAL_TDZ
+    false
 }
 
 /// Interpret prepared code directly. Only local registers can change, and
 /// no operation may allocate, coerce objects, call user code or jump back.
 @inline(never)
 @overflow(wrap)
-priv fn array_leaf(vm: Vm, protos: [RuntimeProto], fun: u64, inputs: [u64; 5], src: [u64]) -> u64 {
+priv fn array_leaf(vm: Vm, fun: u64, inputs: [u64; 4], src: [u64]) -> u64 {
     if !is_fn(fun) || is_native_fn(fun) { return VAL_TDZ }
     let cid: u64 = as_id(fun).to_u64()
     if cid >= vm.closures.len() || !vm.closures[cid].alive || vm.closures[cid].vm_ctx_id != NO_PID { return VAL_TDZ }
     let pid: u64 = vm.closures[cid].proto_id.to_u64()
-    if pid >= protos.len() { return VAL_TDZ }
-    let p: view RuntimeProto = protos[pid]
+    if pid >= vm.protos.len() { return VAL_TDZ }
+    let p: view RuntimeProto = vm.protos[pid]
     if p.opt_flags & PFLAG_PLAIN == 0u8 || p.gen != GEN_NONE || p.max_regs > 16u8 || p.code.len() > MAX_INLINE_CB { return VAL_TDZ }
     let r: [u64; 16] = [VAL_UNDEFINED; 16]
-    for i in 0u64..std.num.min(src.len(), p.param_count.to_u64()) { r[i] = inputs[src[i]] }
+    for i in 0u64..std.num.min(src.len(), p.param_count.to_u64()) { if src[i] < 4u64 { r[i] = inputs[src[i]] } }
     let pc: u64 = 0u64
     while pc < p.code.len() {
         let ins: u64 = p.code[pc]
