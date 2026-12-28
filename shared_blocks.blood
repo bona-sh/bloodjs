@@ -29,7 +29,7 @@ priv linear struct BlockGroup {
     slots: Vec<BlockSlot>
     free: u64
     available: u64
-    queue: Vec<BlockWaiter>
+    queue: Vec<Option<BlockWaiter>>
     serial: u64 = 0u64
 }
 
@@ -51,8 +51,24 @@ priv fn is_block(v: u64) -> bool {
     (v & 0xFFFF_FFFF_0000_0000u64) == (TAG_TA | (BLOCK_STORE << 32u64))
 }
 
+/// Memory for the `SharedArrayBuffer`s of VMs on several threads, with a budget of bytes and of blocks for all of
+/// them together. Give each thread its own handle with `share`, and `release` every handle.
+pub linear struct SharedMemory {
+    priv group: std.sync.Shared<std.sync.Mutex<BlockGroup>>
+}
+
+pub fn SharedMemory.new(limit: u64, count: u64) -> SharedMemory { SharedMemory { group: block_group(limit, count) } }
+
+pub fn SharedMemory.share(m: SharedMemory) -> SharedMemory { SharedMemory { group: m.group.share() } }
+
+pub fn SharedMemory.release(move m: SharedMemory) {
+    let SharedMemory { group } = move m
+    release_group(move group)
+}
+
 // Scope the group to the whole life of the VM. No thread shares a VM or
-// its hot box. The only object shared by agents is the group mutex.
+// its hot box. The only objects shared by agents are the group mutex and,
+// for the waiters of waitAsync, the mailbox of a VM.
 /// Run a fresh VM with external SharedArrayBuffer storage. Both budgets
 /// belong to this invocation. No worker transport is enabled. Keep the VM
 /// and all its handles inside the callback.
@@ -62,24 +78,41 @@ pub fn with_shared_blocks<R>(limit: u64, count: u64, run: (mut Vm) -> R from {} 
     with_block_vm<R>(group, run)?
 }
 
-priv fn with_block_vm<R>(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, run: (mut Vm) -> R from {} fails E) -> R fails { JsError, E } {
+priv fn with_block_vm<R>(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, run: (mut Vm) -> R from {} fails E, move waker: Option<std.sys.Waker> = .None) -> R fails { JsError, E } {
     let vm = Vm.new()
-    let key = install_group(group)?
-    vm.block_key = key
+    join_group(mut vm, group, move waker)?
     defer close_group_vm(mut vm)
-    let _ = sab_proto(mut vm)?
     run(mut vm)?
 }
 
 /// Like with_shared_blocks, with a sandbox host for synchronous bindings.
 pub fn with_shared_host<R>(limit: u64, count: u64, run: (mut SandboxHost) -> R from {} fails E) -> R fails { JsError, E } {
-    let group = block_group(limit, count)
-    defer release_group(move group)
+    let memory = SharedMemory.new(limit, count)
+    defer memory.release()
     let h = SandboxHost.new_default()
-    h.vm.block_key = install_group(group)?
+    h.run_with_shared_memory<R>(memory, .None, run)?
+}
+
+/// Run a host that has not run a script yet, with its `SharedArrayBuffer`s in `memory`. When `run` returns, the VM
+/// has left the memory and its pending waits are withdrawn: only drop it then. `waker` is woken from other threads
+/// when `Vm.settle_waits` has something to do, without a lock held, perhaps still after `run` has returned.
+pub fn SandboxHost.run_with_shared_memory<R>(mut h: SandboxHost, memory: SharedMemory, move waker: Option<std.sys.Waker>,
+    run: (mut SandboxHost) -> R from { run } fails E) -> R fails { JsError, E } {
+    join_group(mut h.vm, memory.group, move waker)?
     defer close_group_vm(mut h.vm)
-    let _ = sab_proto(mut h.vm)?
     run(mut h)?
+}
+
+priv fn join_group(mut vm: Vm, group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, move waker: Option<std.sys.Waker>) fails { JsError } {
+    vm.inbox_key = install_inbox(move waker)?
+    vm.block_key = install_group(group) catch {
+        e => {
+            release_inbox(std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<AsyncInbox>>>(vm.inbox_key))
+            fail e
+        },
+    }
+    errdefer close_group_vm(mut vm)
+    let _ = sab_proto(mut vm)?
 }
 
 priv fn install_group(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>) -> u64 fails { JsError } {
@@ -94,6 +127,7 @@ priv fn install_group(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>) -> u64
 }
 
 priv fn close_group_vm(mut vm: Vm) {
+    close_async_waits(mut vm)
     let s = std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<BlockGroup>>>(vm.block_key)
     for i in 0u64..vm.blocks.len() { if vm.blocks[i].alive { release_block(s, vm.blocks[i].id) } }
     release_group(move s)
@@ -165,7 +199,7 @@ priv fn block_length(vm: Vm, i: u64) -> u64 {
 priv fn block_group(limit: u64, count: u64) -> std.sync.Shared<std.sync.Mutex<BlockGroup>> {
     let slots: Vec<BlockSlot> = Vec.with_capacity(count)
     for i in 0u64..count { slots.push(BlockSlot { bytes: BlockBytes { locked_octets: [] }, next: i + 1u64 }) }
-    std.sync.Shared.new_mutex(BlockGroup { slots: move slots, free: 0u64, available: limit, queue: Vec.with_capacity(WAIT_LIMIT) })
+    std.sync.Shared.new_mutex(BlockGroup { slots: move slots, free: 0u64, available: limit, queue: Vec.with_capacity(16u64) })
 }
 
 // Reserve both budgets before allocating bytes. A slot with no refs and
@@ -253,6 +287,7 @@ priv fn retain_block(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: Blo
 }
 
 priv fn release_block(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: BlockId) {
+    let waited = false
     // Move the allocation out. Its destructor runs after with_mutex returns.
     let retired = std.sync.Shared.with_mutex<BlockGroup, BlockBytes>(group) { mut g =>
         let i = id.slot
@@ -260,6 +295,7 @@ priv fn release_block(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: Bl
         g.slots[i].refs -= 1u64
         let empty = BlockBytes { locked_octets: [] }
         if g.slots[i].refs != 0u64 { return empty }
+        waited = !g.queue.is_empty()
         g.available += g.slots[i].maximum
         if g.slots[i].generation < std.u64.MAX {
             g.slots[i].next = g.free
@@ -269,6 +305,7 @@ priv fn release_block(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: Bl
         move empty
     }
     let _ = retired
+    if waited { lose_waiters(group, id) }
 }
 
 // One critical section for an entire scalar, including overlapping
