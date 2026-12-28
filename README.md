@@ -511,6 +511,105 @@ export const systems = [{
 
 The output is Blood source. Add it to a Blood package, call `aot_step` from a function you `@export`, and build it for any target Blood supports. We've built it for macOS, iOS, Linux x64, and Wasm.
 
+Compile a whole script into a program of its own (**experimental**, not in a release yet):
+
+```js
+// calc.js
+'use strict';
+function twice(x) { return x * 2; }
+const answer = twice(20) + 2;
+console.log(answer);
+```
+
+```sh
+# In your clone of BloodJS. The new package has to be outside of it.
+mkdir ../calc
+cat > ../calc/package.blood <<EOF
+Package {
+    name: "aot_program"
+    toolchain: "0.0.25"
+    deps: [Dep { name: "bloodjs", caps: [], source: .Git { url: "file://$PWD", rev: "$(git rev-parse HEAD)" } }]
+}
+EOF
+./bloodjs --aot-program calc.js -o ../calc/main.blood
+cd ../calc
+blood pkg lock                              # once, and after a change of `rev`
+blood build aot_program.main -o calc
+./calc                                      # 42
+```
+
+Keep the package name `aot_program`, and let `rev` name the commit that your `bloodjs` was built from: the program uses its code for printing numbers.
+
+- **What it takes:** a strict script of at most 8 KB, made of functions over numbers (inside them also constant objects of numbers), `const` numbers computed from them, and one `console.log(number)` at the end. The program prints what Node prints, `-0` included.
+- **Anything else is refused:** the command says why, exits with code 1, and leaves the output file as it was. It never runs the script, in the VM or otherwise. To run it in the VM, call `bloodjs` without this option.
+- **Only for scripts you trust:** the program has no step, memory, or time limit. So `--aot-program` refuses `--max-steps` and every other limit, in all its modes. As shown here it takes only `-o`. You can add one of the two options below, `--fresh-node` or `--fresh-node-timed`, but not both.
+
+`--fresh-node` lets it take one more kind of script: functions put into an object, of which the last line calls one. The rest of the setup stays the same:
+
+```js
+// sums.js
+var sums = {};
+sums.odd = function () { var n = 0; for (var i = 1; i < 100; i += 2) { n += i } return n };
+console.log(sums.odd());   // 2500
+```
+
+```sh
+./bloodjs --aot-program --fresh-node sums.js -o ../calc/main.blood
+```
+
+With this option **you promise what the compiler cannot see**. If any of it is not so, the program can print something else than the script would:
+
+- The script runs once, as a classic script (not a module), in a new Node process of its own. Nothing ran there before it, such as a `--require`, and nothing else looks at it or calls into it.
+- Its top-level names are private to it: nothing on the global object or in a wrapper has the same names.
+- `console` and `performance` are those of Node, and reading them or their `log` and `now` has no effect. The built-in prototypes are unchanged.
+
+The function that is called takes no arguments and computes one number from its own variables. The others are checked for syntax but left out. The script can have at most 64 KB. **Loops are not metered:** a loop that never ends in the script never ends in the program, and nothing stops it.
+
+Both fresh modes support one closed registry function with directly self-recursive numeric helpers. Helpers may read immutable numbers from their enclosing functions. Mutual recursion is refused.
+
+**Compiled host limit:** each registry invocation allows 64 simultaneous calls, counting the registry function itself and all active helpers. Node can accept deeper calls. Exceeding this limit stops the compiled program with exit code 1 and `Error: nested call depth exceeded` on stderr. Earlier output remains. There is no fallback to the VM and no replay.
+
+Runtime is unbounded. The depth limit counts active calls only. Branching recursion can make exponentially many calls without exceeding it.
+
+`--fresh-node-timed` takes its place for scripts that do several things in order: call functions that call each other, print numbers with `console.error` anywhere and `console.log` outside of functions, read `performance.now()`, and stop with an `Error`:
+
+```js
+// steps.js
+var start = performance.now(), steps = {};
+steps.half = function (x) { if (x < 1) throw Error('too small'); return x / 2 };
+function run(n) { for (var i = 1; i < n; i++) console.error(steps.half(i)); return n }
+console.log(run(3));                       // 3, after 0.5 and 1 on stderr
+console.error(performance.now() - start);  // some milliseconds
+```
+
+```sh
+./bloodjs --aot-program --fresh-node-timed steps.js -o ../calc/main.blood
+```
+
+You promise all of the above, and more:
+
+- The global `Error` and how it captures a stack are untouched, and nothing handles or watches uncaught exceptions.
+- `performance.now`, `console.log`, and `console.error` are Node's own, and looking them up has no effect.
+- Both output streams work. If stderr cannot be written, **the program stops there with an error, while Node goes on**.
+- The clock of the system never goes back.
+
+The program differs from Node in two things you can see. `performance.now()` counts milliseconds from the start of the program, not of Node, and with another resolution, so only differences between two reads mean something. And for an uncaught `Error`, stderr gets `Error: ` and the message, without the place in the script and the stack. The exit code is 1, as in Node. The throw has to be `if (…) throw Error('text')` in a function.
+
+Loops and calls are not metered here either, so this too is **only for scripts you trust**. Use one of the two options, not both. `bloodjs` never tries the other, and each takes some scripts that the other refuses.
+
+With either option, if there is no program, the exit code is 1, the output file stays as it was, and nothing has run. `bloodjs` does not try another way by itself. The start of stderr says why:
+
+| Stderr starts with | Meaning |
+|---|---|
+| `AOT_UNSUPPORTED:` | The script is valid, but there is no native program for it. |
+| `AOT_UNCLASSIFIED:` | The parser refuses the script, which may still be valid. Ask Node. |
+| `AOT_SYNTAX:` | The script has a syntax error for certain: no JavaScript engine accepts it. |
+| `bloodjs error:` | Something else: wrong options, or a file that cannot be read or written. |
+
+`AOT_SYNTAX` is only said with a proof that does not rest on the parser's refusal, and there are two: brackets that do not match, and one name that `let`, `const`, or `class` declares twice in the same block. A `/` that divides or starts a regular expression ends the search, because the parser can take one for the other: brackets count only before the first of them, and names only in a script without any.
+
+**Every other refusal by the parser is `AOT_UNCLASSIFIED`**, and that includes many real errors, such as a `break` outside of a loop. The parser knows only strict syntax, does not know all of the newest, and refuses HTML-like comments and code that is nested too deeply. Without one of the two options, refusals have no such prefix.
+
 Build the JIT for your machine and run its benchmarks:
 
 ```sh

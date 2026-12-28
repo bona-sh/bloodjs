@@ -63,13 +63,115 @@ the isolated Blood package live under `.work/` for the duration of a run.
   different rounding. Agreement does not imply identical intermediate state
   or array contents.
 
-`--compiler` probes only the one-shot general/tool sources with `--aot`.
+By default `--compiler` probes the one-shot general/tool sources with `--aot`.
 `refused` requires a `JsError.Compile` diagnostic starting with `AOT:`, exit 1
 and no output artifact. Syntax errors and other compiler errors fail the run.
-Emission alone is `emitted-unverified`: there is no general executable path
-yet. Unrequested paths are `unprobed`. Only validated compiled kernels count
+Emission alone is `emitted-unverified`. Unrequested paths are `unprobed`.
+Only validated compiled kernels count
 as `native`. `fallback` stays zero because this runner never substitutes VM,
 JIT or Node for AOT. No AOT timing is assigned to unsupported cases.
+
+## Optional fresh native general programs
+
+Requires a compiler supporting `--aot-program --fresh-node`. For example:
+
+```sh
+node benchmarks/scoreboard/score.mjs --compiler ./.cache/score-bloodjs --fresh-native --native --smoke > .cache/fresh.jsonl
+```
+
+`--fresh-native` replaces the legacy probe for all 28 general rows. Tools
+keep their probe and `--native` independently controls the nine kernels.
+Node and the compiler receive the same `script(name, false)` file. Each
+successful emission builds in its own workspace with the repository pin
+and the engine copied by the conformance harness. Each engine runs once
+before sampling. Node must match the fixture; native preflight and every
+timed process must match Node's exit status and raw stdout and stderr.
+Only `native-fresh` earns `fresh.native` times. General warm runs remain
+Node-only unless `--warm-native` is also set.
+
+Exit 1 with stderr starting `AOT_UNSUPPORTED:`, `AOT_UNCLASSIFIED:` or
+`AOT_SYNTAX:`, empty stdout and no artifact records `unsupported`,
+`unclassified` or `syntax` respectively. Keep all three counts separate
+and report native coverage out of 28. Other failures invalidate the run.
+
+Run from a clean Git checkout. The environment distinguishes the checkout
+HEAD (`sourceRevision`) from the frozen corpus (`revision`) and identifies
+the supplied compiler by `compilerSha256`. HEAD omits uncommitted changes.
+`generalFresh` records build arguments, process counts and `buildControls`.
+For Blood version checks and builds, the runner sets `BLOOD_OBJ_CACHE=0`
+and unsets `BLOOD_TOOLCHAIN`, `BLOOD_TOOLCHAIN_ACTIVE` and `BLOOD_CPU`
+(`null` in JSON). It requires `blood --version` to match the workspace pin
+before building with `--opt 3 --lto thin`.
+
+Each general row records one compiler invocation (`emitMs`, including
+refusals) and zero or one Blood builds (`buildMs` when built), with source
+and emission digests and the Blood version when built. Both costs are
+single wall-time observations in ms, even in a nine-round run. They exclude
+workspace setup and version checks. OS file caches may be warm. Smoke
+checks correctness and sampling with one pair per engine; it cannot
+establish performance or build-time stability. Compare execution costs
+per row only; never extrapolate an overall speedup from the supported subset.
+
+## Optional warm native general programs
+
+Use the same clean checkout, pinned tools and release compiler as above:
+
+```sh
+node benchmarks/scoreboard/score.mjs --compiler ./.cache/score-bloodjs --warm-native --warm-export .cache/candidates --smoke > .cache/candidates.jsonl
+```
+
+`--warm-native` independently sends all 28 exact `script(name, true)` files
+to `--aot-program --fresh-node-timed`. Combine with `--fresh-native` or
+`--native` as needed. Fresh probes, tools and kernels retain their existing
+behavior. Look for `warmAot` on general rows and `warmCoverage` (total 28)
+on the 40-row completion record. The same refusal categories, isolated
+builds, pin, build controls and separate emission/build costs apply.
+Each Node and native preflight and sample must exit zero, print the exact
+fixture bytes including LF and write only one finite positive decimal
+ns/call value with LF to stderr. Samples convert that value to µs/call.
+
+Output parity alone earns `work-unverified`. Native runs once for preflight;
+its time is discarded. Only Node gets samples. Optional `--warm-export`
+creates a new directory with `<name>/script.cjs` and `<name>/program` for
+each built candidate. Keep the JSONL with their SHA-256 digests.
+
+**Independent verification is external.** A trusted reviewer must trace
+the exported executable separately, check both file hashes against the row,
+and verify actual workload execution and comparisons against the initial
+result on the correct sides of the timer. The first call establishes the
+result. Count completed operations, including inlined code; loop trips,
+printed values and counters from the candidate alone are insufficient.
+If that cannot be established, omit the report. No tracer is bundled.
+
+In a separate reviewed directory, retain the nonempty raw trace as
+`<name>.trace` and a UTF-8 `<name>.json` with exactly these fields
+(replace placeholders with the row name and lowercase SHA-256 hex):
+
+```json
+{
+  "schema": "warm-trace-v1", "name": "<name>",
+  "sourceSha256": "<script.cjs digest>", "executableSha256": "<program digest>",
+  "traceSha256": "<raw trace digest>",
+  "warmupCalls": 100, "timedCalls": 200, "warmupChecks": 99, "timedChecks": 200
+}
+```
+
+```sh
+node benchmarks/scoreboard/score.mjs --compiler ./.cache/score-bloodjs --warm-native --warm-evidence .cache/reviewed > .cache/warm.jsonl
+```
+
+Export and evidence require separate runs, `--warm-native`, and nonempty
+paths. The evidence directory is read at the top level only. Entries other
+than recognized general row reports and their matching traces (including
+orphan traces) are ignored and listed in `generalWarm.ignoredEntries` in
+the environment record. Reports are loaded before
+execution. The runner trusts their provenance and interpretation; it checks
+hashes and counts but cannot authenticate reviewers or interpret raw traces.
+Run without tracing or instrumentation. Each candidate is rebuilt; even a
+nondeterministic change in binary bytes invalidates the evidence. A malformed
+or stale report for a corpus row aborts the run. Missing reports leave those
+rows unverified. Only `native-warm` rows include `warm.native` paired samples,
+A/A and report/trace identities. Archive the reviewed files alongside JSONL.
 
 ## Sampling
 

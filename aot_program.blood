@@ -1,0 +1,166 @@
+namespace bloodjs
+
+// What the offline compiler can do with a script.
+priv enum AotProgram {
+    // Blood source of a program that writes exactly what the script writes to a pipe or file.
+    // Build it as `aot_program.main`, in a package `aot_program` with a path dependency on `bloodjs`.
+    Native { source: str }
+    // A valid script outside the supported subset. Nothing of it has run.
+    Fallback { reason: str }
+}
+
+// Plan a standalone program for a whole classic script: strict functions over Numbers, constants
+// computed from them in order, and one final `console.log(number)`. Any other script that parses is a
+// `Fallback`. A strict script fails with the error of the parser if it has a syntax or early error.
+//
+// The parser knows only strict syntax, also in sloppy scripts: it refuses valid ones such as `var eval`,
+// `010` or `function f(x,x){}`. So its refusal of a script without a proven "use strict" says nothing
+// about validity, and fails with `JsError.Compile` and PROGRAM_UNCLASSIFIED in front instead. So does
+// every script with an HTML-like comment (`<!--`, or `-->` at the start of a line): the parser takes
+// these for operators, so neither its yes nor its no counts.
+//
+// Assigning to a call, `f() = 1`, is an early error here as the standard says; V8 only throws once it runs.
+// Known gap: `await / x` with a variable `await` is refused as a syntax error, as the lexer reads a regex.
+//
+// Trusted offline compilation only. The program has no step, time or memory limits, so it must never
+// replace execution under those of a sandbox. `name` only labels the source.
+priv fn plan_aot_program(name: str, src: str) -> AotProgram fails { JsError } {
+    let (ast, _) = program_classify(src)?
+    let source = aot_program(name, src.len(), move ast) catch {
+        JsError.Compile { msg } => return .Fallback { reason: msg }
+        e => fail e
+    }
+    .Native { source }
+}
+
+// Keep parse and early errors outside the lowering catch: early errors can
+// themselves be JsError.Compile. Also return the independent directive proof.
+priv fn program_classify(src: str) -> (Ast, bool) fails { JsError } {
+    // If the lexer fails, the tokens before the error remain
+    let lx = LexWork { tokens: [], strings: [], tpl_depths: [] }
+    let whole = (try lex_into(src, mut lx)).is_ok()
+    if program_has_html_comment(src, lx.tokens) { fail js_compile_err("$PROGRAM_UNCLASSIFIED: HTML-like comment") }
+    let ast = program_parse(src) catch {
+        e => fail if program_is_strict(src, lx.tokens, whole) { e } else { js_compile_err("$PROGRAM_UNCLASSIFIED: $e") }
+    }
+    (ast, program_is_strict(src, lx.tokens, whole))
+}
+
+priv const PROGRAM_UNCLASSIFIED: str = "AOT: the parser cannot tell if this script is valid"
+
+priv fn program_parse(src: str) -> Ast fails { JsError } {
+    // As indirect eval: a script, where `return` and `export` are errors at the top. It is sloppy until
+    // its own directive says otherwise.
+    let ast = parse_within(src, NO_COMPILE_LIMITS, false, true, true, ScriptMode { sloppy: true, natives: false, track: false })?
+    validate_early_errors(ast)?
+    ast
+}
+
+priv fn program_has_html_comment(src: str, tokens: [Token]) -> bool {
+    for i in 0..tokens.len() {
+        let rest = src[tokens[i].start.to_u64()..src.len()]
+        if rest.starts_with("<!--") || ((i == 0 || tokens[i].has_newline_before) && rest.starts_with("-->")) { return true }
+    }
+    false
+}
+
+// Does the script surely begin with a "use strict" directive? `whole` says whether these are all its
+// tokens. The parser's own check takes `"use strict" + 1` for one; this needs to see the statement end.
+priv fn program_is_strict(src: str, tokens: [Token], whole: bool) -> bool {
+    let i: u64 = 0
+    while i < tokens.len() && tokens[i].kind == .Str {
+        let text = tok_text(src, tokens[i])
+        let found = text == "'use strict'" || text == "\"use strict\""
+        i += 1
+        if i == tokens.len() { return found && whole }
+        let next = tokens[i]
+        // As `Parser.end_stmt`, but a new line only ends what the next token cannot continue
+        let ends = next.kind is .Semi | .RBrace | .Eof || (next.has_newline_before && !program_continues(next.kind))
+        if !ends { return false }
+        if found { return true }
+        if next.kind == .Semi { i += 1 }
+    }
+    false
+}
+
+// Can `k` follow a complete string literal in the same expression? `++` and `--` cannot from a new line.
+priv fn program_continues(k: TokKind) -> bool {
+    bin_prec(k) > 0 || tok_to_assign_op(k).is_some()
+        || k is .Question | .Comma | .LParen | .LBracket | .Dot | .OptChain | .TplNoSub | .TplHead
+}
+
+// Names a host gives to scripts or to the wrapper around them. Declaring one
+// can change a global, or be an error that only the host reports.
+priv const PROGRAM_HOST_NAMES: [str; 7] = ["require", "module", "exports", "__filename", "__dirname", "process", "global"]
+
+priv fn program_check_name(name: str) fails { JsError } {
+    if is_language_global(name) || in_names(HOST_GLOBALS, name) || in_names(PROGRAM_HOST_NAMES, name) {
+        fail aot_err("script declares the global '$name'")
+    }
+    if name.starts_with(TMP_PREFIX) { fail aot_err("unsupported program binding") }
+}
+
+priv fn aot_program(name: str, size: u64, move ast: Ast) -> str fails { JsError } {
+    if size > 8192 || ast.exprs.len() + ast.stmts.len() > 1024 { fail aot_err("program too large") }
+    let n = ast.root_stmts.len()
+    if n == 0 { fail aot_err("empty program") }
+    let last = ast.root_stmts[n - 1].to_u64()
+    // Its argument takes the place of the call. The scan then sees only the script's own names, so any
+    // other use of `console` is unresolved. A declaration of it is refused below.
+    let output = program_output(ast, last)?
+    ast.stmts[last] = .ExprStmt { expr: output }
+
+    let arities: Vec<u64> = [0]
+    let constants: Vec<u32> = []
+    for i in 0..n - 1 {
+        let sid = ast.root_stmts[i]
+        match ast.stmts[sid.to_u64()] {
+            .ExprStmt { expr } if ast.exprs[expr.to_u64()] is .Str { .. } => {}, // "use strict", or no effect
+            .FuncDecl { name: declared, params, .. } => {
+                program_check_name(declared)?
+                if params.len() > 16 { fail aot_err("too many scalar parameters") }
+                arities.push(params.len())
+            },
+            .VarDecl { kind: .Const, items, .. } => {
+                for item in items { program_check_name(item.name)? }
+                constants.push(sid)
+            },
+            _ => fail aot_err("expected functions, constants and a final console.log"),
+        }
+    }
+
+    let facts = aot_scan(ast)? // refuses sloppy code
+    program_emit(name, ast, facts, arities, constants, output, false)?
+}
+
+priv fn program_emit(name: str, ast: Ast, facts: AotScan, arities: [u64], constants: [u32], output: u32, fresh: bool) -> str fails { JsError } {
+    program_wrap(name, scalar_script(ast, facts, arities, constants, output, fresh)?)
+}
+
+priv fn program_wrap(name: str, script: str) -> str {
+    let source = "// Generated by BloodJS from `${aot_sanitize_comment(name)}`\nnamespace aot_program\n"
+    source.push(script)
+    // console.log keeps the sign of zero, which converting a Number to a string drops
+    source.push("""
+
+        pub fn main() fails { std.sys.IoError } {
+            provide { std.sys.Host } {
+                let v = script()
+                let text = if v == 0.0 && v.to_bits() != 0 { "-0" } else { bloodjs.num_to_js_str(v) }
+                std.sys.Stdio.write_out("$${text}\\n")?
+            }
+        }
+    """)
+    source
+}
+
+// The argument of `console.log(number)`. Whether it is a Number is up to the emitter.
+priv fn program_output(ast: Ast, sid: u64) -> u32 fails { JsError } {
+    if ast.stmts[sid] is .ExprStmt { expr }
+        && ast.exprs[expr.to_u64()] is .Call { callee, args } && args.len() == 1
+        && ast.exprs[callee.to_u64()] is .Member { obj, prop, optional: false } && prop == "log"
+        && ast.exprs[obj.to_u64()] is .Ident { name } && name == "console" {
+        return args[0]
+    }
+    fail aot_err("expected a final console.log of one number")
+}

@@ -1,0 +1,469 @@
+// node --test conformance/aot/program.test.mjs
+//
+// `bloodjs --aot-program FILE -o OUT`, as a user has it: what it writes builds, and does what Node does with the
+// script. For anything else it says no, runs nothing, and leaves every file as it was. With `--fresh-node` or
+// `--fresh-node-timed` it takes more scripts, and the first word of a refusal says what kind it is.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { closeSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import { fixtures, script } from '../../benchmarks/scoreboard/sources.mjs';
+import { copyEngine, findBin, workspace } from './harness.mjs';
+
+const BIN = realpathSync(findBin());
+const GOOD = '"use strict"; function twice(x) { return x * 2 } const answer = twice(20) + 2; console.log(answer)';
+
+function start(cwd, bin, ...args) {
+  // Nothing here takes long, unless it runs a script it should not
+  const { status, signal, error, stdout, stderr } = spawnSync(bin, args, { cwd, encoding: 'utf8', timeout: 20_000 });
+  assert.ok(!error && !signal, `${bin} ${args.join(' ')}: ${error ?? signal}`);
+  return { status, stdout, stderr };
+}
+
+function folder(t, files) {
+  const dir = mkdtempSync(join(tmpdir(), 'bloodjs-program-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
+  return dir;
+}
+
+const contents = (dir) => Object.fromEntries(readdirSync(dir).sort().map((f) => [f, statSync(join(dir, f)).isFile() ? readFileSync(join(dir, f), 'utf8') : null]));
+
+/** The command must fail, say why, and do nothing else. Returns what it said. */
+function refuses(dir, ...args) {
+  const before = contents(dir);
+  const { status, stdout, stderr } = start(dir, BIN, ...args);
+  assert.deepEqual({ status, stdout }, { status: 1, stdout: '' }, args.join(' '));
+  assert.notEqual(stderr, '', args.join(' '));
+  assert.deepEqual(contents(dir), before, args.join(' '));
+  return stderr;
+}
+
+/** Does Node accept this script? Nothing of it runs. */
+function isScript(src) {
+  try {
+    new vm.Script(src);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A folder that builds what is in `app/main.blood`. */
+function project(t) {
+  const dir = folder(t, { 'workspace.blood': workspace(['app', 'bloodjs']) });
+  for (const d of ['app', 'bloodjs']) mkdirSync(join(dir, d));
+  copyEngine(join(dir, 'bloodjs'));
+  writeFileSync(join(dir, 'app/package.blood'), 'Package {\n    name: "aot_program"\n    deps: [Dep { name: "bloodjs", caps: [], source: .Path { path: "../bloodjs" } }]\n}\n');
+  return dir;
+}
+
+/** The program for `script.js` must build. */
+function build(dir, src, ...options) {
+  assert.deepEqual(start(dir, BIN, '--aot-program', ...options, 'script.js', '-o', 'app/main.blood'), { status: 0, stdout: '', stderr: '' }, src);
+  assert.deepEqual(readdirSync(join(dir, 'app')).sort(), ['main.blood', 'package.blood']);
+  const built = spawnSync('blood', ['build', 'aot_program.main', '-o', 'program'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(built.status, 0, `${built.error ?? ''}${built.stdout}${built.stderr}`);
+}
+
+/** The program for `script.js` must build, and do what Node does with the script. Returns what both print. */
+function sameAsNode(dir, src, ...options) {
+  build(dir, src, ...options);
+  const native = start(dir, join(dir, 'program'));
+  assert.equal(native.status, 0, src);
+  assert.deepEqual(native, start(dir, process.execPath, 'script.js'), src);
+  return native.stdout;
+}
+
+test('the built program does what Node does with the script', (t) => {
+  const dir = project(t);
+  // Each replaces the program before it
+  for (const [src, prints] of [
+    [GOOD, '42\n'],
+    ['"use strict"; function neg(x) { return -x } console.log(neg(0))', '-0\n'],
+    ['"use strict"; const third = 1 / 3; console.log(third * 1e21)', '333333333333333300000\n'],
+    ['"use strict"; function area(w) { const box = { w: +w, h: 3 }; return box.w * box.h } console.log(area(1.5))', '4.5\n'],
+    ['"use strict"; const none = 0 / 0; console.log(none)', 'NaN\n'],
+  ]) {
+    writeFileSync(join(dir, 'script.js'), src);
+    assert.equal(sameAsNode(dir, src), prints, src);
+  }
+});
+
+test('scripts that Node refuses are refused, with and without an older output', (t) => {
+  for (const src of ['"use strict"; console.log(1', '"use strict"; console.log(1); const a = 1, a = 2', '"use strict"; console.log(1); function f(x, x) { return x }']) {
+    const dir = folder(t, { 'in.js': src });
+    const node = start(dir, process.execPath, 'in.js');
+    assert.ok(node.status !== 0 && node.stdout === '', src);
+    refuses(dir, '--aot-program', 'in.js', '-o', 'out.blood');
+    writeFileSync(join(dir, 'out.blood'), 'older');
+    refuses(dir, '--aot-program', 'in.js', '-o', 'out.blood');
+  }
+});
+
+test('scripts it does not support are refused without running any of them, and still run without the option', (t) => {
+  for (const src of ['"use strict"; console.log(1); console.log(2)', '"use strict"; console.log("text")', 'console.log(1)', '"use strict"; let n = 0; for (const x of [1, 2]) n += x; console.log(n)']) {
+    const dir = folder(t, { 'in.js': src });
+    refuses(dir, '--aot-program', 'in.js', '-o', 'out.blood');
+    writeFileSync(join(dir, 'out.blood'), 'older');
+    refuses(dir, '--aot-program', 'in.js', '-o', 'out.blood');
+    assert.deepEqual(start(dir, BIN, 'in.js'), start(dir, process.execPath, 'in.js'), src);
+  }
+  // This would show if it ran, with no step limit or with the usual one
+  const dir = folder(t, { 'in.js': '"use strict"; while (true) {} console.log(1)' });
+  assert.doesNotMatch(refuses(dir, '--aot-program', 'in.js', '-o', 'out.blood'), /StepBudget/);
+  assert.match(refuses(dir, '--max-steps', '500', 'in.js'), /StepBudgetExceeded/);
+});
+
+test('no other option goes with it', (t) => {
+  const dir = folder(t, { 'in.js': GOOD, 'other.js': GOOD });
+  const good = ['--aot-program', 'in.js', '-o', 'out.blood'];
+  for (const more of [
+    ['--aot'], ['--aot-wide'], ['--prefix', 'x'], ['--emit-aot-kernels', 'k.blood'], ['--emit-library', 'l.blood'],
+    ['--max-steps', '5000'], ['--max-mem', '9000000'], ['--deadline-ms', '5000'], ['--unlimited'],
+    ['--async'], ['--esm-host'], ['--gc-stress'], ['--jitless'], ['--no-fast-paths'], ['--no-units'], ['--stats'],
+    ['--jit-stats'], ['--jit-explain'], ['--jit-fail-guard', '1'], ['--quick'], ['--suite', 'aot'], ['-e', '1'],
+    ['--aot-program'], ['--aot-program', '--fresh-node'], ['--fresh-node', '--fresh-node'], ['--fresh-node', '--unlimited'], ['--fresh-node', '--max-steps', '5'],
+    ['--fresh-node', '--fresh-node-timed'], ['--fresh-node-timed', '--fresh-node-timed'], ['--aot-program', '--fresh-node-timed'],
+    ['--fresh-node-timed', '--unlimited'], ['--fresh-node-timed', '--deadline-ms', '5000'], ['--fresh-node-timed', '--jitless'], ['-o', 'out2.blood'], ['other.js'], ['--unknown'],
+  ]) {
+    refuses(dir, ...more, ...good);
+    refuses(dir, ...good, ...more);
+  }
+  for (const args of [
+    ['--aot-program'], ['--aot-program', 'in.js'], ['--aot-program', '-o', 'out.blood'], ['--aot-program', 'in.js', '-o'],
+    ['--aot-program', '--unlimited', '--jitless', 'in.js'], ['--aot-program', '-e', '1', '--jitless'],
+    ['--fresh-node', 'in.js'], ['--fresh-node', '-e', '1'], ['--fresh-node', '--aot', 'in.js', '-o', 'out.blood'],
+    ['--fresh-node-timed', 'in.js'], ['--fresh-node-timed', '-e', '1'], ['--fresh-node-timed', '--aot', 'in.js', '-o', 'out.blood'],
+    ['--aot-program', '--fresh-node-timed', 'in.js'], ['--aot-program', '--fresh-node-timed', '-o', 'out.blood'],
+    // As many arguments as it takes, and an output
+    ['--aot-program', '--fresh-node-timed', '--emit-aot-kernels', 'out.blood', 'in.js'],
+    ['--aot-program', '--fresh-node', '--emit-aot-kernels', 'out.blood', 'in.js'], ['--aot-program', '--jitless', 'in.js', '-o', 'out.blood'],
+    ['--aot-program', '--emit-aot-kernels', 'out.blood', 'in.js'], ['--aot-program', '--emit-library', 'out.blood', 'in.js'],
+  ]) refuses(dir, ...args);
+  // The same command alone is fine, in any order
+  assert.equal(start(dir, BIN, '-o', 'out.blood', 'in.js', '--aot-program').status, 0);
+  assert.deepEqual(readdirSync(dir).sort(), ['in.js', 'other.js', 'out.blood']);
+});
+
+test('it never writes over the script, whatever the output is called, nor over what is no file', (t) => {
+  const dir = folder(t, { 'in.js': GOOD });
+  linkSync(join(dir, 'in.js'), join(dir, 'hard.blood'));
+  symlinkSync('in.js', join(dir, 'soft.blood'));
+  mkdirSync(join(dir, 'sub'));
+  for (const out of ['in.js', './in.js', 'sub/../in.js', join(dir, 'in.js'), 'hard.blood', 'soft.blood', 'sub', 'missing/out.blood']) {
+    refuses(dir, '--aot-program', 'in.js', '-o', out);
+  }
+  refuses(dir, '--aot-program', 'soft.blood', '-o', 'in.js');
+  refuses(dir, '--aot-program', 'missing.js', '-o', 'out.blood');
+});
+
+// Written for this test. Only `--fresh-node` takes them
+const REGISTRIES = [
+  [`var sums = {};
+    sums.odd = function () { var n = 0; for (var i = 1; i < 100; i += 2) { n += i } return n };
+    sums.never = function () { while (true) {} };
+    console.log(sums.odd());`, '2500\n'],
+  [`'use strict';
+    const say = typeof console !== 'undefined' ? function (x) { console.log(x) } : print;
+    const zero = {};
+    zero.less = function () { return 0 * -3 };
+    console.log(zero.less());`, '-0\n'],
+  [`var clock = typeof performance !== 'undefined' && performance.now ? function () { return performance.now() } : Date.now;
+    const all = {};
+    all.root = function () { var x = 2; for (var i = 0; i < 6; i++) x = (x + 2 / x) / 2; return x / 1e7 };
+    console.log(all.root());`, '1.414213562373095e-7\n'],
+];
+
+test('--fresh-node: the built program does what Node does with a script of functions in an object', (t) => {
+  const dir = project(t);
+  for (const [src, prints] of REGISTRIES) {
+    writeFileSync(join(dir, 'script.js'), src);
+    // Without the option the same script is refused, in the words for people
+    assert.match(refuses(dir, '--aot-program', 'script.js', '-o', 'out.blood'), /^bloodjs error: /);
+    assert.equal(sameAsNode(dir, src, '--fresh-node'), prints, src);
+  }
+});
+
+test('--fresh-node: the 28 scripts of the scoreboard print what Node prints, or are refused as unsupported', (t) => {
+  const names = Object.keys(fixtures.general);
+  assert.equal(names.length, 28);
+  const dir = project(t);
+  const native = [];
+  for (const name of names) {
+    const src = script(name, false);
+    writeFileSync(join(dir, 'script.js'), src);
+    if (start(dir, BIN, '--aot-program', '--fresh-node', 'script.js', '-o', 'probe.blood').status === 0) {
+      rmSync(join(dir, 'probe.blood'));
+      assert.equal(sameAsNode(dir, name, '--fresh-node'), `${fixtures.general[name]}\n`, name);
+      native.push(name);
+    } else {
+      assert.match(refuses(dir, '--aot-program', '--fresh-node', 'script.js', '-o', 'out.blood'), /^AOT_UNSUPPORTED: .+\n$/, name);
+    }
+  }
+  t.diagnostic(`${native.length} of 28 native: ${native.join(', ')}`);
+  for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'functional_chain']) assert.ok(native.includes(name), name);
+});
+
+for (const option of ['--fresh-node', '--fresh-node-timed']) test(`${option}: the first word on stderr says why there is no program`, (t) => {
+  const tail = 'var r = {}; r.a = function () { return 7 }; console.log(r.a())';
+  const strict = `'use strict'; ${tail}`;
+  const deep = (n) => `'use strict'; var x = ${'('.repeat(n)}1${')'.repeat(n)}; ${tail}`;
+  for (const [word, valid, sources] of [
+    ['AOT_UNSUPPORTED', true, [
+      'console.log("text")', `while (true) {} ${tail}`, `globalThis.x = 1; ${tail}`,
+      'var r = {}; r.a = function () { return Math.random() }; console.log(r.a())', '"use strict"; throw "a\\nb"',
+      'var \u00fc = missing; console.log(1)', `console.log(1, 2); ${tail}`, `function f() { return f() } f(); ${tail}`,
+      ...(option === '--fresh-node' ? ['', `console.log(1); ${tail}`, `${tail}; console.log(2)`, `console.error(1); ${tail}`] : [
+        `var c = console; c.error(1); ${tail}`, `console.error("text"); ${tail}`, `performance.now = 1; ${tail}`, `var n = performance.now; n(); ${tail}`,
+        `function f(x) { if (x > 1) throw Error("a"); return x } var Error = 1; f(1); ${tail}`, `process.on("exit", 1); ${tail}`, `function f() { console.log(1) } f(); ${tail}`,
+        `function f(x) { if (x > 1) throw new TypeError("a"); return x } f(1); ${tail}`, `try { console.log(1) } catch { console.log(2) }`,
+      ]),
+    ]],
+    // Valid, whatever the parser thinks of them
+    ['AOT_UNCLASSIFIED', true, [
+      `var eval = 1; ${tail}`, `var n = 010; ${tail}`, `function f(x, x) {} ${tail}`, `<!-- note )\n${tail}`, `${strict}\n--> note )`,
+      `${strict}; function f() { return new (g())() }`, deep(400), `'use strict'; var x = /[a--b]/v; ${tail}`,
+      // Where a `/` divides, and where it starts a pattern
+      '"use strict"; var x = ({default: 12}).default / 2 / 3;', '"use strict"; var x = function() {} / 2 / 3;',
+      '"use strict"; for (const x of /abc/) {}', '"use strict"; for (const x of /[)]/) {}', '"use strict"; for (const x of /`/) {}',
+      '"use strict"; var x = {} / 2 / 3, y = ({if: 1}).if / (2) / 3;', '"use strict"; var await = 8; var x = await / 2 / (3);',
+      '"use strict"; var x = (({default: 12}).default / 2) / 3;', '"use strict"; for (const x of /let a; let a;/) {}',
+      `function g(x) {} g(010); ${tail}`, `var a = 1; var a = 2; function f() { return new (g())() } ${tail}`,
+    ]],
+    // Wrong, but nothing proves it
+    ['AOT_UNCLASSIFIED', false, [
+      `function f() { break } ${tail}`, `'use strict'; function f() { break } ${tail}`, `'use strict'; var x = /(/; ${tail}`,
+      `'use strict'; var eval = 1; ${tail}`, `'use strict'; var x = 'a\nb'; ${tail}`, `'use strict'; var x = 1 / 2; ${tail} (`,
+    ]],
+    ['AOT_SYNTAX', false, [
+      `${strict} (`, `${tail} (`, `'use strict'; ${tail} }`, `'use strict'; var x = [1, 2); ${tail}`, `'use strict'; var x = \`a\${(1}\`; ${tail}`,
+      `'use strict'; ) var x = 1 / 2; ${tail}`, `// ( 1 / 2\n/* ( */ var x = '('; ${tail} )`, `${'('.repeat(3000)} ${tail}`,
+      `'use strict'; let a = 1, a = 2; ${tail}`, `let a = 1; const { b: a } = {}; ${tail}`, `'use strict'; class A {} let A; ${tail}`,
+      `function f() { { const a = 1; class a {} } } ${tail}`,
+    ]],
+  ]) {
+    for (const src of sources) {
+      const short = src.length > 300 ? `${src.slice(0, 60)}...` : src;
+      assert.equal(isScript(src), valid, short);
+      const dir = folder(t, { 'in.js': src });
+      for (const older of [false, true]) {
+        if (older) writeFileSync(join(dir, 'out.blood'), 'older');
+        assert.match(refuses(dir, '--aot-program', option, 'in.js', '-o', 'out.blood'), new RegExp(`^${word}: [^\\n]+\\n$`), short);
+      }
+    }
+  }
+  // What is not about the script has none of these words, also if a name looks like one
+  const dir = folder(t, { 'in.js': tail, 'AOT_SYNTAX: x.js': tail });
+  writeFileSync(join(dir, 'bytes.js'), Buffer.from([0x27, 0xff, 0x27]));
+  for (const args of [
+    ['missing.js', '-o', 'out.blood'], ['bytes.js', '-o', 'out.blood'], ['in.js', '-o', 'in.js'], ['in.js', '-o', 'missing/out.blood'],
+    ['in.js'], ['in.js', '-o', 'out.blood', '--unlimited'], ['AOT_SYNTAX: x.js', '-o', './AOT_SYNTAX: x.js'],
+  ]) assert.match(refuses(dir, '--aot-program', option, ...args), /^bloodjs error: /, args.join(' '));
+});
+
+for (const option of ['--fresh-node', '--fresh-node-timed']) test(`${option}: whatever one character is missing, AOT_SYNTAX is only said of what Node refuses`, (t) => {
+  const slashes = [
+    "let a = {default: 6, b: [1, 2]}, d = a.default / 2 / 3;",
+    "for (const r of [/[(]/g, /a{2}`/]) { let a = `x${r}y${`${[d]}`}`; { let a = a => (a) } }",
+    "class A { a = 1; a = 2; static { let a; } get b() { return this.a / 2 } }",
+    "switch (d) { case 1: { const c = 1 } default: { const c = 2 } } // it's (",
+    "function f({ a }, [b] = []) { var a, b; if (a) /'/.test(b); return a++ / b } /* ` */",
+  ].join('\n');
+  const plain = [
+    "let a = {default: 6, b: [1, 2]}, aa = `x${`${[a.b[0]]}`}y${a}`;",
+    "for (const a of [1]) { const aa = a => (a); { let a = ')', b; } }",
+    "class A { a = 1; a = 2; static { let a; } } class AA extends A { get a() { return '}' } }",
+    "function f({ a }, [b] = []) { var a, b; try { f() } catch (e) { let a, ab } }",
+  ].join('\n');
+  const dir = folder(t, {});
+  for (const whole of [slashes, plain]) {
+    assert.ok(isScript(whole));
+    let proven = 0;
+    for (let i = -1; i < whole.length; i++) {
+      const src = i < 0 ? whole : whole.slice(0, i) + whole.slice(i + 1);
+      writeFileSync(join(dir, 'in.js'), src);
+      const { stderr } = start(dir, BIN, '--aot-program', option, 'in.js', '-o', 'out.blood');
+      if (!stderr.startsWith('AOT_SYNTAX: ')) continue;
+      proven++;
+      assert.ok(!isScript(src), `without character ${i}: ${stderr}\n${src}`);
+    }
+    t.diagnostic(`${proven} of ${whole.length} proven wrong`);
+    // Each bracket of `plain`, and `aa`, `ab` or `AA` when they lose a letter
+    assert.ok(whole === slashes || proven > 30);
+  }
+});
+
+// Written for this test. Only `--fresh-node-timed` takes them. The number of lines on stderr that are the script's own
+// comes last, and before it the message of the Error that ends the script, if one does
+const ORDERED = [
+  [`var ops = {}, base = 4;
+    ops.add = function (a, b) { console.error(a); return a + b + base };
+    function twice(x) { return ops.add(x, x) }
+    console.log(twice(1));
+    console.error(-0);
+    console.log(ops.add(twice(2), 0.1));
+    console.log(0 / 0);`, '6\n12.1\nNaN\n', null, 4],
+  [`'use strict';
+    function check(x) { if (x !== x) throw Error('not a number'); return x }
+    function each(n) { for (var i = 0; i < n; i++) { if (i % 2 === 0) console.error(check(i)) } }
+    each(5);
+    console.log(check(-0));`, '-0\n', null, 3],
+  [`function check(x) { if (x > 2) { throw Error('more than 2: "x"') } return x }
+    console.log(1);
+    for_each(5);
+    function for_each(n) { for (var i = 0; i < n; i++) console.error(check(i)) }
+    console.log(2);`, '1\n', 'more than 2: "x"', 3],
+];
+
+test('--fresh-node-timed: the built program writes the same numbers to the same streams, and ends as in Node', (t) => {
+  const dir = project(t);
+  for (const [src, prints, message, lines] of ORDERED) {
+    writeFileSync(join(dir, 'script.js'), src);
+    // No other way takes it, and none is tried
+    assert.match(refuses(dir, '--aot-program', 'script.js', '-o', 'out.blood'), /^bloodjs error: /);
+    assert.match(refuses(dir, '--aot-program', '--fresh-node', 'script.js', '-o', 'out.blood'), /^AOT_UNSUPPORTED: /);
+    build(dir, src, '--fresh-node-timed');
+    const native = start(dir, join(dir, 'program'));
+    const node = start(dir, process.execPath, 'script.js');
+    assert.equal(node.stdout, prints, src);
+    assert.equal(native.stdout, prints, src);
+    assert.equal(node.status, message === null ? 0 : 1, src);
+    assert.equal(native.status, node.status, src);
+    const numbers = node.stderr.split('\n').slice(0, lines).map((line) => `${line}\n`).join('');
+    // Node adds the place and the stack
+    if (message === null) assert.equal(node.stderr, numbers, src);
+    else assert.ok(node.stderr.includes(`\nError: ${message}\n    at `), node.stderr);
+    assert.equal(native.stderr, message === null ? numbers : `${numbers}Error: ${message}\n`, src);
+  }
+});
+
+/** One line with a time that has passed: a number over 0. */
+const isTime = (text) => /^[^\n]+\n$/.test(text) && Number.isFinite(Number(text)) && Number(text) > 0;
+
+test('--fresh-node-timed: time passes in the built program', (t) => {
+  const dir = project(t);
+  const src = `function wait(ms) { var from = performance.now(), now = from; while (now - from < ms) { if (now < from) throw Error('back'); now = performance.now() } return now - from }
+    console.error(wait(30));
+    console.log(3);`;
+  writeFileSync(join(dir, 'script.js'), src);
+  build(dir, src, '--fresh-node-timed');
+  for (const command of [[join(dir, 'program')], [process.execPath, 'script.js']]) {
+    const from = performance.now();
+    const { status, stdout, stderr } = start(dir, ...command);
+    const all = performance.now() - from;
+    assert.deepEqual({ status, stdout }, { status: 0, stdout: '3\n' });
+    // In milliseconds: not less than it waited for, nor more than the process took
+    assert.ok(isTime(stderr) && Number(stderr) >= 30 && Number(stderr) <= all, `${stderr} of ${all}`);
+  }
+});
+
+test('--fresh-node-timed: a program that cannot write to stderr stops there', (t) => {
+  const dir = project(t);
+  const src = 'console.log(1); console.error(2); console.log(3)';
+  writeFileSync(join(dir, 'script.js'), src);
+  build(dir, src, '--fresh-node-timed');
+  const closed = openSync('/dev/null', 'r');
+  t.after(() => closeSync(closed));
+  const { status, stdout } = spawnSync(join(dir, 'program'), { encoding: 'utf8', stdio: ['ignore', 'pipe', closed], timeout: 20_000 });
+  assert.ok(status > 0, `${status}`);
+  assert.equal(stdout, '1\n');
+});
+
+test('--fresh-node-timed: what the other compilers take is refused if this one does not take it', (t) => {
+  const dir = folder(t, {
+    'plain.js': '"use strict"; function f(x) { const p = { a: +x }; return p.a } console.log(f(1))',
+    // Their limits on how deep an expression is differ a little, and this is between them
+    'fresh.js': `var r = {}; r.a = function () { return ${Array(47).fill('1').join(' + ')} }; console.log(r.a())`,
+  });
+  assert.equal(start(dir, BIN, '--aot-program', 'plain.js', '-o', 'plain.blood').status, 0);
+  assert.equal(start(dir, BIN, '--aot-program', '--fresh-node', 'fresh.js', '-o', 'fresh.blood').status, 0);
+  for (const name of ['plain.js', 'fresh.js']) {
+    assert.match(refuses(dir, '--aot-program', '--fresh-node-timed', name, '-o', 'out.blood'), /^AOT_UNSUPPORTED: /, name);
+  }
+});
+
+test('nested recursion: unchanged one-shot and warm scripts match Node', (t) => {
+  const dir = project(t);
+  for (const [option, warm] of [['--fresh-node', false], ['--fresh-node-timed', true]]) {
+    writeFileSync(join(dir, 'script.js'), script('tak', warm));
+    build(dir, 'tak', option);
+    for (const command of [[join(dir, 'program')], [process.execPath, 'script.js']]) {
+      const { status, stdout, stderr } = start(dir, ...command);
+      assert.deepEqual({ status, stdout }, { status: 0, stdout: `${fixtures.general.tak}\n` });
+      assert.ok(warm ? isTime(stderr) : stderr === '', stderr);
+    }
+  }
+});
+
+test('nested recursion: lexical captures, independent calls and lazy numeric branches', (t) => {
+  const dir = project(t);
+  for (const body of [
+    `const scale=3; return outer(4)-outer(2);
+     function outer(seed){
+       function via(seed){return series(seed)}
+       function series(n){return n>0?series(n-1)*scale+seed:seed/2}
+       return via(5)
+     }`,
+    `function tree(n,x){return n<=0?x:tree(n-1,x+0.1)-tree(n-1,x/3)}
+     return tree(6,1.25)`,
+    `function pick(x){return x?pick(x):-0} return pick(0)`,
+  ]) {
+    const src = `const r={};r.go=function(){${body}};console.log(r.go())`;
+    writeFileSync(join(dir, 'script.js'), src);
+    sameAsNode(dir, src, '--fresh-node');
+  }
+});
+
+test('nested recursion: depth failure ends execution once, mutual recursion is refused', (t) => {
+  const dir = project(t);
+  const src = `var r={}; r.go=function(){function f(n){return n?f(n-1):1}return f(63)};
+               console.log(7); console.log(r.go()); console.log(8)`;
+  writeFileSync(join(dir, 'script.js'), src);
+  build(dir, src, '--fresh-node-timed');
+  assert.deepEqual(start(dir, join(dir, 'program')), {
+    status: 1, stdout: '7\n', stderr: 'Error: nested call depth exceeded\n',
+  });
+  writeFileSync(join(dir, 'script.js'), src.replace('f(63)', 'f(62)'));
+  assert.equal(sameAsNode(dir, src, '--fresh-node-timed'), '7\n1\n8\n');
+  for (const body of [
+    'function a(){return b()}function b(){return a()}return 0?a():1',
+    'function f(n){return n?f(n-1):x}const x=f(2);return x',
+    'function f(n){return n?f(n-1):this.x}return f(2)',
+  ]) {
+    const tmp = folder(t, { 'script.js': `var r={};r.go=function(){${body}};console.log(r.go())` });
+    for (const option of ['--fresh-node', '--fresh-node-timed']) {
+      assert.match(refuses(tmp, '--aot-program', option, 'script.js', '-o', 'out.blood'), /^AOT_UNSUPPORTED: /);
+    }
+  }
+});
+
+test('--fresh-node-timed: the 28 scripts of the scoreboard, once and warm, give the results of Node or are unsupported', (t) => {
+  const names = Object.keys(fixtures.general);
+  assert.equal(names.length, 28);
+  const dir = project(t);
+  for (const warm of [false, true]) {
+    const native = [];
+    for (const name of names) {
+      writeFileSync(join(dir, 'script.js'), script(name, warm));
+      if (start(dir, BIN, '--aot-program', '--fresh-node-timed', 'script.js', '-o', 'probe.blood').status !== 0) {
+        assert.match(refuses(dir, '--aot-program', '--fresh-node-timed', 'script.js', '-o', 'out.blood'), /^AOT_UNSUPPORTED: .+\n$/, name);
+        continue;
+      }
+      rmSync(join(dir, 'probe.blood'));
+      build(dir, name, '--fresh-node-timed');
+      for (const command of [[join(dir, 'program')], [process.execPath, 'script.js']]) {
+        const { status, stdout, stderr } = start(dir, ...command);
+        assert.deepEqual({ status, stdout }, { status: 0, stdout: `${fixtures.general[name]}\n` }, name);
+        // A warm script also says how long it took. That differs each time
+        assert.ok(warm ? isTime(stderr) : stderr === '', `${name}: ${stderr}`);
+      }
+      native.push(name);
+    }
+    t.diagnostic(`${warm ? 'warm' : 'once'}: ${native.length} of 28 native: ${native.join(', ')}`);
+    for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'functional_chain']) assert.ok(native.includes(name), name);
+  }
+});
