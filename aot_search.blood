@@ -1,0 +1,165 @@
+namespace bloodjs
+
+priv const NESTED_DEPTH: u64 = 64
+
+// One private boolean buffer per fresh [] argument. The only observable
+// read is ToBoolean, under FreshNode's pristine prototype contract.
+priv struct SearchArrays {
+    lengths: Map<u64, u64> = Map.new() // parameter binding -> required slots
+    arguments: Map<u32, u64> = Map.new() // [] or unchanged self argument -> parameter
+    accesses: Map<u32, u64> = Map.new() // proven index expression -> parameter
+    steps: Map<u32, u64> = Map.new() // continue statement -> counter to increment
+}
+
+// Endpoints and every intermediate integer are exactly representable in f64.
+priv fn search_range(ast: Ast, scan: AotScan, ranges: Map<u64, (i64, i64)>, id: u32, depth: u64) -> (i64, i64) fails { JsError } {
+    if id == NO_NODE || depth >= 32 { fail aot_err("missing or deep search key") }
+    if dense_literal(ast, id) is .Some(n) { return (n.to_i64(), n.to_i64()) }
+    if scan.uses.lookup(id) is .Some(b) && ranges.lookup(b) is .Some(r) { return r }
+    if ast.exprs[id.to_u64()] is .Binary { op, left, right } && op is .Add | .Sub {
+        let a = search_range(ast, scan, ranges, left, depth + 1)?
+        let b = search_range(ast, scan, ranges, right, depth + 1)?
+        let r = if op == .Add { (a.0+b.0, a.1+b.1) } else { (a.0-b.1, a.1-b.0) }
+        if r.0 >= -65536 && r.1 <= 65536 { return r }
+    }
+    fail aot_err("unproven search index")
+}
+
+// A counter's range holds only inside its loop. Exactly two writes means
+// the initializer and the step, including on paths skipped by continue.
+priv fn search_walk(mut p: SearchArrays, ast: Ast, scan: AotScan, ranges: Map<u64, (i64, i64)>, body: u32, counter: Option<u64>, mut allowed: Set<u32>) fails { JsError } {
+    let stack: Vec<Part> = [own_stmt(body)]
+    while stack.try_pop() is .Some(at) {
+        if at.is_stmt {
+            match ast.stmts[at.id.to_u64()] {
+                .Block { .. } | .Empty | .If { .. } | .Return { .. } | .ExprStmt { .. } | .VarDecl { kind: .Var, .. } => {},
+                .Continue => {
+                    let .Some(b) = counter else { fail aot_err("continue outside search loop") }
+                    p.steps.insert(at.id, b)
+                },
+                .For { init_stmt, cond, update, body: inner } if counter.is_none() && init_stmt != NO_NODE && cond != NO_NODE && update != NO_NODE => {
+                    let .VarDecl { kind: .Var, items, .. } = ast.stmts[init_stmt.to_u64()] else { fail aot_err("expected search counter") }
+                    let .Some(ids) = scan.declarations.get_view(init_stmt) else { fail aot_err("missing search counter") }
+                    if items.len() != 1 || scan.bindings[ids[0]].writes != 2 { fail aot_err("mutable search counter") }
+                    let .Some(start) = dense_literal(ast, items[0].init) else { fail aot_err("unknown search start") }
+                    let .Binary { op: .Lt, left, right } = ast.exprs[cond.to_u64()] else { fail aot_err("unknown search condition") }
+                    let .Update { is_inc: true, arg, .. } = ast.exprs[update.to_u64()] else { fail aot_err("unknown search step") }
+                    if scan.uses.lookup(left) != .Some(ids[0]) || scan.uses.lookup(arg) != .Some(ids[0]) { fail aot_err("wrong search counter") }
+                    let end = search_range(ast, scan, ranges, right, 0)?.1
+                    if end <= start.to_i64() { fail aot_err("empty search range") }
+                    let local = ranges.clone()
+                    local.insert(ids[0], (start.to_i64(), end - 1))
+                    search_walk(mut p, ast, scan, local, inner, .Some(ids[0]), mut allowed)?
+                    continue
+                },
+                _ => fail aot_err("unsupported search statement"),
+            }
+        } else if ast.exprs[at.id.to_u64()] is .Index { obj, idx, optional: false } {
+            let .Some(b) = scan.uses.lookup(obj) else { fail aot_err("dynamic search receiver") }
+            let .Some(len) = p.lengths.lookup(b) else { fail aot_err("unknown search receiver") }
+            let r = search_range(ast, scan, ranges, idx, 0)?
+            if r.0 < 0 || r.1 >= DENSE_LIMIT.to_i64() { fail aot_err("search key out of range") }
+            p.lengths.insert(b, std.num.max(len, r.1.to_u64()+1))
+            p.accesses.insert(at.id, b)
+            let _ = allowed.insert(obj)
+        }
+        push_below(ast, at, mut stack)
+    }
+}
+
+// One initial call with literals, then direct self calls only. Numeric
+// parameters stay fixed or advance by a small constant. Bound their union
+// over every possible active depth, independently of branch feasibility.
+priv fn search_plan(ast: Ast, move plan: AotNested, first: AotDirectCall) -> AotNested fails { JsError } {
+    let f = first.target
+    if plan.scan.functions.len() != 3 || !plan.scan.functions[f].recursive || plan.scan.functions[f].escapes {
+        fail aot_err("expected a single recursive search helper")
+    }
+    let .Block { stmts } = ast.stmts[plan.scan.functions[plan.entry].body.to_u64()] else { fail aot_err("missing search entry") }
+    for sid in stmts {
+        match ast.stmts[sid.to_u64()] {
+            .Empty | .FuncDecl { .. } => {},
+            .Return { arg } if arg == first.expr => {},
+            _ => fail aot_err("unsupported search entry"),
+        }
+    }
+    let params: Vec<u64> = []
+    for id in 0..plan.scan.bindings.len() {
+        let b = plan.scan.bindings[id]
+        if b.name.starts_with(TMP_PREFIX) || (b.captured && b.kind != .Function) { fail aot_err("unsupported search binding") }
+        if b.kind == .Parameter {
+            if b.owner != f || b.writes != 0 { fail aot_err("mutable search parameter") }
+            params.push(id)
+        }
+    }
+    let .Call { args: initial, .. } = ast.exprs[first.expr.to_u64()] else { fail aot_err("missing initial search call") }
+    if initial.len() != params.len() || params.len() >= 16 { fail aot_err("wrong search arity") }
+    let ranges: Map<u64, (i64, i64)> = Map.new()
+    for i in 0..params.len() {
+        if ast.exprs[initial[i].to_u64()] is .ArrayLit { elems } && elems.is_empty() {
+            plan.search.lengths.insert(params[i], 1)
+            plan.search.arguments.insert(initial[i], params[i])
+        } else {
+            let .Some(n) = dense_literal(ast, initial[i]) else { fail aot_err("expected small integer or fresh array") }
+            ranges.insert(params[i], (n.to_i64(), n.to_i64()))
+        }
+    }
+    let allowed: Set<u32> = Set.new()
+    for _ in plan.scan.functions { plan.extra.push([]); plan.calls.push([]) }
+    for edge in plan.scan.calls {
+        plan.calls[edge.caller].push(edge)
+        if edge.expr == first.expr { continue }
+        if edge.caller != f || edge.target != f { fail aot_err("indirect search call") }
+        let .Call { args, .. } = ast.exprs[edge.expr.to_u64()] else { fail aot_err("missing search call") }
+        if args.len() != params.len() { fail aot_err("wrong recursive arity") }
+        for i in 0..args.len() {
+            let b = params[i]
+            if plan.search.lengths.contains(b) {
+                if plan.scan.uses.lookup(args[i]) != .Some(b) { fail aot_err("aliased search argument") }
+                let _ = allowed.insert(args[i])
+                plan.search.arguments.insert(args[i], b)
+            } else if plan.scan.uses.lookup(args[i]) != .Some(b) {
+                let .Binary { op: .Add, left, right } = ast.exprs[args[i].to_u64()] else { fail aot_err("unknown search recurrence") }
+                let .Some(step) = dense_literal(ast, right) else { fail aot_err("unknown search increment") }
+                let .Some(r) = ranges.lookup(b) else { fail aot_err("missing search range") }
+                if plan.scan.uses.lookup(left) != .Some(b) { fail aot_err("changed search parameter") }
+                ranges.insert(b, (r.0, std.num.max(r.1, r.0 + step.to_i64()*NESTED_DEPTH.to_i64())))
+            }
+        }
+    }
+    search_walk(mut plan.search, ast, plan.scan, ranges, plan.scan.functions[f].body, .None, mut allowed)?
+    for id in plan.scan.uses.keys_view() {
+        if plan.scan.uses.lookup(id) is .Some(b) && plan.search.lengths.contains(b) && !allowed.contains(id) {
+            fail aot_err("escaping search array")
+        }
+    }
+    let total: u64 = 0
+    for len in plan.search.lengths.values_view() { total += len }
+    if total > DENSE_LIMIT { fail aot_err("large search arrays") }
+    let _ = plan.reachable.insert(plan.entry)
+    let _ = plan.reachable.insert(f)
+    let _ = plan.recursive_components.insert(plan.scan.functions[f].component)
+    plan
+}
+
+priv fn search_key(mut g: ScalarEmitter, ast: Ast, scan: AotScan, id: u32, depth: u64) -> str fails { JsError } {
+    let .Some(b) = g.search.accesses.lookup(id) else { fail aot_err("unknown search slot") }
+    let .Index { idx, .. } = ast.exprs[id.to_u64()] else { fail aot_err("missing search key") }
+    let key = scalar_expr(mut g, ast, scan, idx, depth + 1)?
+    g.source.push("    let key$id: u64 = $key.to_u64()\n")
+    "a$b[key$id]"
+}
+
+// Evaluate references left to right, then store right to left. A Boolean
+// assignment chain must be a discarded expression, never a Number.
+priv fn search_store(mut g: ScalarEmitter, ast: Ast, scan: AotScan, expr: u32) fails { JsError } {
+    let slots: Vec<str> = []
+    let id = expr
+    while ast.exprs[id.to_u64()] is .Assign { op: .Assign, left, right } {
+        if slots.len() >= 48 { fail aot_err("deep search writes") }
+        slots.push(search_key(mut g, ast, scan, left, 0)?)
+        id = right
+    }
+    let .Bool { val } = ast.exprs[id.to_u64()] else { fail aot_err("expected boolean search write") }
+    while slots.try_pop() is .Some(slot) { g.source.push("    $slot = $val\n") }
+}

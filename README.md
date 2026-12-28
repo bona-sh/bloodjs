@@ -567,6 +567,8 @@ The function that is called takes no arguments and computes one number from its 
 
 Both fresh modes support one closed registry function with directly self-recursive numeric helpers. Helpers may read immutable numbers from their enclosing functions. Mutual recursion is refused.
 
+A single recursive search helper can also take fresh `[]` arguments alongside small integer literals. It can mark and clear indexed slots with booleans and test them in conditions. Arrays must stay in their original argument positions. The compiler refuses reads that distinguish holes from `false`, escaping arrays, and indices it cannot bound. Counted `for` loops can skip an iteration with `continue` or return early.
+
 **Compiled host limit:** each registry invocation allows 64 simultaneous calls, counting the registry function itself and all active helpers. Node can accept deeper calls. Exceeding this limit stops the compiled program with exit code 1 and `Error: nested call depth exceeded` on stderr. Earlier output remains. There is no fallback to the VM and no replay.
 
 Runtime is unbounded. The depth limit counts active calls only. Branching recursion can make exponentially many calls without exceeding it.
