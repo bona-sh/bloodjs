@@ -17,7 +17,8 @@ const BIN = realpathSync(findBin());
 const REQUIRED_NATIVE = [
   'collatz', 'mandelbrot', 'destructure_spread', 'string_build', 'functional_chain', 'nqueens',
   'levenshtein', 'binary_trees', 'tak', 'crc32', 'vm_interpreter', 'spectral_norm', 'exceptions',
-  'matmul_nested_arrays', 'linked_list', 'closures_compose', 'classes_and_methods', 'object_dictionary',
+  'matmul_nested_arrays', 'fannkuch', 'linked_list', 'closures_compose', 'classes_and_methods', 'sort_records',
+  'object_dictionary',
 ];
 const GOOD = '"use strict"; function twice(x) { return x * 2 } const answer = twice(20) + 2; console.log(answer)';
 
@@ -121,6 +122,16 @@ test('scripts it does not support are refused without running any of them, and s
   const dir = folder(t, { 'in.js': '"use strict"; while (true) {} console.log(1)' });
   assert.doesNotMatch(refuses(dir, '--aot-program', 'in.js', '-o', 'out.blood'), /StepBudget/);
   assert.match(refuses(dir, '--max-steps', '500', 'in.js'), /StepBudgetExceeded/);
+});
+
+test('deeply nested loops are refused soon, and still run without the option', (t) => {
+  for (const [head, tail] of [['for(;;){', 'break;}'], ['do{', '}while(0);']]) {
+    const src = `var h={};h.f=function(){${head.repeat(35)}${tail.repeat(35)}return 1};console.log(h.f())`;
+    const dir = folder(t, { 'in.js': src });
+    refuses(dir, '--aot-program', '--fresh-node', 'in.js', '-o', 'out.blood');
+    refuses(dir, '--aot-program', '--fresh-node-timed', 'in.js', '-o', 'out.blood');
+    assert.deepEqual(start(dir, BIN, 'in.js'), start(dir, process.execPath, 'in.js'), src);
+  }
 });
 
 test('no other option goes with it', (t) => {
