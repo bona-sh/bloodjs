@@ -1,0 +1,390 @@
+namespace bloodjs
+
+// All IDs belong to the original validated script. Parameters use the body
+// statement and parameter index; declarations use the statement and item.
+@derive(Copy, Eq)
+priv struct RootBinding {
+    stmt: u32
+    index: u64
+}
+
+@derive(Copy)
+priv struct RootCall {
+    caller: u32 // body, or NO_NODE for a script call
+    binding: RootBinding // direct function or registry receiver
+    site: u32 // function declaration or property installation statement
+    target: u32 // callee body
+}
+
+// Host effects are identified by original AST sites, never by runtime count.
+priv struct OrderEffects {
+    nested_body: u32 = NO_NODE // closed registry method compiled separately
+    nested_entry: u64 = 0
+    clocks: Map<u32, u32> = Map.new() // call -> proven callee
+    stderr: Map<u32, u32> = Map.new() // statement -> numeric argument
+}
+
+// Analysis only. roots are executable statement IDs in source order, never
+// deduplicated by target. Conservatively keep a whole declaration if any
+// item needs numeric analysis (even unused arithmetic), or a known number
+// is read. Its siblings may include inert closures and empty registries.
+// A loop contains one syntactic call site regardless of its trip count.
+// This pass proves global readiness and traces both arms of every branch.
+// The projected scalar flow must still prove local reads and return paths.
+// No proof of termination or runtime call counts.
+priv struct AotRoots {
+    nested: Option<AotNested> = .None
+    ast: Ast
+    roots: Vec<u32>
+    logs: Set<u32> // explicit root console.log statements, separate from JS calls
+    calls: Map<u32, RootCall> // call expression -> resolved edge
+    uses: Map<u32, RootBinding> // identifier expressions, including callees and receivers
+    reachable: Set<u32>
+    results: Set<u32> // bodies with at least one value-consuming call
+    checks: Map<u32, u32> // validated throw statement -> string literal
+    host_effects: OrderEffects
+}
+
+priv struct RootFrame {
+    body: u32 = NO_NODE
+    hoisted: Map<str, u32> = Map.new()
+    // Binding identity only. A declaration in a branch or loop need not
+    // execute; aot_flow checks definite initialization on the projected AST.
+    locals: Map<str, RootBinding> = Map.new()
+}
+
+priv struct RootAnalysis {
+    nested: Option<AotNested> = .None
+    globals: Map<str, RootBinding> = Map.new()
+    numbers: Set<str> = Set.new()
+    registries: Set<str> = Set.new()
+    installed: Map<(str, str), (u32, u32)> = Map.new() // site, selected closure expression
+    needed: Set<u32> = Set.new()
+    logs: Set<u32> = Set.new()
+    calls: Map<u32, RootCall> = Map.new()
+    uses: Map<u32, RootBinding> = Map.new()
+    reachable: Set<u32> = Set.new()
+    results: Set<u32> = Set.new()
+    returns: Set<u32> = Set.new()
+    active: Set<u32> = Set.new()
+    pristine_error: bool
+    timed: bool
+    host_effects: OrderEffects = OrderEffects {}
+    checks: Map<u32, u32> = Map.new()
+}
+
+// Same isolation contract and syntax checks as the one-shot linker. No
+// residual catch-all: an unknown effect invalidates the entire result.
+priv fn aot_roots(src: str, host: InitHost) -> AotRoots fails { JsError } {
+    let (ast, strict) = program_classify(src)?
+    link_check_syntax(ast)?
+    let .FreshNode = host
+    roots_validated(src.len(), move ast, strict, .FreshNode)?
+}
+
+priv fn roots_validated(size: u64, move ast: Ast, strict: bool, host: OrderHost) -> AotRoots fails { JsError } {
+    if size > 65536 || ast.exprs.len() + ast.stmts.len() > 16384 || ast.sloppy == strict
+        || ast.has_top_level_await || ast.is_es_module { fail aot_err("unsupported root unit") }
+    let s = RootAnalysis { pristine_error: host is .FreshNodePristineError | .FreshNodeTimed, timed: host is .FreshNodeTimed }
+    // Collect even later bindings before trusting host reads. Only function
+    // declarations are callable immediately; other values become ready below.
+    let names: Set<str> = Set.new()
+    for id in ast.root_stmts {
+        match ast.stmts[id.to_u64()] {
+            .FuncDecl { name, .. } => {
+                init_binding(mut names, name)?
+                s.globals.insert(name.clone(), RootBinding { stmt: id, index: 0 })
+            },
+            .VarDecl { kind, items, .. } if kind is .Var | .Const => {
+                for i in 0..items.len() {
+                    init_binding(mut names, items[i].name)?
+                    s.globals.insert(items[i].name.clone(), RootBinding { stmt: id, index: i })
+                }
+            },
+            .Empty | .ExprStmt { .. } => {},
+            _ => fail aot_err("unsupported script statement"),
+        }
+    }
+    let script = RootFrame {}
+    for id in ast.root_stmts {
+        match ast.stmts[id.to_u64()] {
+            .VarDecl { items, .. } => {
+                for item in items {
+                    let expr = item.init
+                    if expr == NO_NODE { fail aot_err("missing initializer") }
+                    if ast.exprs[expr.to_u64()] is .ObjectLit { props } && props.is_empty() {
+                        let _ = s.registries.insert(item.name.clone())
+                    } else if (try init_value(ast, expr, 32)) is .Ok(v) {
+                        if v is .Console | .Performance | .HostFunction { fail aot_err("host alias") }
+                        if v is .Number { .. } { let _ = s.numbers.insert(item.name.clone()) }
+                    } else {
+                        // Publish only after all calls in this initializer and
+                        // their transitive dependencies have been checked.
+                        s.number(ast, script, expr, 0)?
+                        let _ = s.numbers.insert(item.name.clone())
+                        let _ = s.needed.insert(id)
+                    }
+                }
+            },
+            .ExprStmt { expr } => {
+                if ast.exprs[expr.to_u64()] is .Str { .. } { continue }
+                if ast.exprs[expr.to_u64()] is .Assign { op: .Assign, left, right } {
+                    let key = init_member(ast, left)?
+                    if !s.registries.contains(key.0) || s.installed.contains(key) { fail aot_err("invalid installation") }
+                    let .Closure { id: closure } = init_value(ast, right, 32)? else { fail aot_err("expected fresh closure") }
+                    let .Member { obj, .. } = ast.exprs[left.to_u64()] else { fail aot_err("missing receiver") }
+                    let .Some(binding) = s.globals.lookup(key.0) else { fail aot_err("missing registry") }
+                    s.uses.insert(obj, binding)
+                    s.installed.insert(key, (id, closure))
+                    continue
+                }
+                if (try program_output(ast, id.to_u64())) is .Ok(value) {
+                    s.number(ast, script, value, 0)?
+                    let _ = s.logs.insert(id)
+                } else {
+                    s.discard(ast, script, id, expr, 0)?
+                }
+                let _ = s.needed.insert(id)
+            },
+            _ => {}, // prechecked function declarations and empty statements
+        }
+    }
+    let roots: Vec<u32> = []
+    for id in ast.root_stmts { if s.needed.contains(id) { roots.push(id) } }
+    AotRoots { ast, roots, logs: s.logs, calls: s.calls, uses: s.uses, reachable: s.reachable, results: s.results, checks: s.checks, host_effects: s.host_effects, nested: s.nested }
+}
+
+// A logger is only an effect, never a numeric operand. Global console and
+// performance declarations are already excluded by init_binding.
+priv fn RootAnalysis.discard(mut s: RootAnalysis, ast: Ast, frame: RootFrame, sid: u32, expr: u32, depth: u64) fails { JsError } {
+    if s.timed && ast.exprs[expr.to_u64()] is .Call { callee, args } && args.len() == 1
+        && ast.exprs[callee.to_u64()] is .Member { obj, prop, optional: false } && prop == "error"
+        && ast.exprs[obj.to_u64()] is .Ident { name } && name == "console" {
+        if frame.hoisted.contains(name) { fail aot_err("shadowed console") }
+        s.number(ast, frame, args[0], depth + 1)?
+        s.host_effects.stderr.insert(sid, args[0])
+        return
+    }
+    if frame.body != NO_NODE {
+        s.effect_expr(ast, frame, expr, depth)?
+    } else {
+        s.call(ast, frame, expr, false, depth)?
+    }
+}
+
+priv fn RootAnalysis.effect_expr(mut s: RootAnalysis, ast: Ast, frame: RootFrame, expr: u32, depth: u64) fails { JsError } {
+    if depth >= 48 { fail aot_err("deep effect") }
+    match ast.exprs[expr.to_u64()] {
+        .Comma { left, right } => {
+            s.effect_expr(ast, frame, left, depth + 1)?
+            s.effect_expr(ast, frame, right, depth + 1)?
+        },
+        .Call { .. } => s.call(ast, frame, expr, false, depth)?,
+        _ => s.number(ast, frame, expr, depth)?,
+    }
+}
+
+priv fn RootAnalysis.write(mut s: RootAnalysis, ast: Ast, frame: RootFrame, id: u32) fails { JsError } {
+    let .Ident { name } = ast.exprs[id.to_u64()] else { fail aot_err("dynamic write") }
+    let .Some(binding) = frame.locals.lookup(name) else { fail aot_err("nonlocal write") }
+    if binding.stmt == frame.body { fail aot_err("parameter write") }
+    s.uses.insert(id, binding)
+}
+
+priv fn RootAnalysis.number(mut s: RootAnalysis, ast: Ast, frame: RootFrame, id: u32, depth: u64) fails { JsError } {
+    if id == NO_NODE || depth >= 48 { fail aot_err("missing or deep numeric expression") }
+    match ast.exprs[id.to_u64()] {
+        .Num { .. } | .Int { .. } => {},
+        .Ident { name } => {
+            if frame.hoisted.contains(name) {
+                let .Some(binding) = frame.locals.lookup(name) else { fail aot_err("early local read") }
+                s.uses.insert(id, binding)
+            } else {
+                if !s.numbers.contains(name) { fail aot_err("uninitialized or non-numeric global") }
+                let .Some(binding) = s.globals.lookup(name) else { fail aot_err("missing global") }
+                s.uses.insert(id, binding)
+                let _ = s.needed.insert(binding.stmt)
+            }
+        },
+        .Unary { op, arg } if op is .Pos | .Neg | .BitNot => s.number(ast, frame, arg, depth + 1)?,
+        .Binary { op, left, right } if (op is .Add | .Sub | .Mul | .Div | .Mod) || flow_bitwise(op) => {
+            s.number(ast, frame, left, depth + 1)?
+            s.number(ast, frame, right, depth + 1)?
+        },
+        .Call { .. } => s.call(ast, frame, id, true, depth + 1)?,
+        .Cond { cond, cons, alt } => {
+            s.comparison(ast, frame, cond, depth + 1)?
+            s.number(ast, frame, cons, depth + 1)?
+            s.number(ast, frame, alt, depth + 1)?
+        },
+        .Index { obj, idx, optional: false } if frame.body != NO_NODE => {
+            s.number(ast, frame, obj, depth + 1)?
+            s.number(ast, frame, idx, depth + 1)?
+        },
+        .Member { obj, prop, optional: false } if frame.body != NO_NODE && prop == "length" =>
+            s.number(ast, frame, obj, depth + 1)?,
+        .Assign { left, right, .. } => {
+            if ast.exprs[left.to_u64()] is .Index { .. } { s.number(ast, frame, left, depth + 1)? }
+            else { s.write(ast, frame, left)? }
+            s.number(ast, frame, right, depth + 1)?
+        },
+        .Update { arg, .. } if ast.exprs[arg.to_u64()] is .Index { .. } => s.number(ast, frame, arg, depth + 1)?,
+        .Update { arg, .. } => s.write(ast, frame, arg)?,
+        _ => fail aot_err("unsupported numeric expression"),
+    }
+}
+
+priv fn RootAnalysis.call(mut s: RootAnalysis, ast: Ast, frame: RootFrame, id: u32, value: bool, depth: u64) fails { JsError } {
+    if depth >= 48 { fail aot_err("deep call graph") }
+    let .Call { callee, args } = ast.exprs[id.to_u64()] else { fail aot_err("expected direct call") }
+    let receiver = callee
+    let installed: Option<(u32, u32)> = .None
+    if ast.exprs[callee.to_u64()] is .Member { obj, .. } {
+        receiver = obj
+        let key = init_member(ast, callee)?
+        if s.timed && key.0 == "performance" && key.1 == "now" {
+            if !args.is_empty() || frame.hoisted.contains(key.0) { fail aot_err("unproven clock call") }
+            s.host_effects.clocks.insert(id, callee)
+            return
+        }
+        installed = s.installed.lookup(key)
+        if installed.is_none() { fail aot_err("property not installed at call") }
+    }
+    let .Ident { name } = ast.exprs[receiver.to_u64()] else { fail aot_err("dynamic callee") }
+    if frame.hoisted.contains(name) { fail aot_err("local shadows callee") }
+    let .Some(binding) = s.globals.lookup(name) else { fail aot_err("unknown callee") }
+    s.uses.insert(receiver, binding)
+    for arg in args { s.number(ast, frame, arg, depth + 1)? }
+    let (site, body) = if installed is .Some(pair) {
+        let .FuncExpr { name: own, params, body, is_arrow_expr: false, has_rest: false, .. } = ast.exprs[pair.1.to_u64()] else { fail aot_err("unsupported method") }
+        if !own.is_empty() { fail aot_err("named method") }
+        if params.is_empty() && args.is_empty() && nested_declarations(ast, body) {
+            // aot_nested proves this method has no dependencies on script
+            // bindings or receiver. Keep its lexical IDs out of the outer scan.
+            if s.reachable.insert(body) {
+                if s.nested.is_some() || ast.param_stmts.contains(body) { fail aot_err("unsupported nested entry") }
+                let plan = aot_nested(ast, body, params)?
+                s.host_effects.nested_entry = plan.entry
+                s.nested = .Some(move plan)
+                s.host_effects.nested_body = body
+            }
+            if value { let _ = s.results.insert(body) }
+        } else {
+            s.visit(ast, body, params, args.len(), value, depth + 1)?
+        }
+        (pair.0, body)
+    } else {
+        let .FuncDecl { body, params, is_gen: false, is_async: false, has_rest: false, .. } = ast.stmts[binding.stmt.to_u64()] else { fail aot_err("not a declared function") }
+        s.visit(ast, body, params, args.len(), value, depth + 1)?
+        (binding.stmt, body)
+    }
+    s.calls.insert(id, RootCall { caller: frame.body, binding, site, target: body })
+}
+
+// The set of ready globals and own properties only grows. Visiting a body
+// at its earliest root therefore proves every later use too. Still check
+// arity and result requirements at *each* site, including discarded calls.
+priv fn RootAnalysis.visit(mut s: RootAnalysis, ast: Ast, body: u32, params: [str], argc: u64, value: bool, depth: u64) fails { JsError } {
+    if params.len() != argc || s.active.contains(body) { fail aot_err("wrong arity or recursion") }
+    let .Block { stmts } = ast.stmts[body.to_u64()] else { fail aot_err("expected function body") }
+    if s.reachable.insert(body) {
+        let _ = s.active.insert(body)
+        let frame = RootFrame { body, hoisted: init_names(ast, body, params, stmts)? }
+        for i in 0..params.len() { frame.locals.insert(params[i].clone(), RootBinding { stmt: body, index: i }) }
+        for sid in stmts { s.effects(ast, mut frame, sid, depth)? }
+        let _ = s.active.remove(body)
+    }
+    if value {
+        if !s.returns.contains(body) { fail aot_err("missing numeric return") }
+        let _ = s.results.insert(body)
+    }
+}
+
+priv fn RootAnalysis.locals(mut s: RootAnalysis, ast: Ast, mut frame: RootFrame, sid: u32, depth: u64) fails { JsError } {
+    let .VarDecl { kind: .Var, items, .. } = ast.stmts[sid.to_u64()] else { fail aot_err("expected local declaration") }
+    for i in 0..items.len() {
+        let init = items[i].init
+        if init != NO_NODE {
+            if ast.exprs[init.to_u64()] is .ArrayLit { elems } {
+                for elem in elems { s.number(ast, frame, elem, depth + 1)? }
+            } else {
+                s.number(ast, frame, init, depth)?
+            }
+        }
+        if frame.locals.lookup(items[i].name) is .Some(binding) {
+            if binding.stmt == frame.body { fail aot_err("redeclared parameter") }
+        } else {
+            frame.locals.insert(items[i].name.clone(), RootBinding { stmt: sid, index: i })
+        }
+    }
+}
+
+priv fn RootAnalysis.comparison(mut s: RootAnalysis, ast: Ast, frame: RootFrame, cond: u32, depth: u64) fails { JsError } {
+    if cond == NO_NODE || depth >= 48 { fail aot_err("missing or deep condition") }
+    match ast.exprs[cond.to_u64()] {
+        .Unary { op: .Not, arg } => s.comparison(ast, frame, arg, depth + 1)?,
+        .Binary { op, left, right } if op is .And | .Or => {
+            s.comparison(ast, frame, left, depth + 1)?
+            s.comparison(ast, frame, right, depth + 1)?
+        },
+        .Binary { op, left, right } if op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe => {
+            s.number(ast, frame, left, depth + 1)?
+            s.number(ast, frame, right, depth + 1)?
+        },
+        _ => s.number(ast, frame, cond, depth)?,
+    }
+}
+
+priv fn RootAnalysis.check(mut s: RootAnalysis, ast: Ast, frame: RootFrame, sid: u32) fails { JsError } {
+    if frame.hoisted.contains("Error") || s.globals.contains("Error") { fail aot_err("shadowed Error") }
+    let .Throw { arg } = ast.stmts[sid.to_u64()] else { fail aot_err("expected conditional throw") }
+    let .Call { callee, args } = ast.exprs[arg.to_u64()] else { fail aot_err("expected Error call") }
+    if !(ast.exprs[callee.to_u64()] is .Ident { name } && name == "Error") || args.len() != 1 {
+        fail aot_err("expected Error(message)")
+    }
+    let .Str { val } = ast.exprs[args[0].to_u64()] else { fail aot_err("expected literal message") }
+    if str_has_js_escape(val) || val.len() > 1024 { fail aot_err("unsupported error message") }
+    s.checks.insert(sid, args[0])
+}
+
+priv fn RootAnalysis.effects(mut s: RootAnalysis, ast: Ast, mut frame: RootFrame, sid: u32, depth: u64) fails { JsError } {
+    if depth >= 48 { fail aot_err("deep statement") }
+    match ast.stmts[sid.to_u64()] {
+        .Empty => {},
+        .Return { arg } => {
+            s.number(ast, frame, arg, depth + 1)?
+            let _ = s.returns.insert(frame.body)
+        },
+        .VarDecl { kind: .Var, .. } => s.locals(ast, mut frame, sid, depth + 1)?,
+        .For { init_stmt, cond, update, body } => {
+            if init_stmt != NO_NODE { s.effects(ast, mut frame, init_stmt, depth + 1)? }
+            s.comparison(ast, frame, cond, depth + 1)?
+            s.effects(ast, mut frame, body, depth + 1)?
+            if update != NO_NODE { s.effect_expr(ast, frame, update, depth + 1)? }
+        },
+        .While { cond, body } => {
+            s.comparison(ast, frame, cond, depth + 1)?
+            s.effects(ast, mut frame, body, depth + 1)?
+        },
+        .If { cond, cons, alt } => {
+            s.comparison(ast, frame, cond, depth + 1)?
+            let branch = cons
+            if ast.stmts[cons.to_u64()] is .Block { stmts } && stmts.len() == 1 { branch = stmts[0] }
+            if s.pristine_error && alt == NO_NODE && ast.stmts[branch.to_u64()] is .Throw { .. } {
+                s.check(ast, frame, branch)?
+            } else {
+                s.effects(ast, mut frame, cons, depth + 1)?
+                if alt != NO_NODE { s.effects(ast, mut frame, alt, depth + 1)? }
+            }
+        },
+        .Switch { disc, .. } => {
+            s.number(ast, frame, disc, depth + 1)?
+            for arm in switch_arms(ast, sid)? {
+                for child in arm.body { s.effects(ast, mut frame, child, depth + 1)? }
+            }
+        },
+        .ExprStmt { expr } => s.discard(ast, frame, sid, expr, depth + 1)?,
+        .Block { stmts } => { for child in stmts { s.effects(ast, mut frame, child, depth + 1)? } },
+        _ => fail aot_err("unsupported helper statement"),
+    }
+}

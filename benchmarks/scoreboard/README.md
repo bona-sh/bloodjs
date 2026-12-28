@@ -87,7 +87,7 @@ and the engine copied by the conformance harness. Each engine runs once
 before sampling. Node must match the fixture; native preflight and every
 timed process must match Node's exit status and raw stdout and stderr.
 Only `native-fresh` earns `fresh.native` times. General warm runs remain
-Node-only.
+Node-only unless `--warm-native` is also set.
 
 Exit 1 with stderr starting `AOT_UNSUPPORTED:`, `AOT_UNCLASSIFIED:` or
 `AOT_SYNTAX:`, empty stdout and no artifact records `unsupported`,
@@ -111,6 +111,67 @@ workspace setup and version checks. OS file caches may be warm. Smoke
 checks correctness and sampling with one pair per engine; it cannot
 establish performance or build-time stability. Compare execution costs
 per row only; never extrapolate an overall speedup from the supported subset.
+
+## Optional warm native general programs
+
+Use the same clean checkout, pinned tools and release compiler as above:
+
+```sh
+node benchmarks/scoreboard/score.mjs --compiler ./.cache/score-bloodjs --warm-native --warm-export .cache/candidates --smoke > .cache/candidates.jsonl
+```
+
+`--warm-native` independently sends all 28 exact `script(name, true)` files
+to `--aot-program --fresh-node-timed`. Combine with `--fresh-native` or
+`--native` as needed. Fresh probes, tools and kernels retain their existing
+behavior. Look for `warmAot` on general rows and `warmCoverage` (total 28)
+on the 40-row completion record. The same refusal categories, isolated
+builds, pin, build controls and separate emission/build costs apply.
+Each Node and native preflight and sample must exit zero, print the exact
+fixture bytes including LF and write only one finite positive decimal
+ns/call value with LF to stderr. Samples convert that value to µs/call.
+
+Output parity alone earns `work-unverified`. Native runs once for preflight;
+its time is discarded. Only Node gets samples. Optional `--warm-export`
+creates a new directory with `<name>/script.cjs` and `<name>/program` for
+each built candidate. Keep the JSONL with their SHA-256 digests.
+
+**Independent verification is external.** A trusted reviewer must trace
+the exported executable separately, check both file hashes against the row,
+and verify actual workload execution and comparisons against the initial
+result on the correct sides of the timer. The first call establishes the
+result. Count completed operations, including inlined code; loop trips,
+printed values and counters from the candidate alone are insufficient.
+If that cannot be established, omit the report. No tracer is bundled.
+
+In a separate reviewed directory, retain the nonempty raw trace as
+`<name>.trace` and a UTF-8 `<name>.json` with exactly these fields
+(replace placeholders with the row name and lowercase SHA-256 hex):
+
+```json
+{
+  "schema": "warm-trace-v1", "name": "<name>",
+  "sourceSha256": "<script.cjs digest>", "executableSha256": "<program digest>",
+  "traceSha256": "<raw trace digest>",
+  "warmupCalls": 100, "timedCalls": 200, "warmupChecks": 99, "timedChecks": 200
+}
+```
+
+```sh
+node benchmarks/scoreboard/score.mjs --compiler ./.cache/score-bloodjs --warm-native --warm-evidence .cache/reviewed > .cache/warm.jsonl
+```
+
+Export and evidence require separate runs, `--warm-native`, and nonempty
+paths. The evidence directory is read at the top level only. Entries other
+than recognized general row reports and their matching traces (including
+orphan traces) are ignored and listed in `generalWarm.ignoredEntries` in
+the environment record. Reports are loaded before
+execution. The runner trusts their provenance and interpretation; it checks
+hashes and counts but cannot authenticate reviewers or interpret raw traces.
+Run without tracing or instrumentation. Each candidate is rebuilt; even a
+nondeterministic change in binary bytes invalidates the evidence. A malformed
+or stale report for a corpus row aborts the run. Missing reports leave those
+rows unverified. Only `native-warm` rows include `warm.native` paired samples,
+A/A and report/trace identities. Archive the reviewed files alongside JSONL.
 
 ## Sampling
 
