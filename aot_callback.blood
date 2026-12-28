@@ -1,0 +1,213 @@
+namespace bloodjs
+
+// `array.push(x)` and `array.map(f).filter(g).reduce(h, start)` on a dense local array (aot_dense).
+//
+// The callbacks are written in place and only compute: no write, no call, no `this`. They cannot throw, run
+// forever or change what another one reads. So nobody can tell whether `map` finishes before `filter` starts, and
+// one loop does it all without an array in between. A captured variable is read directly, as it is at that call.
+// Such an array has no holes, and pristine methods find no other `constructor`: each element is visited once.
+
+/// Expressions in one callback
+priv const CALLBACK_MAX_NODES: u64 = 256
+/// Callbacks in one chain
+priv const CALLBACK_MAX_STAGES: u64 = 16
+
+@derive(Copy, Eq)
+priv enum CallbackKind { Map, Filter, Reduce }
+
+priv struct Callback {
+    kind: CallbackKind
+    body: u32 // statement, which stands for the declaration of `params` in AotScan
+    params: Vec<str>
+    result: u32
+    names: Vec<u32> // identifier expressions in `result`
+}
+
+priv struct CallbackChain {
+    array: u32
+    start: u32
+    start_names: Vec<u32>
+    stages: Vec<Callback> // the last one is the only Reduce
+}
+
+// The receiver and the value of `name.push(value)`.
+priv fn callback_push(ast: Ast, id: u32) -> Option<(u32, u32)> {
+    let .Call { callee, args } = ast.exprs[id.to_u64()] else { return .None }
+    let .Member { obj, prop, optional: false } = ast.exprs[callee.to_u64()] else { return .None }
+    if prop != "push" || args.len() != 1 || !(ast.exprs[obj.to_u64()] is .Ident { .. }) { return .None }
+    .Some((obj, args[0]))
+}
+
+// The identifiers of an expression without effects, or nothing if it may have one.
+priv fn callback_names(ast: Ast, root: u32) -> Option<Vec<u32>> {
+    let names: Vec<u32> = []
+    let todo: Vec<Part> = [own_expr(root)]
+    let nodes: u64 = 0
+    while todo.try_pop() is .Some(at) {
+        nodes += 1
+        if nodes > CALLBACK_MAX_NODES { return .None }
+        match ast.exprs[at.id.to_u64()] {
+            .Ident { .. } => names.push(at.id),
+            .Num { .. } | .Int { .. } | .Cond { .. } | .Index { optional: false, .. } => {},
+            .Member { prop, optional: false, .. } if prop == "length" => {},
+            .Unary { op, .. } if op is .Neg | .Pos | .Not | .BitNot => {},
+            .Binary { op, .. } if !(op is .In | .Instanceof | .Nullish) => {},
+            _ => return .None,
+        }
+        push_below(ast, at, mut todo)
+    }
+    .Some(move names)
+}
+
+priv fn callback_function(ast: Ast, id: u32, kind: CallbackKind) -> Option<Callback> {
+    let .FuncExpr { name, params, body, is_async: false, is_gen: false, has_rest: false, .. } = ast.exprs[id.to_u64()] else { return .None }
+    // Beyond the element and its index there is the array itself
+    if !name.is_empty() || ast.param_stmts.contains(body) || params.len() > (if kind == .Reduce { 3 } else { 2 }) { return .None }
+    for i in 0..params.len() {
+        if params[i] == "arguments" || params[i] == "eval" || params[i].starts_with(TMP_PREFIX) { return .None }
+        for j in 0..i { if params[i] == params[j] { return .None } }
+    }
+    let last = body
+    if ast.stmts[body.to_u64()] is .Block { stmts } {
+        if stmts.len() != 1 { return .None }
+        last = stmts[0]
+    }
+    let .Return { arg } = ast.stmts[last.to_u64()] else { return .None }
+    if arg == NO_NODE { return .None }
+    let .Some(names) = callback_names(ast, arg) else { return .None }
+    .Some(Callback { kind, body, params: params.clone(), result: arg, names })
+}
+
+// By its form alone. Whether the receiver is a dense array is up to DensePlan.
+priv fn callback_chain(ast: Ast, id: u32) -> Option<CallbackChain> {
+    let stages: Vec<Callback> = []
+    let start = NO_NODE
+    let at = id
+    while ast.exprs[at.to_u64()] is .Call { callee, args } {
+        let .Member { obj, prop, optional: false } = ast.exprs[callee.to_u64()] else { return .None }
+        let kind: CallbackKind = if at == id {
+            if prop != "reduce" || args.len() != 2 { return .None }
+            start = args[1]
+            .Reduce
+        } else {
+            if args.len() != 1 || stages.len() == CALLBACK_MAX_STAGES { return .None }
+            if prop == "map" { .Map } else if prop == "filter" { .Filter } else { return .None }
+        }
+        let .Some(stage) = callback_function(ast, args[0], kind) else { return .None }
+        stages.push(move stage)
+        at = obj
+    }
+    if stages.is_empty() || !(ast.exprs[at.to_u64()] is .Ident { .. }) { return .None }
+    // JS computes the start after `map` and `filter` ran. Without effects it can come first.
+    let .Some(start_names) = callback_names(ast, start) else { return .None }
+    stages.reverse()
+    .Some(CallbackChain { array: at, start, start_names, stages })
+}
+
+// All identifiers that are not a parameter of their callback, thus names of the code around the chain.
+priv fn callback_free(ast: Ast, chain: CallbackChain) -> Vec<u32> {
+    let free: Vec<u32> = [chain.array]
+    for stage in chain.stages {
+        for id in stage.names { if callback_param(ast, stage, id).is_none() { free.push(id) } }
+    }
+    for id in chain.start_names { free.push(id) }
+    free
+}
+
+priv fn callback_param(ast: Ast, stage: Callback, id: u32) -> Option<u64> {
+    let .Ident { name } = ast.exprs[id.to_u64()] else { return .None }
+    for i in 0..stage.params.len() { if stage.params[i] == name { return .Some(i) } }
+    .None
+}
+
+// A registry can have a `push` of its own.
+priv fn callback_local_push(ast: Ast, locals: Map<str, u32>, id: u32) -> bool {
+    callback_push(ast, id) is .Some((array, _)) && ast.exprs[array.to_u64()] is .Ident { name } && locals.contains(name)
+}
+
+// The names around a chain that it reads, if it starts at a local variable. A registry can have a `reduce` too.
+priv fn callback_uses(ast: Ast, locals: Map<str, u32>, id: u32) -> Option<Vec<u32>> {
+    let .Some(chain) = callback_chain(ast, id) else { return .None }
+    let .Ident { name } = ast.exprs[chain.array.to_u64()] else { return .None }
+    if !locals.contains(name) { return .None }
+    .Some(callback_free(ast, chain))
+}
+
+// The callbacks become part of the function around them, and their parameters constants of it.
+priv fn callback_scan(mut s: AotScanner, ast: Ast, owner: u64, id: u32) -> bool fails { JsError } {
+    if callback_push(ast, id) is .Some((array, value)) {
+        let _ = scan_value(mut s, ast, owner, array)?
+        s.todo.push(own_expr(value))
+        return true
+    }
+    let .Some(chain) = callback_chain(ast, id) else { return false }
+    for name in callback_free(ast, chain) {
+        let _ = scan_value(mut s, ast, owner, name)?
+    }
+    for stage in chain.stages {
+        let ids: Vec<u64> = []
+        for name in stage.params {
+            ids.push(s.facts.bindings.len())
+            s.facts.bindings.push(AotBinding { name: name.clone(), owner, kind: .Const })
+        }
+        for name in stage.names {
+            if callback_param(ast, stage, name) is .Some(i) { s.facts.uses.insert(name, ids[i]) }
+        }
+        s.facts.declarations.insert(stage.body, move ids)
+    }
+    true
+}
+
+// What each binding gains when `body` runs once: only pushes that stand directly in it count, as they run
+// exactly once. Any other push stays without a plan and is refused.
+priv fn callback_growth(mut p: DensePlan, ast: Ast, facts: AotScan, body: u32) -> Map<u64, u64> {
+    let grown: Map<u64, u64> = Map.new()
+    let stmts: Vec<u32> = if ast.stmts[body.to_u64()] is .Block { stmts } { stmts.clone() } else { [body] }
+    for sid in stmts {
+        if ast.stmts[sid.to_u64()] is .ExprStmt { expr } && callback_push(ast, expr) is .Some((array, _))
+            && facts.uses.lookup(array) is .Some(b) && p.lengths.contains(b) && !p.params.contains(b) {
+            p.appends.insert(expr, b)
+            grown.insert(b, (grown.lookup(b) ?? 0) + 1)
+        }
+    }
+    grown
+}
+
+// The result is a name that nothing writes after the loop.
+priv fn callback_emit(mut g: ScalarEmitter, ast: Ast, facts: AotScan, id: u32, depth: u64) -> str fails { JsError } {
+    let .Some(chain) = callback_chain(ast, id) else { fail aot_err("expected callback chain") }
+    let .Some(array) = g.dense.chains.lookup(id) else { fail aot_err("unproved callback receiver") }
+    let start = scalar_expr(mut g, ast, facts, chain.start, depth + 1)?
+    g.source.push("    let fold$id: f64 = $start\n")
+    // Behind a filter the index is the number of elements that it kept before
+    for stage in chain.stages { if stage.kind == .Filter { g.source.push("    let kept${stage.body}: u64 = 0\n") } }
+    g.source.push("    for at$id in 0..a$array.len() {\n    let item$id: f64 = a$array[at$id]\n")
+    let value = "item$id"
+    let index = "at$id"
+    let ends = "    }\n"
+    for stage in chain.stages {
+        let .Some(params) = facts.declarations.get_view(stage.body) else { fail aot_err("missing callback parameters") }
+        let given: Vec<str> = if stage.kind == .Reduce { ["fold$id", value.clone(), "${index}.to_f64()"] } else { [value.clone(), "${index}.to_f64()"] }
+        for i in 0..params.len() {
+            g.source.push("    let v${params[i]}: f64 = ${given[i]}\n")
+            let _ = g.ready.insert(params[i])
+        }
+        match stage.kind {
+            .Map => { value = scalar_expr(mut g, ast, facts, stage.result, depth + 1)? },
+            .Filter => {
+                let holds = flow_condition(mut g, ast, facts, stage.result, depth + 1)?
+                let body = stage.body
+                g.source.push("    if $holds {\n    let from$body: u64 = kept$body\n    kept$body += 1\n")
+                index = "from$body"
+                ends.push("    }\n")
+            },
+            .Reduce => {
+                let next = scalar_expr(mut g, ast, facts, stage.result, depth + 1)?
+                g.source.push("    fold$id = $next\n")
+            },
+        }
+        for b in params { let _ = g.ready.remove(b) }
+    }
+    g.source.push(ends)
+    "fold$id"
+}
