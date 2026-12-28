@@ -12,6 +12,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { d8, oracle, v8 } from "./d8.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "..");
@@ -22,6 +23,7 @@ function option(name, fallback) {
   return i < 0 ? fallback : process.argv[i + 1];
 }
 const passes = Number(option("passes", 3));
+if (!Number.isInteger(passes) || passes < 1) throw new Error("Expected positive integer --passes");
 const bloodjs = resolve(option("bloodjs", resolve(root, "bloodjs")));
 const bloodjsJit = resolve(option("jit", resolve(root, "bloodjs-jit")));
 
@@ -44,11 +46,13 @@ const engines = {
   quickjs_ng: { bin: find("qjs"), args: [] },
   hermes: { bin: find(process.env.HERMES_BIN, "/tmp/hermes-cli/hermes"), args: ["-O"] },
   jsc_nojit: { bin: find(jsc), args: ["--useJIT=false"] },
-  node_v8: { bin: process.execPath, args: [] },
+  d8: { bin: d8, args: [] },
   bun_jsc: { bin: find("bun"), args: [] },
 };
 
 const results = {
+  oracle,
+  d8: v8,
   platform: `${process.platform}-${process.arch}`,
   passes,
   missing: Object.keys(engines).filter((id) => !engines[id].bin),
@@ -63,7 +67,24 @@ const keepFastest = (id, name, us) => {
   row[name] = Math.min(row[name] ?? Infinity, us);
 };
 
-const states = {};
+function workloads(bin, args) {
+  const out = execFileSync(bin, [...args, script, ...(bin === process.execPath ? ["--parity-only"] : [])],
+    { encoding: "utf8", maxBuffer: 1 << 24 });
+  const line = out.split("\n").find(l => l.startsWith("BENCH_JSON "));
+  if (!line) throw new Error(`${bin} printed no results:\n${out}`);
+  return JSON.parse(line.slice("BENCH_JSON ".length));
+}
+const expected = new Map(workloads(process.execPath, []).map(r => [r.name, [r.score, r.checksum]]));
+if (expected.size !== 19) throw new Error("Incomplete Node parity reference");
+let failed = false;
+function check(id, name, score, checksum) {
+  const want = expected.get(name);
+  if (!want || ![score, checksum].every((x, i) => Number.isFinite(x) && x === want[i])) {
+    failed = true;
+    (results.parity[id] ??= {})[name] = {expected: want, actual: [score, checksum]};
+  }
+}
+const measured = new Set();
 const nativeRow = /^(JIT_ROW|aot)\s+(\S+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s+(true|false)\s+(\S+)\s+(\S+))?/;
 const aotNames = {
   aot_2000_homing_bullets: "2000_homing_bullets",
@@ -80,12 +101,12 @@ const aotNames = {
 for (let pass = 0; pass < passes; pass++) {
   for (const [id, { bin, args }] of Object.entries(engines)) {
     if (!bin) continue;
-    const out = execFileSync(bin, [...args, script], { encoding: "utf8", maxBuffer: 1 << 24 });
-    const line = out.split("\n").find((l) => l.startsWith("BENCH_JSON "));
-    if (!line) throw new Error(`${id} printed no results:\n${out}`);
-    for (const row of JSON.parse(line.slice("BENCH_JSON ".length))) {
+    const rows = workloads(bin, args);
+    if (new Set(rows.map(r => r.name)).size !== expected.size) throw new Error(`Incomplete ${id} results`);
+    for (const row of rows) {
       keepFastest(id, row.name, row.p50_us);
-      (states[id] ??= {})[row.name] = [row.score, row.checksum];
+      check(id, row.name, row.score, row.checksum);
+      measured.add(id);
     }
     console.error(`pass ${pass + 1}/${passes}: ${id}`);
   }
@@ -95,7 +116,8 @@ for (let pass = 0; pass < passes; pass++) {
     if (!name) continue;
     keepFastest("bloodjs_aot", name, Number(m[3]));
     const state = line.match(/score=(\S+), checksum=(\S+)/);
-    (states.bloodjs_aot ??= {})[name] = [Number(state?.[1]), Number(state?.[2])];
+    check("bloodjs_aot", name, Number(state?.[1]), Number(state?.[2]));
+    measured.add("bloodjs_aot");
   }
   if (!existsSync(bloodjsJit)) continue;
   for (const line of execFileSync(bloodjsJit, [], { encoding: "utf8" }).split("\n")) {
@@ -103,21 +125,12 @@ for (let pass = 0; pass < passes; pass++) {
     if (m?.[6] !== "true") continue;
     keepFastest("bloodjs_jit", m[2], Number(m[3]));
     keepFastest("bloodjs_jit_compile", m[2], Number(m[4]));
-    (states.bloodjs_jit ??= {})[m[2]] = [Number(m[7]), Number(m[8])];
+    check("bloodjs_jit", m[2], Number(m[7]), Number(m[8]));
+    measured.add("bloodjs_jit");
   }
 }
 
-let failed = false;
-const relative = (a, b) => Math.abs(a - b) / Math.max(1, Math.abs(b));
-for (const [id, rows] of Object.entries(states)) {
-  const diffs = {};
-  for (const [name, state] of Object.entries(rows)) {
-    const d = Math.max(...state.map((v, i) => relative(v, states.node_v8[name][i])));
-    if (d > 0 || Number.isNaN(d)) diffs[name] = d;
-  }
-  results.parity[id] = Object.keys(diffs).length ? diffs : "identical to Node";
-  if (Object.keys(diffs).length) failed = true;
-}
+for (const id of measured) results.parity[id] ??= "identical to Node";
 
 const geomean = (id, base) => {
   const ratios = Object.entries(results.engines[base] ?? {})
@@ -131,12 +144,12 @@ const geomean = (id, base) => {
 };
 results.geomean = {
   vs_bloodjs_vm: Object.fromEntries(["quickjs_ng", "hermes", "jsc_nojit"].map((id) => [id, geomean(id, "bloodjs_vm")])),
-  vs_bloodjs_jit: Object.fromEntries(["node_v8", "bun_jsc"].map((id) => [id, geomean(id, "bloodjs_jit")])),
-  vs_bloodjs_aot: Object.fromEntries(["node_v8", "bun_jsc"].map((id) => [id, geomean(id, "bloodjs_aot")])),
+  vs_bloodjs_jit: Object.fromEntries(["d8", "bun_jsc"].map((id) => [id, geomean(id, "bloodjs_jit")])),
+  vs_bloodjs_aot: Object.fromEntries(["d8", "bun_jsc"].map((id) => [id, geomean(id, "bloodjs_aot")])),
 };
 
 writeFileSync(resolve(here, "results.json"), JSON.stringify(results, null, 2) + "\n");
-console.log(JSON.stringify({ geomean: results.geomean, parity: results.parity }, null, 2));
+console.log(JSON.stringify({ oracle, d8: v8, geomean: results.geomean, parity: results.parity }, null, 2));
 if (failed) {
   console.error("An engine's scores differ from Node's.");
   process.exit(1);
