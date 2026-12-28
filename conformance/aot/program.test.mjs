@@ -14,6 +14,10 @@ import { fixtures, script } from '../../benchmarks/scoreboard/sources.mjs';
 import { copyEngine, findBin, workspace } from './harness.mjs';
 
 const BIN = realpathSync(findBin());
+const REQUIRED_NATIVE = [
+  'collatz', 'mandelbrot', 'destructure_spread', 'string_build', 'functional_chain', 'nqueens',
+  'levenshtein', 'binary_trees', 'tak', 'crc32', 'vm_interpreter', 'spectral_norm', 'exceptions',
+];
 const GOOD = '"use strict"; function twice(x) { return x * 2 } const answer = twice(20) + 2; console.log(answer)';
 
 function start(cwd, bin, ...args) {
@@ -205,7 +209,7 @@ test('--fresh-node: the 28 scripts of the scoreboard print what Node prints, or 
     }
   }
   t.diagnostic(`${native.length} of 28 native: ${native.join(', ')}`);
-  for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'string_build', 'functional_chain', 'nqueens', 'levenshtein']) assert.ok(native.includes(name), name);
+  for (const name of REQUIRED_NATIVE) assert.ok(native.includes(name), name);
 });
 
 for (const option of ['--fresh-node', '--fresh-node-timed']) test(`${option}: the first word on stderr says why there is no program`, (t) => {
@@ -569,6 +573,6 @@ test('--fresh-node-timed: the 28 scripts of the scoreboard, once and warm, give 
       native.push(name);
     }
     t.diagnostic(`${warm ? 'warm' : 'once'}: ${native.length} of 28 native: ${native.join(', ')}`);
-    for (const name of ['collatz', 'mandelbrot', 'destructure_spread', 'string_build', 'functional_chain', 'nqueens', 'levenshtein']) assert.ok(native.includes(name), name);
+    for (const name of REQUIRED_NATIVE) assert.ok(native.includes(name), name);
   }
 });
