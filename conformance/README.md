@@ -2,7 +2,7 @@
 
 Runs JavaScript snippets in BloodJS and in **Node.js 26.15.1 (V8 14.6.202.34-node.59)**. See [the oracle migration](node-26.md) for the changes from Node 22.
 
-**Current result: 3,078 of 3,096 pass (99.4%).** The 18 known failures are recorded in [`baseline.json`](baseline.json). Strict CI rejects new failures and changes to recorded failures. For long value mismatches the baseline includes a SHA-256 digest of the full expected and actual values, since the printed previews can look identical.
+**Current result: 3,080 of 3,096 pass (99.5%).** The 16 known failures are recorded in [`baseline.json`](baseline.json). Strict CI rejects new failures and changes to recorded failures. For long value mismatches the baseline includes a SHA-256 digest of the full expected and actual values, since the printed previews can look identical.
 
 This suite was written for BloodJS, and passing it doesn't make an engine ECMA-262 compliant. For the official tests, see [test262](#test262).
 
