@@ -571,7 +571,7 @@ Loops can be `for`, `while`, and `do`, also without an end of their own, as in `
 
 Local arrays of numbers can be filled in a counted loop, several at once. Each index needs a proof that the element exists. The compiler finds it by following the integers that variables and array elements can hold, through arithmetic, conditions, and loops. So `a[b[i]]` compiles if everything that is ever stored in `b` is an index of `a`.
 
-The same proof decides how numbers are kept. A local variable or array is held in 64-bit integers if everything that is ever stored in it is an integer within 2^53 that is never `-0`. Counters, hashes, bit operations, and lookup tables then run without conversions. All others stay 64-bit floating point, so every result is the one that Node gives.
+The same proof decides how numbers are kept. A local variable or array is held in 64-bit integers if everything that is ever stored in it is an integer within 2^53 that is never `-0`. Counters, hashes, bit operations, and lookup tables then run without conversions. All others stay 64-bit floating point, as do those that are only ever read as such, so every result is the one that Node gives.
 
 In either fresh mode, a method can keep one private `new Map()` with ASCII string keys and numeric values. It can make up to 65,536 `set` calls, read with `get(key) || fallback`, and use `forEach` to update one numeric accumulator from the value and key length. Replacing a value keeps its original insertion order.
 
