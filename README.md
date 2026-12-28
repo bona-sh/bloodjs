@@ -569,6 +569,10 @@ Loops can be `for`, `while`, and `do`, also without an end of their own, as in `
 
 Local arrays of numbers can be filled in a counted loop, several at once. Each index needs a proof that the element exists. The compiler finds it by following the integers that variables and array elements can hold, through arithmetic, conditions, and loops. So `a[b[i]]` compiles if everything that is ever stored in `b` is an index of `a`.
 
+In either fresh mode, a method can keep one private `new Map()` with ASCII string keys and numeric values. It can make up to 65,536 `set` calls, read with `get(key) || fallback`, and use `forEach` to update one numeric accumulator from the value and key length. Replacing a value keeps its original insertion order.
+
+Keys can come from splitting a short ASCII literal on a nonempty ASCII literal separator when the compiler can prove the index is in range. You promise that `Map`, its `get`, `set` and `forEach` methods, and `String.prototype.split` are the original built-ins. The separator’s prototype chain must also be unchanged: looking up `Symbol.split` on it must find no hook or getter on `String.prototype` or `Object.prototype`.
+
 Both fresh modes support one closed registry function with nested helper functions. Helpers may read immutable numbers from their enclosing functions.
 
 - **Helpers without recursion** can also take plain arrays of numbers from their caller, read and write elements whose index is proven to exist, and use `Math.sqrt` and `Math.round`. They cannot make such an array longer, and one call cannot pass the same array twice. You promise that `Math` is the built-in one.
