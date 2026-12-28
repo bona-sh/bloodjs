@@ -795,6 +795,7 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_GC_DIRTY      3u
 
 // State word indices matching jit/hot.blood
+#define BJS_ST_BUDGET         3
 #define BJS_ST_OBJS           5
 #define BJS_ST_EPOCH          8
 #define BJS_ST_INTERNED       9
@@ -959,7 +960,7 @@ static int64_t bjs_jit_decimal(uint64_t ptr, uint64_t lo, uint64_t hi) {
 
 uint64_t bjs_jit_decimal_at(void) { return (uint64_t)(uintptr_t)bjs_jit_decimal; }
 
-// Compare two ASCII strings via ST_STR_TAB: returns -1, 0, +1; 2 = uncached (stored in ST_TAV); 3 = non-string or non-ASCII.
+// Compare two ASCII strings via ST_STR_TAB: returns -1, 0, +1; 2 = uncached (stored in ST_TAV); 3 = non-string, non-ASCII, or metered long scan.
 static inline int64_t bjs_string_order(uint64_t st_ptr, uint64_t a, uint64_t b, int locale) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     if ((a >> 32) != (BJS_TAG_STR >> 32) || (b >> 32) != (BJS_TAG_STR >> 32)) return 3;
@@ -976,6 +977,8 @@ static inline int64_t bjs_string_order(uint64_t st_ptr, uint64_t a, uint64_t b, 
     uint64_t la = tab[2 * aid + 1];
     uint64_t lb = tab[2 * bid + 1];
     uint64_t m = la < lb ? la : lb;
+    // Leave long scans to the metered implementation when a limit is active.
+    if (m >= 512 && st[BJS_ST_BUDGET] != (uint64_t)INT64_MAX) return 3;
     if (locale) {
         // Same primary and case weights as compare_ascii. Control characters
         // with no weight can change alignment, so defer to full collation.
