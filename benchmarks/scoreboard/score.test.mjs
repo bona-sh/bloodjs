@@ -4,7 +4,8 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { generalFresh, generalWarm, loadEvidence, measure, probe, summarize } from './score.mjs';
+import { generalFresh, generalWarm, loadEvidence, measure, probe, sample, summarize } from './score.mjs';
+import { d8 } from '../d8.mjs';
 import { dir, fixtures, script } from './sources.mjs';
 
 const js = source => [process.execPath, '-e', source];
@@ -175,7 +176,7 @@ cp.spawnSync = (cmd, args, options) => {
 syncBuiltinESMExports();`);
   const run = (...flags) => execFileSync(process.execPath, ['--import', preload, join(dir, 'score.mjs'),
     '--fresh-native', '--warm-native', '--compiler', compiler, '--smoke', ...flags],
-    {encoding: 'utf8', env: {...process.env, PATH: `${work}:${process.env.PATH}`}})
+    {encoding: 'utf8', env: {...process.env, D8: '', PATH: `${work}:${process.env.PATH}`}})
     .trim().split('\n').map(line => JSON.parse(line));
   const target = join(work, 'export');
   const rows = run('--warm-export', target);
@@ -201,7 +202,7 @@ syncBuiltinESMExports();`);
       assert.equal(warmAot.reason, 'AOT_UNSUPPORTED: warm');
       assert.equal(warmAot.buildRuns, 0);
     }
-    assert.deepEqual(warm.node.times, [1, 1]);
+    assert.deepEqual(warm, {});
     assert(!('native' in warm));
   }
   const {directory} = traceFixture(t);
@@ -252,7 +253,8 @@ test('even perfect output earns only a preflight without independent work eviden
   assert.equal(readFileSync(seen, 'utf8'), 'run\n');
   assert.equal(warmAot.status, 'work-unverified');
   assert(warmAot.emitMs > 0 && warmAot.buildMs > 0);
-  assert.deepEqual(warm.node.times, [2, 2]);
+  assert(!('node' in warm));
+  assert.equal(warm.d8?.times.length, d8 ? 2 : undefined);
   assert(!('native' in warm));
   assert.equal(readFileSync(join(exportDir, 'nqueens/script.cjs'), 'utf8'), script('nqueens', true));
   assert.equal(digest(readFileSync(join(exportDir, 'nqueens/program'))), warmAot.executableSha256);
@@ -264,7 +266,8 @@ test('matching external report admits paired native us/call with A/A', t => {
   assert.equal(warmAot.status, 'native-warm');
   assert.equal(warmAot.evidence.reportSha256, digest(readFileSync(path)));
   assert.deepEqual(warm.native, {times: [1.5, 1.5], median: 1.5, aaPct: 0, aaMedianAbsPct: 0});
-  assert.deepEqual(warm.node.times, [2, 2]);
+  assert(!('node' in warm));
+  assert.equal(warm.d8?.times.length, d8 ? 2 : undefined);
 });
 
 test('reject malformed reports, stale bytes and wrong work or comparison counts', t => {
@@ -312,7 +315,8 @@ test('the exact fresh script earns paired native samples only after a pinned bui
   assert.equal(aot.emitRuns, 1);
   assert.equal(aot.buildRuns, 1);
   assert(aot.emitMs > 0 && aot.buildMs > 0);
-  for (const engine of [fresh.node, fresh.native]) {
+  assert.deepEqual(Object.keys(fresh), d8 ? ['d8', 'native'] : ['native']);
+  for (const engine of Object.values(fresh)) {
     assert.equal(engine.times.length, 2);
     assert(engine.times.every(ms => ms > 0));
     assert(Number.isFinite(engine.aaPct));
@@ -345,16 +349,21 @@ test('preflight precedes paired samples and the second round reverses engine ord
   writeFileSync(preload, `require('node:fs').appendFileSync(${JSON.stringify(trace)}, 'N')`);
   withEnv({NODE_OPTIONS: `--require "${preload}"`}, () =>
     attemptFresh(t, {rounds: 2, program: `printf A >> "${trace}"\necho 40`}));
-  assert.equal(readFileSync(trace, 'utf8'), 'NA' + 'NAAN' + 'ANNA');
+  assert.equal(readFileSync(trace, 'utf8'), 'NAAAAA');
+  const commands = Object.fromEntries(['D', 'A'].map(id =>
+    [id, [standIn(join(work, id), `printf ${id} >> "${trace}"\necho 40`)]]));
+  sample('general', 'nqueens', 'fresh', commands, 2);
+  assert.equal(readFileSync(trace, 'utf8'), 'NAAAAA' + 'DAAD' + 'ADDA');
 });
 
-test('each documented refusal keeps its reason and Node pair without a build or native time', t => {
+test('each documented refusal keeps its reason without a build, Node or native time', t => {
   for (const kind of ['UNSUPPORTED', 'UNCLASSIFIED', 'SYNTAX']) {
     const {aot, fresh} = attemptFresh(t, {emit: `echo "AOT_${kind}: detail" >&2; exit 1`});
     assert.equal(aot.status, kind.toLowerCase());
     assert.equal(aot.reason, `AOT_${kind}: detail`);
     assert.equal(aot.buildRuns, 0);
-    assert.equal(fresh.node.times.length, 2);
+    assert(!('node' in fresh));
+    assert.equal(fresh.d8?.times.length, d8 ? 2 : undefined);
     assert(!('native' in fresh));
   }
 });
