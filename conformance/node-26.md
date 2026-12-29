@@ -23,14 +23,14 @@ Only five oracle results changed:
 
 | Case | Explanation | BloodJS |
 |---|---|---|
-| `22_async_generators/delegation_to_objects` | When `yield*` delegates to an async wrapper around a sync iterator without `throw`, Node 26 tries `return()` and rejects with `TypeError`. Node 22 propagates the supplied `5`. Node 26 also closes the sync iterator on a rejected yielded value before propagating `"vr"`. | The `SYNC_STEP` helper in `generators.blood` still follows the old behavior. |
-| `22_async_generators/for_await_failures` | A non-final sync iterator result contains a rejected promise. Both propagate `"rejected"`; only Node 26 logs `"sync closed"` first. | Missing the close on rejection in the same helper. |
+| `22_async_generators/delegation_to_objects` | When `yield*` delegates to an async wrapper around a sync iterator without `throw`, Node 26 tries `return()` and rejects with `TypeError`. Node 22 propagates the supplied `5`. Node 26 also closes the sync iterator on a rejected yielded value before propagating `"vr"`. | Matches 26. |
+| `22_async_generators/for_await_failures` | A non-final sync iterator result contains a rejected promise. Both propagate `"rejected"`; only Node 26 logs `"sync closed"` first. | Matches 26. |
 | `23_iterator_helpers/take_and_drop_arguments` | Invalid limits close the source with zero arguments before throwing. Both versions give the same errors and conversions; 26 adds 16 calls to `return()`. | Matches 26. |
 | `23_iterator_helpers/argument_checks` | All 84 invalid calls still throw `TypeError`. The 40 bad callbacks with valid iterator receivers now close the source. | Matches 26. |
 | `27_weak_bigint_chains/weak_prototypes_and_receivers` | Node 26 adds `getOrInsert` and `getOrInsertComputed` to `WeakMap.prototype`. The `WeakSet` list, brands and receiver checks are unchanged. | Both methods are missing. |
 
 The first two cases exercise [async-from-sync iterator semantics](https://tc39.es/ecma262/#sec-async-from-sync-iterator-objects).
-The three mismatches remain visible in the report. Strict mode checks both
+Of these five changes, only the WeakMap mismatch remains. Strict mode checks both
 complete values even when the readable previews agree. There are no new skips.
 
 The historical Node 22.22.3 baseline at `43c0b7a` recorded 3,064/3,084.
@@ -52,10 +52,11 @@ an emoji gives the high surrogate, joining surrogate halves restores the pair,
   and `@@replace` read `flags` instead of individual `global` and Unicode
   properties. This changes 42/492 lookup traces (14 each for text, object
   and boxed receivers), the patched `flags` getter, the four match/replace
-  getter logs and the flag-coercion case. BloodJS still uses the older order.
+  getter logs and the flag-coercion case. BloodJS matches all 492 Node 26 traces.
   The `own flags` fixture advertises `g` on a non-global `/b/`: V8 keeps
   collecting the same match until it exhausts memory. Run that probe only in
-  a bounded subprocess. A future engine change must retain the VM's limits.
+  a bounded subprocess. `node26_compat_tests.blood` checks the VM's step and
+  memory limits for both methods.
 * **Iterator bounds.** BloodJS rejects finite `take`/`drop` counts above
   `Number.MAX_SAFE_INTEGER` under the newer rule. Both Node versions accept
   `2 ** 53`. The direct Blood test continues to check the stricter rule.
