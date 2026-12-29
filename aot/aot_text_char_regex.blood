@@ -1,0 +1,204 @@
+namespace bloodjs
+
+priv const INIT_REGEX_MAX_COUNT: u64 = 16
+priv const INIT_REGEX_MAX_BYTES: u64 = 16384
+priv const INIT_REGEX_TOTAL_BYTES: u64 = 32768
+
+priv struct InitEnv {
+    tables: Map<str, Vec<f64>> = Map.new()
+    regexes: Map<str, Vec<u32>> = Map.new()
+}
+
+// Evaluate a pure constant string expression built only from string literals,
+// previously initialized immutable module-scope string constants, and `+`
+// string concatenation. Never coerces numbers, booleans, objects, or reads
+// uninitialized bindings.
+priv fn init_const_string(ast: Ast, id: u32, strings: Map<str, str>, depth: u32, max_bytes: u64) -> str fails { JsError } {
+    if depth == 0 || id == NO_NODE { fail aot_err("regex string expression too deep") }
+    match ast.exprs[id.to_u64()] {
+        .Str { val } => {
+            if val.len() > max_bytes { fail aot_err("regex pattern exceeds byte budget") }
+            val.clone()
+        },
+        .Ident { name } => {
+            let .Some(val) = strings.get_cloned(name) else { fail aot_err("non-constant regex string operand") }
+            if val.len() > max_bytes { fail aot_err("regex pattern exceeds byte budget") }
+            val
+        },
+        .Binary { op: .Add, left, right } => {
+            let a = init_const_string(ast, left, strings, depth - 1, max_bytes)?
+            let b = init_const_string(ast, right, strings, depth - 1, max_bytes)?
+            if a.len() + b.len() > max_bytes { fail aot_err("regex pattern exceeds byte budget") }
+            let joined = concat_js_str(a, b)
+            if joined.len() > max_bytes { fail aot_err("regex pattern exceeds byte budget") }
+            joined
+        },
+        _ => fail aot_err("non-constant regex string operand"),
+    }
+}
+
+// Validate a stateless (flags == "") single BMP character-class RegExp using
+// the engine's exact JS-mode parser and extract its minimal sorted disjoint
+// inclusive UTF-16 code unit ranges packed as `(lo << 16) | hi`.
+priv fn char_regex_ranges(pattern: str, flags: str) -> Vec<u32> fails { JsError } {
+    if !flags.is_empty() { fail aot_err("regex flags not supported") }
+    if pattern.is_empty() || pattern.len() > INIT_REGEX_MAX_BYTES {
+        fail aot_err("unsupported regex pattern size")
+    }
+    let re = compile_pattern(pattern, "", true) catch {
+        _ => fail aot_err("invalid regex pattern")
+    }
+    if !re.flags.is_empty() || re.num_groups != 0u32
+        || re.global || re.ignore_case || re.multiline || re.dot_all
+        || re.sticky || re.unicode || re.has_indices {
+        fail aot_err("unsupported regex flags or groups")
+    }
+    let atom = re.root
+    if re.nodes[atom.to_u64()] is .Seq { items } {
+        let start: u64 = 0
+        let end: u64 = items.len()
+        if start < end && re.nodes[items[start].to_u64()] is .AnchorStart { multiline: false } {
+            start += 1
+        }
+        if start < end && re.nodes[items[end - 1].to_u64()] is .AnchorEnd { multiline: false } {
+            end -= 1
+        }
+        if end != start + 1 { fail aot_err("expected single BMP character class") }
+        atom = items[start]
+    }
+    let .Class { neg, ignore_case: false, chars, ranges, cls_mask, props, .. } = re.nodes[atom.to_u64()] else {
+        fail aot_err("expected single BMP character class")
+    }
+    if !props.is_empty() { fail aot_err("unsupported Unicode property class") }
+    let bits: [u64; 1024] = [0u64; 1024]
+    for ch in chars {
+        if ch > 0xFFFFu32 { fail aot_err("non-BMP character in class") }
+        let idx = (ch >> 6).to_u64()
+        bits[idx] = bits[idx] | (1u64 << (ch & 63u32).to_u64())
+    }
+    for r in ranges {
+        if r.0 > r.1 || r.1 > 0xFFFFu32 { fail aot_err("non-BMP range in class") }
+        let c = r.0
+        while c <= r.1 {
+            let idx = (c >> 6).to_u64()
+            let bit = (c & 63u32).to_u64()
+            if bit == 0u64 && c + 63u32 <= r.1 {
+                bits[idx] = std.u64.MAX
+                c += 64u32
+            } else {
+                bits[idx] = bits[idx] | (1u64 << bit)
+                c += 1u32
+            }
+        }
+    }
+    if cls_mask != 0u8 {
+        for c in 0u32..65536u32 {
+            if match_cls_mask_cp(cls_mask, c, is_re_word_cp(c)) {
+                let idx = (c >> 6).to_u64()
+                bits[idx] = bits[idx] | (1u64 << (c & 63u32).to_u64())
+            }
+        }
+    }
+    if neg {
+        for w in 0u64..1024u64 {
+            bits[w] = ~bits[w]
+        }
+    }
+    let out: Vec<u32> = []
+    let inside = false
+    let run_lo = 0u32
+    for w in 0u64..1024u64 {
+        let word = bits[w]
+        if word == 0u64 {
+            if inside {
+                out.push((run_lo << 16) | ((w << 6) - 1u64).to_u32())
+                inside = false
+            }
+            continue
+        }
+        if word == std.u64.MAX {
+            if !inside {
+                run_lo = (w << 6).to_u32()
+                inside = true
+            }
+            continue
+        }
+        let base = (w << 6).to_u32()
+        for b in 0u32..64u32 {
+            let hit = ((word >> b.to_u64()) & 1u64) != 0u64
+            if hit && !inside {
+                run_lo = base + b
+                inside = true
+            } else if !hit && inside {
+                out.push((run_lo << 16) | (base + b - 1u32))
+                inside = false
+            }
+        }
+    }
+    if inside {
+        out.push((run_lo << 16) | 0xFFFFu32)
+    }
+    out
+}
+
+// Validate a direct module-scope stateless BMP character-class RegExp
+// initializer (either a RegExp literal or `new RegExp(pat)` / `new RegExp(pat, "")`).
+// Kept outside `init_value` so regexes are never treated as primitive, truthy,
+// or identity-observable placeholders in host guards or expressions.
+priv fn init_char_regex(ast: Ast, id: u32, strings: Map<str, str>, mut count: u64, mut bytes_budget: u64) -> Option<Vec<u32>> fails { JsError } {
+    match ast.exprs[id.to_u64()] {
+        .Regex { pattern, flags } => {
+            if count >= INIT_REGEX_MAX_COUNT { fail aot_err("too many character-class regexes") }
+            if pattern.len() > INIT_REGEX_MAX_BYTES || pattern.len() > bytes_budget {
+                fail aot_err("character-class regex exceeds byte budget")
+            }
+            let ranges = char_regex_ranges(pattern, flags)?
+            count += 1
+            bytes_budget -= pattern.len()
+            .Some(move ranges)
+        },
+        .NewExpr { callee, args } => {
+            if !(ast.exprs[callee.to_u64()] is .Ident { name: "RegExp" }) {
+                fail aot_err("unsupported constructor in initializer")
+            }
+            if args.len() != 1 && args.len() != 2 {
+                fail aot_err("unsupported RegExp constructor arity")
+            }
+            if ast.exprs[args[0].to_u64()] is .Spread { .. } {
+                fail aot_err("spread in RegExp constructor")
+            }
+            if args.len() == 2 {
+                if ast.exprs[args[1].to_u64()] is .Spread { .. } {
+                    fail aot_err("spread in RegExp constructor")
+                }
+                let flags_val = init_const_string(ast, args[1], strings, 32, 16)?
+                if !flags_val.is_empty() { fail aot_err("regex flags not supported") }
+            }
+            if count >= INIT_REGEX_MAX_COUNT { fail aot_err("too many character-class regexes") }
+            let pat = init_const_string(ast, args[0], strings, 32, INIT_REGEX_MAX_BYTES)?
+            if pat.len() > bytes_budget { fail aot_err("character-class regex exceeds byte budget") }
+            let ranges = char_regex_ranges(pat, "")?
+            count += 1
+            bytes_budget -= pat.len()
+            .Some(move ranges)
+        },
+        _ => .None,
+    }
+}
+
+// Recognize exact `re.test(String.fromCharCode(num_arg))` where `re` is either
+// an inline RegExp literal or an identifier (resolved later against validated
+// module-scope regexes), returning `(re_expr, from_char_code_call, num_arg)`.
+priv fn text_pred_char_regex_call(ast: Ast, id: u32) -> Option<(u32, u32, u32)> {
+    let .Call { callee, args } = ast.exprs[id.to_u64()] else { return .None }
+    if args.len() != 1 { return .None }
+    let .Member { obj: re_expr, prop: "test", optional: false } = ast.exprs[callee.to_u64()] else { return .None }
+    if !(ast.exprs[re_expr.to_u64()] is .Regex { .. } | .Ident { .. }) { return .None }
+    let sfc_call = args[0]
+    let .Call { callee: sfc_callee, args: sfc_args } = ast.exprs[sfc_call.to_u64()] else { return .None }
+    if sfc_args.len() != 1 { return .None }
+    let .Member { obj: str_obj, prop: "fromCharCode", optional: false } = ast.exprs[sfc_callee.to_u64()] else { return .None }
+    if !(ast.exprs[str_obj.to_u64()] is .Ident { name: "String" }) { return .None }
+    if ast.exprs[sfc_args[0].to_u64()] is .Spread { .. } { return .None }
+    .Some((re_expr, sfc_call, sfc_args[0]))
+}
