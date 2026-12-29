@@ -48,13 +48,17 @@ pub struct EsModuleRecord {
     dfs_index: u32 = NO_PID      // position while on the evaluation stack
     cycle_root: u32 = NO_PID     // assigned when the evaluation walk closes this component
     waits: bool = false          // it waits for an `await`, or for an import that does
+    parents: Vec<u32> = []       // one entry per pending edge, including aliases of a cycle root
+    pending: u64 = 0u64
+    order: u64 = 0u64
     pub meta_obj: u64
     source_handle: u64 = VAL_UNDEFINED // weak: only the original host handle may access the source
     source_object: u64 = VAL_UNDEFINED
 }
 
-// The two slots stay with the module. Replacing a source does not allocate another slot.
-priv const SOURCE_SLOTS_BYTES: u64 = 16u64
+// Two source slots, the parent vector, counters, and room for one worklist entry per module.
+priv const MODULE_SLOTS_BYTES: u64 = 64u64
+priv const PARENT_BYTES: u64 = 8u64  // u32 plus vector growth
 priv const REQUEST_PHASE_BYTES: u64 = 8u64 // i32 and alignment
 
 @derive(Copy, Eq)
@@ -213,7 +217,7 @@ priv fn link_source_module(mut vm: Vm, wrapper: u64, url: str, move compiled: Co
         VAL_UNDEFINED
     }
 
-    vm.charge_mem(SOURCE_SLOTS_BYTES + compiled.requests.len() * REQUEST_PHASE_BYTES)?
+    vm.charge_mem(MODULE_SLOTS_BYTES + compiled.requests.len() * REQUEST_PHASE_BYTES)?
     let mid: u32 = vm.modules.len().to_u32()
     vm.modules.push(EsModuleRecord {
         status: ESM_UNINSTANTIATED,
@@ -254,7 +258,7 @@ pub fn Vm.compile_synthetic_module(mut vm: Vm, wrapper: u64, url: str, names: [s
     vm.temp_roots.push(wrapper)
     vm.temp_roots.push(steps)
     defer vm.temp_roots.truncate(mark)
-    vm.charge_mem(SOURCE_SLOTS_BYTES)?
+    vm.charge_mem(MODULE_SLOTS_BYTES)?
     let s_names: Vec<str> = Vec.with_capacity(names.len())
     for n in names { s_names.push(n.clone()) }
     let mid: u32 = vm.modules.len().to_u32()
@@ -799,10 +803,6 @@ priv fn esm_succeed_module(mut vm: Vm, mid: u32) fails { JsError } {
     if is_promise(ep) { vm.promise_resolve_val(as_id(ep), VAL_UNDEFINED)? }
 }
 
-priv fn esm_run_body(mut vm: Vm, mid: u32) fails { JsError } {
-    esm_run_body_with(mut vm, mid) { _, v, at => try v.exec_plainly(at) }?
-}
-
 priv fn esm_run_body_with(mut vm: Vm, mid: u32, exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {}) fails { JsError } {
     let mi: u64 = mid.to_u64()
     if vm.modules[mi].status != ESM_EVALUATING { return }
@@ -838,6 +838,74 @@ priv fn esm_run_body_with(mut vm: Vm, mid: u32, exec: (u64, mut Vm, u64) -> Resu
             let sink: u32 = vm.alloc_promise()?
             add_promise_react(mut vm, rpid, PromiseReaction { on_fulfill: on_ok, on_reject: on_err, child_pid: sink, is_finally: false })
         },
+    }
+}
+
+// A newly released ancestor can precede a sibling already ready to execute.
+// A min-heap by async evaluation order keeps the walk iterative and lets a
+// synchronous throw invalidate its ancestors before any of them run.
+priv fn ready_parent(mut vm: Vm, mut ready: Vec<u32>, mid: u32) fails { JsError } {
+    let i = ready.len()
+    ready.push(mid)
+    while i > 0 {
+        charge_steps(mut vm, 1u64)?
+        let above = (i - 1) / 2
+        if vm.modules[ready[above].to_u64()].order <= vm.modules[mid.to_u64()].order { break }
+        ready.swap(i, above)
+        i = above
+    }
+}
+
+priv fn next_parent(mut vm: Vm, mut ready: Vec<u32>) -> u32 fails { JsError } {
+    let first = ready[0]
+    let n = ready.len() - 1
+    ready.swap(0, n)
+    ready.truncate(n)
+    let i = 0u64
+    while i * 2 + 1 < n {
+        charge_steps(mut vm, 1u64)?
+        let child = i * 2 + 1
+        if child + 1 < n && vm.modules[ready[child + 1].to_u64()].order < vm.modules[ready[child].to_u64()].order { child += 1 }
+        if vm.modules[ready[i].to_u64()].order <= vm.modules[ready[child].to_u64()].order { break }
+        ready.swap(i, child)
+        i = child
+    }
+    first
+}
+
+// Run all newly available ancestors inside the body settlement reaction.
+// A second async body will have its own reaction. Rejections walk only the
+// affected edges immediately; an independent ready sibling still executes.
+priv fn esm_resume_parents(mut vm: Vm, mid: u32, exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {}) fails { JsError } {
+    let settled: Vec<u32> = [mid]
+    let ready: Vec<u32> = []
+    loop {
+        if settled.try_pop() is .Some(id) {
+            let mi = id.to_u64()
+            let failed = vm.modules[mi].status == ESM_ERRORED
+            let err = vm.modules[mi].error
+            let parents = std.mem.take(mut vm.modules[mi].parents)
+            defer release_mem(mut vm, parents.len() * PARENT_BYTES)
+            for parent in parents {
+                charge_steps(mut vm, 1u64)?
+                let pi = parent.to_u64()
+                if vm.modules[pi].status != ESM_EVALUATING { continue }
+                if failed {
+                    esm_fail_module(mut vm, parent, err)
+                    settled.push(parent)
+                } else {
+                    vm.modules[pi].pending -= 1
+                    if vm.modules[pi].pending == 0 { ready_parent(mut vm, mut ready, parent)? }
+                }
+            }
+        } else {
+            if ready.is_empty() { break }
+            let parent = next_parent(mut vm, mut ready)?
+            let pi = parent.to_u64()
+            if vm.modules[pi].status != ESM_EVALUATING { continue }
+            esm_run_body_with(mut vm, parent, exec)?
+            if vm.modules[pi].status != ESM_EVALUATING { settled.push(parent) }
+        }
     }
 }
 
@@ -908,8 +976,9 @@ priv fn esm_eval_dfs_with(mut vm: Vm, mid: u32, mut stack: Vec<EsmVisit>, exec: 
     stack.push(EsmVisit { mid, ancestor: index })
     defer finish_esm_visit(mut vm, mut stack, index)
     let links: Vec<u32> = vm.modules[mi].links.clone()
-    let pending: Vec<u64> = []
+    let pending: Vec<u32> = []
     for j in 0u64..links.len() {
+        charge_steps(mut vm, 1u64)?
         if j < vm.modules[mi].requests.len() && vm.modules[mi].requests[j].phase == ESM_PHASE_SOURCE { continue }
         let child_mid: u32 = links[j]
         let cp: u64 = esm_eval_dfs_with(mut vm, child_mid, mut stack, exec)?
@@ -928,42 +997,53 @@ priv fn esm_eval_dfs_with(mut vm: Vm, mid: u32, mut stack: Vec<EsmVisit>, exec: 
             // The importer consumes this rejection; no later sibling starts.
             let err: u64 = vm.promises[cpid.to_u64()].value
             now_handled(mut vm, cpid)
-            // Earlier async dependencies still settle, but this importer
-            // will no longer install its usual continuation below.
-            for p in pending {
-                add_promise_react(mut vm, as_id(p), PromiseReaction { on_fulfill: VAL_UNDEFINED, on_reject: VAL_UNDEFINED, child_pid: NO_PID, is_finally: false })
-            }
             esm_fail_module(mut vm, mid, err)
             return pv
         } else if cst == PROMISE_PENDING {
-            vm.temp_roots.push(cp)
-            pending.push(cp)
+            // Keep the internal evaluation promise handled even if a later
+            // sibling fails synchronously. It does not schedule the importer.
+            if vm.promises[cpid.to_u64()].reactions.is_empty() {
+                add_promise_react(mut vm, cpid, PromiseReaction { on_fulfill: VAL_UNDEFINED, on_reject: VAL_UNDEFINED, child_pid: NO_PID, is_finally: false })
+            }
+            let root = vm.modules[child_mid.to_u64()].cycle_root
+            pending.push(if root == NO_PID { child_mid } else { root })
         }
     }
 
-    if pending.is_empty() {
+    // A later sibling can have run jobs. Only the promise says whether the
+    // dependency settled: after a timeout even a terminal status can be pending.
+    let count = 0u64
+    for i in 0u64..pending.len() {
+        charge_steps(mut vm, 1u64)?
+        let dep = pending[i]
+        let pi = as_id(vm.modules[dep.to_u64()].eval_promise).to_u64()
+        if vm.promises[pi].state == PROMISE_REJECTED {
+            esm_fail_module(mut vm, mid, vm.promises[pi].value)
+            return pv
+        }
+        if vm.promises[pi].state == PROMISE_PENDING {
+            pending[count] = dep
+            count += 1
+        }
+    }
+    if count == 0 {
         esm_run_body_with(mut vm, mid, exec)?
         return pv
     }
 
-    // Wait for pending async dependencies before running this module's body
+    // Publish all reverse edges together. A host limit must not leave a
+    // partially registered importer runnable when the host resumes the queue.
+    let bytes = count * PARENT_BYTES
+    vm.charge_mem(bytes)?
+    errdefer release_mem(mut vm, bytes)
+    charge_steps(mut vm, 0u64)?
+    // Postorder, independent of module allocation order. Inside a cycle use
+    // the member itself; outside it the DFS returned the cycle root's promise.
     vm.modules[mi].waits = true
-    let wait_p: u64 = if pending.len() == 1u64 {
-        pending[0]
-    } else {
-        let parr: u64 = vm.new_array_of(pending)?
-        vm.temp_roots.push(parr)
-        let aargs: [u64; 1] = [parr]
-        let all_p: u64 = vm.call_val(val_native(NAT_PROMISE_ALL), vm.promise_ctor_val, aargs)?
-        vm.temp_roots.push(all_p)
-        all_p
-    }
-    let on_ok: u64 = bind_esm_cb(mut vm, NAT_ESM_EVAL_DEP_DONE, mid, false)?
-    vm.temp_roots.push(on_ok)
-    let on_err: u64 = bind_esm_cb(mut vm, NAT_ESM_EVAL_DEP_DONE, mid, true)?
-    vm.temp_roots.push(on_err)
-    let sink: u32 = vm.alloc_promise()?
-    add_promise_react(mut vm, as_id(wait_p), PromiseReaction { on_fulfill: on_ok, on_reject: on_err, child_pid: sink, is_finally: false })
+    vm.esm_order += 1
+    vm.modules[mi].order = vm.esm_order
+    vm.modules[mi].pending = count
+    for i in 0u64..count { vm.modules[pending[i].to_u64()].parents.push(mid) }
     pv
 }
 
@@ -1593,6 +1673,7 @@ priv fn call_esm_native_with(mut vm: Vm, nat_id: u32, arg_base: u64, argc: u64, 
                 } else {
                     esm_succeed_module(mut vm, mid)?
                 }
+                esm_resume_parents(mut vm, mid, exec)?
             }
             .Some(VAL_UNDEFINED)
         },
