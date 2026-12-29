@@ -1279,9 +1279,12 @@ static uint64_t bjs_jit_cursor_next(uint64_t st_ptr) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     uint64_t *c = st + BJS_ST_CURSOR;
     const uint64_t *keys = (const uint64_t *)(uintptr_t)c[1];
-    uint64_t p = c[3];
-    while (p < c[0] && keys[p] == BJS_VAL_TDZ) ++p;
-    if (p >= c[0]) return 0;
+    uint64_t p = c[3], n = c[0];
+    if (p >= n) return 0;
+    uint64_t stop = n;
+    if (st[BJS_ST_BUDGET] != (uint64_t)INT64_MAX && stop - p > 64) stop = p + 64;
+    while (p < stop && keys[p] == BJS_VAL_TDZ) ++p;
+    if (p >= n || keys[p] == BJS_VAL_TDZ) return 0;
     *(uint64_t *)(uintptr_t)st[BJS_ST_GEN_LIST] = ((const uint64_t *)(uintptr_t)c[2])[p];
     c[3] = p + 1;
     return 1;
@@ -1319,8 +1322,11 @@ static uint64_t bjs_jit_map_first(uint64_t st_ptr, uint64_t tab, uint64_t field)
     uint64_t n = *bjs_map_field(m, o[1]);
     const uint64_t *keys = *(uint64_t **)(m + (intptr_t)o[0]);
     uint64_t p = o[13] == tab ? o[14] : 0;
-    while (p < n && keys[p] == BJS_VAL_TDZ) p++;
     if (p >= n) return BJS_VAL_TDZ;
+    uint64_t stop = n;
+    if (st[BJS_ST_BUDGET] != (uint64_t)INT64_MAX && stop - p > 64) stop = p + 64;
+    while (p < stop && keys[p] == BJS_VAL_TDZ) p++;
+    if (p >= n || keys[p] == BJS_VAL_TDZ) return BJS_VAL_TDZ;
     o[13] = tab;
     o[14] = p;
     return field == 0 ? keys[p] : (*(uint64_t **)(m + (intptr_t)lay[4]))[p];
