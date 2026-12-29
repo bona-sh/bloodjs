@@ -30,6 +30,13 @@ export function copyEngine(to) {
   for (const f of readdirSync(ROOT)) {
     if (/.\.blood$/.test(f) && !/^(package|workspace)\.blood$|_tests\.blood$/.test(f)) copyFileSync(join(ROOT, f), join(to, f));
   }
+  const aotSrc = join(ROOT, 'aot');
+  if (existsSync(aotSrc)) {
+    mkdirSync(join(to, 'aot'), { recursive: true });
+    for (const f of readdirSync(aotSrc)) {
+      if (/.\.blood$/.test(f) && !/_tests\.blood$/.test(f)) copyFileSync(join(aotSrc, f), join(to, 'aot', f));
+    }
+  }
   writeFileSync(join(to, 'package.blood'), 'Package {\n    name: "bloodjs"\n}\n');
 }
 
