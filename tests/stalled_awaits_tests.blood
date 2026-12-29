@@ -508,3 +508,255 @@ test "stalledAwaits: survives GC of unreachable awaited promise, GC stress durin
     assert vm4.memory_used == vm4.count_memory()
     assert gc_check(mut vm4) == 0u64
 }
+
+priv fn stalled_always_interrupt(arg: u64) -> bool { arg != 0u64 }
+
+test "stalledAwaits: no retained starts cache, true stress_gc, tight step/memory budgets, interrupt, and retry" {
+    // 1. True stress_gc() on multi-branch stalled graph and verify starts is NOT populated
+    let vm: Vm = stalled_vm()
+    vm.stress_gc()
+    let _ = stalled_eval(mut vm, """
+        const leaf1 = __mod({}, 'file:///sg1.mjs', undefined, 'const a = 1;\\n  await new Promise(() => {});', 0, 0);
+        const leaf2 = __mod({}, 'file:///sg2.mjs', undefined, 'const b = 1;\\nconst c = 2;\\n    await new Promise(() => {});', 0, 0);
+        const root = __mod({}, 'file:///sg_root.mjs', undefined, 'import "./sg1.mjs";\\nimport "./sg2.mjs";', 0, 0);
+        __op(leaf1, 'link', []);
+        __op(leaf2, 'link', []);
+        __op(root, 'link', [leaf1, leaf2]);
+        __op(root, 'instantiate');
+        __op(root, 'evaluate', 0);
+        globalThis.sgRoot = root;
+        globalThis.sgLeaf1 = leaf1;
+        'ok';
+    """)?
+    vm.drain_microtasks()?
+    let got_sg: str = stalled_eval(mut vm, "JSON.stringify(__op(sgRoot, 'stalledAwaits'))")?
+    assert got_sg == "[[\"file:///sg1.mjs\",2,\"  await new Promise(() => {});\",2],[\"file:///sg2.mjs\",3,\"    await new Promise(() => {});\",4]]"
+    // Source line index must not be lazily cached by stalledAwaits
+    for s in vm.sources {
+        assert s.starts.is_empty()
+    }
+    // Non-canonical copy of a live stalled handle is rejected with ERR_VM_MODULE_STATUS
+    let copy_refused: str = stalled_eval(mut vm, """
+        let code = '';
+        try { __op({...sgRoot}, 'stalledAwaits'); } catch (e) { code = e.code; }
+        code;
+    """)?
+    assert copy_refused == "ERR_VM_MODULE_STATUS"
+    vm.gc_collect()
+    assert vm.memory_used == vm.count_memory()
+    assert gc_check(mut vm) == 0u64
+
+    // 2. Long source (80 KiB prefix + 16 KiB line): tight step budget fails, cleans up, and retries cleanly
+    let vm2: Vm = stalled_vm()
+    let xs: str = std.text.repeat("x", 76)
+    let pad_lines: str = "// ${xs}\n"
+    let prefix: str = std.text.repeat(pad_lines, 1024)
+    let ys: str = std.text.repeat("y", 16384)
+    let long_tail: str = " // ${ys}"
+    let long_src: str = "${prefix}  await new Promise(() => {});${long_tail}\n"
+    let w2: u64 = vm2.eval("w2.js", "({})")?
+    let m2: u32 = vm2.compile_source_module(w2, "file:///long_src.mjs", long_src, VAL_UNDEFINED)?
+    vm2.module_link(m2, [])?
+    vm2.module_instantiate(m2)?
+    let _ = vm2.module_evaluate(m2)?
+    vm2.drain_microtasks()?
+    let h2: u64 = make_esm_handle(mut vm2, m2, "", "")?
+    vm2.set_global("longH", h2)
+    let query_fn: u64 = vm2.eval("qfn.js", "(() => { const r = __op(longH, 'stalledAwaits'); return r.length === 1 ? (r[0][0] + ':' + r[0][1] + ':' + r[0][2].length + ':' + r[0][3]) : 'bad'; })")?
+    vm2.pin_root(query_fn)
+
+    // 2a. Tight step budget triggers StepBudgetExceeded during metered source scan
+    vm2.step_budget = vm2.steps_used + 40u64
+    let step_fail = try vm2.call_val(query_fn, VAL_UNDEFINED, [])
+    assert step_fail is .Err(JsError.StepBudgetExceeded { .. })
+    vm2.step_budget = 0u64
+    assert vm2.memory_used == vm2.count_memory()
+    assert gc_check(mut vm2) == 0u64
+
+    // 2b. Interrupt fires during metered long source scan and releases all scratch
+    vm2.set_interrupt(.Some(stalled_always_interrupt), 1u64, "stop-scan")
+    let int_fail = try vm2.call_val(query_fn, VAL_UNDEFINED, [])
+    assert int_fail is .Err(JsError.Runtime { msg }) && msg == "stop-scan"
+    vm2.set_interrupt(.None, 0u64, "")
+    assert vm2.memory_used == vm2.count_memory()
+    assert gc_check(mut vm2) == 0u64
+
+    // 2c. Tight memory budget fails preflight BEFORE copying the 16 KiB source line, cleans up, then retries cleanly
+    vm2.gc_collect()
+    let base_mem: u64 = vm2.memory_used
+    vm2.memory_limit = base_mem + 2048u64
+    let mem_fail = try vm2.call_val(query_fn, VAL_UNDEFINED, [])
+    assert mem_fail is .Err(JsError.MemoryLimitExceeded { .. })
+    vm2.memory_limit = 0u64
+    vm2.gc_collect()
+    assert vm2.memory_used == vm2.count_memory()
+    assert gc_check(mut vm2) == 0u64
+
+    // 2d. Retry succeeds with exact line (1025), full 16 KiB+ line length, col 2, and still no retained starts cache
+    let retry_v: u64 = vm2.call_val(query_fn, VAL_UNDEFINED, [])?
+    let expected_len: u64 = "  await new Promise(() => {});".len() + long_tail.len()
+    assert vm2.val_to_str(retry_v) == "file:///long_src.mjs:1025:${expected_len}:2"
+    let bpid2: u32 = vm2.closures[as_id(vm2.modules[m2.to_u64()].body_closure).to_u64()].proto_id
+    let src2: u32 = proto_source(vm2, bpid2)
+    assert src2 != NO_PID && vm2.sources[src2.to_u64()].starts.is_empty()
+    // 2e. Tight memory budget on graph scratch (visited + DFS) fails cleanly, releases memory, and retries
+    let vm3: Vm = stalled_vm()
+    let _ = stalled_eval(mut vm3, """
+        globalThis.chain = [];
+        for (let i = 0; i < 64; i++) {
+            const src = i === 0 ? 'await new Promise(() => {});' : ('import "./c' + (i - 1) + '.mjs";');
+            const m = __mod({}, 'file:///c' + i + '.mjs', undefined, src, 0, 0);
+            __op(m, 'link', i === 0 ? [] : [chain[i - 1]]);
+            chain.push(m);
+        }
+        const top = chain[chain.length - 1];
+        __op(top, 'instantiate');
+        __op(top, 'evaluate', 0);
+        globalThis.topChain = top;
+        'ok';
+    """)?
+    vm3.drain_microtasks()?
+    let qchain: u64 = vm3.eval("qc.js", "(() => { const r = __op(topChain, 'stalledAwaits'); return r.length + ':' + r[0][0] + ':' + r[0][1] + ':' + r[0][3]; })")?
+    vm3.pin_root(qchain)
+    vm3.gc_collect()
+    let chain_base: u64 = vm3.memory_used
+    // 64 modules: visited (64) + DFS stack (64 * 16 = 1024) exceeds 256 bytes headroom!
+    vm3.memory_limit = chain_base + 256u64
+    let chain_fail = try vm3.call_val(qchain, VAL_UNDEFINED, [])
+    assert chain_fail is .Err(JsError.MemoryLimitExceeded { .. })
+    vm3.memory_limit = 0u64
+    vm3.gc_collect()
+    assert vm3.memory_used == vm3.count_memory()
+    assert gc_check(mut vm3) == 0u64
+    let chain_ok: u64 = vm3.call_val(qchain, VAL_UNDEFINED, [])?
+    assert vm3.val_to_str(chain_ok) == "1:file:///c0.mjs:1:0"
+    vm3.gc_collect()
+    assert vm3.memory_used == vm3.count_memory()
+    assert gc_check(mut vm3) == 0u64
+}
+
+test "stalledAwaits: failed resume clears await site before fallible allocation and debugger step restores PC" {
+    // 1. Force resume_async_cont to fail in enter_native before pushing frame:
+    //    continuation is consumed, so stalledAwaits must be cleared (not stale).
+    let vm: Vm = stalled_vm()
+    let _ = stalled_eval(mut vm, """
+        globalThis.resFn = null;
+        const m = __mod({}, 'file:///fail_resume.mjs', undefined, 'await new Promise(r => { globalThis.resFn = r; });', 0, 0);
+        __op(m, 'link', []);
+        __op(m, 'instantiate');
+        __op(m, 'evaluate', 0);
+        globalThis.frH = m;
+        'ok';
+    """)?
+    // Before resolving, module is suspended at line 1 col 0
+    assert stalled_eval(mut vm, "JSON.stringify(__op(frH, 'stalledAwaits'))")? == "[[\"file:///fail_resume.mjs\",1,\"await new Promise(r => { globalThis.resFn = r; });\",0]]"
+    // Resolve the promise via call_val (does not drain microtasks), pull the queued resume continuation,
+    // and saturate native_used so resume_async_with fails inside enter_native(RUN_STACK) after consuming it!
+    let res_fn: u64 = vm.eval("rf.js", "resFn")?
+    let _ = vm.call_val(res_fn, VAL_UNDEFINED, [val_int(1i32)])?
+    assert vm.microtasks.len() == 1u64 && vm.microtasks[0].kind == 1u8
+    let cont_id: u32 = vm.microtasks[0].cont_id
+    vm.microtasks.clear()
+    let saved_native: u64 = vm.native_used
+    vm.native_used = vm.native_stack
+    let r = try resume_async_with(mut vm, cont_id, false, val_int(1i32), 0u64) { _, v, depth => try vm_exec(mut v, depth) }
+    vm.native_used = saved_native
+    assert r is .Err(JsError.StackOverflow { .. })
+    assert !vm.async_conts[cont_id.to_u64()].alive
+    // Continuation was consumed by resume_async_with before enter_native failed -> await site must be cleared!
+    assert stalled_eval(mut vm, "JSON.stringify(__op(frH, 'stalledAwaits'))")? == "[]"
+    assert vm.memory_used == vm.count_memory()
+    assert gc_check(mut vm) == 0u64
+
+    // 2. Debugger breakpoint on top-level `await p;` exercises begin_one_step/end_one_step around OP_AWAIT
+    let vm2: Vm = stalled_vm()
+    vm2.keep_debug_info = true
+    let _ = stalled_eval(mut vm2, """
+        globalThis.dbgStops = 0;
+        globalThis.dbgCb = () => { dbgStops += 1; };
+        const m = __mod({}, 'file:///dbg_tla.mjs', undefined, 'const p = new Promise(() => {});\\n  await p;', 0, 0);
+        __op(m, 'link', []);
+        __op(m, 'instantiate');
+        globalThis.dbgH = m;
+        'ok';
+    """)?
+    let dbg_cb: u64 = vm2.eval("dcb.js", "dbgCb")?
+    vm2.debug_start(dbg_cb)?
+    let dbg_mid: u32 = read_esm_handle(vm2, vm2.eval("dh.js", "dbgH")?) ?? 0u32
+    let dbg_pid: u64 = vm2.closures[as_id(vm2.modules[dbg_mid.to_u64()].body_closure).to_u64()].proto_id.to_u64()
+    let await_at: u64 = 0u64
+    for i in 0u64..vm2.protos[dbg_pid].code.len() {
+        if dec_op(vm2.protos[dbg_pid].code[i]) == OP_AWAIT { await_at = i; break }
+    }
+    assert await_at > 0u64
+    assert vm2.debug_set_stop(dbg_pid, await_at, true)
+    let _ = stalled_eval(mut vm2, "__op(dbgH, 'evaluate', 0); 'ok';")?
+    vm2.debug_end()
+    vm2.drain_microtasks()?
+    let got_dbg: str = stalled_eval(mut vm2, "dbgStops + '|' + JSON.stringify(__op(dbgH, 'stalledAwaits'))")?
+    assert got_dbg == "1|[[\"file:///dbg_tla.mjs\",2,\"  await p;\",2]]"
+    assert vm2.memory_used == vm2.count_memory()
+    assert gc_check(mut vm2) == 0u64
+
+    // 3. Exact positions1208.py fixtures: for-await + top-level and block await-using asyncDispose
+    let vm3: Vm = stalled_vm()
+    let _ = stalled_eval(mut vm3, """
+        const listener = "const _noop = 0;\\n";
+        const iter = "const it = { [Symbol.asyncIterator]() { return { next() { return new Promise(() => {}); } }; } };\\n";
+        const res = "const r = { [Symbol.asyncDispose]() { return new Promise(() => {}); } };\\n";
+        const cases = [
+            ['file:///for-await.mjs', listener + iter + 'for await (const x of it) {}'],
+            ['file:///for-indented.mjs', listener + iter + 'if (true) {\\n    for await (const value of it) {}\\n}'],
+            ['file:///for-body.mjs', listener + 'for await (const v of [1]) {\\n  await new Promise(() => {});\\n}'],
+            ['file:///for-done.mjs', listener + 'for await (const v of [1]) { void v; }'],
+            ['file:///using.mjs', listener + res + 'await using item = r;'],
+            ['file:///using-block.mjs', listener + res + '{\\n  await using item = r;\\n  console.log("acquired");\\n}'],
+            ['file:///using-init.mjs', listener + 'await using item = await new Promise(() => {});'],
+            ['file:///using-done.mjs', listener + 'await using item = { async [Symbol.asyncDispose]() {} };'],
+        ];
+        globalThis.posMods = cases.map(([url, src]) => {
+            const m = __mod({}, url, undefined, src, 0, 0);
+            __op(m, 'link', []);
+            __op(m, 'instantiate');
+            __op(m, 'evaluate', 0);
+            return m;
+        });
+        'ok';
+    """)?
+    vm3.drain_microtasks()?
+    let got_pos: str = stalled_eval(mut vm3, """
+        JSON.stringify(posMods.map(m => __op(m, 'stalledAwaits')));
+    """)?
+    let expected_pos: str = std.text.join([
+        "[",
+        "[[\"file:///for-await.mjs\",3,\"for await (const x of it) {}\",17]],",
+        "[[\"file:///for-indented.mjs\",4,\"    for await (const value of it) {}\",21]],",
+        "[[\"file:///for-body.mjs\",3,\"  await new Promise(() => {});\",2]],",
+        "[],",
+        "[[\"file:///using.mjs\",3,\"await using item = r;\",19]],",
+        "[[\"file:///using-block.mjs\",5,\"  console.log(\\\"acquired\\\");\",10]],",
+        "[[\"file:///using-init.mjs\",2,\"await using item = await new Promise(() => {});\",19]],",
+        "[]",
+        "]",
+    ], "")
+    assert got_pos == expected_pos
+    // Also verify lone-surrogate escape in source text preserves exact UTF-16 column alignment
+    let lone_got: str = stalled_eval(mut vm3, """
+        const s = 'const z = "' + String.fromCharCode(0xD800) + '"; await new Promise(() => {});';
+        const lm = __mod({}, 'file:///lone.mjs', undefined, s, 0, 0);
+        __op(lm, 'link', []);
+        __op(lm, 'instantiate');
+        __op(lm, 'evaluate', 0);
+        globalThis.loneH = lm;
+        'ok';
+    """)?
+    assert lone_got == "ok"
+    vm3.drain_microtasks()?
+    let lone_res: str = stalled_eval(mut vm3, """
+        const e = __op(loneH, 'stalledAwaits');
+        e.length === 1 && e[0][0] === 'file:///lone.mjs' && e[0][1] === 1 && e[0][3] === 15 && e[0][2].slice(e[0][3], e[0][3] + 5) === 'await';
+    """)?
+    assert lone_res == "true"
+    assert vm3.memory_used == vm3.count_memory()
+    assert gc_check(mut vm3) == 0u64
+}
