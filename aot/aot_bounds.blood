@@ -6,10 +6,10 @@ namespace bloodjs
 // range says that the value is an integer between two bounds, both included, and thus neither NaN nor a fraction;
 // -0 counts as 0, as it does for an index. Conditions narrow ranges on each of their two ways out.
 //
-// Nothing is guessed. The state at the head of a loop may be widened on the way, but it is only used after a further
-// round has shown that it holds again at the head. In the same way one range stands for all elements of an array: it
-// is used only if a run over the whole function that assumed it stores nothing outside of it. Such a run is the only
-// one that leaves results in `DensePlan.bounds`.
+// Widened loop heads must hold again after another round. With a proven trip
+// limit, aot_bounds_horizon can also bound every visit by summing shifts.
+// One range stands for all elements of an array: only a run over the whole
+// function that verifies all its stores leaves results in `DensePlan.bounds`.
 //
 // Reads of `undefined` need no care here: the emitter refuses each read of a variable that is not surely a Number,
 // and aot_dense each index that has no proof.
@@ -39,6 +39,8 @@ priv struct SpanWalk {
     transfer: u32 = NO_NODE
     elements: Map<u64, Span> = Map.new() // assumed of each array that is known here
     stored: Map<u64, Span> = Map.new() // what this run stored
+    drifts: Map<u64, Drift> = Map.new() // one straight traversal of a bounded loop
+    horizon_limit: i64 = 0
     unknown: Set<u64> = Set.new() // arrays with other elements
     bounds: Map<u32, Span> = Map.new()
     whole: WholePlan = WholePlan {} // of which this fills the ranges
@@ -181,6 +183,10 @@ priv fn SpanWalk.set(mut s: SpanWalk, facts: AotScan, b: u64, value: Option<Span
 
 priv fn SpanWalk.store(mut s: SpanWalk, b: u64, value: Option<Span>) {
     if !s.keep || !s.live { return }
+    s.store_projection(b, value)
+}
+
+priv fn SpanWalk.store_projection(mut s: SpanWalk, b: u64, value: Option<Span>) {
     let .Some(v) = value else {
         let _ = s.unknown.insert(b)
         return
@@ -359,9 +365,9 @@ priv fn SpanWalk.value(mut s: SpanWalk, ast: Ast, facts: AotScan, id: u32) -> Op
             let place: Option<u64> = facts.uses.lookup(left)
             let array: Option<u64> = if place.is_none() { s.element(ast, facts, left) } else { .None }
             let old: Option<Span> = if op == .Assign { .None } else if place.is_some() { s.expr(ast, facts, left) } else { s.content(array) }
-            let value = s.expr(ast, facts, right)
-            if op != .Assign { value = span_binary(aot_assign_bin(op), old, value) }
-            if place is .Some(b) { s.set(facts, b, value) } else if array is .Some(b) { s.store(b, value) }
+            let rhs = s.expr(ast, facts, right)
+            let value = if op == .Assign { rhs } else { span_binary(aot_assign_bin(op), old, rhs) }
+            s.write(facts, place, array, op, rhs, value)
             value
         },
         .Update { is_inc, is_prefix, arg } => {
@@ -369,7 +375,7 @@ priv fn SpanWalk.value(mut s: SpanWalk, ast: Ast, facts: AotScan, id: u32) -> Op
             let array: Option<u64> = if place.is_none() { s.element(ast, facts, arg) } else { .None }
             let old = if place.is_some() { s.expr(ast, facts, arg) } else { s.content(array) }
             let value = span_binary(if is_inc { .Add } else { .Sub }, old, .Some(Span { lo: 1, hi: 1 }))
-            if place is .Some(b) { s.set(facts, b, value) } else if array is .Some(b) { s.store(b, value) }
+            s.write(facts, place, array, if is_inc { .AddAssign } else { .SubAssign }, .Some(Span { lo: 1, hi: 1 }), value)
             if is_prefix { value } else { old }
         },
         .Call { args, .. } => {
@@ -546,6 +552,7 @@ priv fn SpanWalk.step(mut s: SpanWalk, ast: Ast, facts: AotScan, id: u32) {
                 }
                 let value = s.expr(ast, facts, items[i].init)
                 s.set(facts, ids[i], value)
+                if s.live && !s.drifts.is_empty() { let _ = drift_write(mut s, ids[i], .Assign, value, value) }
             }
         },
         .Return { arg } => {
@@ -689,6 +696,64 @@ priv fn span_simple_loops(ast: Ast, facts: AotScan, id: u32, counter: u64) -> bo
     true
 }
 
+priv fn horizon_visit(mut s: SpanWalk) -> bool { s.visit(1) }
+
+priv fn SpanWalk.write(mut s: SpanWalk, facts: AotScan, place: Option<u64>, array: Option<u64>, op: AssignOp, rhs: Option<Span>, value: Option<Span>) {
+    if place is .Some(b) {
+        s.set(facts, b, value)
+        if s.live && !s.drifts.is_empty() { let _ = drift_write(mut s, b, op, rhs, value) }
+    } else if array is .Some(b) {
+        if s.live && !s.drifts.is_empty() && drift_write(mut s, b, op, rhs, value) { return }
+        s.store(b, value)
+    }
+}
+
+// The ordinary inductive head remains valid. Try to recover only facts that
+// widening discarded. Recompute all shifts under the proposed head until
+// their full projections fit. On exhaustion discard every trial refinement.
+priv fn SpanWalk.horizon(mut s: SpanWalk, ast: Ast, facts: AotScan, cond: u32, update: u32, body: u32, start: Map<u64, Span>, mut head: Map<u64, Span>) {
+    s.enter(.Some(start.clone()))
+    if !s.visit(1 + s.stored.len() + start.len()) { return }
+    let .Some(trips) = horizon_trips(mut s, ast, facts, cond, update, body) else { return }
+    let extra: Map<u64, Span> = Map.new()
+    for b in start.keys_view() {
+        if !head.contains(b) && start.lookup(b) is .Some(v) && span_known(v) { extra.insert(b, v) }
+    }
+    for _ in 0u64..8 {
+        if extra.is_empty() || s.failed { break }
+        let trial = head.clone()
+        for b in extra.keys_view() {
+            if extra.lookup(b) is .Some(v) && start.lookup(b) is .Some(base) {
+                trial.insert(b, v)
+                s.drifts.insert(b, Drift { base })
+            }
+        }
+        s.enter(.Some(move trial))
+        let _ = s.round(ast, facts, cond, update, body, false)
+        let stable = true
+        for b in extra.keys_view().to_vec() {
+            if s.drifts.lookup(b) is .Some(d) && drift_range(d, trips) is .Some(v) && extra.lookup(b) is .Some(old) {
+                if span_within(v, old) { continue }
+                extra.insert(b, span_hull(old, v))
+            } else { let _ = extra.remove(b) }
+            stable = false
+        }
+        s.drifts.clear()
+        if stable {
+            for b in extra.keys_view() { if extra.lookup(b) is .Some(v) { head.insert(b, v) } }
+            break
+        }
+    }
+    // Array reads still use the function-wide invariant. Its next verification
+    // includes every projected store, including writes on paths with no backedge.
+    for b in s.stored.keys_view() {
+        if !s.unknown.contains(b) && s.stored.lookup(b) is .Some(base) && span_known(base) {
+            s.drifts.insert(b, Drift { base })
+        }
+    }
+    s.horizon_limit = trips
+}
+
 // `first`: the body comes before the first test.
 priv fn SpanWalk.repeat(mut s: SpanWalk, ast: Ast, facts: AotScan, cond: u32, update: u32, body: u32, first: bool) {
     if !s.live { return }
@@ -757,10 +822,21 @@ priv fn SpanWalk.repeat(mut s: SpanWalk, ast: Ast, facts: AotScan, cond: u32, up
         head = move less
         next = move again
     }
+    if keep && !first && !s.failed && s.exits.is_empty() && s.transfer == NO_NODE && !s.text_active && s.records.is_none() {
+        s.horizon(ast, facts, cond, update, body, start, mut head)
+    }
     s.keep = keep
     if !s.failed && (keep || tries == 0) {
         s.enter(.Some(move head))
         let _ = s.round(ast, facts, cond, update, body, first)
+        if s.horizon_limit > 0 {
+            let all = std.mem.take(mut s.drifts)
+            let trips = s.horizon_limit
+            for b in all.keys_view() {
+                if all.lookup(b) is .Some(d) { s.store_projection(b, drift_range(d, trips)) }
+            }
+            s.horizon_limit = 0
+        }
     }
     if peeled.is_some() { s.enter(span_join(move peeled, s.state())) }
 }

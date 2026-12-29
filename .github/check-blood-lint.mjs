@@ -16,6 +16,8 @@ const expected = new Set([
   'warning unwired_export bloodjs.Vm.cover_take',
   // Pulse's worker serializer marks both ends of a copied shared buffer.
   'warning unwired_export bloodjs.Vm.mark_worker_buffer',
+  // The embedding host assigns ArrayBuffer detach keys via its buffer binding.
+  'warning unwired_export bloodjs.Vm.set_detach_key',
   // Embedder opt-in and exact-range writes without lending shared storage.
   'warning unwired_export bloodjs.with_shared_blocks',
   'warning unwired_export bloodjs.Vm.encode_view_prefix',
