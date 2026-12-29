@@ -87,7 +87,24 @@ export default {
         Iterator.prototype.isPrototypeOf(new Map().keys()), Object.getPrototypeOf(Object.getPrototypeOf([].values())) === Iterator.prototype];`),
     T("names_and_lengths", `
       const names = ["map", "filter", "flatMap", "take", "drop", "reduce", "toArray", "forEach", "some", "every", "find"];
-      return [names.map((n) => [Iterator.prototype[n].name, Iterator.prototype[n].length]), Iterator.from.name, Iterator.from.length, Object.getOwnPropertyNames(Iterator.prototype).sort()];`),
+      // Node 26.15.1 lacks both proposals. Blood's own regression requires the extended list.
+      const proto = Iterator.prototype, actual = Object.getOwnPropertyNames(proto).sort();
+      const common = ["constructor", ...names].sort(), extensions = ["includes", "join"];
+      const exact = (expected) => actual.length === expected.length && expected.every((n, i) => actual[i] === n);
+      if (!exact(common)) {
+        if (!exact([...common, ...extensions].sort())) throw new Error("Unexpected Iterator.prototype names: " + actual);
+        for (const n of extensions) {
+          const d = Object.getOwnPropertyDescriptor(proto, n);
+          if (!d.writable || d.enumerable || !d.configurable || typeof d.value !== "function")
+            throw new Error("Invalid Iterator.prototype." + n);
+          for (const [key, value] of [["name", n], ["length", 1]]) {
+            const prop = Object.getOwnPropertyDescriptor(d.value, key);
+            if (!prop || prop.value !== value || prop.writable || prop.enumerable || !prop.configurable)
+              throw new Error("Invalid Iterator.prototype." + n + "." + key);
+          }
+        }
+      }
+      return [names.map((n) => [proto[n].name, proto[n].length]), Iterator.from.name, Iterator.from.length];`),
     T("iterator_from", `
       const own = { i: 0, next(...a) { L("n" + a.length, this === own); return { value: this.i, done: this.i++ > 1, extra: 1 }; } };
       const w = Iterator.from(own), p = Object.getPrototypeOf(w); const r = w.next("x");
