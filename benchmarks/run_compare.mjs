@@ -4,7 +4,7 @@
 //   node benchmarks/run_compare.mjs [--passes 3] [--bloodjs ./bloodjs] [--jit ./bloodjs-jit]
 //
 // Engines take turns; each row keeps its fastest pass, which filters out other load on the machine.
-// The JIT and `--aot` rows come from benchmark programs of their own (jit/main.blood, bench.blood), which run
+// The JIT and `--aot` rows come from benchmark programs of their own (jit/main.blood, src/bench.blood), which run
 // the same kernels from the same start for the same number of frames.
 // Exits 1 if any engine's score or checksum differs from Node's.
 

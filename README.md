@@ -701,8 +701,11 @@ cd jit && blood build bloodjs_jit.main --opt 3 --lto thin -o ../bloodjs-jit
 
 ## Repository
 
-- **Root `.blood` files:** the VM, compiler, sandbox, snapshots, RegExp engine, and AOT compiler
+- **[`src/`](src/):** the VM, compiler, sandbox, snapshots, and RegExp engine
+- **[`tests/`](tests/):** unit, property, and VM test suites
+- **[`aot/`](aot/):** the AOT compiler, kernels, and AOT tests
 - **[`jit/`](jit/):** the JIT, for ARM64 (NEON) and x86-64 (AVX2)
+- **[`native/`](native/):** native CLI entry point with JIT enabled
 - **[`wasm/`](wasm/):** WebAssembly build (zero imports)
 - **[`packages/bloodjs/`](packages/bloodjs/):** universal npm package (`bloodjs`)
 - **[`packages/bloodjs-jit/`](packages/bloodjs-jit/):** native JIT npm package (`bloodjs-jit`)
