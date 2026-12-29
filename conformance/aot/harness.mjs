@@ -27,14 +27,12 @@ export function workspace(members) {
 
 /** Put a package `bloodjs` in the folder `to`. Blood finds a path dependency only inside one workspace, so it is a copy. */
 export function copyEngine(to) {
-  for (const f of readdirSync(ROOT)) {
-    if (/.\.blood$/.test(f) && !/^(package|workspace)\.blood$|_tests\.blood$/.test(f)) copyFileSync(join(ROOT, f), join(to, f));
-  }
-  const aotSrc = join(ROOT, 'aot');
-  if (existsSync(aotSrc)) {
-    mkdirSync(join(to, 'aot'), { recursive: true });
-    for (const f of readdirSync(aotSrc)) {
-      if (/.\.blood$/.test(f) && !/_tests\.blood$/.test(f)) copyFileSync(join(aotSrc, f), join(to, 'aot', f));
+  for (const sub of ['src', 'aot']) {
+    const dir = join(ROOT, sub);
+    if (!existsSync(dir)) continue;
+    mkdirSync(join(to, sub), { recursive: true });
+    for (const f of readdirSync(dir)) {
+      if (/.\.blood$/.test(f) && !/_tests\.blood$/.test(f)) copyFileSync(join(dir, f), join(to, sub, f));
     }
   }
   writeFileSync(join(to, 'package.blood'), 'Package {\n    name: "bloodjs"\n}\n');
