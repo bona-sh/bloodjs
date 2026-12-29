@@ -12,7 +12,7 @@ export const fixtures = JSON.parse(read(join(dir, 'fixtures.json')));
 export const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 
 function input(path) {
-  const local = join(root, path);
+  const local = existsSync(join(root, path)) ? join(root, path) : join(root, 'src', path);
   let bytes = existsSync(local) && readFileSync(local);
   if (!bytes || hash(bytes) !== fixtures.inputs[path]) {
     bytes = execFileSync('git', ['show', `${fixtures.revision}:${path}`], { cwd: root });

@@ -1,6 +1,6 @@
-// Makes ../unicode_tables.blood from the Unicode Character Database.
+// Makes ../src/unicode_tables.blood from the Unicode Character Database.
 //   node tools/unicode_tables.mjs [DIRECTORY]   (keeps the downloaded files in DIRECTORY)
-// The version is the one of the case tables in strings.blood and of current Node releases.
+// The version is the one of the case tables in src/strings.blood and of current Node releases.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -179,5 +179,5 @@ const header = `namespace bloodjs
 // Data: Copyright (c) 1991-2025 Unicode, Inc., under the Unicode License v3, https://www.unicode.org/license.txt
 
 `;
-fs.writeFileSync(path.join(import.meta.dirname, "..", "unicode_tables.blood"), header + out.join("\n").trimEnd() + "\n");
+fs.writeFileSync(path.join(import.meta.dirname, "..", "src", "unicode_tables.blood"), header + out.join("\n").trimEnd() + "\n");
 console.error({ gc: categories.length, scripts: scripts.length, canonical: canonBytes.length, compat: compatBytes.length, exceptions: exceptionBytes.length, pairs: composed.length });
