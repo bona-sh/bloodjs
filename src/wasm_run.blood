@@ -48,6 +48,7 @@ priv const WASM_MEM_BYTES: u64 = 16u64
 priv const WASM_GLOBAL_BYTES: u64 = 16u64
 priv const WASM_HOST_FN_BYTES: u64 = 48u64
 priv const WASM_FN_REF_BYTES: u64 = 24u64
+priv const WASM_PAUSED_BYTES: u64 = 128u64
 priv const WASM_PAGE: u64 = 65_536u64
 priv const WASM_HOST_REF: u64 = 1u64 << 63
 
@@ -78,8 +79,47 @@ priv struct WasmHostFn {
     params: Vec<u8> = []
     results: Vec<u8> = []
     wrapper: u64 = VAL_UNDEFINED
+    suspending: bool = false
     alive: bool = true
     mark: u8 = GC_NEW
+}
+
+/// Generation-checked handle to a private suspended Wasm invocation in `WasmRuntime.paused`.
+@derive(Copy, Eq)
+priv struct WasmPausedId { id: u32, gen: u32 }
+
+/// Execution mode for `wasm_invoke_mode`: synchronous calls cannot suspend at marked imports.
+@derive(Copy, Eq)
+priv enum WasmInvokeMode {
+    Sync
+    Resumable
+}
+
+/// Internal outcome of starting or resuming a Wasm invocation.
+priv enum WasmRunOutcome {
+    Done { results: Vec<u64> }
+    Trap { code: u32 }
+    Suspended { handle: WasmPausedId, value: u64 }
+}
+
+/// A captured Wasm invocation suspended at a host import boundary.
+/// Slot offsets and saved caller `base` values are relative to the invocation's entry `top`,
+/// and the temporary host caller frame is excluded.
+priv struct WasmPaused {
+    alive: bool = false
+    gen: u32 = 0u32
+    host_only: bool = false
+    host_fn: u64 = 0u64
+    entry_results: u64 = 0u64
+    inst: u64 = 0u64
+    func: u64 = 0u64
+    pc: u64 = 0u64
+    rel_base: u64 = 0u64
+    rel_next: u64 = 0u64
+    need_slots: u64 = 0u64
+    slots: Vec<u64> = []
+    calls: Vec<WasmCall> = []
+    charged: u64 = 0u64
 }
 
 /// Per-context prototypes and wrapper factory registered by `WASM_SOURCE`.
@@ -155,6 +195,9 @@ priv struct WasmRuntime {
     slots: Vec<u64> = []
     calls: Vec<WasmCall> = []
     active_insts: Vec<u64> = []
+    paused: Vec<WasmPaused> = []
+    free_paused: Vec<u32> = []
+    paused_count: u64 = 0u64
     top: u64 = 0u64
     depth: u64 = 0u64
     active_calls: u64 = 0u64
@@ -1821,7 +1864,7 @@ priv fn wasm_inst_bytes(i: WasmInst) -> u64 {
 
 /// What all of WebAssembly has charged, except for the memories, which are Uint8Arrays.
 priv fn wasm_memory(vm: Vm) -> u64 {
-    if !vm.wasm.active && vm.wasm.slots.is_empty() && vm.wasm.calls.is_empty() { return 0u64 }
+    if !vm.wasm.active && vm.wasm.slots.is_empty() && vm.wasm.calls.is_empty() && vm.wasm.paused_count == 0u64 { return 0u64 }
     let n: u64 = vm.wasm.slots.len() * 8u64 + vm.wasm.calls.len() * WASM_CALL_BYTES + vm.wasm.fn_to_ref.len() * WASM_FN_REF_BYTES
     for g in vm.wasm.global_meta { if g.alive { n += WASM_GLOBAL_BYTES } }
     for alive in vm.wasm.extern_alive { if alive { n += 8u64 } }
@@ -1834,6 +1877,7 @@ priv fn wasm_memory(vm: Vm) -> u64 {
         for f in m.fns { n += f.code.len() * 8u64 }
     }
     for i in vm.wasm.insts { if i.alive { n += wasm_inst_bytes(i) } }
+    for p in vm.wasm.paused { if p.alive { n += p.charged } }
     n
 }
 
@@ -1979,8 +2023,9 @@ priv fn wasm_more_slots(mut vm: Vm, n: u64) fails { JsError } {
 priv fn wasm_more_calls(mut vm: Vm, need_depth: u64) fails { JsError } {
     let have: u64 = vm.wasm.calls.len()
     let most: u64 = if vm.max_call_depth > vm.frames.len() { vm.max_call_depth - vm.frames.len() } else { 0u64 }
-    if need_depth >= most || have >= most { fail stack_overflow(mut vm) }
-    let want: u64 = std.num.min(std.num.max(have * 2u64, 64u64), most)
+    if need_depth >= most { fail stack_overflow(mut vm) }
+    if need_depth < have { return }
+    let want: u64 = std.num.min(std.num.max(need_depth + 1u64, std.num.max(have * 2u64, 64u64)), most)
     vm.check_room(want * WASM_CALL_BYTES)?
     let more: Vec<WasmCall> = Vec.with_capacity(want)
     for i in 0u64..want { more.push(if i < have { vm.wasm.calls[i] } else { WasmCall { inst: 0u32, func: 0u32, pc: 0u32, base: 0u32 } }) }
@@ -2013,8 +2058,197 @@ priv fn wasm_invoke(mut vm: Vm, inst: u64, f: u64, args: [u64], mut trap: u32) -
     wasm_invoke_ref(mut vm, r, args, mut trap)?
 }
 
+/// Mark an imported host `funcref` as suspending for private resumable invocations.
+priv fn wasm_mark_host_suspending(mut vm: Vm, r: u64) -> bool {
+    if (r & WASM_HOST_REF) == 0u64 { return false }
+    let h: u64 = r & ~WASM_HOST_REF
+    if h >= vm.wasm.host_fns.len() || !vm.wasm.host_fns[h].alive { return false }
+    vm.wasm.host_fns[h].suspending = true
+    true
+}
+
+/// Whether `handle` still refers to a live suspended invocation.
+priv fn wasm_invoke_is_paused(vm: Vm, handle: WasmPausedId) -> bool {
+    let id: u64 = handle.id.to_u64()
+    id < vm.wasm.paused.len() && vm.wasm.paused[id].alive && vm.wasm.paused[id].gen == handle.gen
+}
+
+/// Store a prepared `WasmPaused` record, charging its exact byte footprint.
+priv fn wasm_store_paused(mut vm: Vm, move item: WasmPaused) -> WasmPausedId fails { JsError } {
+    let cost: u64 = WASM_PAUSED_BYTES + item.slots.len() * 8u64 + item.calls.len() * WASM_CALL_BYTES
+    vm.check_room(cost)?
+    vm.charge_mem(cost)?
+    vm.wasm.active = true
+    item.alive = true
+    item.charged = cost
+    vm.wasm.paused_count += 1u64
+    if vm.wasm.free_paused.len() > 0u64 {
+        let id: u32 = vm.wasm.free_paused.pop() ?? 0u32
+        let gen: u32 = vm.wasm.paused[id.to_u64()].gen
+        item.gen = gen
+        vm.wasm.paused[id.to_u64()] = move item
+        return WasmPausedId { id, gen }
+    }
+    let id: u32 = vm.wasm.paused.len().to_u32()
+    item.gen = 1u32
+    vm.wasm.paused.push(move item)
+    WasmPausedId { id, gen: 1u32 }
+}
+
+/// Capture the active Wasm invocation at a suspending `.Far` host call.
+/// Rebases `rel_base`, `rel_next`, and saved caller `base` offsets relative to `top`,
+/// and excludes the temporary host caller frame at `calls[t.depth]`.
+priv fn wasm_capture_frame(mut vm: Vm, t: WasmState, h: u64, top: u64, floor: u64, entry_results: u64) -> WasmPausedId fails { JsError } {
+    let i: u64 = t.inst
+    let m: u64 = vm.wasm.insts[i].module
+    let cur_slots: u64 = vm.wasm.modules[m].fns[t.func].slots.to_u64()
+    let r_len: u64 = vm.wasm.host_fns[h].results.len()
+    let rel_base: u64 = t.base - top
+    let rel_next: u64 = t.next - top
+    let saved_len: u64 = std.num.max(rel_base + cur_slots, rel_next + r_len)
+    let saved_calls_len: u64 = t.depth - floor
+    let cost: u64 = WASM_PAUSED_BYTES + saved_len * 8u64 + saved_calls_len * WASM_CALL_BYTES
+    charge_steps(mut vm, 1u64 + (saved_len + saved_calls_len) / 64u64)?
+    vm.check_room(cost)?
+    let need_slots: u64 = std.num.max(saved_len, entry_results)
+    let saved_calls: Vec<WasmCall> = Vec.with_capacity(saved_calls_len)
+    for k in floor..t.depth {
+        let c: WasmCall = vm.wasm.calls[k]
+        let c_rel_base: u64 = c.base.to_u64() - top
+        let c_mod: u64 = vm.wasm.insts[c.inst.to_u64()].module
+        let c_slots: u64 = vm.wasm.modules[c_mod].fns[c.func.to_u64()].slots.to_u64()
+        need_slots = std.num.max(need_slots, c_rel_base + c_slots)
+        saved_calls.push(WasmCall { inst: c.inst, func: c.func, pc: c.pc, base: c_rel_base.to_u32() })
+    }
+    let saved_slots: Vec<u64> = Vec.with_capacity(saved_len)
+    for k in 0u64..saved_len { saved_slots.push(vm.wasm.slots[top + k]) }
+    wasm_store_paused(mut vm, WasmPaused {
+        host_only: false,
+        host_fn: h,
+        entry_results,
+        inst: i,
+        func: t.func,
+        pc: t.pc,
+        rel_base,
+        rel_next,
+        need_slots,
+        slots: move saved_slots,
+        calls: move saved_calls,
+    })?
+}
+
+/// Remove a live `WasmPaused` record, bump its generation, and release its charged memory.
+priv fn wasm_take_paused(mut vm: Vm, handle: WasmPausedId) -> Option<WasmPaused> {
+    let id: u64 = handle.id.to_u64()
+    if id >= vm.wasm.paused.len() || !vm.wasm.paused[id].alive || vm.wasm.paused[id].gen != handle.gen {
+        return .None
+    }
+    let next_gen: u32 = vm.wasm.paused[id].gen.wrapping_add(1u32)
+    let fresh_gen: u32 = if next_gen == 0u32 { 1u32 } else { next_gen }
+    let p: WasmPaused = std.mem.replace(mut vm.wasm.paused[id], WasmPaused { gen: fresh_gen })
+    vm.wasm.paused_count -= 1u64
+    vm.wasm.free_paused.push(handle.id)
+    release_mem(mut vm, p.charged)
+    .Some(move p)
+}
+
+/// Abandon a suspended invocation without resuming it, releasing its saved state and memory.
+priv fn wasm_invoke_abandon(mut vm: Vm, handle: WasmPausedId) -> bool {
+    wasm_take_paused(mut vm, handle).is_some()
+}
+
 /// Call any Wasm or imported-JS `funcref` `r` with raw Wasm slot arguments `args`.
 priv fn wasm_invoke_ref(mut vm: Vm, r: u64, args: [u64], mut trap: u32) -> Option<Vec<u64>> fails { JsError } {
+    match wasm_invoke_mode(mut vm, r, args, .Sync)? {
+        .Done { results } => .Some(move results),
+        .Trap { code } => {
+            trap = code
+            .None
+        },
+        .Suspended { .. } => fail js_runtime_err("WebAssembly invocation suspended in synchronous mode"),
+    }
+}
+
+/// Start a private resumable invocation of Wasm or imported-JS `funcref` `r`.
+priv fn wasm_invoke_start(mut vm: Vm, r: u64, args: [u64]) -> WasmRunOutcome fails { JsError } {
+    wasm_invoke_mode(mut vm, r, args, .Resumable)?
+}
+
+/// Resume a private suspended Wasm invocation with JS value `res` for the awaited host call.
+priv fn wasm_invoke_resume(mut vm: Vm, handle: WasmPausedId, res: u64) -> WasmRunOutcome fails { JsError } {
+    if !wasm_invoke_is_paused(vm, handle) {
+        fail js_runtime_err("WebAssembly suspended invocation is not pending")
+    }
+    vm.enter_native(RUN_STACK)?
+    defer vm.native_used -= RUN_STACK
+    let top: u64 = vm.wasm.top
+    let floor: u64 = vm.wasm.depth
+    let act_mark: u64 = vm.wasm.active_insts.len()
+    let root_mark: u64 = vm.temp_roots.len()
+    // Root `res` and mark an active call before taking the paused record so GC has no unrooted gap.
+    vm.temp_roots.push(res)
+    vm.wasm.active_calls += 1u64
+    defer {
+        vm.wasm.top = top
+        vm.wasm.depth = floor
+        vm.wasm.active_calls -= 1u64
+        vm.wasm.active_insts.truncate(act_mark)
+        vm.temp_roots.truncate(root_mark)
+    }
+    let .Some(p) = wasm_take_paused(mut vm, handle) else {
+        fail js_runtime_err("WebAssembly suspended invocation is not pending")
+    }
+    if p.host_only {
+        if vm.frames.len() + floor >= vm.max_call_depth { fail stack_overflow(mut vm) }
+        let r_len: u64 = p.entry_results
+        wasm_more_slots(mut vm, top + r_len)?
+        vm.wasm.top = top + r_len
+        wasm_write_host_results(mut vm, p.host_fn, top, res)?
+        let out: Vec<u64> = []
+        for i in 0u64..r_len { out.push(vm.wasm.slots[top + i]) }
+        return .Done { results: move out }
+    }
+    let k: u64 = p.calls.len()
+    if vm.frames.len() + floor + k >= vm.max_call_depth { fail stack_overflow(mut vm) }
+    if p.need_slots > WASM_MAX_SLOTS || top > WASM_MAX_SLOTS - p.need_slots { fail stack_overflow(mut vm) }
+    charge_steps(mut vm, 1u64 + (p.slots.len() + k) / 64u64)?
+    if k > 0u64 && floor + k > vm.wasm.calls.len() { wasm_more_calls(mut vm, floor + k - 1u64)? }
+    wasm_more_slots(mut vm, top + p.need_slots)?
+    for idx in 0u64..p.slots.len() { vm.wasm.slots[top + idx] = p.slots[idx] }
+    for idx in 0u64..k {
+        let c: WasmCall = p.calls[idx]
+        vm.wasm.calls[floor + idx] = WasmCall {
+            inst: c.inst,
+            func: c.func,
+            pc: c.pc,
+            base: (top + c.base.to_u64()).to_u32(),
+        }
+    }
+    let host_fn: u64 = p.host_fn
+    let entry_results: u64 = p.entry_results
+    let rel_next: u64 = p.rel_next
+    let need_slots: u64 = p.need_slots
+    let t: WasmState = WasmState {
+        inst: p.inst,
+        func: p.func,
+        pc: p.pc,
+        base: top + p.rel_base,
+        depth: floor + k,
+    }
+    p.slots = []
+    p.calls = []
+    vm.wasm.active_insts.push(t.inst)
+    // Protect restored slots and caller frames while `wasm_write_host_results` runs JS conversions.
+    vm.wasm.depth = floor + k
+    vm.wasm.top = top + need_slots
+    wasm_write_host_results(mut vm, host_fn, top + rel_next, res)?
+    vm.wasm.depth = floor + k
+    vm.wasm.top = top
+    wasm_run_loop(mut vm, mut t, top, floor, act_mark, entry_results, .Resumable)?
+}
+
+/// Start a synchronous or resumable invocation of `funcref` `r`.
+priv fn wasm_invoke_mode(mut vm: Vm, r: u64, args: [u64], mode: WasmInvokeMode) -> WasmRunOutcome fails { JsError } {
     vm.enter_native(RUN_STACK)?
     defer vm.native_used -= RUN_STACK
     let top: u64 = vm.wasm.top
@@ -2030,6 +2264,9 @@ priv fn wasm_invoke_ref(mut vm: Vm, r: u64, args: [u64], mut trap: u32) -> Optio
     }
     if (r & WASM_HOST_REF) != 0u64 {
         let h: u64 = r & ~WASM_HOST_REF
+        if mode == .Sync && vm.wasm.host_fns[h].suspending {
+            fail js_runtime_err("trying to suspend without WebAssembly.promising")
+        }
         if vm.frames.len() + floor >= vm.max_call_depth { fail stack_overflow(mut vm) }
         let p_len: u64 = vm.wasm.host_fns[h].params.len()
         let r_len: u64 = vm.wasm.host_fns[h].results.len()
@@ -2037,10 +2274,22 @@ priv fn wasm_invoke_ref(mut vm: Vm, r: u64, args: [u64], mut trap: u32) -> Optio
         for i in 0u64..args.len() { vm.wasm.slots[top + i] = args[i] }
         vm.wasm.top = top + std.num.max(p_len, r_len)
         let res: u64 = wasm_call_host(mut vm, h, top)?
+        if mode == .Resumable && vm.wasm.host_fns[h].suspending {
+            let rmark: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(res)
+            defer vm.temp_roots.truncate(rmark)
+            let handle: WasmPausedId = wasm_store_paused(mut vm, WasmPaused {
+                host_only: true,
+                host_fn: h,
+                entry_results: r_len,
+                need_slots: r_len,
+            })?
+            return .Suspended { handle, value: res }
+        }
         wasm_write_host_results(mut vm, h, top, res)?
         let out: Vec<u64> = []
         for i in 0u64..r_len { out.push(vm.wasm.slots[top + i]) }
-        return .Some(move out)
+        return .Done { results: move out }
     }
     let inst: u64 = (r - 1u64) >> 32
     let f: u64 = (r - 1u64).to_u32().to_u64()
@@ -2053,6 +2302,11 @@ priv fn wasm_invoke_ref(mut vm: Vm, r: u64, args: [u64], mut trap: u32) -> Optio
     t.arg = r
     t.next = top
     wasm_enter(mut vm, mut t, true)?
+    wasm_run_loop(mut vm, mut t, top, floor, act_mark, ty.results.to_u64(), mode)?
+}
+
+/// Shared execution loop for starting and resuming Wasm invocations.
+priv fn wasm_run_loop(mut vm: Vm, mut t: WasmState, top: u64, floor: u64, act_mark: u64, entry_results: u64, mode: WasmInvokeMode) -> WasmRunOutcome fails { JsError } {
     let none: [u8; 0] = []
     loop {
         let i: u64 = t.inst
@@ -2076,10 +2330,7 @@ priv fn wasm_invoke_ref(mut vm: Vm, r: u64, args: [u64], mut trap: u32) -> Optio
         t.fuel = WASM_FUEL
         match stop {
             .Done => { break },
-            .Trap => {
-                trap = t.arg.to_u32()
-                return .None
-            },
+            .Trap => { return .Trap { code: t.arg.to_u32() } },
             .Pause | .Back => {},
             .Slots => wasm_more_slots(mut vm, t.arg)?,
             .Calls => wasm_more_calls(mut vm, t.depth)?,
@@ -2091,11 +2342,13 @@ priv fn wasm_invoke_ref(mut vm: Vm, r: u64, args: [u64], mut trap: u32) -> Optio
             },
             .Far => {
                 if t.want != 0u64 && !wasm_has_type(vm, m, (t.want - 1u64).to_u32(), t.arg) {
-                    trap = WASM_TRAP_TYPE
-                    return .None
+                    return .Trap { code: WASM_TRAP_TYPE }
                 }
                 if (t.arg & WASM_HOST_REF) != 0u64 {
                     let h: u64 = t.arg & ~WASM_HOST_REF
+                    if mode == .Sync && vm.wasm.host_fns[h].suspending {
+                        fail js_runtime_err("trying to suspend without WebAssembly.promising")
+                    }
                     if vm.frames.len() + t.depth + 1u64 >= vm.max_call_depth { fail stack_overflow(mut vm) }
                     if t.depth >= vm.wasm.calls.len() { wasm_more_calls(mut vm, t.depth)? }
                     vm.wasm.calls[t.depth] = WasmCall { inst: i.to_u32(), func: t.func.to_u32(), pc: t.pc.to_u32(), base: t.base.to_u32() }
@@ -2107,6 +2360,13 @@ priv fn wasm_invoke_ref(mut vm: Vm, r: u64, args: [u64], mut trap: u32) -> Optio
                     wasm_more_slots(mut vm, need_top)?
                     vm.wasm.top = need_top
                     let res: u64 = wasm_call_host(mut vm, h, t.next)?
+                    if mode == .Resumable && vm.wasm.host_fns[h].suspending {
+                        let rmark: u64 = vm.temp_roots.len()
+                        vm.temp_roots.push(res)
+                        defer vm.temp_roots.truncate(rmark)
+                        let handle: WasmPausedId = wasm_capture_frame(mut vm, t, h, top, floor, entry_results)?
+                        return .Suspended { handle, value: res }
+                    }
                     wasm_write_host_results(mut vm, h, t.next, res)?
                     vm.wasm.depth = t.depth
                     vm.wasm.top = top
@@ -2115,14 +2375,14 @@ priv fn wasm_invoke_ref(mut vm: Vm, r: u64, args: [u64], mut trap: u32) -> Optio
                 }
             },
             .Slow => {
-                trap = wasm_slow(mut vm, mut t)?
-                if trap != WASM_TRAP_NONE { return .None }
+                let code: u32 = wasm_slow(mut vm, mut t)?
+                if code != WASM_TRAP_NONE { return .Trap { code } }
             },
         }
     }
     let out: Vec<u64> = []
-    for i in 0u64..ty.results.to_u64() { out.push(vm.wasm.slots[top + i]) }
-    .Some(move out)
+    for i in 0u64..entry_results { out.push(vm.wasm.slots[top + i]) }
+    .Done { results: move out }
 }
 
 /// Dispatch JavaScript imported function `h` with Wasm arguments from `slots[slot_base..]`, returning the raw JS result.
@@ -2576,9 +2836,9 @@ priv fn wasm_push_roots(mut vm: Vm) {
             gc_push_val(mut vm, vm.wasm.insts[iid].js_obj)
         }
     }
-    // While any Wasm call or linking op is active, trace all live instances, externrefs, and host_fns
-    // so funcrefs/externrefs in Wasm slots, pending call targets, suspended frames, and return vectors stay live.
-    if vm.wasm.active_calls > 0u64 || vm.wasm.depth > 0u64 {
+    // While any Wasm call, linking op, or paused invocation holds raw refs, trace all live instances, externrefs,
+    // and host_fns so funcrefs/externrefs in Wasm slots, pending call targets, suspended frames, and return vectors stay live.
+    if vm.wasm.active_calls > 0u64 || vm.wasm.depth > 0u64 || vm.wasm.paused_count > 0u64 {
         for i in 0u64..vm.wasm.insts.len() {
             if vm.wasm.insts[i].alive && vm.wasm.insts[i].js_obj != VAL_UNDEFINED {
                 gc_push_val(mut vm, vm.wasm.insts[i].js_obj)
@@ -2777,10 +3037,10 @@ priv fn wasm_free_obj(mut vm: Vm, id: u64) {
     }
 }
 
-/// Free unreachable `WasmHostFn`s and `externs` right after full mark when no Wasm call or linking op holds raw refs.
+/// Free unreachable `WasmHostFn`s and `externs` right after full mark when no Wasm call, linking op, or paused frame holds raw refs.
 @cold
 priv fn wasm_sweep_unreachable(mut vm: Vm) {
-    if vm.wasm.active_calls > 0u64 || vm.wasm.depth > 0u64 { return }
+    if vm.wasm.active_calls > 0u64 || vm.wasm.depth > 0u64 || vm.wasm.paused_count > 0u64 { return }
     let ep: u8 = vm.gc_epoch
     for i in 0u64..vm.wasm.host_fns.len() {
         if vm.wasm.host_fns[i].alive && vm.wasm.host_fns[i].mark != ep {
