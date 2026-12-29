@@ -1,100 +1,220 @@
 namespace bloodjs
 
-// Separate from the block byte budget: bounded preallocated group slots
-// and a per-VM charge for each live wait. Order in the vector is FIFO
-// within each (block generation, byte address), independent of view width.
-priv const WAIT_LIMIT: u64 = 256u64
+// One queue for a group, apart from its byte budget, and a charge to the VM
+// for each live wait. The queue is FIFO within each (block generation, byte
+// address), independent of view width, for threads that block and for
+// waitAsync together. Whoever takes an entry out under the lock of the group
+// decides how that wait ends. Signals, mailboxes and last references are
+// left for after the lock.
 priv const WAIT_BYTES: u64 = 128u64
 priv const WAIT_SLICE: u64 = 10_000_000u64
+/// Waits of `Atomics.waitAsync` that a group holds at once. Threads that block find room above it.
+priv const ASYNC_LIMIT: u64 = 65_536u64
+priv const WAIT_LIMIT: u64 = ASYNC_LIMIT + 256u64
+
+/// How a waiter hears that its wait has ended: the flag its thread sleeps on, or the mailbox of a VM whose event
+/// loop goes on
+priv linear enum WaitSignal {
+    Flag { flag: std.sync.Shared<std.sync.WaitFlag> },
+    Mail { inbox: std.sync.Shared<std.sync.Mutex<AsyncInbox>> },
+}
 
 priv linear struct BlockWaiter {
     id: BlockId
     at: u64
     ticket: u64
-    flag: std.sync.Shared<std.sync.WaitFlag>
+    signal: WaitSignal
 }
+
+/// `lost`: the block is freed, so nobody can notify this wait any more
+@derive(Copy)
+priv struct WaitPost {
+    ticket: u64
+    lost: bool
+}
+
+/// The mailbox of a VM. Its waiters keep it alive, so a notifier can use it after the VM has ended.
+priv linear struct AsyncInbox {
+    posts: Vec<WaitPost>
+    waker: Option<std.sys.Waker>
+}
+
+/// A wait of `Atomics.waitAsync` that has not settled its promise
+@derive(Copy)
+priv struct AsyncWait {
+    ticket: u64
+    promise: u32
+    until: u64          // std.perf.now_ns(), NEVER without a time limit
+    left: u8 = QUEUED
+}
+
+priv const QUEUED: u8 = 0u8
+/// Another thread took it out of the queue, and its post is on the way
+priv const TAKEN: u8 = 1u8
+/// Its block is freed, only time can end it
+priv const LOST: u8 = 2u8
+priv const SETTLED: u8 = 3u8
 
 priv fn release_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
     std.sync.Shared.release_with(move flag) { move f => f.close() }
 }
 
+priv fn release_inbox(move inbox: std.sync.Shared<std.sync.Mutex<AsyncInbox>>) {
+    std.sync.Shared.release_mutex_with(move inbox) { move b =>
+        let AsyncInbox { posts, waker } = move b
+        if move waker is .Some(w) { std.sys.Waker.release(move w) }
+    }
+}
+
 priv fn retire_waiter(move w: BlockWaiter) {
-    let BlockWaiter { id, at, ticket, flag } = move w
-    release_flag(move flag)
+    let BlockWaiter { id, at, ticket, signal } = move w
+    match move signal {
+        .Flag { flag } => release_flag(move flag),
+        .Mail { inbox } => release_inbox(move inbox),
+    }
+}
+
+priv fn signal_waiter(move w: BlockWaiter, lost: bool) {
+    let post = WaitPost { ticket: w.ticket, lost }
+    match w.signal {
+        .Flag { flag } => std.sync.Shared.with(flag) { f => f.notify_all() },
+        .Mail { inbox } => {
+            let waker = std.sync.Shared.with_mutex<AsyncInbox, Option<std.sys.Waker>>(inbox) { mut b =>
+                b.posts.push(post)
+                if b.waker is .Some(mine) { .Some(std.sys.Waker.share(mine)) } else { .None }
+            }
+            if move waker is .Some(mine) {
+                std.sys.Waker.wake(mine)
+                std.sys.Waker.release(move mine)
+            }
+        },
+    }
+    retire_waiter(move w)
 }
 
 priv fn release_group(move group: std.sync.Shared<std.sync.Mutex<BlockGroup>>) {
     std.sync.Shared.release_mutex_with(move group) { move state =>
-        let BlockGroup { slots, free, available, queue, serial } = move state
+        let BlockGroup { identity, slots, most, free, available, queue, serial } = move state
+        if identity != 0u64 { let _ = std.hot.try_box_into_inner<u8>(identity) }
         assert queue.is_empty()
-        queue.drain_with(retire_waiter)
+        queue.drain_with() { move w => if move w is .Some(waiter) { retire_waiter(move waiter) } }
     }
 }
 
-// None: quota exhausted. Zero: comparison failed. Otherwise the ticket
-// remains unique even if notification beats the first park.
+@derive(Copy)
+priv enum Queued {
+    Unequal,
+    Full,
+    At { ticket: u64 },
+}
+
+// The value is compared and the waiter put in line in one critical section.
+// Its ticket stays unique even if notification beats the first park.
 priv fn enqueue_wait(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: BlockId, at: u64, width: u64,
-    expected: u64, flag: std.sync.Shared<std.sync.WaitFlag>) -> Option<u64> {
-    std.sync.Shared.with_mutex<BlockGroup, Option<u64>>(group) { mut g =>
-        if locked_access(mut g, id, at, width, NAT_AT_LOAD, 0u64, 0u64) != expected { return .Some(0u64) }
-        if g.queue.len() == WAIT_LIMIT || g.serial == std.u64.MAX { return .None }
-        g.serial += 1u64
-        g.queue.push(BlockWaiter { id, at, ticket: g.serial, flag: flag.share() })
-        .Some(g.serial)
+    expected: u64, move signal: WaitSignal) -> Queued {
+    let limit = if signal is .Mail { .. } { ASYNC_LIMIT } else { WAIT_LIMIT }
+    let waiting: Option<WaitSignal> = .Some(move signal)
+    let spare: Vec<Option<BlockWaiter>> = Vec.new_linear()
+    let done: Queued = .Full
+    loop {
+        // Room is made before the lock is taken, and what it replaces is freed after it
+        let need = std.sync.Shared.with_mutex<BlockGroup, u64>(group) { mut g =>
+            if locked_access(mut g, id, at, width, NAT_AT_LOAD, 0u64, 0u64) != expected { done = .Unequal; return 0u64 }
+            let n = g.queue.len()
+            if n >= limit || g.serial == NEVER { return 0u64 }
+            if n == g.queue.cap() {
+                if spare.cap() <= n { return n * 2u64 }
+                for i in 0u64..n { spare.push(std.mem.replace(mut g.queue[i], .None)) }
+                std.mem.swap(mut g.queue, mut spare)
+            }
+            let .Some(mine) = waiting.take() else { assert false }
+            g.serial += 1u64
+            g.queue.push(.Some(BlockWaiter { id, at, ticket: g.serial, signal: move mine }))
+            done = .At { ticket: g.serial }
+            0u64
+        }
+        if need == 0u64 { break }
+        let empty = std.mem.replace(mut spare, Vec.with_capacity(need))
+        empty.drain_with() { move w => assert w.is_none(); if move w is .Some(waiter) { retire_waiter(move waiter) } }
+    }
+    spare.drain_with() { move w => if move w is .Some(waiter) { retire_waiter(move waiter) } }
+    if move waiting is .Some(back) { retire_waiter(BlockWaiter { id, at, ticket: 0u64, signal: move back }) }
+    done
+}
+
+// Takes the first `count` waiters that `pick` wants out of the queue, in its
+// order. `pick` runs under the lock.
+priv fn take_waiters(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, count: u64, pick: (BlockWaiter) -> bool from { pick }) -> Vec<BlockWaiter> {
+    let ready: Vec<BlockWaiter> = Vec.new_linear()
+    loop {
+        // Room for all of them before the lock is taken
+        let need = std.sync.Shared.with_mutex<BlockGroup, u64>(group) { mut g =>
+            let n = 0u64
+            for w in g.queue {
+                if n == count { break }
+                if w is .Some(waiter) && pick(waiter) { n += 1u64 }
+            }
+            if n > ready.cap() { return n }
+            if n == 0u64 { return 0u64 }
+            let keep = 0u64
+            for i in 0u64..g.queue.len() {
+                let wanted = if ready.len() == n { false } else if g.queue[i] is .Some(waiter) { pick(waiter) } else { false }
+                if wanted {
+                    if g.queue[i].take() is .Some(w) { ready.push(move w) }
+                    continue
+                }
+                if keep != i { g.queue.swap(keep, i) }
+                keep += 1u64
+            }
+            while g.queue.len() > keep { if g.queue.try_pop() is .Some(w) { assert w.is_none(); if move w is .Some(x) { ready.push(move x) } } }
+            0u64
+        }
+        if need == 0u64 { return move ready }
+        let none = std.mem.replace(mut ready, Vec.with_capacity(need))
+        none.drain_with(retire_waiter)
     }
 }
 
-// Only the owner can withdraw. If absent, notify already won, even if
-// the notifier has yet to signal the flag. Retire outside the mutex.
-priv fn withdraw_wait(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, ticket: u64) -> bool {
-    let removed = std.sync.Shared.with_mutex<BlockGroup, Option<BlockWaiter>>(group) { mut g =>
-        for i in 0u64..g.queue.len() {
-            if g.queue[i].ticket == ticket { return g.queue.try_remove(i) }
-        }
-        .None
-    }
-    match move removed {
-        .Some(w) => { retire_waiter(move w); true },
-        .None => false,
-    }
-}
-
-// Takes at most `count` waiters of one address out of the queue, the
-// longest waiting first. From here on their waits end with "ok".
-priv fn take_waiters(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: BlockId, at: u64, count: u64) -> Vec<BlockWaiter> {
-    // Room for all of them before the lock is taken
-    let ready: Vec<BlockWaiter> = Vec.with_capacity(std.num.min(count, WAIT_LIMIT))
-    std.sync.Shared.with_mutex<BlockGroup, ()>(group) { mut g =>
-        let keep = 0u64
-        for i in 0u64..g.queue.len() {
-            if i - keep < count && g.queue[i].id.slot == id.slot && g.queue[i].id.generation == id.generation && g.queue[i].at == at { continue }
-            if keep != i { g.queue.swap(keep, i) }
-            keep += 1u64
-        }
-        while g.queue.len() > keep {
-            let .Some(w) = g.queue.try_pop() else { assert false }
-            ready.push(move w)
-        }
-    }
-    // The swaps keep the order of those that stay, not of those that leave
-    let n = ready.len()
-    for i in 0u64..n {
-        let first = i
-        for j in i + 1u64..n { if ready[j].ticket < ready[first].ticket { first = j } }
-        if first != i { ready.swap(i, first) }
-    }
-    move ready
-}
+priv fn same_block(a: BlockId, b: BlockId) -> bool { a.slot == b.slot && a.generation == b.generation }
 
 priv fn notify_waiters(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: BlockId, at: u64, count: u64) -> u64 {
     if count == 0u64 { return 0u64 }
-    let ready = take_waiters(group, id, at, count)
+    let ready = take_waiters(group, count) { w => w.at == at && same_block(w.id, id) }
     let woken = ready.len()
-    ready.drain_with() { move w =>
-        std.sync.Shared.with(w.flag) { f => f.notify_all() }
+    ready.drain_with() { move w => signal_waiter(move w, false) }
+    woken
+}
+
+// The last reference to a block is gone. No thread can block on it, but
+// waits of waitAsync do not keep it.
+priv fn lose_waiters(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: BlockId) {
+    take_waiters(group, NEVER) { w => same_block(w.id, id) }.drain_with() { move w => signal_waiter(move w, true) }
+}
+
+// Only the owner withdraws. It gets the tickets that it took out, of
+// `tickets` in ascending order. For those that are absent another thread has
+// decided already, even if the signal is still to come.
+priv fn withdraw_waits(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, tickets: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(tickets.len())
+    if tickets.is_empty() { return move out }
+    take_waiters(group, tickets.len()) { w => ticket_place(tickets, w.ticket).is_some() }.drain_with() { move w =>
+        out.push(w.ticket)
         retire_waiter(move w)
     }
-    woken
+    move out
+}
+
+priv fn ticket_place(tickets: Vec<u64>, ticket: u64) -> Option<u64> {
+    let (from, to) = (0u64, tickets.len())
+    while from < to {
+        let mid = (from + to) / 2u64
+        if tickets[mid] < ticket { from = mid + 1u64 } else { to = mid }
+    }
+    if from < tickets.len() && tickets[from] == ticket { .Some(from) } else { .None }
+}
+
+priv fn withdraw_wait(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, ticket: u64) -> bool {
+    !withdraw_waits(group, [ticket]).is_empty()
 }
 
 // How long the next sleep may last, None once the wait has timed out. An
@@ -132,20 +252,216 @@ priv fn sleep_slices(mut vm: Vm, flag: std.sync.Shared<std.sync.WaitFlag>, start
     }
 }
 
-priv fn queue_flag(key: u64, id: BlockId, at: u64, width: u64, expected: u64, flag: std.sync.Shared<std.sync.WaitFlag>) -> Option<u64> {
-    group_call<Option<u64>>(key) { mut g => enqueue_wait(g, id, at, width, expected, flag) }
+priv fn queue_flag(key: u64, id: BlockId, at: u64, width: u64, expected: u64, flag: std.sync.Shared<std.sync.WaitFlag>) -> Queued {
+    group_call<Queued>(key) { mut g => enqueue_wait(g, id, at, width, expected, .Flag { flag: flag.share() }) }
 }
 
 priv fn wait_block(mut vm: Vm, store: u64, at: u64, width: u64, expected: u64, timeout: f64) -> str fails { JsError } {
-    if !vm.may_wait { fail vm_throw_type_err(mut vm, "Atomics.wait cannot be called in this context") }
+    if !vm.may_wait || copied_block(vm, store) { fail vm_throw_type_err(mut vm, "Atomics.wait cannot be called in this context") }
     let id = vm.blocks[as_id(store).to_u64()].id
     vm.charge_mem(WAIT_BYTES)?
     defer release_mem(mut vm, WAIT_BYTES)
     let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
     defer release_flag(move flag)
     let start = std.perf.now_ns()
-    let queued = queue_flag(vm.block_key, id, at, width, expected, flag)
-    let .Some(ticket) = queued else { fail js_runtime_err("shared waiter quota exceeded") }
-    if ticket == 0u64 { return "not-equal" }
-    if sleep_queued(mut vm, ticket, flag, start, timeout)? { "ok" } else { "timed-out" }
+    match queue_flag(vm.block_key, id, at, width, expected, flag) {
+        .Unequal => "not-equal",
+        .Full => fail js_runtime_err("shared waiter quota exceeded"),
+        .At { ticket } => if sleep_queued(mut vm, ticket, flag, start, timeout)? { "ok" } else { "timed-out" },
+    }
+}
+
+priv fn with_inbox<R: ?Discard>(key: u64, f: (mut std.sync.Shared<std.sync.Mutex<AsyncInbox>>) -> R from { f }) -> R {
+    let result = std.hot.try_with_box_mut<std.sync.Shared<std.sync.Mutex<AsyncInbox>>, R>(key, f)
+    let .Some(r) = result else { assert false }
+    r
+}
+
+priv fn install_inbox(move waker: Option<std.sys.Waker>) -> u64 fails { JsError } {
+    let inbox = std.sync.Shared.new_mutex(AsyncInbox { posts: [], waker: move waker })
+    match std.hot.try_box_new(move inbox) {
+        .Ok(key) => key,
+        .Err(back) => {
+            release_inbox(move back)
+            fail js_runtime_err("cannot install the mailbox of shared waits")
+        },
+    }
+}
+
+priv fn queue_mail(key: u64, inbox: u64, id: BlockId, at: u64, width: u64, expected: u64) -> Queued {
+    let mine = with_inbox<std.sync.Shared<std.sync.Mutex<AsyncInbox>>>(inbox) { mut b => b.share() }
+    let signal: WaitSignal = .Mail { inbox: move mine }
+    let out = std.hot.try_with_box_mut<std.sync.Shared<std.sync.Mutex<BlockGroup>>, std.sync.Shared<std.sync.Mutex<BlockGroup>>>(key) { mut g => g.share() }
+    let .Some(group) = out else { assert false }
+    defer release_group(move group)
+    enqueue_wait(group, id, at, width, expected, move signal)
+}
+
+/// The object that `Atomics.waitAsync` returns. The caller roots `value`.
+priv fn wait_result(mut vm: Vm, is_async: bool, value: u64) -> u64 fails { JsError } {
+    vm.charge_mem(80u64)?
+    let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 80u64)
+    vm.temp_roots.push(val_obj(oid))
+    vm.obj_set_by_id_checked(oid, vm.intern_checked("async")?, val_bool(is_async))?
+    vm.obj_set_by_id_checked(oid, vm.wk.value, value)?
+    val_obj(oid)
+}
+
+// The host has copied this block to another VM, so nobody there can notify a wait here
+priv fn copied_block(vm: Vm, store: u64) -> bool {
+    is_block(store) && vm.blocks[as_id(store).to_u64()].copied
+}
+
+/// `Atomics.waitAsync` on a block, after the checks that need no lock. The caller restores `temp_roots`.
+priv fn wait_block_async(mut vm: Vm, store: u64, at: u64, width: u64, expected: u64, timeout: f64) -> u64 fails { JsError } {
+    if copied_block(vm, store) { fail vm_throw_type_err(mut vm, "Atomics.waitAsync cannot be called in this context") }
+    vm.charge_mem(WAIT_BYTES)?
+    let kept = false
+    defer { if !kept { release_mem(mut vm, WAIT_BYTES) } }
+    // All that can fail comes before the queue
+    let promise = vm.alloc_promise()?
+    vm.temp_roots.push(val_promise(promise))
+    let out = wait_result(mut vm, true, val_promise(promise))?
+    let id = vm.blocks[as_id(store).to_u64()].id
+    let ns = timeout * 1_000_000.0
+    let now = std.perf.now_ns()
+    // More than a hundred years, Infinity and NaN are without end
+    let until = if ns < 4.0e18 { now + std.num.max(1u64, ns.to_u64()) } else { NEVER }
+    match queue_mail(vm.block_key, vm.inbox_key, id, at, width, expected) {
+        .Unequal => wait_result(mut vm, false, val_str(vm.intern("not-equal")))?,
+        .Full => fail vm_throw_range_err(mut vm, "Too many pending Atomics.waitAsync calls, at most ${ASYNC_LIMIT}"),
+        .At { ticket } => {
+            kept = true
+            vm.async_waits.push(AsyncWait { ticket, promise, until })
+            vm.next_wait_end = std.num.min(vm.next_wait_end, until)
+            out
+        },
+    }
+}
+
+/// Settle promises of `Atomics.waitAsync` that were notified, without expiring time limits yet.
+pub fn Vm.settle_notified_waits(mut vm: Vm) -> bool fails { JsError } {
+    if vm.async_waits.is_empty() { return false }
+    let posts = with_inbox<Vec<WaitPost>>(vm.inbox_key) { mut inbox =>
+        std.sync.Shared.with_mutex<AsyncInbox, Vec<WaitPost>>(inbox) { mut b => std.mem.take(mut b.posts) }
+    }
+    let ended: Vec<u32> = []
+    for post in posts {
+        let i = wait_place(vm, post.ticket)
+        if post.lost && vm.async_waits[i].until != NEVER {
+            vm.async_waits[i].left = LOST
+            vm.next_wait_end = std.num.min(vm.next_wait_end, vm.async_waits[i].until)
+            continue
+        }
+        vm.async_waits[i].left = SETTLED
+        if !post.lost { ended.push(vm.async_waits[i].promise) }
+    }
+    // Root promises and remove settled waits before promise hooks can run, allocate, collect, or reenter.
+    let mark = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    for promise in ended { vm.temp_roots.push(val_promise(promise)) }
+    if !posts.is_empty() { forget_settled(mut vm) }
+    if ended.is_empty() { return false }
+    let ok = val_str(vm.intern("ok"))
+    for promise in ended { vm.promise_resolve_val(promise, ok)? }
+    true
+}
+
+/// Settle promises of `Atomics.waitAsync` whose waits have ended: all that were notified, or one whose time is up.
+/// Then run the promise jobs, and call it again until it returns false. An event loop does this in each turn, and
+/// whenever the `Waker` that the host gave with the shared memory was woken. Pending waits do not have to keep the
+/// program alive.
+pub fn Vm.settle_waits(mut vm: Vm) -> bool fails { JsError } {
+    if vm.settle_notified_waits()? { return true }
+    if vm.async_waits.is_empty() && vm.timed_out.is_empty() { return false }
+    if vm.timed_out.is_empty() { expire_waits(mut vm) }
+    let n = vm.timed_out.len()
+    if n == 0u64 { return false }
+    let promise = vm.timed_out[n - 1u64]
+    let mark = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(val_promise(promise))
+    vm.timed_out.truncate(n - 1u64)
+    vm.promise_resolve_val(promise, val_str(vm.intern("timed-out")))?
+    true
+}
+
+/// How long an event loop may sleep, in nanoseconds, before it calls `settle_waits` again: None if no wait is
+/// pending, the largest number if only a notification can end them.
+pub fn Vm.waits_sleep(vm: Vm) -> Option<u64> {
+    if !vm.timed_out.is_empty() { return .Some(0u64) }
+    if vm.async_waits.is_empty() { return .None }
+    if vm.next_wait_end == NEVER { return .Some(NEVER) }
+    let now = std.perf.now_ns()
+    .Some(if vm.next_wait_end <= now { 0u64 } else { vm.next_wait_end - now })
+}
+
+// The list is in the order of its tickets. Only this VM takes entries out.
+priv fn wait_place(vm: Vm, ticket: u64) -> u64 {
+    let (from, to) = (0u64, vm.async_waits.len())
+    while from < to {
+        let mid = (from + to) / 2u64
+        if vm.async_waits[mid].ticket < ticket { from = mid + 1u64 } else { to = mid }
+    }
+    assert vm.async_waits[from].ticket == ticket
+    from
+}
+
+priv fn forget_settled(mut vm: Vm) {
+    let keep = 0u64
+    let next = NEVER
+    let n = vm.async_waits.len()
+    for i in 0u64..n {
+        let w = vm.async_waits[i]
+        if w.left == SETTLED { continue }
+        if w.left != TAKEN { next = std.num.min(next, w.until) }
+        vm.async_waits[keep] = w
+        keep += 1u64
+    }
+    vm.async_waits.truncate(keep)
+    vm.next_wait_end = next
+    release_mem(mut vm, (n - keep) * WAIT_BYTES)
+}
+
+// Moves the waits whose time is up to `timed_out`, the first one last
+priv fn expire_waits(mut vm: Vm) {
+    let now = std.perf.now_ns()
+    if now < vm.next_wait_end { return }
+    let late: Vec<u64> = []
+    for w in vm.async_waits { if w.left == QUEUED && w.until <= now { late.push(w.ticket) } }
+    let mine = withdraw_waits_of(vm.block_key, late)
+    let ended: Vec<AsyncWait> = []
+    for i in 0u64..vm.async_waits.len() {
+        let w = vm.async_waits[i]
+        if w.until > now || w.left == TAKEN { continue }
+        if w.left == QUEUED && ticket_place(mine, w.ticket).is_none() {
+            vm.async_waits[i].left = TAKEN
+            continue
+        }
+        vm.async_waits[i].left = SETTLED
+        ended.push(w)
+    }
+    ended.sort_by() { a, b => if a.until != b.until { b.until.cmp(a.until) } else { b.ticket.cmp(a.ticket) } }
+    for w in ended { vm.timed_out.push(w.promise) }
+    forget_settled(mut vm)
+}
+
+priv fn withdraw_waits_of(key: u64, tickets: Vec<u64>) -> Vec<u64> {
+    group_call<Vec<u64>>(key) { mut g => withdraw_waits(g, tickets) }
+}
+
+// Before the VM leaves the group. A notifier that has already taken a wait
+// posts to the mailbox, which it keeps, and that is all.
+priv fn close_async_waits(mut vm: Vm) {
+    let tickets: Vec<u64> = []
+    for w in vm.async_waits { if w.left == QUEUED { tickets.push(w.ticket) } }
+    let _ = withdraw_waits_of(vm.block_key, tickets)
+    let held = vm.async_waits.len()
+    vm.async_waits.clear()
+    vm.timed_out.clear()
+    vm.next_wait_end = NEVER
+    release_mem(mut vm, held * WAIT_BYTES)
+    let key = vm.inbox_key
+    vm.inbox_key = 0u64
+    release_inbox(std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<AsyncInbox>>>(key))
 }
