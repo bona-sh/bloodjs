@@ -33,12 +33,12 @@ priv struct TextScan {
     exec_adds: Set<u32> = Set.new() // statement-level += directly inside exec_loop
     preds: Map<u32, str> = Map.new() // validated direct call expr -> emitted pure helper name
     pred_flags: Set<u32> = Set.new() // predicate calls whose helper accepts an optional Boolean 2nd param
-    pred_tables: Map<u32, u64> = Map.new() // predicate calls whose helper requires a dense numeric table 2nd param -> length
+    pred_tables: Map<u32, str> = Map.new() // predicate calls whose helper requires a dense numeric table 2nd param -> emitted slice ref
     pred_used: Set<u32> = Set.new() // predicate calls lowered in condition position
     remaining: u64 = DENSE_LIMIT
 }
 
-priv fn text_scan_method(ast: Ast, closure: u32, tables: Map<str, u64>) -> Option<ScalarEmitter> {
+priv fn text_scan_method(ast: Ast, closure: u32, tables: Map<str, Vec<f64>>) -> Option<ScalarEmitter> {
     let .FuncExpr { body, params, name, is_arrow_expr: false, is_async: false, is_gen: false, has_rest: false, .. }
         = ast.exprs[closure.to_u64()] else { return .None }
     if !name.is_empty() || !params.is_empty() || ast.param_stmts.contains(body) { return .None }
@@ -86,23 +86,28 @@ priv fn text_scan_method(ast: Ast, closure: u32, tables: Map<str, u64>) -> Optio
         push_below(ast, at, mut todo)
     }
     if !literal || (calls.is_empty() && !counted) || (exec && !pred_calls.is_empty()) { return .None }
+    // Keep entry bodies with predicate calls free of indexing and regexes so
+    // enabling read-only indexing in aot_scan only applies inside predicate helpers.
+    if !pred_calls.is_empty() && (indexed || regex_count != 0) { return .None }
     // The exec scanner also admits indexing. Keep the fresh-literal path
     // closed: every regex is a direct receiver, with no other regex state.
     if !classes.is_empty() && (exec || indexed || regex_count != classes.len() || !pred_calls.is_empty()) { return .None }
     (try text_compile(ast, body, stmts, calls, pred_calls, move pred_names, tables, exec, move classes)).ok()
 }
 
-priv fn text_compile(ast: Ast, body: u32, stmts: Vec<u32>, calls: [u32], pred_calls: [u32], move pred_names: Set<str>, tables: Map<str, u64>, exec: bool, move classes: Set<u32>) -> ScalarEmitter fails { JsError } {
+priv fn text_compile(ast: Ast, body: u32, stmts: Vec<u32>, calls: [u32], pred_calls: [u32], move pred_names: Set<str>, tables: Map<str, Vec<f64>>, exec: bool, move classes: Set<u32>) -> ScalarEmitter fails { JsError } {
     let unit = ast.clone()
     let defs: Vec<u32> = []
-    let table_decls: Vec<(u32, u64)> = []
+    let script_funcs: Set<str> = Set.new()
+    let table_decls: Vec<(u32, Vec<f64>)> = []
     let entry_decl = NO_NODE
     if pred_calls.is_empty() {
         unit.root_stmts = stmts.clone()
     } else {
         if pred_calls.len() > 64 { fail aot_err("too many text predicate calls") }
-        let (found_defs, all_pred_names) = text_pred_defs(ast, pred_names, pred_calls.len())?
+        let (found_defs, all_pred_names, all_script_funcs) = text_pred_defs(ast, pred_names, pred_calls.len())?
         defs = move found_defs
+        script_funcs = move all_script_funcs
         entry_decl = unit.add_stmt(.FuncDecl {
             name: ":entry", params: [], body, exported: false,
             is_async: false, is_gen: false, has_rest: false,
@@ -111,18 +116,18 @@ priv fn text_compile(ast: Ast, body: u32, stmts: Vec<u32>, calls: [u32], pred_ca
         for sid in defs { unit.root_stmts.push(sid) }
         for tname in tables.keys_view() {
             if all_pred_names.contains(tname) { fail aot_err("ambiguous text table") }
-            let .Some(tlen) = tables.lookup(tname) else { fail aot_err("missing text table length") }
+            let .Some(telems) = tables.get_cloned(tname) else { fail aot_err("missing text table") }
             let tsid = unit.add_stmt(.VarDecl {
                 kind: .Const,
                 items: [VarDeclItem { name: tname.clone(), init: NO_NODE }],
                 exported: false,
             })
             unit.root_stmts.push(tsid)
-            table_decls.push((tsid, tlen))
+            table_decls.push((tsid, move telems))
         }
     }
     unit.sloppy = false
-    let facts = scan_deferred(unit, false, calls, exec || !classes.is_empty())?
+    let facts = scan_deferred(unit, false, calls, exec || !classes.is_empty() || !pred_calls.is_empty())?
     let g = ScalarEmitter { fresh: true, calls: Map.new(), ready: Set.new(), source: "", entry: 0,
         text: TextScan { active: true, class_calls: classes } }
     let entry_owner: u64 = 0
@@ -133,7 +138,7 @@ priv fn text_compile(ast: Ast, body: u32, stmts: Vec<u32>, calls: [u32], pred_ca
         let .Some(eids) = facts.declarations.get_view(entry_decl) else { fail aot_err("missing text entry") }
         let .Some(entry_fn) = facts.bindings[eids[0]].target else { fail aot_err("unknown text entry") }
         entry_owner = entry_fn
-        text_pred_bind(mut g, unit, facts, body, entry_owner, defs, table_decls, pred_calls)?
+        text_pred_bind(mut g, unit, facts, body, entry_owner, defs, script_funcs, table_decls, pred_calls)?
     }
     for sid in stmts {
         if exec && ast.stmts[sid.to_u64()] is .While { cond, .. } {
@@ -223,12 +228,19 @@ priv enum TextPredParam2 {
     Table(u64)
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 priv enum TextPredParam2Kind {
     None
     Unknown
     Flag
     Table
+}
+
+@derive(Copy)
+priv struct TextPredLoop {
+    var_id: u64
+    table_binding: u64
+    step: u64
 }
 
 @derive(Copy)
@@ -240,13 +252,26 @@ priv struct TextPredFn {
 }
 
 priv struct TextPredEnv {
-    table_lengths: Map<u64, u64> = Map.new()
+    body_id: u32 = NO_NODE
+    tables: Map<u64, Vec<f64>> = Map.new()
     table_uses: Set<u32> = Set.new()
+    emitted_tables: Set<u64> = Set.new()
+    param_tables: Map<u64, Set<u64>> = Map.new()
     by_fn: Map<u64, str> = Map.new()
     by_fn_param2: Map<u64, TextPredParam2Kind> = Map.new()
     nested_calls: Map<u32, u64> = Map.new()
     nested_used: Set<u32> = Set.new()
     budget: u64 = 256
+}
+
+priv struct TextPredState {
+    code_used: bool = false
+    param2_used: bool = false
+    declared_locals: Set<u64> = Set.new()
+    ready_locals: Set<u64> = Set.new()
+    loop_vars: Set<u64> = Set.new()
+    loop_var_uses: Set<u32> = Set.new()
+    active_loop: Option<TextPredLoop> = .None
 }
 
 priv fn text_pred_require_param2(mut kinds: Map<u64, TextPredParam2Kind>, f: u64, want: TextPredParam2Kind) fails { JsError } {
@@ -259,16 +284,141 @@ priv fn text_pred_require_param2(mut kinds: Map<u64, TextPredParam2Kind>, f: u64
     }
 }
 
+priv fn text_pred_add_param_table(mut map: Map<u64, Set<u64>>, f: u64, tb: u64) -> bool {
+    let set = map.get_cloned(f) ?? Set.new()
+    let added = set.insert(tb)
+    map.insert(f, move set)
+    added
+}
+
+priv fn text_pred_table_const_name(body_id: u32, tb: u64) -> str {
+    "TEXT_TBL_${body_id}_$tb"
+}
+
+priv fn text_pred_table_slice_ref(mut env: TextPredEnv, tb: u64) -> str fails { JsError } {
+    let .Some(elems) = env.tables.get_view(tb) else { fail aot_err("missing text table") }
+    if elems.is_empty() { return "[]" }
+    let _ = env.emitted_tables.insert(tb)
+    text_pred_table_const_name(env.body_id, tb)
+}
+
+priv fn text_pred_const_index(ast: Ast, id: u32) -> Option<u64> {
+    if id == NO_NODE { return .None }
+    match ast.exprs[id.to_u64()] {
+        .Int { val } => {
+            if val >= 0 && val.to_u64() <= INIT_TABLE_MAX_ELEMS { .Some(val.to_u64()) } else { .None }
+        },
+        .Num { val } => {
+            if val >= 0.0 && val <= INIT_TABLE_MAX_ELEMS.to_f64() && val.trunc() == val && (val.to_bits() >> 63) == 0 {
+                .Some(val.to_u64())
+            } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn text_pred_check_const_index(env: TextPredEnv, info: TextPredFn, tb: u64, k: u64) fails { JsError } {
+    if info.param2 is .Table(tp) && tb == tp {
+        let .Some(cset) = env.param_tables.get_view(info.f) else { fail aot_err("unresolved text predicate table flow") }
+        if cset.is_empty() { fail aot_err("unresolved text predicate table flow") }
+        for c in cset.items_view() {
+            let .Some(elems) = env.tables.get_view(c) else { fail aot_err("missing text table") }
+            if k >= elems.len() { fail aot_err("out-of-bounds text table index") }
+        }
+        return
+    }
+    let .Some(elems) = env.tables.get_view(tb) else { fail aot_err("missing text table") }
+    if k >= elems.len() { fail aot_err("out-of-bounds text table index") }
+}
+
+priv fn text_pred_check_loop_step(env: TextPredEnv, info: TextPredFn, tb: u64, step: u64) fails { JsError } {
+    if step == 0 || step > INIT_TABLE_MAX_ELEMS { fail aot_err("invalid text table loop step") }
+    if step == 1 { return }
+    if info.param2 is .Table(tp) && tb == tp {
+        let .Some(cset) = env.param_tables.get_view(info.f) else { fail aot_err("unresolved text predicate table flow") }
+        if cset.is_empty() { fail aot_err("unresolved text predicate table flow") }
+        for c in cset.items_view() {
+            let .Some(elems) = env.tables.get_view(c) else { fail aot_err("missing text table") }
+            if elems.len() % step != 0 { fail aot_err("unaligned text table loop length") }
+        }
+        return
+    }
+    let .Some(elems) = env.tables.get_view(tb) else { fail aot_err("missing text table") }
+    if elems.len() % step != 0 { fail aot_err("unaligned text table loop length") }
+}
+
+priv fn text_pred_loop_update(ast: Ast, facts: AotScan, update: u32, loop_var: u64) -> Option<(u64, Vec<u32>)> {
+    if update == NO_NODE { return .None }
+    match ast.exprs[update.to_u64()] {
+        .Update { is_inc: true, arg, .. } if facts.uses.lookup(arg) == .Some(loop_var) =>
+            .Some((1u64, [arg])),
+        .Assign { op: .AddAssign, left, right } if facts.uses.lookup(left) == .Some(loop_var) => {
+            let .Some(step) = text_pred_const_index(ast, right) else { return .None }
+            if step == 0 { return .None }
+            .Some((step, [left]))
+        },
+        .Assign { op: .Assign, left, right } if facts.uses.lookup(left) == .Some(loop_var) => {
+            let .Binary { op: .Add, left: a, right: b } = ast.exprs[right.to_u64()] else { return .None }
+            if facts.uses.lookup(a) == .Some(loop_var) {
+                let .Some(step) = text_pred_const_index(ast, b) else { return .None }
+                if step == 0 { return .None }
+                return .Some((step, [left, a]))
+            }
+            if facts.uses.lookup(b) == .Some(loop_var) {
+                let .Some(step) = text_pred_const_index(ast, a) else { return .None }
+                if step == 0 { return .None }
+                return .Some((step, [left, b]))
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn text_pred_loop_index(ast: Ast, facts: AotScan, idx: u32, lp: TextPredLoop) -> Option<(u64, u32)> {
+    if idx == NO_NODE { return .None }
+    match ast.exprs[idx.to_u64()] {
+        .Ident { .. } if facts.uses.lookup(idx) == .Some(lp.var_id) => .Some((0u64, idx)),
+        .Binary { op: .Add, left, right } => {
+            if facts.uses.lookup(left) == .Some(lp.var_id) {
+                let .Some(off) = text_pred_const_index(ast, right) else { return .None }
+                return .Some((off, left))
+            }
+            if facts.uses.lookup(right) == .Some(lp.var_id) {
+                let .Some(off) = text_pred_const_index(ast, left) else { return .None }
+                return .Some((off, right))
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn text_pred_emit_tables(mut g: ScalarEmitter, env: TextPredEnv) {
+    for tb in env.emitted_tables.items_view() {
+        let .Some(elems) = env.tables.get_view(tb) else { continue }
+        if elems.is_empty() { continue }
+        let name = text_pred_table_const_name(env.body_id, tb)
+        g.factories.helpers.push("\npriv const $name: [u64; ${elems.len()}] = [")
+        for i in 0..elems.len() {
+            if i > 0 { g.factories.helpers.push(", ") }
+            g.factories.helpers.push("${elems[i].to_bits()}u64")
+        }
+        g.factories.helpers.push("]\n")
+    }
+}
+
 // Resolve unique, immutable top-level function declarations for an acyclic
 // graph of pure Boolean predicates (1 numeric parameter plus either an
 // optional Boolean 2nd parameter used only as strict `=== false`, or a
 // required dense numeric table 2nd parameter). Discovery is strictly bounded
 // before traversal and before `aot_scan`.
-priv fn text_pred_defs(ast: Ast, initial: Set<str>, entry_calls: u64) -> (Vec<u32>, Set<str>) fails { JsError } {
+priv fn text_pred_defs(ast: Ast, initial: Set<str>, entry_calls: u64) -> (Vec<u32>, Set<str>, Set<str>) fails { JsError } {
     if initial.len() > 8 { fail aot_err("too many text predicates") }
     let seen: Set<str> = Set.new()
     let bad: Set<str> = Set.new()
     let funcs: Map<str, u32> = Map.new()
+    let all_funcs: Set<str> = Set.new()
     for sid in ast.root_stmts {
         match ast.stmts[sid.to_u64()] {
             .VarDecl { items, .. } => {
@@ -278,6 +428,7 @@ priv fn text_pred_defs(ast: Ast, initial: Set<str>, entry_calls: u64) -> (Vec<u3
                 }
             },
             .FuncDecl { name, .. } => {
+                let _ = all_funcs.insert(name.clone())
                 if !seen.insert(name.clone()) {
                     let _ = bad.insert(name.clone())
                 } else {
@@ -320,6 +471,9 @@ priv fn text_pred_defs(ast: Ast, initial: Set<str>, entry_calls: u64) -> (Vec<u3
         while todo.try_pop() is .Some(at) {
             if walk_budget == 0 || at.nested || at.apart { fail aot_err("unsupported text predicate body") }
             walk_budget -= 1
+            if !at.is_stmt && ast.exprs[at.id.to_u64()] is .Regex { .. } {
+                fail aot_err("unsupported text predicate regex")
+            }
             if !at.is_stmt && ast.exprs[at.id.to_u64()] is .Call { callee, args } {
                 let .Ident { name: target } = ast.exprs[callee.to_u64()] else { fail aot_err("unsupported text predicate call") }
                 if args.len() != 1 && args.len() != 2 { fail aot_err("unsupported text predicate arity") }
@@ -334,11 +488,11 @@ priv fn text_pred_defs(ast: Ast, initial: Set<str>, entry_calls: u64) -> (Vec<u3
         }
     }
     if defs.len() != discovered.len() || defs.len() > 8 { fail aot_err("missing text predicate") }
-    (defs, discovered)
+    (defs, discovered, all_funcs)
 }
 
-priv fn text_pred_bind(mut g: ScalarEmitter, ast: Ast, facts: AotScan, body: u32, entry: u64, defs: [u32], table_decls: [(u32, u64)], pred_calls: [u32]) fails { JsError } {
-    let env = TextPredEnv {}
+priv fn text_pred_bind(mut g: ScalarEmitter, ast: Ast, facts: AotScan, body: u32, entry: u64, defs: [u32], script_funcs: Set<str>, table_decls: Vec<(u32, Vec<f64>)>, pred_calls: [u32]) fails { JsError } {
+    let env = TextPredEnv { body_id: body }
     let helper_bindings: Set<u64> = Set.new()
     let helper_names: Set<str> = Set.new()
     let table_names: Set<str> = Set.new()
@@ -350,7 +504,7 @@ priv fn text_pred_bind(mut g: ScalarEmitter, ast: Ast, facts: AotScan, body: u32
         if facts.bindings[tb].owner != 0 || facts.bindings[tb].kind != .Const || facts.bindings[tb].writes != 0 {
             fail aot_err("unsafe text table binding")
         }
-        env.table_lengths.insert(tb, pair.1)
+        env.tables.insert(tb, pair.1.clone())
         let _ = table_names.insert(facts.bindings[tb].name.clone())
     }
     for sid in defs {
@@ -372,23 +526,38 @@ priv fn text_pred_bind(mut g: ScalarEmitter, ast: Ast, facts: AotScan, body: u32
         let b = ids[0]
         let .Some(f) = facts.bindings[b].target else { fail aot_err("unknown text predicate target") }
         for free_b in facts.functions[f].free {
-            if !env.table_lengths.contains(free_b) && !helper_bindings.contains(free_b) {
+            if !env.tables.contains(free_b) && !helper_bindings.contains(free_b) {
                 fail aot_err("unsafe text predicate capture")
             }
         }
         let code_param: Option<u64> = .None
         let second_param: Option<u64> = .None
+        let seen_names: Set<str> = Set.new()
+        let local_count: u64 = 0
         for id in 0..facts.bindings.len() {
             if facts.bindings[id].owner != f { continue }
-            if facts.bindings[id].kind != .Parameter || facts.bindings[id].writes != 0 || facts.bindings[id].captured {
+            let binding = facts.bindings[id]
+            if binding.captured { fail aot_err("unsupported text predicate binding") }
+            if binding.name.starts_with(TMP_PREFIX) || binding.name == "arguments" || binding.name == "eval" {
                 fail aot_err("unsupported text predicate binding")
             }
-            if table_names.contains(facts.bindings[id].name) { fail aot_err("shadowed text table") }
-            if helper_names.contains(facts.bindings[id].name) { fail aot_err("shadowed text predicate") }
-            if facts.bindings[id].name == params[0] && code_param.is_none() {
-                code_param = .Some(id)
-            } else if params.len() == 2 && facts.bindings[id].name == params[1] && second_param.is_none() {
-                second_param = .Some(id)
+            if table_names.contains(binding.name) { fail aot_err("shadowed text table") }
+            if helper_names.contains(binding.name) || script_funcs.contains(binding.name) {
+                fail aot_err("shadowed text predicate")
+            }
+            if !seen_names.insert(binding.name.clone()) { fail aot_err("shadowed text predicate local") }
+            if binding.kind == .Parameter {
+                if binding.writes != 0 { fail aot_err("unsupported text predicate binding") }
+                if binding.name == params[0] && code_param.is_none() {
+                    code_param = .Some(id)
+                } else if params.len() == 2 && binding.name == params[1] && second_param.is_none() {
+                    second_param = .Some(id)
+                } else {
+                    fail aot_err("unsupported text predicate binding")
+                }
+            } else if binding.kind is .Var | .Let | .Const {
+                local_count += 1
+                if local_count > 16 { fail aot_err("too many text predicate locals") }
             } else {
                 fail aot_err("unsupported text predicate binding")
             }
@@ -401,7 +570,7 @@ priv fn text_pred_bind(mut g: ScalarEmitter, ast: Ast, facts: AotScan, body: u32
         fn_raw.push((hbody, f, param_id, second_param))
     }
     for free_b in facts.functions[entry].free {
-        if !helper_bindings.contains(free_b) && !env.table_lengths.contains(free_b) {
+        if !helper_bindings.contains(free_b) && !env.tables.contains(free_b) {
             fail aot_err("unexpected text entry capture")
         }
     }
@@ -428,8 +597,9 @@ priv fn text_pred_bind(mut g: ScalarEmitter, ast: Ast, facts: AotScan, body: u32
                 text_pred_require_param2(mut env.by_fn_param2, edge.target, .Flag)?
             } else if args.len() == 2 {
                 if ast.exprs[args[1].to_u64()] is .Ident { .. } && facts.uses.lookup(args[1]) is .Some(arg_b) {
-                    if env.table_lengths.contains(arg_b) {
+                    if env.tables.contains(arg_b) {
                         text_pred_require_param2(mut env.by_fn_param2, edge.target, .Table)?
+                        let _ = text_pred_add_param_table(mut env.param_tables, edge.target, arg_b)
                     } else if param2_by_fn.lookup(edge.caller) == .Some(arg_b) {
                         forwards.push((edge.caller, edge.target))
                     } else {
@@ -482,6 +652,14 @@ priv fn text_pred_bind(mut g: ScalarEmitter, ast: Ast, facts: AotScan, body: u32
                 (.Flag, .Flag) | (.Table, .Table) | (.Unknown, .Unknown) => {},
                 _ => fail aot_err("conflicting text predicate parameter kind"),
             }
+            if (env.by_fn_param2.lookup(pair.0) ?? .None) == .Table
+                && (env.by_fn_param2.lookup(pair.1) ?? .None) == .Table {
+                if env.param_tables.get_cloned(pair.0) is .Some(src_tables) {
+                    for tb in src_tables.items_view() {
+                        if text_pred_add_param_table(mut env.param_tables, pair.1, tb) { changed = true }
+                    }
+                }
+            }
         }
         if !changed { break }
     }
@@ -493,6 +671,9 @@ priv fn text_pred_bind(mut g: ScalarEmitter, ast: Ast, facts: AotScan, body: u32
             (.None, .None) => .None,
             (.Flag, .Some(fp)) => .Flag(fp),
             (.Table, .Some(tp)) => {
+                if !(env.param_tables.get_view(raw.1) is .Some(cset) && !cset.is_empty()) {
+                    fail aot_err("unresolved text predicate table flow")
+                }
                 let _ = table_params.insert(tp)
                 .Table(tp)
             },
@@ -513,9 +694,10 @@ priv fn text_pred_bind(mut g: ScalarEmitter, ast: Ast, facts: AotScan, body: u32
                 if args.len() != 2 { fail aot_err("missing text table argument") }
                 let .Ident { .. } = ast.exprs[args[1].to_u64()] else { fail aot_err("expected text table argument") }
                 let .Some(tb) = facts.uses.lookup(args[1]) else { fail aot_err("unresolved text table argument") }
-                let .Some(tlen) = env.table_lengths.lookup(tb) else { fail aot_err("expected text table argument") }
+                if !env.tables.contains(tb) { fail aot_err("expected text table argument") }
                 let _ = env.table_uses.insert(args[1])
-                g.text.pred_tables.insert(edge.expr, tlen)
+                let tref = text_pred_table_slice_ref(mut env, tb)?
+                g.text.pred_tables.insert(edge.expr, tref)
             },
             .Unknown => fail aot_err("unresolved text predicate parameter kind"),
         }
@@ -530,67 +712,194 @@ priv fn text_pred_bind(mut g: ScalarEmitter, ast: Ast, facts: AotScan, body: u32
     for use_id in facts.uses.keys_view() {
         if facts.uses.lookup(use_id) is .Some(b) {
             if helper_bindings.contains(b) && !direct.contains(use_id) { fail aot_err("escaping text predicate") }
-            if env.table_lengths.contains(b) && !env.table_uses.contains(use_id) { fail aot_err("escaping text table") }
+            if env.tables.contains(b) && !env.table_uses.contains(use_id) { fail aot_err("escaping text table") }
             if table_params.contains(b) && !env.table_uses.contains(use_id) { fail aot_err("escaping text table parameter") }
         }
     }
+    text_pred_emit_tables(mut g, env)
 }
 
 priv fn text_pred_emit(mut g: ScalarEmitter, mut env: TextPredEnv, ast: Ast, facts: AotScan, info: TextPredFn, helper_name: str) fails { JsError } {
     let .Block { stmts } = ast.stmts[info.hbody.to_u64()] else { fail aot_err("expected predicate block") }
     let body_code = ""
-    let code_used = false
-    let param2_used = false
-    if !text_pred_block(mut body_code, mut env, ast, facts, stmts, info, mut code_used, mut param2_used, 0)? {
+    let st = TextPredState {}
+    if !text_pred_block(mut body_code, mut env, mut st, ast, facts, stmts, info, 0)? {
         fail aot_err("text predicate may fall through")
     }
-    let p_name = if code_used { "p" } else { "_p" }
+    for use_id in facts.uses.keys_view() {
+        if facts.uses.lookup(use_id) is .Some(b) && st.loop_vars.contains(b) && !st.loop_var_uses.contains(use_id) {
+            fail aot_err("unsupported text predicate loop variable use")
+        }
+    }
+    let p_name = if st.code_used { "p" } else { "_p" }
     let header = match info.param2 {
         .None => "\npriv fn $helper_name($p_name: f64) -> bool {\n",
         .Flag(_) => {
-            let f_name = if param2_used { "p_false" } else { "_p_false" }
+            let f_name = if st.param2_used { "p_false" } else { "_p_false" }
             "\npriv fn $helper_name($p_name: f64, $f_name: bool) -> bool {\n"
         },
         .Table(_) => {
-            let t_name = if param2_used { "p_tlen" } else { "_p_tlen" }
-            "\npriv fn $helper_name($p_name: f64, $t_name: f64) -> bool {\n"
+            let t_name = if st.param2_used { "p_tbl" } else { "_p_tbl" }
+            "\npriv fn $helper_name($p_name: f64, $t_name: [u64]) -> bool {\n"
         },
     }
     g.factories.helpers.push("$header$body_code}\n")
 }
 
-priv fn text_pred_block(mut code: str, mut env: TextPredEnv, ast: Ast, facts: AotScan, stmts: [u32], info: TextPredFn, mut code_used: bool, mut param2_used: bool, depth: u64) -> bool fails { JsError } {
+priv fn text_pred_block(mut code: str, mut env: TextPredEnv, mut st: TextPredState, ast: Ast, facts: AotScan, stmts: [u32], info: TextPredFn, depth: u64) -> bool fails { JsError } {
     if depth >= 32 { fail aot_err("deep text predicate") }
     let terminated = false
     for sid in stmts {
         if terminated { fail aot_err("unreachable text predicate statement") }
-        if text_pred_stmt(mut code, mut env, ast, facts, sid, info, mut code_used, mut param2_used, depth + 1)? { terminated = true }
+        if text_pred_stmt(mut code, mut env, mut st, ast, facts, sid, info, depth + 1)? { terminated = true }
     }
     terminated
 }
 
-priv fn text_pred_stmt(mut code: str, mut env: TextPredEnv, ast: Ast, facts: AotScan, sid: u32, info: TextPredFn, mut code_used: bool, mut param2_used: bool, depth: u64) -> bool fails { JsError } {
+priv fn text_pred_stmt(mut code: str, mut env: TextPredEnv, mut st: TextPredState, ast: Ast, facts: AotScan, sid: u32, info: TextPredFn, depth: u64) -> bool fails { JsError } {
     if depth >= 32 || env.budget == 0 { fail aot_err("large or deep text predicate") }
     env.budget -= 1
     match ast.stmts[sid.to_u64()] {
         .Empty => false,
-        .Block { stmts } => text_pred_block(mut code, mut env, ast, facts, stmts, info, mut code_used, mut param2_used, depth + 1)?,
+        .Block { stmts } => {
+            let saved = st.ready_locals.clone()
+            code.push("    {\n")
+            let ret = text_pred_block(mut code, mut env, mut st, ast, facts, stmts, info, depth + 1)?
+            code.push("    }\n")
+            st.ready_locals = move saved
+            ret
+        },
         .Return { arg } => {
             if arg == NO_NODE { fail aot_err("empty text predicate return") }
-            let val = text_pred_bool(mut env, ast, facts, arg, info, mut code_used, mut param2_used, 0)?
+            let val = text_pred_bool(mut env, mut st, ast, facts, arg, info, 0)?
             code.push("    return $val\n")
             true
         },
         .If { cond, cons, alt } => {
-            let holds = text_pred_bool(mut env, ast, facts, cond, info, mut code_used, mut param2_used, 0)?
+            let holds = text_pred_bool(mut env, mut st, ast, facts, cond, info, 0)?
+            let saved = st.ready_locals.clone()
             code.push("    if $holds {\n")
-            let cons_ret = text_pred_stmt(mut code, mut env, ast, facts, cons, info, mut code_used, mut param2_used, depth + 1)?
+            let cons_ret = text_pred_stmt(mut code, mut env, mut st, ast, facts, cons, info, depth + 1)?
+            st.ready_locals = saved.clone()
             if alt != NO_NODE {
                 code.push("    } else {\n")
-                let alt_ret = text_pred_stmt(mut code, mut env, ast, facts, alt, info, mut code_used, mut param2_used, depth + 1)?
+                let alt_ret = text_pred_stmt(mut code, mut env, mut st, ast, facts, alt, info, depth + 1)?
+                st.ready_locals = move saved
                 code.push("    }\n")
                 return cons_ret && alt_ret
             }
+            code.push("    }\n")
+            false
+        },
+        .VarDecl { kind, items, exported: false } if kind is .Var | .Let | .Const => {
+            let .Some(ids) = facts.declarations.get_view(sid) else { fail aot_err("missing text predicate local") }
+            if ids.len() != items.len() { fail aot_err("mismatched text predicate local") }
+            for j in 0..items.len() {
+                let init = items[j].init
+                if init == NO_NODE { fail aot_err("uninitialized text predicate local") }
+                let b = ids[j]
+                let binding = facts.bindings[b]
+                if binding.owner != info.f || !(binding.kind is .Var | .Let | .Const) || binding.captured {
+                    fail aot_err("unsupported text predicate local")
+                }
+                if !st.declared_locals.insert(b) || st.loop_vars.contains(b) {
+                    fail aot_err("redeclared text predicate local")
+                }
+                let val = text_pred_num(mut env, mut st, ast, facts, init, info, 0)?
+                code.push("    let l$b: f64 = $val\n")
+                let _ = st.ready_locals.insert(b)
+            }
+            false
+        },
+        .ExprStmt { expr } => {
+            match ast.exprs[expr.to_u64()] {
+                .Assign { op, left, right } if op is .Assign | .AddAssign | .SubAssign | .MulAssign | .DivAssign => {
+                    let .Some(b) = facts.uses.lookup(left) else { fail aot_err("unsupported text predicate assignment") }
+                    if !st.ready_locals.contains(b) || facts.bindings[b].kind == .Const {
+                        fail aot_err("invalid text predicate local assignment")
+                    }
+                    let val = text_pred_num(mut env, mut st, ast, facts, right, info, 0)?
+                    let rhs = match op {
+                        .Assign => val,
+                        .AddAssign => "(l$b + $val)",
+                        .SubAssign => "(l$b - $val)",
+                        .MulAssign => "factory_product(l$b, $val)",
+                        .DivAssign => "(l$b / $val)",
+                        _ => fail aot_err("unsupported text predicate assignment"),
+                    }
+                    code.push("    l$b = $rhs\n")
+                    false
+                },
+                .Update { is_inc, arg, .. } => {
+                    let .Some(b) = facts.uses.lookup(arg) else { fail aot_err("unsupported text predicate update") }
+                    if !st.ready_locals.contains(b) || facts.bindings[b].kind == .Const {
+                        fail aot_err("invalid text predicate local update")
+                    }
+                    let op_sym = if is_inc { "+" } else { "-" }
+                    code.push("    l$b = (l$b $op_sym 1.0)\n")
+                    false
+                },
+                _ => fail aot_err("unsupported text predicate expression statement"),
+            }
+        },
+        .For { init_stmt, cond, update, body } => {
+            if st.active_loop.is_some() || init_stmt == NO_NODE || cond == NO_NODE || update == NO_NODE {
+                fail aot_err("unsupported text predicate loop")
+            }
+            let .VarDecl { kind, items, exported: false } = ast.stmts[init_stmt.to_u64()] else {
+                fail aot_err("unsupported text predicate loop init")
+            }
+            if !(kind is .Var | .Let) || items.len() != 1 || text_pred_const_index(ast, items[0].init) != .Some(0u64) {
+                fail aot_err("unsupported text predicate loop init")
+            }
+            let .Some(ids) = facts.declarations.get_view(init_stmt) else { fail aot_err("missing text predicate loop var") }
+            let loop_var = ids[0]
+            let lb = facts.bindings[loop_var]
+            let expected_writes = if kind == .Var { 2u64 } else { 1u64 }
+            if lb.owner != info.f || !(lb.kind is .Var | .Let) || lb.captured || lb.writes != expected_writes {
+                fail aot_err("unsupported text predicate loop var")
+            }
+            if !st.declared_locals.insert(loop_var) || !st.loop_vars.insert(loop_var) {
+                fail aot_err("redeclared text predicate loop var")
+            }
+            let .Binary { op: .Lt, left: c_left, right: c_right } = ast.exprs[cond.to_u64()] else {
+                fail aot_err("unsupported text predicate loop bound")
+            }
+            if facts.uses.lookup(c_left) != .Some(loop_var) {
+                fail aot_err("unsupported text predicate loop bound")
+            }
+            let .Member { obj: tbl_obj, prop: "length", optional: false } = ast.exprs[c_right.to_u64()] else {
+                fail aot_err("unsupported text predicate loop bound")
+            }
+            let .Some(tbl_b) = facts.uses.lookup(tbl_obj) else {
+                fail aot_err("unsupported text predicate loop table")
+            }
+            let is_param_tbl = info.param2 is .Table(tp) && tbl_b == tp
+            if !is_param_tbl && !env.tables.contains(tbl_b) {
+                fail aot_err("non-table text predicate loop bound")
+            }
+            let .Some((step, update_uses)) = text_pred_loop_update(ast, facts, update, loop_var) else {
+                fail aot_err("unsupported text predicate loop step")
+            }
+            text_pred_check_loop_step(env, info, tbl_b, step)?
+            let _ = st.loop_var_uses.insert(c_left)
+            for uid in update_uses { let _ = st.loop_var_uses.insert(uid) }
+            let _ = env.table_uses.insert(tbl_obj)
+            let limit = if is_param_tbl {
+                st.param2_used = true
+                "p_tbl.len()"
+            } else {
+                let .Some(elems) = env.tables.get_view(tbl_b) else { fail aot_err("missing text table") }
+                "${elems.len()}u64"
+            }
+            code.push("    let li$loop_var: u64 = 0u64\n")
+            code.push("    while li$loop_var < $limit {\n")
+            let saved_ready = st.ready_locals.clone()
+            st.active_loop = .Some(TextPredLoop { var_id: loop_var, table_binding: tbl_b, step })
+            let body_ret = text_pred_stmt(mut code, mut env, mut st, ast, facts, body, info, depth + 1)?
+            st.active_loop = .None
+            st.ready_locals = move saved_ready
+            if !body_ret { code.push("        li$loop_var += ${step}u64\n") }
             code.push("    }\n")
             false
         },
@@ -598,20 +907,20 @@ priv fn text_pred_stmt(mut code: str, mut env: TextPredEnv, ast: Ast, facts: Aot
     }
 }
 
-priv fn text_pred_table_arg(mut env: TextPredEnv, ast: Ast, facts: AotScan, id: u32, info: TextPredFn, mut param2_used: bool) -> str fails { JsError } {
+priv fn text_pred_table_arg(mut env: TextPredEnv, mut st: TextPredState, ast: Ast, facts: AotScan, id: u32, info: TextPredFn) -> str fails { JsError } {
     let .Ident { .. } = ast.exprs[id.to_u64()] else { fail aot_err("expected text table argument") }
     let .Some(b) = facts.uses.lookup(id) else { fail aot_err("unresolved text table argument") }
     if info.param2 is .Table(tp) && b == tp {
         let _ = env.table_uses.insert(id)
-        param2_used = true
-        return "p_tlen"
+        st.param2_used = true
+        return "p_tbl"
     }
-    let .Some(len) = env.table_lengths.lookup(b) else { fail aot_err("expected text table argument") }
+    if !env.tables.contains(b) { fail aot_err("expected text table argument") }
     let _ = env.table_uses.insert(id)
-    "${len}.0"
+    text_pred_table_slice_ref(mut env, b)?
 }
 
-priv fn text_pred_bool(mut env: TextPredEnv, ast: Ast, facts: AotScan, id: u32, info: TextPredFn, mut code_used: bool, mut param2_used: bool, depth: u64) -> str fails { JsError } {
+priv fn text_pred_bool(mut env: TextPredEnv, mut st: TextPredState, ast: Ast, facts: AotScan, id: u32, info: TextPredFn, depth: u64) -> str fails { JsError } {
     if id == NO_NODE || depth >= 32 || env.budget == 0 { fail aot_err("large or deep text predicate expression") }
     env.budget -= 1
     match ast.exprs[id.to_u64()] {
@@ -620,11 +929,11 @@ priv fn text_pred_bool(mut env: TextPredEnv, ast: Ast, facts: AotScan, id: u32, 
             if flow_literal(ast, arg) is .Some(n) && (n == 0.0 || n == 1.0) {
                 return if n == 0.0 { "true" } else { "false" }
             }
-            "!(${text_pred_bool(mut env, ast, facts, arg, info, mut code_used, mut param2_used, depth + 1)?})"
+            "!(${text_pred_bool(mut env, mut st, ast, facts, arg, info, depth + 1)?})"
         },
         .Binary { op, left, right } if op == .And || op == .Or => {
-            let a = text_pred_bool(mut env, ast, facts, left, info, mut code_used, mut param2_used, depth + 1)?
-            let b = text_pred_bool(mut env, ast, facts, right, info, mut code_used, mut param2_used, depth + 1)?
+            let a = text_pred_bool(mut env, mut st, ast, facts, left, info, depth + 1)?
+            let b = text_pred_bool(mut env, mut st, ast, facts, right, info, depth + 1)?
             let sym = if op == .And { "&&" } else { "||" }
             "($a $sym $b)"
         },
@@ -635,15 +944,16 @@ priv fn text_pred_bool(mut env: TextPredEnv, ast: Ast, facts: AotScan, id: u32, 
                 let is_flag_false = (facts.uses.lookup(left) == .Some(fp) && text_false_literal(ast, right))
                     || (text_false_literal(ast, left) && facts.uses.lookup(right) == .Some(fp))
                 if is_flag_false {
-                    param2_used = true
+                    st.param2_used = true
                     return "p_false"
                 }
             }
-            let a = text_pred_num(mut env, ast, facts, left, info, mut code_used, mut param2_used, depth + 1)?
-            let b = text_pred_num(mut env, ast, facts, right, info, mut code_used, mut param2_used, depth + 1)?
+            let a = text_pred_num(mut env, mut st, ast, facts, left, info, depth + 1)?
+            let b = text_pred_num(mut env, mut st, ast, facts, right, info, depth + 1)?
             "($a ${flow_symbol(op)?} $b)"
         },
         .Call { args, .. } => {
+            if st.active_loop.is_some() { fail aot_err("nested call inside text predicate loop") }
             let .Some(target) = env.nested_calls.lookup(id) else { fail aot_err("unexpected text predicate call") }
             let .Some(callee_name) = env.by_fn.get_cloned(target) else { fail aot_err("unknown text predicate callee") }
             let kind = env.by_fn_param2.lookup(target) ?? .None
@@ -651,18 +961,18 @@ priv fn text_pred_bool(mut env: TextPredEnv, ast: Ast, facts: AotScan, id: u32, 
             match kind {
                 .None => {
                     if args.len() != 1 { fail aot_err("unexpected text predicate arity") }
-                    let a = text_pred_num(mut env, ast, facts, args[0], info, mut code_used, mut param2_used, depth + 1)?
+                    let a = text_pred_num(mut env, mut st, ast, facts, args[0], info, depth + 1)?
                     "$callee_name($a)"
                 },
                 .Flag => {
                     if args.len() != 1 && args.len() != 2 { fail aot_err("unexpected text predicate arity") }
-                    let a = text_pred_num(mut env, ast, facts, args[0], info, mut code_used, mut param2_used, depth + 1)?
+                    let a = text_pred_num(mut env, mut st, ast, facts, args[0], info, depth + 1)?
                     let is_false = if args.len() == 2 {
                         if info.param2 is .Flag(fp) && facts.uses.lookup(args[1]) == .Some(fp) {
-                            param2_used = true
+                            st.param2_used = true
                             "p_false"
                         } else {
-                            let b = text_pred_bool(mut env, ast, facts, args[1], info, mut code_used, mut param2_used, depth + 1)?
+                            let b = text_pred_bool(mut env, mut st, ast, facts, args[1], info, depth + 1)?
                             "!($b)"
                         }
                     } else {
@@ -672,9 +982,9 @@ priv fn text_pred_bool(mut env: TextPredEnv, ast: Ast, facts: AotScan, id: u32, 
                 },
                 .Table => {
                     if args.len() != 2 { fail aot_err("missing text table argument") }
-                    let a = text_pred_num(mut env, ast, facts, args[0], info, mut code_used, mut param2_used, depth + 1)?
-                    let tlen = text_pred_table_arg(mut env, ast, facts, args[1], info, mut param2_used)?
-                    "$callee_name($a, $tlen)"
+                    let a = text_pred_num(mut env, mut st, ast, facts, args[0], info, depth + 1)?
+                    let tref = text_pred_table_arg(mut env, mut st, ast, facts, args[1], info)?
+                    "$callee_name($a, $tref)"
                 },
                 .Unknown => fail aot_err("unresolved text predicate parameter kind"),
             }
@@ -683,35 +993,74 @@ priv fn text_pred_bool(mut env: TextPredEnv, ast: Ast, facts: AotScan, id: u32, 
     }
 }
 
-priv fn text_pred_num(mut env: TextPredEnv, ast: Ast, facts: AotScan, id: u32, info: TextPredFn, mut code_used: bool, mut param2_used: bool, depth: u64) -> str fails { JsError } {
+priv fn text_pred_num(mut env: TextPredEnv, mut st: TextPredState, ast: Ast, facts: AotScan, id: u32, info: TextPredFn, depth: u64) -> str fails { JsError } {
     if id == NO_NODE || depth >= 32 || env.budget == 0 { fail aot_err("large or deep text predicate operand") }
     env.budget -= 1
     match ast.exprs[id.to_u64()] {
         .Ident { .. } => {
-            if facts.uses.lookup(id) != .Some(info.param_id) { fail aot_err("non-parameter text predicate read") }
-            code_used = true
-            "p"
+            let .Some(b) = facts.uses.lookup(id) else { fail aot_err("non-parameter text predicate read") }
+            if b == info.param_id {
+                st.code_used = true
+                return "p"
+            }
+            if st.ready_locals.contains(b) { return "l$b" }
+            fail aot_err("non-parameter text predicate read")
         },
         .Member { obj, prop: "length", optional: false } => {
             let .Some(tb) = facts.uses.lookup(obj) else { fail aot_err("unsupported text predicate member") }
             if info.param2 is .Table(tp) && tb == tp {
                 let _ = env.table_uses.insert(obj)
-                param2_used = true
-                return "p_tlen"
+                st.param2_used = true
+                return "p_tbl.len().to_f64()"
             }
-            let .Some(len) = env.table_lengths.lookup(tb) else { fail aot_err("non-table text predicate length") }
+            let .Some(elems) = env.tables.get_view(tb) else { fail aot_err("non-table text predicate length") }
             let _ = env.table_uses.insert(obj)
-            "${len}.0"
+            "${elems.len()}.0"
+        },
+        .Index { obj, idx, optional: false } => {
+            let .Ident { .. } = ast.exprs[obj.to_u64()] else { fail aot_err("unsupported text predicate index receiver") }
+            let .Some(tb) = facts.uses.lookup(obj) else { fail aot_err("unresolved text predicate index receiver") }
+            let is_param_tbl = info.param2 is .Table(tp) && tb == tp
+            if !is_param_tbl && !env.tables.contains(tb) {
+                fail aot_err("non-table text predicate index")
+            }
+            if text_pred_const_index(ast, idx) is .Some(k) {
+                text_pred_check_const_index(env, info, tb, k)?
+                let _ = env.table_uses.insert(obj)
+                if is_param_tbl {
+                    st.param2_used = true
+                    return "std.f64.from_bits(p_tbl[${k}u64])"
+                }
+                let tref = text_pred_table_slice_ref(mut env, tb)?
+                return "std.f64.from_bits($tref[${k}u64])"
+            }
+            let .Some(lp) = st.active_loop else { fail aot_err("non-constant text predicate table index") }
+            if tb != lp.table_binding { fail aot_err("mismatched text predicate loop table") }
+            let .Some((off, var_use)) = text_pred_loop_index(ast, facts, idx, lp) else {
+                fail aot_err("unsupported text predicate loop index")
+            }
+            if off >= lp.step { fail aot_err("out-of-bounds text predicate loop offset") }
+            let _ = env.table_uses.insert(obj)
+            let _ = st.loop_var_uses.insert(var_use)
+            let key = if off == 0u64 { "li${lp.var_id}" } else { "(li${lp.var_id} + ${off}u64)" }
+            if is_param_tbl {
+                st.param2_used = true
+                return "std.f64.from_bits(p_tbl[$key])"
+            }
+            let .Some(elems) = env.tables.get_view(tb) else { fail aot_err("missing text table") }
+            if elems.is_empty() { return "0.0" }
+            let tref = text_pred_table_slice_ref(mut env, tb)?
+            "std.f64.from_bits($tref[$key])"
         },
         .Int { val } => "${val}.0",
         .Num { val } => "std.f64.from_bits(${val.to_bits()}u64)",
         .Unary { op, arg } if op == .Neg || op == .Pos => {
-            let a = text_pred_num(mut env, ast, facts, arg, info, mut code_used, mut param2_used, depth + 1)?
+            let a = text_pred_num(mut env, mut st, ast, facts, arg, info, depth + 1)?
             if op == .Pos { a } else { "(-$a)" }
         },
         .Binary { op, left, right } if op is .Add | .Sub | .Mul | .Div => {
-            let a = text_pred_num(mut env, ast, facts, left, info, mut code_used, mut param2_used, depth + 1)?
-            let b = text_pred_num(mut env, ast, facts, right, info, mut code_used, mut param2_used, depth + 1)?
+            let a = text_pred_num(mut env, mut st, ast, facts, left, info, depth + 1)?
+            let b = text_pred_num(mut env, mut st, ast, facts, right, info, depth + 1)?
             if op == .Mul { "factory_product($a, $b)" }
             else if op == .Add { "($a + $b)" }
             else if op == .Sub { "($a - $b)" }
