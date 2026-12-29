@@ -489,7 +489,7 @@ Trusted hosts give several VMs one `bloodjs.SharedMemory` with `SandboxHost.run_
 
 The npm package runs BloodJS **as Wasm**. Separately, a Blood host can expose the **`WebAssembly` API to scripts** by calling `Vm.enable_webassembly()` before creating contexts. The CLI flag is `--webassembly`.
 
-This experimental API supports validation, compilation, instantiation and execution of a subset of WebAssembly, including module imports and exports. JavaScript Promise Integration works too: `WebAssembly.Suspending`, `WebAssembly.promising` and `WebAssembly.SuspendError`. Scripts can make and read a `WebAssembly.Tag` and a `WebAssembly.Exception`, and there is `WebAssembly.JSTag`, but modules that use exception handling are still refused. A context with `contextCodeGeneration: { wasm: false }` refuses compilation. A VM with WebAssembly enabled cannot be saved in a snapshot.
+This experimental API supports validation, compilation, instantiation and execution of a subset of WebAssembly, including module imports and exports. JavaScript Promise Integration works too: `WebAssembly.Suspending`, `WebAssembly.promising` and `WebAssembly.SuspendError`. A context with `contextCodeGeneration: { wasm: false }` refuses compilation. A VM with WebAssembly enabled cannot be saved in a snapshot.
 
 ## Limits
 
