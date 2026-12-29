@@ -221,30 +221,22 @@ Measured on rented Linux x86-64 machines (4 cores of an AMD EPYC). All engines r
 - **Caveats for AOT:** all 28 small benchmark programs compile natively, but large real-world libraries (Marked, Acorn, TypeScript) are still refused by `--aot-program`.
 - **VM startup:** deferred compilation for plain and arrow functions in uncached scripts cut jitless startup time by **24.5%** on Vue (13.1 → 9.9 ms) and **25.7%** on ReactDOM (13.6 → 10.1 ms) on Linux x86-64 (`e833e50`, 60 paired rounds).
 
-### Game workloads and numeric kernels (v0.5.0)
+### Game workloads (v0.5.0)
 
-Measured earlier with `bloodjs` 0.5.0 and `bloodjs-jit` 0.4.0 on 19 small game and numeric workloads written for this project (historical V8 numbers below used Node 22.22 / V8 12.4):
-
-**VM against other interpreters:**
+Measured earlier with `bloodjs` 0.5.0 on 19 small game and numeric workloads written for this project, comparing the portable VM (no JIT) against other embeddable interpreters (all engines run the same file and produce identical results):
 
 | | Geomean | Rows won |
 |---|---:|---:|
 | vs QuickJS-NG 0.18 | **3.4× faster** (3.1× in a second run) | 19/19 |
 | vs Hermes (`-O`) | **2.5× faster** | 19/19 |
 
-**Explicit numeric kernels against engines with a JIT.** `--aot` and the JIT give the same results as V8 on these kernels, bit for bit:
+## Compared with QuickJS and Psychoscript
 
-| | vs Node 22.22 (V8 12.4) | vs Bun JSC |
-|---|---:|---:|
-| `--aot` native, 9 kernels | **3.6×** (9/9 won) | **3.3×** (9/9 won) |
-| `--aot` in Wasm, 9 kernels | **2.3×** (9/9 won) | not measured |
-| `bloodjs-jit`, 17 kernels | **2.7×** (15/17 won) | **2.4×** (15/17 won) |
+[QuickJS](https://github.com/quickjs-ng/quickjs) is the usual choice for a small C JavaScript engine that you embed. [Psychoscript](https://github.com/anomalyco/psychoscript) is a confined, resumable JavaScript bytecode VM written in TypeScript for AI agent tool calling.
 
-Without the JIT or `--aot`, V8 and JSC are still faster than the portable BloodJS VM on compute-heavy workloads (1.2–14× faster on these 19 workloads, except the JSON round trip, where BloodJS wins).
+Pick BloodJS to run untrusted scripts in a Wasm or native sandbox with sub-millisecond snapshot resume, to run with an automatic JIT or `--aot`, or to embed in Blood. Pick QuickJS if you need the smallest C engine or the widest language coverage. Pick Psychoscript if you want pure JS/TS with no Wasm binary and the fastest fresh startup inside Node ≥ 24 or Bun ≥ 1.4.
 
-## Compared with QuickJS
-
-[QuickJS](https://github.com/quickjs-ng/quickjs) is the usual choice for a small JavaScript engine that you embed. Pick BloodJS to pause and save running scripts, to run with an automatic JIT or `--aot`, or to embed in Blood. Pick QuickJS if you need the whole language or the smallest engine.
+### vs. QuickJS-NG
 
 Measured on rented Linux x86-64 machines (4 AMD EPYC cores) unless a row says otherwise — the 28 ordinary programs on 28 December 2026 against QuickJS-NG 0.19.0, and the remaining rows on 25 December 2026 with `bloodjs` 0.5.0 and QuickJS-NG 0.18. [`benchmarks/`](benchmarks/) has the rows and the scripts:
 
@@ -280,6 +272,28 @@ Start-up times are medians of five runs, and they depend on the machine: on a sl
 | All 50,572 files run | 70.5% | 80.8% |
 | Language and built-ins (45,418 files) | 76.5% | 86.6% |
 | Language and built-ins after feature filtering (35,582 files) | 95.1% | 99.1% |
+
+### vs. Psychoscript
+
+Measured on 28 December 2026 on macOS arm64 (M4 Max) under Bun 1.5.0, comparing the npm packages **`bloodjs` 0.6.0** (Wasm) and **`psychoscript` 0.22.0** (pure JS/TS bytecode VM) in the same process on identical scripts:
+
+| | BloodJS 0.6.0 (Wasm) | Psychoscript 0.22.0 |
+|---|---:|---:|
+| 28 ordinary programs ([`benchmarks/general.js`](benchmarks/general.js)) | **1.47× faster** (**20/28 won**) | 1× (8/28 won) |
+| Fresh sandbox + 1 async host call | 0.21 ms | **0.05 ms** |
+| Snapshot resume (`fromBytes` → finish), 1 `await` | **0.08 ms** | 0.69 ms |
+| Snapshot resume, 10 concurrent `Promise.all` `await`s | **0.10 ms** | 0.66 ms |
+| Snapshot resume, 100 objects + `Map` (~15 KB state) | **0.14 ms** | 0.61 ms |
+| Snapshot resume, 500 chat msgs (~60 KB text) | **0.25 ms** | 0.73 ms |
+| Snapshot resume, 100 KB `Uint8Array` + 1,000 objects | **0.78 ms** | 19.32 ms |
+| Snapshot size raw (gzip), 1 `await` | 7.0 KB (3.2 KB) | **6.1 KB (1.6 KB)** |
+| Snapshot size raw (gzip), 10 concurrent `Promise.all` | **9.0 KB** (3.8 KB) | 17.5 KB (**2.9 KB**) |
+| Snapshot size raw (gzip), 500 chat msgs (~60 KB text) | **79.5 KB** (7.8 KB) | 112.2 KB (**5.0 KB**) |
+| Snapshot size raw (gzip), after 500 KB dead garbage | 19.3 KB (3.3 KB) | **6.6 KB (1.8 KB)** |
+
+- **Speed:** BloodJS Wasm wins 20 of 28 ordinary programs (1.47× geometric mean, with a large win on `linked_list` and 1.3–4.8× wins on numeric, loop, and data-structure workloads). Psychoscript wins on `regex_scan` and `string_build` because it delegates RegExp and strings to the host JS engine, whereas BloodJS runs its own step-metered engine inside Wasm.
+- **Snapshots:** BloodJS restores and resumes **3–25× faster** across all tested workloads and produces smaller raw blobs for concurrent `Promise.all` and large object/message graphs; Psychoscript's snapshots compress smaller with gzip and strip dead garbage more aggressively. BloodJS pauses deterministically on any pending host call and feeds answers back via `step()` without re-running the call; Psychoscript suspends mid-flight and re-runs in-flight `idempotent` host calls on resume (and also offers experimental persistent sessions with lazy binding unloading).
+- **Runtime & deployment:** Psychoscript is pure JS/TS (no Wasm binary, ~1.7 MB unpacked, requires Node ≥ 24 or Bun ≥ 1.4). BloodJS ships a 3.4 MB Wasm module (1.3 MB tarball) that runs on Node ≥ 20, Bun, browsers, and Cloudflare Workers, plus a native binary with an automatic JIT and `--aot`.
 
 ## Embed it in a Blood program
 
