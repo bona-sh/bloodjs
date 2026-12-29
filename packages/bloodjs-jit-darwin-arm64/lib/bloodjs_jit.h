@@ -22,6 +22,7 @@
 extern "C" {
 #endif
 
+extern void bjs_jit_back_end(uint64_t job);
 extern int32_t bjs_jit_eval_fn_json(const uint8_t *src_ptr, size_t src_len, const uint8_t *fn_name_ptr, size_t fn_name_len, double arg0, uint8_t *out_ptr, size_t out_len);
 extern int64_t bjs_jit_eval_i64_fn(const uint8_t *src_ptr, size_t src_len, const uint8_t *fn_name_ptr, size_t fn_name_len, int64_t arg0, uint8_t *out_ok_ptr, size_t out_ok_len);
 extern int32_t bjs_jit_eval_json(const uint8_t *src_ptr, size_t src_len, uint32_t max_steps, uint32_t max_mem_kb, uint8_t *out_ptr, size_t out_len);
@@ -51,7 +52,9 @@ extern double bjs_jit_m_sinh(double x);
 extern double bjs_jit_m_tan(double x);
 extern double bjs_jit_m_tanh(double x);
 extern double bjs_jit_m_toi32(double x, double _y);
+extern int32_t bjs_jit_run_baseline(const uint8_t *src_ptr, size_t src_len, const uint8_t *fn_name_ptr, size_t fn_name_len, int64_t arg, uint32_t max_steps, uint32_t max_mem_kb, uint8_t *out_ptr, size_t out_len);
 extern int32_t bjs_jit_run_kernel(const uint8_t *src_ptr, size_t src_len, uint32_t entity_count, uint32_t frames, double dt, double *out_info_ptr, size_t out_info_len);
+extern int32_t bjs_jit_run_kernel_confined(const uint8_t *src_ptr, size_t src_len, uint32_t entity_count, uint32_t frames, double dt, uint64_t max_steps, uint64_t max_mem_bytes, uint64_t max_code_bytes, uint64_t deadline_ms, double *out_info_ptr, size_t out_info_len);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted
    by its first allocation), and every refused call leaves a zero sentinel plus this

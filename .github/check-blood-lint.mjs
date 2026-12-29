@@ -11,11 +11,25 @@ const expected = new Set([
   'warning unwired_export bloodjs.Vm.capture_call_sites',
   'warning unwired_export bloodjs.Vm.compile_source_module',
   'warning unwired_export bloodjs.Vm.module_evaluate',
+  'warning unwired_export bloodjs.Vm.cover_start',
+  'warning unwired_export bloodjs.Vm.cover_stop',
+  'warning unwired_export bloodjs.Vm.cover_take',
   // Pulse's worker serializer marks both ends of a copied shared buffer.
   'warning unwired_export bloodjs.Vm.mark_worker_buffer',
   // Embedder opt-in and exact-range writes without lending shared storage.
   'warning unwired_export bloodjs.with_shared_blocks',
   'warning unwired_export bloodjs.Vm.encode_view_prefix',
+  // For the event loop of a host with shared memory.
+  'warning unwired_export bloodjs.Vm.settle_waits',
+  'warning unwired_export bloodjs.Vm.waits_sleep',
+  // Passing shared blocks between VMs in the same SharedMemory group.
+  'warning unwired_export bloodjs.SandboxHost.run_with_shared_memory',
+  'warning unwired_export bloodjs.SharedMemory.new',
+  'warning unwired_export bloodjs.SharedMemory.release',
+  'warning unwired_export bloodjs.SharedBlock.share',
+  'warning unwired_export bloodjs.SharedBlock.release',
+  'warning unwired_export bloodjs.Vm.export_shared_block',
+  'warning unwired_export bloodjs.Vm.import_shared_block',
   'warning unwired_export bloodjs.Vm.error_place',
   'warning unwired_export bloodjs.Vm.set_stack_formatter',
   'warning unwired_export bloodjs.Vm.debug_async',

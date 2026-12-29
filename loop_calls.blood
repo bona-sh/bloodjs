@@ -176,7 +176,11 @@ priv fn array_len(vm: Vm, v: u64) -> u64 { vm.arrays[as_id(v).to_u64()].elems.le
 /// any other value. Out of line, and before unpacking: the whole loop gets slower when it has to hold one more
 /// value there. A list too long for the loop is counted again by the general code.
 @inline(never)
-priv fn list_steps(vm: Vm, r: u64) -> u64 { if is_arr(r) { array_len(vm, r) } else { 0u64 } }
+priv fn list_steps(vm: Vm, r: u64) -> u64 {
+    if is_arr(r) { array_len(vm, r) }
+    else if plain_arguments_arity(vm, r) is .Some(n) { n }
+    else { 0u64 }
+}
 
 /// Set iteration without calls to user code. The whole spread is a
 /// single bytecode, so entries cannot change while being copied.
@@ -264,18 +268,137 @@ priv fn instance_in_loop(mut vm: Vm, cid: u64) -> u64 {
     val_obj(oid)
 }
 
-/// Copy the arguments in array `list` to `all[to..]`; how many, or 1000 when the general code has to.
-priv fn unpack_args(vm: Vm, mut all: Vec<u64>, list: u64, to: u64) -> u64 {
-    if !is_arr(list) { return 1000u64 }
-    let ai: u64 = as_id(list).to_u64()
-    if vm.arrays[ai].props_oid != NO_PID || vm.fn_objs.known_changed { return 1000u64 }
-    let n: u64 = vm.arrays[ai].elems.len()
-    if n > 200u64 || to + 256u64 > all.len() { return 1000u64 }
+priv const ARGS_CACHE_MAX: u64 = 8u64
+priv const ARGS_HEADER_SLOTS: u64 = 3u64   // length, Symbol.iterator, KEY_HIDDEN_END
+priv const APPLY_LOOP_MAX_ARGS: u64 = 16u64
+
+/// If `v` is an unmutated cached-shape `OBJ_ARGUMENTS` of arity `n <= ARGS_CACHE_MAX` with `length === n`,
+/// returns `.Some(n)` so `vm.objects[as_id(v)].slots[3..3+n]` holds elements `0..n` directly.
+@inline(always)
+priv fn plain_arguments_arity(vm: Vm, v: u64) -> Option<u64> {
+    if !is_obj(v) { return .None }
+    let oi: u64 = as_id(v).to_u64()
+    if oi >= vm.objects.len() { return .None }
+    let o: view JsObject = vm.objects[oi]
+    if !o.alive || o.kind != OBJ_ARGUMENTS || o.proto != NO_PID { return .None }
+    let slen: u64 = o.slots.len()
+    if slen < ARGS_HEADER_SLOTS || slen > ARGS_HEADER_SLOTS + ARGS_CACHE_MAX { return .None }
+    let n: u64 = slen - ARGS_HEADER_SLOTS
+    let expected: u32 = vm.args_shapes[n]
+    if expected == NO_PID || o.shape_id != expected || o.slots[0u64] != val_int(n.to_i32()) { return .None }
     for i in 0u64..n {
-        let ev: u64 = vm.arrays[ai].elems[i]
-        all[to + i] = if ev == VAL_TDZ { VAL_UNDEFINED } else { ev }
+        if o.slots[ARGS_HEADER_SLOTS + i] == VAL_TDZ { return .None }
     }
-    n
+    .Some(n)
+}
+
+/// Convert a small dense raw arguments array into an `OBJ_ARGUMENTS` using its cached shape.
+/// Returns `VAL_TDZ` on any fallback (first use of arity, > 8 args, GC/memory pressure, stress).
+@inline(never)
+priv fn args_in_loop(mut vm: Vm, arr_v: u64) -> u64 {
+    if vm.gc_stress || !is_arr(arr_v) { return VAL_TDZ }
+    let aid: u64 = as_id(arr_v).to_u64()
+    if aid >= vm.arrays.len() || !vm.arrays[aid].alive || vm.arrays[aid].props_oid != NO_PID { return VAL_TDZ }
+    let n: u64 = vm.arrays[aid].elems.len()
+    if n > ARGS_CACHE_MAX { return VAL_TDZ }
+    let shape: u32 = vm.args_shapes[n]
+    if shape == NO_PID { return VAL_TDZ }
+    let cost: u64 = 88u64 + n * 8u64
+    if !vm.has_room(cost) { return VAL_TDZ }
+    let vals: [u64; 11] = [VAL_UNDEFINED; 11]
+    vals[0u64] = val_int(n.to_i32())
+    vals[1u64] = method_value(vm.wk.values)
+    vals[2u64] = VAL_TRUE
+    for i in 0u64..n {
+        let ev: u64 = vm.arrays[aid].elems[i]
+        if ev == VAL_TDZ { return VAL_TDZ }
+        vals[ARGS_HEADER_SLOTS + i] = ev
+    }
+    vm.memory_used += cost
+    let oid: u32 = vm.alloc_obj_of(shape, vals[0u64..ARGS_HEADER_SLOTS + n], cost)
+    let oi: u64 = oid.to_u64()
+    vm.objects[oi].kind = OBJ_ARGUMENTS
+    vm.objects[oi].proto = NO_PID
+    val_obj(oid)
+}
+
+/// Method call on a native function inside `vm_exec_frame`: static methods (`Number.isNaN`, `String.fromCharCode`)
+/// and `Function.prototype.apply(thisArg, argList)`. Returns `VAL_TDZ` on fallback.
+@inline(never)
+priv fn native_method_in_loop(mut vm: Vm, recv: u64, key: u32, args: [u64]) -> u64 {
+    if args.len() == 1u64 && !vm.fn_objs.any_native_gone {
+        let nid: u32 = static_in_loop(vm, recv, key)
+        if nid != 0u32 { return native_in_loop(mut vm, nid, args) }
+    }
+    if args.len() == 2u64 && key == vm.wk.apply_fn {
+        return native_apply_in_loop(mut vm, recv, args[0u64], args[1u64])
+    }
+    VAL_TDZ
+}
+
+/// Guarded in-loop `nativeFn.apply(thisArg, argList)` for built-ins handled by `native_in_loop`.
+/// Returns `VAL_TDZ` on any fallback (mutated Function.prototype, own/custom-proto apply, non-plain argList,
+/// holes, > 16 args, or native function / argument types outside `native_in_loop`).
+@inline(never)
+priv fn native_apply_in_loop(mut vm: Vm, recv: u64, _this_arg: u64, arg_list: u64) -> u64 {
+    if vm.fn_objs.known_changed { return VAL_TDZ }
+    if vm.side_props.len() > 0u64 {
+        let poid: u32 = own_props(vm, recv)
+        if poid != NO_PID {
+            let po: view JsObject = vm.objects[poid.to_u64()]
+            if po.proto != NO_PID || po.kind != OBJ_PLAIN || vm.prop_find(poid, vm.wk.apply_fn, false).kind != PROP_NONE {
+                return VAL_TDZ
+            }
+        }
+    }
+    let buf: [u64; 16] = [VAL_UNDEFINED; 16]
+    let n: u64 = 0u64
+    if arg_list == VAL_NULL || arg_list == VAL_UNDEFINED {
+        n = 0u64
+    } else if is_arr(arg_list) {
+        let aid: u64 = as_id(arg_list).to_u64()
+        if aid >= vm.arrays.len() || !vm.arrays[aid].alive || vm.arrays[aid].props_oid != NO_PID { return VAL_TDZ }
+        n = vm.arrays[aid].elems.len()
+        if n > APPLY_LOOP_MAX_ARGS { return VAL_TDZ }
+        for i in 0u64..n {
+            let ev: u64 = vm.arrays[aid].elems[i]
+            if ev == VAL_TDZ { return VAL_TDZ }
+            buf[i] = ev
+        }
+    } else if plain_arguments_arity(vm, arg_list) is .Some(argc) {
+        let oi: u64 = as_id(arg_list).to_u64()
+        n = argc
+        for i in 0u64..n {
+            buf[i] = vm.objects[oi].slots[ARGS_HEADER_SLOTS + i]
+        }
+    } else {
+        return VAL_TDZ
+    }
+    native_in_loop(mut vm, as_id(recv), buf[0u64..n])
+}
+
+/// Copy the arguments in array or plain `arguments` `list` to `all[to..]`; how many, or 1000 when the general code has to.
+priv fn unpack_args(vm: Vm, mut all: Vec<u64>, list: u64, to: u64) -> u64 {
+    if is_arr(list) {
+        let ai: u64 = as_id(list).to_u64()
+        if vm.arrays[ai].props_oid != NO_PID || vm.fn_objs.known_changed { return 1000u64 }
+        let n: u64 = vm.arrays[ai].elems.len()
+        if n > 200u64 || to + 256u64 > all.len() { return 1000u64 }
+        for i in 0u64..n {
+            let ev: u64 = vm.arrays[ai].elems[i]
+            all[to + i] = if ev == VAL_TDZ { VAL_UNDEFINED } else { ev }
+        }
+        return n
+    }
+    if plain_arguments_arity(vm, list) is .Some(n) {
+        if to + 256u64 > all.len() { return 1000u64 }
+        let oi: u64 = as_id(list).to_u64()
+        for i in 0u64..n {
+            all[to + i] = vm.objects[oi].slots[ARGS_HEADER_SLOTS + i]
+        }
+        return n
+    }
+    1000u64
 }
 
 /// A global variable, or VAL_TDZ when it does not exist.
@@ -880,6 +1003,6 @@ priv fn forwards_call(vm: Vm, f: u64, key: u32) -> u8 {
     let cid: u64 = as_id(f).to_u64()
     if cid >= vm.closures.len() || !vm.closures[cid].alive { return 0u8 }
     let props: u32 = vm.closures[cid].props_oid
-    if props != NO_PID && vm.prop_find(props, key, false).kind != PROP_NONE { return 0u8 }
+    if props != NO_PID && (vm.prop_find(props, key, true).kind != PROP_NONE || parent_fn(vm, f) == .Some(VAL_NULL)) { return 0u8 }
     how
 }
