@@ -41,7 +41,9 @@ function replay(name, source, hot = false) {
     console.log(' ', args.join(' '), same ? 'ok' : `WRONG ${stdout.trim()}`);
     if (hot && args.includes('--jit-explain')) {
       const target = stderr.split('\n\n').filter(s => /^\d+\. .* in (?:a loop of )?target, line/.test(s));
-      const entries = target.reduce((n, s) => n + Number(/machine code .*? in (\d+) entries/.exec(s)?.[1] ?? 0), 0);
+      const siteEntries = target.reduce((n, s) => n + Number(/machine code .*? in (\d+) entries/.exec(s)?.[1] ?? 0), 0);
+      const actual = Number(stderr.match(/^jit attempted .* units \d+ entries (\d+)$/m)?.[1] ?? 0);
+      const entries = Math.min(siteEntries, actual);
       const exits = [...stderr.matchAll(/left (\d+)x, .*read of \.length .* in target, line/g)]
         .reduce((n, m) => n + Number(m[1]), 0);
       const hits = Number(stderr.match(/jit-fail-guard: guards \d+ forced (\d+)/)?.[1] ?? 0);
@@ -72,8 +74,8 @@ try {
         return s;
       }
       const a = new Uint8Array(4);
-      // Unroll the calls so only the target has a hot loop.
-      ${'if (target(a,2048) !== 8192) throw Error();\n'.repeat(64)}
+      // Leave time for background compilation without adding another hot loop.
+      ${'if (target(a,2048) !== 8192) throw Error();\n'.repeat(256)}
       let trace = "", result;
       ${change}
       try { result = target(a,4); } catch (e) { result = e.name; }
