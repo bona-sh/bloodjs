@@ -115,7 +115,7 @@ export function buildNative(work) {
   });
   assert.equal(rows.length, 9);
   const driver = read(join(dir, 'driver.blood.in')).replace('// SEED', seed).replace('// ROWS', rows.join('\n    '));
-  const kernels = read(join(root, 'aot_kernels.blood'));
+  const kernels = read(join(root, 'aot/aot_kernels.blood'));
   writeFileSync(join(work, 'driver.blood'), driver);
   writeFileSync(join(work, 'kernels.blood'), kernels);
   writeFileSync(join(work, 'package.blood'), 'Package { name: "bloodjs" }\n');
