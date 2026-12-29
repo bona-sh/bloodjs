@@ -27,10 +27,10 @@ Only five oracle results changed:
 | `22_async_generators/for_await_failures` | A non-final sync iterator result contains a rejected promise. Both propagate `"rejected"`; only Node 26 logs `"sync closed"` first. | Matches 26. |
 | `23_iterator_helpers/take_and_drop_arguments` | Invalid limits close the source with zero arguments before throwing. Both versions give the same errors and conversions; 26 adds 16 calls to `return()`. | Matches 26. |
 | `23_iterator_helpers/argument_checks` | All 84 invalid calls still throw `TypeError`. The 40 bad callbacks with valid iterator receivers now close the source. | Matches 26. |
-| `27_weak_bigint_chains/weak_prototypes_and_receivers` | Node 26 adds `getOrInsert` and `getOrInsertComputed` to `WeakMap.prototype`. The `WeakSet` list, brands and receiver checks are unchanged. | Both methods are missing. |
+| `27_weak_bigint_chains/weak_prototypes_and_receivers` | Node 26 adds `getOrInsert` and `getOrInsertComputed` to `WeakMap.prototype`. The `WeakSet` list, brands and receiver checks are unchanged. | Matches 26. |
 
 The first two cases exercise [async-from-sync iterator semantics](https://tc39.es/ecma262/#sec-async-from-sync-iterator-objects).
-Of these five changes, only the WeakMap mismatch remains. Strict mode checks both
+BloodJS now matches Node 26 on all five changes. Strict mode checks both
 complete values even when the readable previews agree. There are no new skips.
 
 The historical Node 22.22.3 baseline at `43c0b7a` recorded 3,064/3,084.
