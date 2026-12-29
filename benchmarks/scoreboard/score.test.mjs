@@ -410,10 +410,11 @@ test('native build uses the repository toolchain even when its pin changes', t =
   const work = join(root, 'build');
   mkdirSync(board, {recursive: true});
   mkdirSync(join(root, 'conformance/aot'), {recursive: true});
+  mkdirSync(join(root, 'aot'), {recursive: true});
   mkdirSync(work);
   for (const file of ['sources.mjs', 'fixtures.json', 'driver.blood.in'])
     copyFileSync(join(dir, file), join(board, file));
-  for (const file of ['conformance/aot/harness.mjs', 'bench.blood', 'aot_kernels.blood'])
+  for (const file of ['conformance/aot/harness.mjs', 'bench.blood', 'aot/aot_kernels.blood'])
     copyFileSync(join(dir, '../..', file), join(root, file));
   writeFileSync(join(root, 'workspace.blood'), 'Workspace {\n    members: ["."]\n    toolchain: "9.8.7"\n}\n');
   writeFileSync(join(root, 'blood'), `#!/bin/sh
