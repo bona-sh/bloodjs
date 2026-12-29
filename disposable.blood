@@ -1,0 +1,495 @@
+namespace bloodjs
+
+// ECMAScript DisposableStack and AsyncDisposableStack (ES2026 Explicit Resource Management),
+// integrated with BloodJS GC, VM limits, and snapshots.
+//
+// Layout:
+// - DisposableStack: JsObject with kind OBJ_DISPOSABLE_STACK, proto = DisposableStack.prototype
+//   (or subclass proto),
+//     slots[0] (KEY_DS_DISPOSED) = VAL_FALSE ("pending") or VAL_TRUE ("disposed"),
+//     slots[1] (KEY_DS_STACK)    = JsArray of triples [value, mode, method, ...].
+// - AsyncDisposableStack: JsObject with kind OBJ_ASYNC_DISPOSABLE_STACK, proto = AsyncDisposableStack.prototype
+//   (or subclass proto),
+//     slots[0] (KEY_DS_DISPOSED) = VAL_FALSE ("pending") or VAL_TRUE ("disposed"),
+//     slots[1] (KEY_DS_STACK)    = JsArray of triples [value, mode, method, ...].
+//
+// Because OBJ_DISPOSABLE_STACK and OBJ_ASYNC_DISPOSABLE_STACK are ordinary-slot JsObjects (< OBJ_WASM_MODULE),
+// gc.blood automatically marks slots[0], slots[1], and every JsVal inside the resource stack array.
+
+priv const NAT_CTOR_DISPOSABLE_STACK: u32 = 544u32
+priv const NAT_CTOR_ASYNC_DISPOSABLE_STACK: u32 = 545u32
+priv const NAT_ASYNC_DISPOSE_STEP: u32 = 546u32
+
+priv const KEY_DS_DISPOSED: str = "\x01ds_d"
+priv const KEY_DS_STACK: str = "\x01ds_s"
+
+priv const DISP_MODE_SYNC_METHOD: i32 = 0i32
+priv const DISP_MODE_ADOPT: i32 = 1i32
+priv const DISP_MODE_DEFER: i32 = 2i32
+priv const DISP_MODE_ASYNC_METHOD: i32 = 3i32
+priv const DISP_MODE_SYNC_IN_ASYNC: i32 = 4i32
+priv const DISP_MODE_NULL_ASYNC: i32 = 5i32
+
+priv const DISPOSABLE_STACK_METHODS: [str; 5] = ["use", "dispose", "adopt", "defer", "move"]
+priv const ASYNC_DISPOSABLE_STACK_METHODS: [str; 5] = ["use", "disposeAsync", "adopt", "defer", "move"]
+
+// ---------------------------------------------------------------------------
+// Allocation & validation helpers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_disposable_stack(mut vm: Vm, kind: u8, ctor_nid: u32, stack_arr: u64) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(stack_arr)
+    let proto: u64 = proto_of_ctor(mut vm, val_native(ctor_nid))?
+    vm.temp_roots.push(proto)
+    vm.charge_mem(64u64)?
+    let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+    vm.temp_roots.push(val_obj(oid))
+    vm.objects[oid.to_u64()].proto = as_id(proto)
+    gc_redo_obj(mut vm, oid.to_u64())
+    add_slot(mut vm, oid, vm.intern_checked(KEY_DS_DISPOSED)?, VAL_FALSE)?
+    add_slot(mut vm, oid, vm.intern_checked(KEY_DS_STACK)?, stack_arr)?
+    vm.objects[oid.to_u64()].kind = kind
+    val_obj(oid)
+}
+
+priv fn construct_disposable_stack(mut vm: Vm) -> u64 fails { JsError } {
+    let items: u64 = vm.new_array_of([])?
+    alloc_disposable_stack(mut vm, OBJ_DISPOSABLE_STACK, NAT_CTOR_DISPOSABLE_STACK, items)?
+}
+
+priv fn construct_async_disposable_stack(mut vm: Vm) -> u64 fails { JsError } {
+    let items: u64 = vm.new_array_of([])?
+    alloc_disposable_stack(mut vm, OBJ_ASYNC_DISPOSABLE_STACK, NAT_CTOR_ASYNC_DISPOSABLE_STACK, items)?
+}
+
+priv fn is_disposable_stack_kind(vm: Vm, v: u64, kind: u8) -> bool {
+    if !is_obj(v) { return false }
+    let oi: u64 = as_id(v).to_u64()
+    oi < vm.objects.len() && vm.objects[oi].alive && vm.objects[oi].kind == kind && vm.objects[oi].slots.len() >= 2u64
+}
+
+priv fn check_stack_recv(mut vm: Vm, recv: u64, kind: u8, owner: str, method: str) -> u64 fails { JsError } {
+    if !is_disposable_stack_kind(vm, recv, kind) {
+        fail vm_throw_type_err(mut vm, "Method ${owner}.prototype.${method} called on incompatible receiver")
+    }
+    as_id(recv).to_u64()
+}
+
+priv fn check_stack_pending(mut vm: Vm, oi: u64, action: str) fails { JsError } {
+    if vm.objects[oi].slots[0u64] == VAL_TRUE {
+        fail vm_throw_ref_err(mut vm, "Cannot ${action} a disposed stack")
+    }
+}
+
+priv fn push_dispose_record(mut vm: Vm, oi: u64, value: u64, mode: i32, method: u64) fails { JsError } {
+    let stack_v: u64 = vm.objects[oi].slots[1u64]
+    if !is_arr(stack_v) { fail js_type_err("corrupt DisposableStack internal array") }
+    let aid: u64 = as_id(stack_v).to_u64()
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(val_obj(oi.to_u32()))
+    vm.temp_roots.push(stack_v)
+    vm.temp_roots.push(value)
+    vm.temp_roots.push(method)
+    charge_arr_len(mut vm, aid, vm.arrays[aid].elems.len() + 3u64)?
+    vm.arrays[aid].elems.push(value)
+    gc_wrote_arr(mut vm, aid, value)
+    let mode_v: u64 = val_int(mode)
+    vm.arrays[aid].elems.push(mode_v)
+    vm.arrays[aid].elems.push(method)
+    gc_wrote_arr(mut vm, aid, method)
+}
+
+priv fn get_disposable_getter(mut vm: Vm, recv: u64, kind: u8, owner: str) -> u64 fails { JsError } {
+    let oi: u64 = check_stack_recv(mut vm, recv, kind, owner, "disposed")?
+    vm.objects[oi].slots[0u64]
+}
+
+priv fn stack_adopt_or_defer(mut vm: Vm, recv: u64, kind: u8, owner: str, is_adopt: bool, arg_base: u64, argc: u64) -> u64 fails { JsError } {
+    let mname: str = if is_adopt { "adopt" } else { "defer" }
+    let oi: u64 = check_stack_recv(mut vm, recv, kind, owner, mname)?
+    check_stack_pending(mut vm, oi, "add values to")?
+    let val: u64 = if is_adopt { arg_or_undef(vm, arg_base, argc, 0u64) } else { VAL_UNDEFINED }
+    let cb: u64 = arg_or_undef(vm, arg_base, argc, if is_adopt { 1u64 } else { 0u64 })
+    if !is_callable(vm, cb) {
+        fail vm_throw_type_err(mut vm, "${owner}.prototype.${mname}: onDispose must be callable")
+    }
+    push_dispose_record(mut vm, oi, val, if is_adopt { DISP_MODE_ADOPT } else { DISP_MODE_DEFER }, cb)?
+    if is_adopt { val } else { VAL_UNDEFINED }
+}
+
+priv fn stack_move(mut vm: Vm, recv: u64, kind: u8, ctor_nid: u32, owner: str) -> u64 fails { JsError } {
+    let oi: u64 = check_stack_recv(mut vm, recv, kind, owner, "move")?
+    check_stack_pending(mut vm, oi, "move elements from")?
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(recv)
+    let old_items: u64 = vm.objects[oi].slots[1u64]
+    vm.temp_roots.push(old_items)
+    let fresh_empty: u64 = vm.new_array_of([])?
+    vm.temp_roots.push(fresh_empty)
+    let new_stack: u64 = alloc_disposable_stack(mut vm, kind, ctor_nid, old_items)?
+    vm.objects[oi].slots[0u64] = VAL_TRUE
+    vm.objects[oi].slots[1u64] = fresh_empty
+    gc_redo_obj(mut vm, oi)
+    new_stack
+}
+
+// ---------------------------------------------------------------------------
+// DisposableStack methods
+// ---------------------------------------------------------------------------
+
+priv fn call_disposable_stack_method(mut vm: Vm, recv: u64, name: str, arg_base: u64, argc: u64) -> Option<u64> fails { JsError } {
+    if name == "use" {
+        let oi: u64 = check_stack_recv(mut vm, recv, OBJ_DISPOSABLE_STACK, "DisposableStack", "use")?
+        check_stack_pending(mut vm, oi, "add values to")?
+        let val: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+        if val == VAL_NULL || val == VAL_UNDEFINED { return .Some(val) }
+        if !is_object_value(val) {
+            fail vm_throw_type_err(mut vm, "DisposableStack.prototype.use: value must be an object, null, or undefined")
+        }
+        let mark: u64 = vm.temp_roots.len()
+        defer vm.temp_roots.truncate(mark)
+        vm.temp_roots.push(recv)
+        vm.temp_roots.push(val)
+        let sym_disp: u32 = vm.well_known_symbol("dispose")
+        let method: u64 = vm.get_prop(val, sym_disp)?
+        if method == VAL_UNDEFINED || method == VAL_NULL || !is_callable(vm, method) {
+            fail vm_throw_type_err(mut vm, "DisposableStack.prototype.use: value is not disposable")
+        }
+        push_dispose_record(mut vm, oi, val, DISP_MODE_SYNC_METHOD, method)?
+        return .Some(val)
+    }
+    if name == "adopt" {
+        return .Some(stack_adopt_or_defer(mut vm, recv, OBJ_DISPOSABLE_STACK, "DisposableStack", true, arg_base, argc)?)
+    }
+    if name == "defer" {
+        return .Some(stack_adopt_or_defer(mut vm, recv, OBJ_DISPOSABLE_STACK, "DisposableStack", false, arg_base, argc)?)
+    }
+    if name == "move" {
+        return .Some(stack_move(mut vm, recv, OBJ_DISPOSABLE_STACK, NAT_CTOR_DISPOSABLE_STACK, "DisposableStack")?)
+    }
+    if name == "dispose" || name == KEY_DISPOSE {
+        return .Some(sync_dispose_stack(mut vm, recv)?)
+    }
+    .None
+}
+
+priv fn sync_dispose_stack(mut vm: Vm, recv: u64) -> u64 fails { JsError } {
+    let oi: u64 = check_stack_recv(mut vm, recv, OBJ_DISPOSABLE_STACK, "DisposableStack", "dispose")?
+    if vm.objects[oi].slots[0u64] == VAL_TRUE { return VAL_UNDEFINED }
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(recv)
+    let items_v: u64 = vm.objects[oi].slots[1u64]
+    vm.temp_roots.push(items_v)
+    let fresh_empty: u64 = vm.new_array_of([])?
+    vm.objects[oi].slots[0u64] = VAL_TRUE
+    vm.objects[oi].slots[1u64] = fresh_empty
+    gc_redo_obj(mut vm, oi)
+    if !is_arr(items_v) { fail js_type_err("corrupt DisposableStack internal array") }
+    let aid: u64 = as_id(items_v).to_u64()
+    let n: u64 = vm.arrays[aid].elems.len()
+    let has_err: bool = false
+    let cur_err: u64 = VAL_UNDEFINED
+    let err_slot: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(VAL_UNDEFINED)
+    let i: u64 = n
+    while i >= 3u64 {
+        i -= 3u64
+        charge_steps(mut vm, 1u64)?
+        let res_val: u64 = vm.arrays[aid].elems[i]
+        let mode: i32 = as_i32_raw(vm.arrays[aid].elems[i + 1u64])
+        let method: u64 = vm.arrays[aid].elems[i + 2u64]
+        let call_r: Result<u64, JsError> = match mode {
+            DISP_MODE_SYNC_METHOD => {
+                let none: [u64; 0] = []
+                try vm.call_val(method, res_val, none)
+            },
+            DISP_MODE_ADOPT => {
+                let one: [u64; 1] = [res_val]
+                try vm.call_val(method, VAL_UNDEFINED, one)
+            },
+            _ => {
+                let none: [u64; 0] = []
+                try vm.call_val(method, VAL_UNDEFINED, none)
+            },
+        }
+        if call_r is .Err(e) {
+            let thrown: u64 = catchable(mut vm, e)?
+            if !has_err {
+                cur_err = thrown
+                has_err = true
+                vm.temp_roots[err_slot] = cur_err
+            } else {
+                cur_err = new_suppressed_error(mut vm, thrown, cur_err, "An error was suppressed during disposal")?
+                vm.temp_roots[err_slot] = cur_err
+            }
+        }
+    }
+    if has_err { fail JsError.JsThrow { val: cur_err } }
+    VAL_UNDEFINED
+}
+
+// ---------------------------------------------------------------------------
+// AsyncDisposableStack methods
+// ---------------------------------------------------------------------------
+
+/// `AsyncDisposableStack.prototype.disposeAsync()` on an incompatible receiver returns a rejected Promise.
+priv fn async_dispose_bad_receiver(mut vm: Vm, recv: u64) -> u64 fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(recv)
+    let pid: u32 = vm.alloc_promise()?
+    vm.temp_roots.push(val_promise(pid))
+    let err: u64 = vm_make_error(mut vm, "TypeError", "Method AsyncDisposableStack.prototype.disposeAsync called on incompatible receiver ${shown_receiver(mut vm, recv)?}")?
+    vm.promise_reject_val(pid, err)
+    val_promise(pid)
+}
+
+priv fn call_async_disposable_stack_method(mut vm: Vm, recv: u64, name: str, arg_base: u64, argc: u64) -> Option<u64> fails { JsError } {
+    if name == "use" {
+        let oi: u64 = check_stack_recv(mut vm, recv, OBJ_ASYNC_DISPOSABLE_STACK, "AsyncDisposableStack", "use")?
+        check_stack_pending(mut vm, oi, "add values to")?
+        let val: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+        if val == VAL_NULL || val == VAL_UNDEFINED {
+            push_dispose_record(mut vm, oi, VAL_UNDEFINED, DISP_MODE_NULL_ASYNC, VAL_UNDEFINED)?
+            return .Some(val)
+        }
+        if !is_object_value(val) {
+            fail vm_throw_type_err(mut vm, "AsyncDisposableStack.prototype.use: value must be an object, null, or undefined")
+        }
+        let mark: u64 = vm.temp_roots.len()
+        defer vm.temp_roots.truncate(mark)
+        vm.temp_roots.push(recv)
+        vm.temp_roots.push(val)
+        let sym_async: u32 = vm.well_known_symbol("asyncDispose")
+        let method: u64 = vm.get_prop(val, sym_async)?
+        if method != VAL_UNDEFINED && method != VAL_NULL {
+            if !is_callable(vm, method) {
+                fail vm_throw_type_err(mut vm, "AsyncDisposableStack.prototype.use: @@asyncDispose is not callable")
+            }
+            push_dispose_record(mut vm, oi, val, DISP_MODE_ASYNC_METHOD, method)?
+            return .Some(val)
+        }
+        let sym_sync: u32 = vm.well_known_symbol("dispose")
+        let sync_m: u64 = vm.get_prop(val, sym_sync)?
+        if sync_m == VAL_UNDEFINED || sync_m == VAL_NULL || !is_callable(vm, sync_m) {
+            fail vm_throw_type_err(mut vm, "AsyncDisposableStack.prototype.use: value is not async-disposable")
+        }
+        push_dispose_record(mut vm, oi, val, DISP_MODE_SYNC_IN_ASYNC, sync_m)?
+        return .Some(val)
+    }
+    if name == "adopt" {
+        return .Some(stack_adopt_or_defer(mut vm, recv, OBJ_ASYNC_DISPOSABLE_STACK, "AsyncDisposableStack", true, arg_base, argc)?)
+    }
+    if name == "defer" {
+        return .Some(stack_adopt_or_defer(mut vm, recv, OBJ_ASYNC_DISPOSABLE_STACK, "AsyncDisposableStack", false, arg_base, argc)?)
+    }
+    if name == "move" {
+        return .Some(stack_move(mut vm, recv, OBJ_ASYNC_DISPOSABLE_STACK, NAT_CTOR_ASYNC_DISPOSABLE_STACK, "AsyncDisposableStack")?)
+    }
+    if name == "disposeAsync" || name == KEY_ASYNC_DISPOSE {
+        return .Some(async_dispose_stack(mut vm, recv)?)
+    }
+    .None
+}
+
+// State array layout for an in-flight `disposeAsync()` loop:
+//   [0] out_promise   : val_promise(out_pid)
+//   [1] items_arr     : JsArray of resource triples [value, mode, method, ...]
+//   [2] next_len      : val_int(remaining elements count, multiple of 3)
+//   [3] has_err       : VAL_FALSE / VAL_TRUE
+//   [4] cur_err       : accumulated error or SuppressedError
+//   [5] needs_await   : VAL_FALSE / VAL_TRUE (null resource seen without awaiting yet)
+//   [6] has_awaited   : VAL_FALSE / VAL_TRUE
+priv fn async_dispose_stack(mut vm: Vm, recv: u64) -> u64 fails { JsError } {
+    if !is_disposable_stack_kind(vm, recv, OBJ_ASYNC_DISPOSABLE_STACK) {
+        return async_dispose_bad_receiver(mut vm, recv)?
+    }
+    let oi: u64 = as_id(recv).to_u64()
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(recv)
+    let out_pid: u32 = vm.alloc_promise()?
+    let out_v: u64 = val_promise(out_pid)
+    vm.temp_roots.push(out_v)
+    if vm.objects[oi].slots[0u64] == VAL_TRUE {
+        vm.promise_resolve_val(out_pid, VAL_UNDEFINED)?
+        return out_v
+    }
+    let items_v: u64 = vm.objects[oi].slots[1u64]
+    vm.temp_roots.push(items_v)
+    let fresh_empty: u64 = vm.new_array_of([])?
+    vm.objects[oi].slots[0u64] = VAL_TRUE
+    vm.objects[oi].slots[1u64] = fresh_empty
+    gc_redo_obj(mut vm, oi)
+    if !is_arr(items_v) { fail js_type_err("corrupt AsyncDisposableStack internal array") }
+    let n: u64 = vm.arrays[as_id(items_v).to_u64()].elems.len()
+    if n < 3u64 {
+        vm.promise_resolve_val(out_pid, VAL_UNDEFINED)?
+        return out_v
+    }
+    let st: u64 = vm.new_array_of([out_v, items_v, val_int(n.to_i32()), VAL_FALSE, VAL_UNDEFINED, VAL_FALSE, VAL_FALSE])?
+    vm.temp_roots.push(st)
+    async_dispose_drive(mut vm, st, false, VAL_UNDEFINED)?
+    out_v
+}
+
+priv fn async_dispose_record_err(mut vm: Vm, st_aid: u64, thrown: u64) fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(val_arr(st_aid.to_u32()))
+    vm.temp_roots.push(thrown)
+    if vm.arrays[st_aid].elems[3u64] == VAL_FALSE {
+        vm.arrays[st_aid].elems[3u64] = VAL_TRUE
+        vm.arrays[st_aid].elems[4u64] = thrown
+        gc_wrote_arr(mut vm, st_aid, thrown)
+    } else {
+        let prev: u64 = vm.arrays[st_aid].elems[4u64]
+        vm.temp_roots.push(prev)
+        let sup: u64 = new_suppressed_error(mut vm, thrown, prev, "An error was suppressed during disposal")?
+        vm.arrays[st_aid].elems[4u64] = sup
+        gc_wrote_arr(mut vm, st_aid, sup)
+    }
+}
+
+priv fn async_dispose_await(mut vm: Vm, st: u64, res: u64) fails { JsError } {
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(st)
+    vm.temp_roots.push(res)
+    let step_pid: u32 = if is_promise(res) && !is_foreign(mut vm, res)? {
+        as_id(res)
+    } else {
+        let p: u32 = alloc_raw_promise(mut vm)?
+        vm.promises[p.to_u64()].hidden = true
+        vm.temp_roots.push(val_promise(p))
+        let r: Result<(), JsError> = try vm.promise_resolve_val(p, res)
+        if r is .Err(e) {
+            let thrown: u64 = catchable(mut vm, e)?
+            vm.promise_reject_val(p, thrown)
+        }
+        p
+    }
+    let bind_fn: u64 = js_helper(mut vm, JS_BIND)?
+    vm.temp_roots.push(bind_fn)
+    let ok_args: [u64; 4] = [val_native(NAT_ASYNC_DISPOSE_STEP), VAL_UNDEFINED, st, VAL_FALSE]
+    let on_ok: u64 = vm.call_val(bind_fn, VAL_UNDEFINED, ok_args)?
+    vm.temp_roots.push(on_ok)
+    let err_args: [u64; 4] = [val_native(NAT_ASYNC_DISPOSE_STEP), VAL_UNDEFINED, st, VAL_TRUE]
+    let on_err: u64 = vm.call_val(bind_fn, VAL_UNDEFINED, err_args)?
+    vm.temp_roots.push(on_err)
+    let bridge_pid: u32 = alloc_raw_promise(mut vm)?
+    vm.promises[bridge_pid.to_u64()].hidden = true
+    add_promise_react(mut vm, step_pid, PromiseReaction { on_fulfill: on_ok, on_reject: on_err, child_pid: bridge_pid, is_finally: false })
+}
+
+priv fn async_dispose_drive(mut vm: Vm, st: u64, from_reject: bool, rej_val: u64) fails { JsError } {
+    if !is_arr(st) { return }
+    let st_aid: u64 = as_id(st).to_u64()
+    if st_aid >= vm.arrays.len() || !vm.arrays[st_aid].alive || vm.arrays[st_aid].elems.len() < 7u64 { return }
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    vm.temp_roots.push(st)
+    vm.temp_roots.push(rej_val)
+    if from_reject {
+        async_dispose_record_err(mut vm, st_aid, rej_val)?
+    }
+    let items_v: u64 = vm.arrays[st_aid].elems[1u64]
+    let items_aid: u64 = as_id(items_v).to_u64()
+    loop {
+        let rem: i32 = as_i32_raw(vm.arrays[st_aid].elems[2u64])
+        if rem < 3i32 { break }
+        charge_steps(mut vm, 1u64)?
+        let idx: u64 = (rem - 3i32).to_u64()
+        vm.arrays[st_aid].elems[2u64] = val_int(rem - 3i32)
+        let res_val: u64 = vm.arrays[items_aid].elems[idx]
+        let mode: i32 = as_i32_raw(vm.arrays[items_aid].elems[idx + 1u64])
+        let method: u64 = vm.arrays[items_aid].elems[idx + 2u64]
+        if mode == DISP_MODE_NULL_ASYNC {
+            vm.arrays[st_aid].elems[5u64] = VAL_TRUE
+            continue
+        }
+        let call_r: Result<u64, JsError> = match mode {
+            DISP_MODE_ASYNC_METHOD | DISP_MODE_SYNC_IN_ASYNC => {
+                let none: [u64; 0] = []
+                try vm.call_val(method, res_val, none)
+            },
+            DISP_MODE_ADOPT => {
+                let one: [u64; 1] = [res_val]
+                try vm.call_val(method, VAL_UNDEFINED, one)
+            },
+            _ => {
+                let none: [u64; 0] = []
+                try vm.call_val(method, VAL_UNDEFINED, none)
+            },
+        }
+        match call_r {
+            .Ok(res) => {
+                vm.arrays[st_aid].elems[5u64] = VAL_FALSE
+                vm.arrays[st_aid].elems[6u64] = VAL_TRUE
+                let awaited: u64 = if mode == DISP_MODE_SYNC_IN_ASYNC { VAL_UNDEFINED } else { res }
+                async_dispose_await(mut vm, st, awaited)?
+                return
+            },
+            .Err(e) => {
+                let thrown: u64 = catchable(mut vm, e)?
+                if mode == DISP_MODE_SYNC_IN_ASYNC {
+                    vm.arrays[st_aid].elems[5u64] = VAL_FALSE
+                    vm.arrays[st_aid].elems[6u64] = VAL_TRUE
+                    let rej_p: u32 = alloc_raw_promise(mut vm)?
+                    vm.promises[rej_p.to_u64()].hidden = true
+                    vm.promise_reject_val(rej_p, thrown)
+                    async_dispose_await(mut vm, st, val_promise(rej_p))?
+                    return
+                }
+                async_dispose_record_err(mut vm, st_aid, thrown)?
+            },
+        }
+    }
+    if vm.arrays[st_aid].elems[5u64] == VAL_TRUE && vm.arrays[st_aid].elems[6u64] == VAL_FALSE {
+        vm.arrays[st_aid].elems[5u64] = VAL_FALSE
+        vm.arrays[st_aid].elems[6u64] = VAL_TRUE
+        async_dispose_await(mut vm, st, VAL_UNDEFINED)?
+        return
+    }
+    let out_v: u64 = vm.arrays[st_aid].elems[0u64]
+    let out_pid: u32 = as_id(out_v)
+    if vm.arrays[st_aid].elems[3u64] == VAL_TRUE {
+        vm.promise_reject_val(out_pid, vm.arrays[st_aid].elems[4u64])
+    } else {
+        vm.promise_resolve_val(out_pid, VAL_UNDEFINED)?
+    }
+}
+
+priv fn call_disposable_native(mut vm: Vm, nat_id: u32, arg_base: u64, argc: u64) -> Option<u64> fails { JsError } {
+    match nat_id {
+        NAT_CTOR_DISPOSABLE_STACK => .Some(construct_disposable_stack(mut vm)?),
+        NAT_CTOR_ASYNC_DISPOSABLE_STACK => .Some(construct_async_disposable_stack(mut vm)?),
+        NAT_ASYNC_DISPOSE_STEP => {
+            let st: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
+            let is_rej: bool = arg_or_undef(vm, arg_base, argc, 1u64) == VAL_TRUE
+            let val: u64 = arg_or_undef(vm, arg_base, argc, 2u64)
+            async_dispose_drive(mut vm, st, is_rej, val)?
+            .Some(VAL_UNDEFINED)
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot verification
+// ---------------------------------------------------------------------------
+
+priv fn verify_snap_disposable_stack(vm: Vm, obj: JsObject) fails { JsError } {
+    if obj.slots.len() < 2u64 || !is_bool(obj.slots[0u64]) || !is_arr(obj.slots[1u64]) {
+        fail snap_err("invalid DisposableStack object")
+    }
+    let aid: u64 = as_id(obj.slots[1u64]).to_u64()
+    if vm.arrays[aid].elems.len() % 3u64 != 0u64 {
+        fail snap_err("invalid DisposableStack resource list length")
+    }
+}
