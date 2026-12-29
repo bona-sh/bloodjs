@@ -1,0 +1,567 @@
+namespace bloodjs_jit
+
+/// Deterministic driver for unit tests (matches `coverage_driver` in `unit_tests.blood`):
+/// setting `lag = 5` makes `may_compile()` deterministic instead of wall-clock-dependent.
+priv fn simple_driver() -> Driver needs { JitMem } {
+    let d: Driver = Driver.new(false)
+    d.lag = 5u64
+    d
+}
+
+/// Find the live compiled unit matching an exact prototype name with no asks and no pools.
+priv fn find_simple_unit(d: Driver, vm: bloodjs.Vm, name: str) -> Option<u64> {
+    for i in 0u64..d.units.len() {
+        let u: view Unit = d.units[i]
+        if !u.dead && vm.protos[u.pid].name == name && !u.hot.asks && u.hot.pools.is_empty() {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Allocate an empty JS array rooted on `globalThis[slot]` with spare backing capacity
+/// and only the base 32-byte header charged (NOT precharged like `new Array(N)`).
+priv fn empty_spare_array(mut d: Driver, mut vm: bloodjs.Vm, slot: str, cap: u64) -> u64 needs { JitMem } fails { bloodjs.JsError } {
+    let arr: u64 = d.eval(mut vm, "spare_arr", "globalThis.${slot} = []; globalThis.${slot};")?
+    let aid: u64 = bloodjs.as_id(arr).to_u64()
+    vm.arrays[aid].elems.reserve(cap)
+    assert vm.arrays[aid].elems.len() == 0u64
+    assert vm.arrays[aid].elems.cap() >= cap
+    assert vm.arrays[aid].charged[0u64] == 32u64
+    arr
+}
+
+test "no-ask no-pool recursive unit: early recursive side exit preserves frames, exceptions and effects" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let h: bloodjs.SandboxHost = new_sandbox(bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 512u64 })
+        h.vm.jit_threshold = 2u32
+        let d: Driver = simple_driver()
+        let setup_src: str = """
+            var trace = [];
+            function walk(n, depth) {
+                if (n.t === 0) return n.v;
+                var l = walk(n.a, depth + 1);
+                var r = walk(n.b, depth + 1);
+                if (n.t === 1) return l + r;
+                return l * r;
+            }
+            function makeTree(d, v) {
+                if (d === 0) return { t: 0, v: v };
+                return { t: d % 2 === 0 ? 1 : 2, a: makeTree(d - 1, v + 1), b: makeTree(d - 1, v + 2) };
+            }
+            var good = makeTree(4, 1);
+            var bad = makeTree(4, 1);
+            var boomLeaf = { t: 0 };
+            Object.defineProperty(boomLeaf, 'v', {
+                get() { trace.push('boom@4'); throw new Error('depth-4'); }
+            });
+            bad.a.b.a.b = boomLeaf;
+
+            var withGetter = makeTree(3, 1);
+            var leaf = { t: 0 };
+            Object.defineProperty(leaf, 'v', {
+                get() { trace.push('get@3'); return 1000; }
+            });
+            withGetter.b.a.b = leaf;
+            globalThis.__walk = walk;
+            globalThis.__good = good;
+            globalThis.__bad = bad;
+            globalThis.__withGetter = withGetter;
+            globalThis.__trace = trace;
+        """
+        let _ = d.eval(mut h.vm, "rec_setup", setup_src)?
+        let walk_fn: u64 = d.eval(mut h.vm, "rec_walk_fn", "globalThis.__walk")?
+        let good_tree: u64 = d.eval(mut h.vm, "rec_good", "globalThis.__good")?
+        // Warm `walk` directly via host calls so `walk` compiles standalone without an outer loop absorbing it.
+        let sum: f64 = 0.0
+        for _ in 0u64..40u64 {
+            let r: u64 = d.call(mut h.vm, walk_fn, bloodjs.VAL_UNDEFINED, [good_tree, bloodjs.val_int(0i32)])?
+            sum += h.vm.to_num(r)?
+        }
+        let .Some(ui) = find_simple_unit(d, h.vm, "walk") else {
+            assert false
+            d.release(mut h.vm)
+            return
+        }
+        assert d.units[ui].hot.self_calls
+        assert d.units[ui].needs.still_fast && !d.units[ui].needs.uses_this
+        let runs_warm: u64 = d.units[ui].runs
+        let leaves_warm: u64 = d.leaves
+        assert runs_warm >= 30u64
+
+        // 1. Throwing getter leaf at depth 4 forces an early recursive side exit + exception unwind.
+        let caught_v: u64 = d.eval(mut h.vm, "rec_bad", """
+            var caught = 'none';
+            try { globalThis.__walk(globalThis.__bad, 0); } catch (e) { caught = e.message; }
+            caught;
+        """)?
+        let caught: str = h.val_to_str(caught_v)
+        assert caught == "depth-4"
+        assert d.units[ui].runs == runs_warm + 1u64
+        assert d.leaves == leaves_warm + 1u64
+
+        // 2. Mutating getter leaf at depth 3 forces a recursive side exit with observable side effect and normal return;
+        //    after unwinding to depth 1, sibling subtree `withGetter.b.b` also re-enters native `walk` (+2 runs, +1 leave).
+        let after_v: u64 = d.eval(mut h.vm, "rec_getter", "globalThis.__walk(globalThis.__withGetter, 0);")?
+        let after: f64 = h.vm.to_num(after_v)?
+        let trace_v: u64 = d.eval(mut h.vm, "rec_trace", "globalThis.__trace.join(',');")?
+        let trace_s: str = h.val_to_str(trace_v)
+        assert d.units[ui].runs == runs_warm + 3u64
+        assert d.leaves == leaves_warm + 2u64
+        assert trace_s == "boom@4,get@3"
+
+        // Compare full result against pure interpreter (jit_threshold = 0).
+        let h_ref: bloodjs.SandboxHost = new_sandbox(bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 512u64 })
+        h_ref.vm.jit_threshold = 0u32
+        let ref_src: str = "${setup_src}\nvar sum = 0; for (var i = 0; i < 40; i++) sum += walk(good, 0); var caught = 'none'; try { walk(bad, 0); } catch (e) { caught = e.message; } var after = walk(withGetter, 0); [sum, caught, trace.join(','), after].join('|');"
+        let v_ref: u64 = h_ref.eval_sync("rec_exit_ref", ref_src)?
+        let want: str = h_ref.val_to_str(v_ref)
+        let got: str = "${sum.to_i64()}|${caught}|${trace_s}|${after.to_i64()}"
+        assert got == want
+        d.release(mut h.vm)
+    }
+}
+
+test "no-ask no-pool unit: forced GC and gc_exits preserve heap integrity and results" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let h: bloodjs.SandboxHost = new_sandbox(bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 512u64 })
+        h.vm.jit_threshold = 2u32
+        h.vm.stress_gc()
+        let d: Driver = simple_driver()
+        d.gc_exits = true
+        let src: str = """
+            function ev(n) {
+                if (n.t === 0) return n.v;
+                return ev(n.a) + ev(n.b);
+            }
+            var total = 0;
+            for (var k = 0; k < 60; k++) {
+                var t = { t: 1, a: { t: 1, a: { t: 0, v: k }, b: { t: 0, v: k + 1 } }, b: { t: 0, v: k + 2 } };
+                for (var j = 0; j < 6; j++) total += ev(t);
+            }
+            total;
+        """
+        let v: u64 = d.eval(mut h.vm, "gc_simple", src)?
+        // Sum over k=0..59 of 6*(3k+3) = 18 * (60*59/2 + 60) = 18 * 1830 = 32940
+        assert h.vm.to_num(v)? == 32940.0
+        let .Some(ui) = find_simple_unit(d, h.vm, "ev") else {
+            assert false
+            d.release(mut h.vm)
+            return
+        }
+        assert d.units[ui].hot.self_calls && d.units[ui].runs > 0u64
+        assert h.vm.gc_runs > 0u64
+        assert bloodjs.gc_check(mut h.vm) == 0u64
+        d.release(mut h.vm)
+    }
+}
+
+test "no-ask no-pool unit: changed closure rebinds upvalue cells after GC and switches" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let h: bloodjs.SandboxHost = new_sandbox(bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 512u64 })
+        h.vm.jit_threshold = 2u32
+        let d: Driver = simple_driver()
+        // Root f1, f2, f3, box on globalThis so forced GC preserves them while collecting garbage closures/cells.
+        let _ = d.eval(mut h.vm, "changed_cid_setup", """
+            function makeAdder(delta) {
+                var k = delta;
+                return function add(o) {
+                    var s = 0;
+                    for (var j = 0; j < 80; j++) s += o.x + k;
+                    return s;
+                };
+            }
+            globalThis.__mk = makeAdder;
+            globalThis.__f1 = makeAdder(10);
+            globalThis.__f2 = makeAdder(200);
+            globalThis.__f3 = makeAdder(7);
+            globalThis.__box = { x: 5 };
+        """)?
+        let f1: u64 = d.eval(mut h.vm, "get_f1", "globalThis.__f1")?
+        let f2: u64 = d.eval(mut h.vm, "get_f2", "globalThis.__f2")?
+        let f3: u64 = d.eval(mut h.vm, "get_f3", "globalThis.__f3")?
+        let box: u64 = d.eval(mut h.vm, "get_box", "globalThis.__box")?
+
+        let out: f64 = 0.0
+        // 1. Warm `add` standalone with f1.
+        for _ in 0u64..40u64 { out += h.vm.to_num(d.call(mut h.vm, f1, bloodjs.VAL_UNDEFINED, [box])?)? }
+        let .Some(ui) = find_simple_unit(d, h.vm, "add") else {
+            assert false
+            d.release(mut h.vm)
+            return
+        }
+        let runs_pre_gc: u64 = d.units[ui].runs
+        assert runs_pre_gc >= 30u64
+
+        // 2. Allocate unreachable closures/cells and force an actual GC between warmup and reuse.
+        let _ = d.eval(mut h.vm, "cid_garbage", "for (var g = 0; g < 64; g++) globalThis.__mk(g);")?
+        let units_before_gc: u64 = d.units.len()
+        let gc_before: u64 = h.vm.gc_runs
+        h.vm.gc_collect_running()
+        assert h.vm.gc_runs > gc_before
+
+        // 3. Re-enter the SAME compiled unit with the SAME closure f1 right after GC.
+        for _ in 0u64..10u64 { out += h.vm.to_num(d.call(mut h.vm, f1, bloodjs.VAL_UNDEFINED, [box])?)? }
+        assert !d.units[ui].dead
+        assert d.units.len() == units_before_gc
+        assert d.units[ui].runs >= runs_pre_gc + 10u64
+        assert d.units[ui].for_gc == h.vm.gc_runs
+
+        // 4. Switch to f2 and then interleave f1, f2, f3 on the SAME compiled unit.
+        let runs_before_switch: u64 = d.units[ui].runs
+        for _ in 0u64..40u64 { out += h.vm.to_num(d.call(mut h.vm, f2, bloodjs.VAL_UNDEFINED, [box])?)? }
+        for _ in 0u64..40u64 {
+            out += h.vm.to_num(d.call(mut h.vm, f1, bloodjs.VAL_UNDEFINED, [box])?)?
+            out += h.vm.to_num(d.call(mut h.vm, f2, bloodjs.VAL_UNDEFINED, [box])?)?
+            out += h.vm.to_num(d.call(mut h.vm, f3, bloodjs.VAL_UNDEFINED, [box])?)?
+        }
+        // Each call returns 80*(5+delta): f1=1200, f2=16400, f3=960.
+        // 50*1200 + 40*16400 + 40*(1200 + 16400 + 960) = 60000 + 656000 + 742400 = 1458400
+        assert out == 1458400.0
+        assert !d.units[ui].dead
+        assert d.units[ui].runs == runs_before_switch + 160u64
+        assert bloodjs.gc_check(mut h.vm) == 0u64
+        d.release(mut h.vm)
+    }
+}
+
+test "no-ask no-pool unit: step budget and deadline installed between calls reject unchecked code" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        // 1. Step budget installed after warming an unchecked no-ask no-pool unit.
+        let h1: bloodjs.SandboxHost = new_sandbox(bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 512u64 })
+        h1.vm.jit_threshold = 2u32
+        let d1: Driver = simple_driver()
+        let f1: u64 = d1.eval(mut h1.vm, "budget", """
+            (function () {
+                return function spin(n) {
+                    var s = 0;
+                    for (var i = 0; i < n; i++) s = (s + (i & 7)) | 0;
+                    return s;
+                };
+            })();
+        """)?
+        // Warm directly via host calls so `spin` compiles standalone (not inlined) with !checked && !budgeted.
+        for _ in 0u64..40u64 {
+            let v: u64 = d1.call(mut h1.vm, f1, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(50i32)])?
+            assert h1.vm.to_num(v)? == 169.0
+        }
+        let .Some(ui1) = find_simple_unit(d1, h1.vm, "spin") else {
+            assert false
+            d1.release(mut h1.vm)
+            return
+        }
+        assert !d1.units[ui1].hot.checked && !d1.units[ui1].hot.budgeted
+        let runs1_before: u64 = d1.units[ui1].runs
+        assert runs1_before >= 30u64
+        h1.vm.step_budget = 200u64
+        h1.vm.steps_used = 0u64
+        let r1: Result<u64, bloodjs.JsError> = try d1.call(mut h1.vm, f1, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(10000i32)])
+        assert r1 is .Err(bloodjs.JsError.StepBudgetExceeded { .. })
+        assert d1.units[ui1].runs == runs1_before
+        d1.release(mut h1.vm)
+
+        // 2. Deadline installed after warming an unchecked no-ask no-pool unit.
+        let h2: bloodjs.SandboxHost = new_sandbox(bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 512u64 })
+        h2.vm.jit_threshold = 2u32
+        let d2: Driver = simple_driver()
+        let f2: u64 = d2.eval(mut h2.vm, "deadline", """
+            (function () {
+                return function spin(n) {
+                    var s = 0;
+                    for (var i = 0; i < n; i++) s = (s + (i & 7)) | 0;
+                    return s;
+                };
+            })();
+        """)?
+        for _ in 0u64..40u64 {
+            let v: u64 = d2.call(mut h2.vm, f2, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(50i32)])?
+            assert h2.vm.to_num(v)? == 169.0
+        }
+        let .Some(ui2) = find_simple_unit(d2, h2.vm, "spin") else {
+            assert false
+            d2.release(mut h2.vm)
+            return
+        }
+        assert !d2.units[ui2].hot.checked && !d2.units[ui2].hot.budgeted
+        let runs2_before: u64 = d2.units[ui2].runs
+        assert runs2_before >= 30u64
+        // Deadline slightly in the future so entry reaches the JIT gate instead of failing before call entry.
+        h2.vm.deadline_ns = h2.vm.watch_now() + 20_000_000u64
+        let r2: Result<u64, bloodjs.JsError> = try d2.call(mut h2.vm, f2, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(50000000i32)])
+        assert r2 is .Err(bloodjs.JsError.TimeoutExceeded { .. })
+        assert d2.units[ui2].runs == runs2_before
+        d2.release(mut h2.vm)
+    }
+}
+
+test "no-ask no-pool unit: still_fast no_root, uses_this, Map/Set size, and ST_ROOM memory_limit stay exact" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        // A. no_root invalidation when Object.prototype is lazily materialized after warming a still_fast unit
+        let vm1: bloodjs.Vm = bloodjs.Vm.new()
+        vm1.jit_threshold = 2u32
+        assert vm1.jit_root() == bloodjs.NO_PID
+        let d1: Driver = simple_driver()
+        let f1: u64 = d1.eval(mut vm1, "no_root_fn", """
+            (function () {
+                return function readMissing(o) {
+                    var s = 0;
+                    for (var i = 0; i < 10; i++) s += (o.ghost === undefined ? 1 : o.ghost);
+                    return s;
+                };
+            })();
+        """)?
+        let o1: u64 = d1.eval(mut vm1, "no_root_obj", "({ a: 1 })")?
+        for _ in 0u64..40u64 {
+            let v: u64 = d1.call(mut vm1, f1, bloodjs.VAL_UNDEFINED, [o1])?
+            assert vm1.to_num(v)? == 10.0
+        }
+        let .Some(ui1) = find_simple_unit(d1, vm1, "readMissing") else {
+            assert false
+            d1.release(mut vm1)
+            return
+        }
+        assert d1.units[ui1].hot.no_root && d1.units[ui1].needs.still_fast
+        let runs1_before: u64 = d1.units[ui1].runs
+        let misses1_before: u32 = d1.units[ui1].misses
+        assert runs1_before >= 30u64
+        assert vm1.jit_root() == bloodjs.NO_PID
+        let _ = d1.eval(mut vm1, "no_root_mutate", "Object.prototype.ghost = 42;")?
+        assert vm1.jit_root() != bloodjs.NO_PID
+        let after1: u64 = d1.call(mut vm1, f1, bloodjs.VAL_UNDEFINED, [o1])?
+        assert vm1.to_num(after1)? == 420.0
+        // The old `no_root` unit must be rejected before entry (never entered or side-exited again).
+        assert d1.units[ui1].runs == runs1_before
+        assert d1.units[ui1].misses == misses1_before
+        assert d1.units[ui1].dead
+        d1.release(mut vm1)
+
+        // B. uses_this preserves exact receiver on every call and actually executes natively
+        let h2: bloodjs.SandboxHost = new_sandbox(bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 512u64 })
+        h2.vm.jit_threshold = 2u32
+        let d2: Driver = simple_driver()
+        let f2: u64 = d2.eval(mut h2.vm, "uses_this_fn", """
+            (function () {
+                return function getX() {
+                    var s = 0;
+                    for (var i = 0; i < 10; i++) s += this.x;
+                    return s;
+                };
+            })();
+        """)?
+        let a2: u64 = d2.eval(mut h2.vm, "uses_this_a", "({ x: 10 })")?
+        let b2: u64 = d2.eval(mut h2.vm, "uses_this_b", "({ x: 99 })")?
+        let sum2: f64 = 0.0
+        for i in 0u64..40u64 {
+            let recv: u64 = if i % 2u64 == 0u64 { a2 } else { b2 }
+            let v: u64 = d2.call(mut h2.vm, f2, recv, [])?
+            sum2 += h2.vm.to_num(v)?
+        }
+        // 20*100 + 20*990 = 2000 + 19800 = 21800
+        assert sum2 == 21800.0
+        let .Some(ui2) = find_simple_unit(d2, h2.vm, "getX") else {
+            assert false
+            d2.release(mut h2.vm)
+            return
+        }
+        assert d2.units[ui2].needs.uses_this && d2.units[ui2].runs >= 25u64
+        d2.release(mut h2.vm)
+
+        // C. Map.size without asks sees side-property override even when ST_MAPS_N was previously populated
+        let h3: bloodjs.SandboxHost = new_sandbox(bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 512u64 })
+        h3.vm.jit_threshold = 2u32
+        let d3: Driver = simple_driver()
+        let f3: u64 = d3.eval(mut h3.vm, "map_size_fn", """
+            (function () {
+                return function sumMapSize(m, n) {
+                    var acc = 0;
+                    for (var i = 0; i < n; i++) acc += m.size;
+                    return acc;
+                };
+            })();
+        """)?
+        let prime: u64 = d3.eval(mut h3.vm, "map_prime", """
+            (function () {
+                return function touchMap(m, k) {
+                    var acc = 0;
+                    for (var i = 0; i < 10; i++) acc += m.get(k);
+                    return acc;
+                };
+            })();
+        """)?
+        let m3: u64 = d3.eval(mut h3.vm, "map_obj", "new Map([[1, 1], [2, 2]])")?
+        // Prime ST_MAPS_N via an asks/map-get unit first, then warm standalone no-ask sumMapSize.
+        for _ in 0u64..40u64 {
+            let vp: u64 = d3.call(mut h3.vm, prime, bloodjs.VAL_UNDEFINED, [m3, bloodjs.val_int(1i32)])?
+            assert h3.vm.to_num(vp)? == 10.0
+        }
+        let leaves3_before: u64 = d3.leaves
+        for _ in 0u64..40u64 {
+            let v: u64 = d3.call(mut h3.vm, f3, bloodjs.VAL_UNDEFINED, [m3, bloodjs.val_int(20i32)])?
+            assert h3.vm.to_num(v)? == 40.0
+        }
+        let .Some(ui3) = find_simple_unit(d3, h3.vm, "sumMapSize") else {
+            assert false
+            d3.release(mut h3.vm)
+            return
+        }
+        assert d3.units[ui3].needs.maps && d3.units[ui3].runs >= 25u64
+        // Native Map.size fast path must not side-exit on every call.
+        assert d3.leaves - leaves3_before <= 4u64
+        let leaves3_warm: u64 = d3.leaves
+        // Install an own 'size' property on m3: next call with n=20 (enters compiled unit!) must refresh
+        // ST_MAPS_N to 0, side-exit, and see 20 * 777 = 15540 rather than stale native m.count (20 * 2 = 40).
+        let def_fn: u64 = d3.eval(mut h3.vm, "map_override_fn", "(function (m) { Object.defineProperty(m, 'size', { value: 777 }); })")?
+        let _ = d3.call(mut h3.vm, def_fn, bloodjs.VAL_UNDEFINED, [m3])?
+        let after3: u64 = d3.call(mut h3.vm, f3, bloodjs.VAL_UNDEFINED, [m3, bloodjs.val_int(20i32)])?
+        assert h3.vm.to_num(after3)? == 15540.0
+        assert d3.leaves > leaves3_warm
+        d3.release(mut h3.vm)
+
+        // C2. Set.size without asks refreshes ST_SETS for new Sets and invalidates on side-property override
+        let h3s: bloodjs.SandboxHost = new_sandbox(bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 512u64 })
+        h3s.vm.jit_threshold = 2u32
+        let d3s: Driver = simple_driver()
+        let f3s: u64 = d3s.eval(mut h3s.vm, "set_size_fn", """
+            (function () {
+                return function sumSetSize(s, n) {
+                    var acc = 0;
+                    for (var i = 0; i < n; i++) acc += s.size;
+                    return acc;
+                };
+            })();
+        """)?
+        let prime_set: u64 = d3s.eval(mut h3s.vm, "set_prime", """
+            (function () {
+                return function touchSet(s, k) {
+                    var acc = 0;
+                    for (var i = 0; i < 10; i++) acc += s.has(k) ? 1 : 0;
+                    return acc;
+                };
+            })();
+        """)?
+        let s3: u64 = d3s.eval(mut h3s.vm, "set_obj", "new Set([10, 20, 30])")?
+        // Prime ST_SETS+18 via an asks/set-has unit first, then warm standalone no-ask sumSetSize.
+        for _ in 0u64..40u64 {
+            let vp: u64 = d3s.call(mut h3s.vm, prime_set, bloodjs.VAL_UNDEFINED, [s3, bloodjs.val_int(10i32)])?
+            assert h3s.vm.to_num(vp)? == 10.0
+        }
+        let leaves3s_before: u64 = d3s.leaves
+        for _ in 0u64..40u64 {
+            let v: u64 = d3s.call(mut h3s.vm, f3s, bloodjs.VAL_UNDEFINED, [s3, bloodjs.val_int(20i32)])?
+            assert h3s.vm.to_num(v)? == 60.0
+        }
+        let .Some(ui3s) = find_simple_unit(d3s, h3s.vm, "sumSetSize") else {
+            assert false
+            d3s.release(mut h3s.vm)
+            return
+        }
+        assert d3s.units[ui3s].needs.sets && !d3s.units[ui3s].needs.maps && d3s.units[ui3s].runs >= 25u64
+        // Native Set.size fast path must not side-exit on every call.
+        assert d3s.leaves - leaves3s_before <= 4u64
+        // 1. Sync: allocate a fresh Set beyond the previously primed ST_SETS+18 limit and verify native hit.
+        let s3_new: u64 = d3s.eval(mut h3s.vm, "set_obj_new", "new Set([1, 2, 3, 4, 5])")?
+        let runs3s_new: u64 = d3s.units[ui3s].runs
+        let leaves3s_new: u64 = d3s.leaves
+        let grown_set: u64 = d3s.call(mut h3s.vm, f3s, bloodjs.VAL_UNDEFINED, [s3_new, bloodjs.val_int(20i32)])?
+        assert h3s.vm.to_num(grown_set)? == 100.0
+        assert d3s.units[ui3s].runs == runs3s_new + 1u64
+        assert d3s.leaves == leaves3s_new
+        // 2. Invalidation: install an own 'size' property on s3; next call with n=20 must refresh
+        //    ST_SETS+18 to 0, side-exit, and see 20 * 555 = 11100 rather than stale native count (20 * 3 = 60).
+        let runs3s_inv: u64 = d3s.units[ui3s].runs
+        let leaves3s_inv: u64 = d3s.leaves
+        let def_set_fn: u64 = d3s.eval(mut h3s.vm, "set_override_fn", "(function (s) { Object.defineProperty(s, 'size', { value: 555 }); })")?
+        let _ = d3s.call(mut h3s.vm, def_set_fn, bloodjs.VAL_UNDEFINED, [s3])?
+        let after3s: u64 = d3s.call(mut h3s.vm, f3s, bloodjs.VAL_UNDEFINED, [s3, bloodjs.val_int(20i32)])?
+        assert h3s.vm.to_num(after3s)? == 11100.0
+        assert d3s.units[ui3s].runs > runs3s_inv
+        assert d3s.leaves > leaves3s_inv
+        d3s.release(mut h3s.vm)
+
+        // D. Self-recursive no-ask no-pool array growth proves actual ST_ROOM growth and enforces tightened memory_limit
+        let h4: bloodjs.SandboxHost = new_sandbox(bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 512u64 })
+        h4.vm.jit_threshold = 2u32
+        let d4: Driver = simple_driver()
+        // An asks unit that primes ST_ROOM = u64.MAX while unlimited so stale ST_ROOM is exposed if `grow` skips memory_room.
+        let prime_room: u64 = d4.eval(mut h4.vm, "room_prime", """
+            (function () {
+                return function touchRoom(m, k) {
+                    var acc = 0;
+                    for (var i = 0; i < 10; i++) acc += m.get(k);
+                    return acc;
+                };
+            })();
+        """)?
+        let m4: u64 = d4.eval(mut h4.vm, "room_map", "globalThis.__rm = new Map([[1, 1]]); globalThis.__rm;")?
+        for _ in 0u64..40u64 {
+            let vp: u64 = d4.call(mut h4.vm, prime_room, bloodjs.VAL_UNDEFINED, [m4, bloodjs.val_int(1i32)])?
+            assert h4.vm.to_num(vp)? == 10.0
+        }
+        // Self-recursive array push with bytecode length > 40 so `Hot.self_call` does not inline a
+        // second frame (keeping `h.fns.len() == 1` -> `avoid_ask == true` -> ST_ROOM load with !asks && pools.is_empty()).
+        let _ = d4.eval(mut h4.vm, "room_grow_fn", """
+            function grow(a, n) {
+                if (n <= 0) return a.length;
+                var x = n + 1;
+                var y = x + 2;
+                var z = y + 3;
+                if (z < 0) return z - x - y + n * 2 + (x ^ y) + (y ^ z) + (x & z) + (z | n);
+                if (x < -10) return x + y + z + n + (x * 3) + (y * 5) + (z * 7);
+                if (y < -20) return y + z + n + (x * 11) + (y * 13) + (z * 17);
+                a.push(n);
+                grow(a, n - 1);
+                return a.length;
+            }
+            globalThis.__grow = grow;
+        """)?
+        let f4: u64 = d4.eval(mut h4.vm, "room_grow_get", "globalThis.__grow")?
+        let warm_arr: u64 = empty_spare_array(mut d4, mut h4.vm, "__warm_arr", 256u64)?
+        let reset_fn: u64 = d4.eval(mut h4.vm, "room_reset", "(function (a) { a.length = 0; })")?
+        // Warm to depth 80 so vm.regs/frames already have headroom for the depth-64 limit check.
+        for _ in 0u64..40u64 {
+            let _ = d4.call(mut h4.vm, reset_fn, bloodjs.VAL_UNDEFINED, [warm_arr])?
+            let v: u64 = d4.call(mut h4.vm, f4, bloodjs.VAL_UNDEFINED, [warm_arr, bloodjs.val_int(80i32)])?
+            assert h4.vm.to_num(v)? == 80.0
+        }
+        let .Some(ui4) = find_simple_unit(d4, h4.vm, "grow") else {
+            assert false
+            d4.release(mut h4.vm)
+            return
+        }
+        assert d4.units[ui4].hot.self_calls && d4.units[ui4].needs.room && d4.units[ui4].runs >= 30u64
+
+        // 1. Prove actual native ST_ROOM growth on a fresh empty array with spare capacity (only 32B charged).
+        let grow_arr: u64 = empty_spare_array(mut d4, mut h4.vm, "__grow_arr", 256u64)?
+        let grow_aid: u64 = bloodjs.as_id(grow_arr).to_u64()
+        let mem_before: u64 = h4.vm.memory_used
+        let runs4_before: u64 = d4.units[ui4].runs
+        let leaves4_before: u64 = d4.leaves
+        let grown_v: u64 = d4.call(mut h4.vm, f4, bloodjs.VAL_UNDEFINED, [grow_arr, bloodjs.val_int(32i32)])?
+        assert h4.vm.to_num(grown_v)? == 32.0
+        assert d4.units[ui4].runs == runs4_before + 1u64
+        assert d4.leaves == leaves4_before
+        assert h4.vm.arrays[grow_aid].charged[0u64] == 32u64 + 32u64 * 8u64
+        assert h4.vm.memory_used >= mem_before + 32u64 * 8u64
+
+        // 2. Re-prime ST_ROOM = u64.MAX via `prime_room`, drain dead garbage via GC so `memory_used` is at its
+        //    live floor, then tighten memory_limit to +64B (8 elements) on a fresh empty spare-capacity array
+        //    and attempt 64 elements (512B > 64B).
+        let lim_arr: u64 = empty_spare_array(mut d4, mut h4.vm, "__lim_arr", 256u64)?
+        let _ = d4.call(mut h4.vm, prime_room, bloodjs.VAL_UNDEFINED, [m4, bloodjs.val_int(1i32)])?
+        h4.vm.gc_collect_running()
+        let runs4_lim: u64 = d4.units[ui4].runs
+        let leaves4_lim: u64 = d4.leaves
+        h4.vm.memory_limit = h4.vm.memory_used + 64u64
+        let r4: Result<u64, bloodjs.JsError> = try d4.call(mut h4.vm, f4, bloodjs.VAL_UNDEFINED, [lim_arr, bloodjs.val_int(64i32)])
+        assert r4 is .Err(bloodjs.JsError.MemoryLimitExceeded { .. })
+        assert d4.units[ui4].runs == runs4_lim + 1u64
+        assert d4.leaves == leaves4_lim + 1u64
+        assert h4.vm.memory_used <= h4.vm.memory_limit
+        d4.release(mut h4.vm)
+    }
+}
