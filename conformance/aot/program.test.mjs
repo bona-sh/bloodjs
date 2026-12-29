@@ -111,6 +111,43 @@ test('scripts that Node refuses are refused, with and without an older output', 
   }
 });
 
+test('plain AOT: a parser limitation is not a proven syntax error', (t) => {
+  const dir = folder(t, {});
+  for (const src of [
+    '"use strict"; var x = ({default: 12}).default / 2 / 3;',
+    '"use strict"; var x = function() {} / 2 / 3;',
+    '"use strict"; var await = 8; var x = await / 2 / (3);',
+    '"use strict"; for (const x of /[)]/) {}',
+    '"use strict"; var x = /[a--b]/v;',
+    `"use strict"; var x = ${'('.repeat(400)}1${')'.repeat(400)};`,
+    'var eval = 1;', 'var n = 010;', 'function f(x, x) {}', 'let = 0;',
+  ]) {
+    assert.ok(isScript(src), src);
+    writeFileSync(join(dir, 'in.js'), src);
+    for (const older of [false, true]) {
+      if (older) writeFileSync(join(dir, 'out.blood'), 'older');
+      const err = refuses(dir, '--aot-program', 'in.js', '-o', 'out.blood');
+      assert.match(err, /^bloodjs error: .*cannot tell if this script is valid/, src);
+      assert.doesNotMatch(err, /JsError\.Syntax|syntax error|AOT_[A-Z]+/i, src);
+      if (older) rmSync(join(dir, 'out.blood'));
+    }
+  }
+});
+
+test('plain AOT: proven syntax errors and file errors stay distinct', (t) => {
+  const dir = folder(t, { 'out.blood': 'older', 'bytes.js': Buffer.from([0xff]) });
+  for (const src of ['"use strict"; console.log(1', 'let a; const a = 2;']) {
+    assert.ok(!isScript(src), src);
+    writeFileSync(join(dir, 'in.js'), src);
+    assert.match(refuses(dir, '--aot-program', 'in.js', '-o', 'out.blood'), /^bloodjs error: .*syntax error/i, src);
+  }
+  for (const file of ['missing.js', 'bytes.js']) {
+    assert.match(refuses(dir, '--aot-program', file, '-o', 'out.blood'), /^bloodjs error: JsError\.Runtime/);
+  }
+  writeFileSync(join(dir, 'in.js'), GOOD);
+  assert.match(refuses(dir, '--aot-program', 'in.js', '-o', 'missing/out.blood'), /^bloodjs error: JsError\.Runtime/);
+});
+
 test('scripts it does not support are refused without running any of them, and still run without the option', (t) => {
   for (const src of ['"use strict"; console.log(1); console.log(2)', '"use strict"; console.log("text")', 'console.log(1)', '"use strict"; let n = 0; for (const x of [1, 2]) n += x; console.log(n)']) {
     const dir = folder(t, { 'in.js': src });
@@ -269,7 +306,9 @@ for (const option of ['--fresh-node', '--fresh-node-timed']) test(`${option}: th
       const dir = folder(t, { 'in.js': src });
       for (const older of [false, true]) {
         if (older) writeFileSync(join(dir, 'out.blood'), 'older');
-        assert.match(refuses(dir, '--aot-program', option, 'in.js', '-o', 'out.blood'), new RegExp(`^${word}: [^\\n]+\\n$`), short);
+        const err = refuses(dir, '--aot-program', option, 'in.js', '-o', 'out.blood');
+        assert.match(err, new RegExp(`^${word}: [^\\n]+\\n$`), short);
+        if (word === 'AOT_UNCLASSIFIED') assert.doesNotMatch(err, /JsError\.Syntax/, short);
       }
     }
   }
