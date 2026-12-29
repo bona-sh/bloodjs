@@ -6,7 +6,7 @@
 
 **Run untrusted JavaScript. Pause it, save it, resume it anywhere.**
 
-`bloodjs` is a confined JavaScript runtime in a single WebAssembly module. Scripts have no filesystem, network, process, or timers. They can only call the functions you provide.
+`bloodjs` packages the BloodJS engine as a single WebAssembly module. Sandbox scripts have JavaScript built-ins and the functions you provide. Your application controls access to files, the network, processes and timers.
 
 - **Confined:** hard step and memory limits on every run
 - **Async:** `Promise`, `async`/`await`, and concurrent host calls
@@ -112,7 +112,7 @@ async function runCode({ code }: { code: string }) {
 
 - **Errors go back to the model**, which can fix its script: `ReferenceError: fetch is not defined`, `SyntaxError (1:11): unexpected token in expression`.
 - **A script that needs a person's approval** can be saved while it waits: see [Pause and resume](#pause-and-resume).
-- **Tell the model** to write plain JavaScript, not TypeScript, without `import`, `fetch`, or `setTimeout`.
+- **Tell the model** to write a JavaScript script using the functions you registered. The sandbox has no module loader.
 - **Check the arguments of your functions** as you would for a request from outside, because a script can call them with anything.
 
 ## Evaluate an expression
@@ -138,9 +138,9 @@ This is an interpreter, so long-running computation is much slower than in V8. [
 
 ## Language support
 
-The commonly used parts of strict-mode ES5.1 and ES2015–ES2020, including classes, `async`/`await`, destructuring, `Map`, `Set`, and RegExp lookaround and named groups.
+The sandbox supports classes, `new.target`, `async`/`await`, destructuring, `Map`, `Set`, `Proxy`, `WeakRef`, `Promise.withResolvers`, and RegExp lookaround and named groups.
 
-The main things not supported are `new.target`, `Proxy`, `Intl`, `WeakRef`, and classes that extend a built-in such as `Array`. `eval`, `import()`, and making functions from text with `Function` are left out for safety. Using any of these gives an error. Plain calls can nest 10,000 deep, calls through built-in functions less. The [main README](https://github.com/bona-sh/bloodjs#language-support) has a longer list and the differences from Node.
+Your application imports `bloodjs`. The string passed to `Runtime.execute` runs as a script with top-level `return` and `await`. It cannot load modules, `eval` is unavailable and constructing functions from strings throws `EvalError`. The [Blood embedding API](https://github.com/bona-sh/bloodjs#scripts-and-modules) lets an application supply its own module loader.
 
 ## Need native speed?
 

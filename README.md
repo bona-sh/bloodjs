@@ -4,11 +4,11 @@
 
 # BloodJS
 
-**A JavaScript runtime you can confine, pause, and resume, with automatic native compilation for hot JavaScript loops on ARM64 and x86-64, and an optional AOT compiler.**
+**An embeddable JavaScript engine with a resumable sandbox, a native JIT for ARM64 and x86-64, and an optional ahead-of-time compiler.**
 
-> **Work in progress.** BloodJS is under active development and not yet feature-complete — expect breaking changes and [language gaps](#language-support). On [Test262](conformance/README.md#test262), the native CLI currently passes **70.5%** of all 50,572 executed files (35,633 / 50,572), **76.5%** of language and built-ins (34,728 / 45,418), and **95.1%** of language and built-ins after feature filtering (33,841 / 35,582).
+> **Work in progress.** Expect breaking changes and [language gaps](#language-support). On Linux x86-64 at `0114675`, the native CLI passed **37,746 of 50,572** executed Test262 files (74.6%). The [comparison with QuickJS-NG](#vs-quickjs-ng) breaks down the results by test set.
 
-BloodJS runs untrusted JavaScript with no ambient access: no filesystem, network, process, or timers. Scripts can only call the functions you hand them. A script waiting on one of those calls can be saved to a small file and resumed later, in another process or on another machine.
+The default sandbox gives scripts JavaScript built-ins and the functions you register. Your application controls access to files, the network, timers and other host services. When a script waits for a host call, you can save its state and resume it in another process or on another machine.
 
 The core is written entirely in [Blood](https://github.com/anomalyco/blood), with no dependencies and no C. The native command links a small C shim for executable memory. Run it natively, on Cloudflare Workers, or from npm:
 
@@ -17,9 +17,11 @@ npm install bloodjs       # Confined VM + snapshots (universal Wasm)
 npm install bloodjs-jit   # Optional JIT (the npm package is macOS arm64 only for now)
 ```
 
-> **Upgrading from 0.4.0:** paused scripts that 0.4.0 saved don't load in 0.5.0, so finish or discard them first.
+> **Upgrading:** Check [snapshot compatibility](#pause-here-resume-anywhere) before upgrading a deployment with paused scripts.
 
 ## Quick start
+
+Your application imports `Runtime` from npm. The JavaScript string passed to `execute` runs as a separate sandbox script. It can call `tools.getUser` and `tools.getOrders` because the application registers them below.
 
 ```ts
 import { Runtime } from "bloodjs";
@@ -47,7 +49,7 @@ const result = await runtime.execute(`
 
 Host calls inside `Promise.all` run concurrently. Infinite loops and runaway allocations come back as `{ ok: false, error }`.
 
-If a script leaves a rejected promise that nobody handles, such as an error in `fetch(…).then(…)`, the result has its error in `unhandledRejections`. It does not change `ok`.
+If a script leaves a rejected promise that nobody handles, such as an error in `tools.getUser("u_1").then(…)`, the result has its error in `unhandledRejections`. It does not change `ok`.
 
 ### Pause here, resume anywhere
 
@@ -69,7 +71,7 @@ const done = restored.step([{ promiseId: call.promiseId, ok: true, value: true }
 done.value; // "shipped"
 ```
 
-Snapshots use `BJSS`, a compact binary format that is checksummed and structurally verified on load. A small paused script takes about 6 KB. A snapshot only loads in a build that uses the same format version, so finish or discard paused scripts before you upgrade. A snapshot cannot be taken after a `vm` context was made. The checksum catches corruption, not tampering, so sign snapshots that cross a trust boundary.
+Snapshots use `BJSS`, a compact binary format that is checksummed and structurally verified on load. A small paused script takes about 7 KiB. A snapshot only loads in a build that uses the same format version, so finish or discard paused scripts before you upgrade. A snapshot cannot be taken after a `vm` context was made. The checksum catches corruption, not tampering, so sign snapshots that cross a trust boundary.
 
 ## For agentic engineering
 
@@ -107,13 +109,13 @@ const counts = await Promise.all(
 return counts.sort((a, b) => b.comments - a.comments).slice(0, 3);
 ```
 
-- **Safe to try:** a script has no files, network, or process, and an endless loop or runaway memory ends it with an error.
+- **Bound the work:** set [step and memory limits](#limits) for the script. Enforce separate limits on the host functions it calls.
 - **Errors the model can fix:** they name the problem, such as `SyntaxError (1:11): unexpected token in expression` or `ReferenceError: fetch is not defined`. Send them back and let it try again.
 - **Wait for a person:** when a script asks for approval, [save it](#pause-here-resume-anywhere) in your database and stop the process. The answer can come days later, on another machine.
 - **Repeatable:** with `determinism: { nowMs, seed }` and the same answers to its calls in the same order, a script gives the same result again. Use it to replay a failure or test an agent.
 - **Cheap to start:** a fresh sandbox with one host call takes about 0.2 to 0.3 ms on Node, so every attempt can have its own. With `timeoutMs` it runs in a Worker, which adds 10 to 35 ms.
 
-Tell the model to write plain JavaScript, not TypeScript, without `import`, `fetch`, or `setTimeout`. A script can call your functions with any arguments, so check those as you would for a request from outside, and ask a person before anything you can't undo.
+Ask the model for a JavaScript script that uses the registered functions. The npm sandbox provides no module loader. Validate arguments in each host function and require approval for irreversible actions.
 
 ## For games
 
@@ -166,7 +168,7 @@ The slowest 1% of the game ticks took about 1.1 ms, garbage collection included.
 
 ## VM, AOT, and JIT
 
-The native `bloodjs` command starts scripts in the VM. On supported CPUs it automatically compiles eligible numeric loops, including nested loops with branches and calls to small arithmetic functions. It can also compile hot self-recursive integer functions. On ARM64, and on Linux x86-64 with AVX2, BMI1, BMI2, FMA and LZCNT, it compiles whole hot functions of ordinary scripts too, with objects, strings and closures, but only in runs without a step limit, so on the command line with `--unlimited`. `BLOODJS_X64_UNITS=0` in the environment turns that part off on x86-64. Use `--jitless` to keep the interpreter or `--jit-stats` to see how much code ran natively. `--jit-explain` lists, after the run, the functions and lines that took most time, and for each whether machine code ran there, why it did not or why it stopped (use it with `--unlimited`: scripts with a step limit stay in the interpreter). `--jit-fail-guard N` is for tests: `conformance/fail_guards.mjs` uses it to send machine code back to the interpreter at every place where it can, and compares the results with `--jitless`. The npm Wasm package and the portable Blood library use the VM. AOT runs only on request.
+The native `bloodjs` command starts scripts in the VM. On supported CPUs it automatically compiles eligible numeric loops, including nested loops with branches and calls to small arithmetic functions. It can also compile hot self-recursive integer functions. On ARM64, and on Linux x86-64 with AVX2, BMI1, BMI2, FMA and LZCNT, it compiles whole hot functions of ordinary scripts too, with objects, strings and closures, but only in runs without a step limit, so on the command line with `--unlimited`. `BLOODJS_X64_UNITS=0` in the environment turns that part off on x86-64. Use `--jitless` to keep the interpreter or `--jit-stats` to see how much code ran natively. `--jit-explain` lists, after the run, the functions and lines that took most time, and for each whether machine code ran there, why it did not or why it stopped (use it with `--unlimited`: whole-function compilation requires an unlimited step budget). `--jit-fail-guard N` is for tests: `conformance/fail_guards.mjs` uses it to send machine code back to the interpreter at every place where it can, and compares the results with `--jitless`. The npm Wasm package and the portable Blood library use the VM. AOT runs only on request.
 
 | Tier | Use it for | How it works |
 |---|---|---|
@@ -183,7 +185,7 @@ The same checks cover rectangular arrays of numbers and loops that build a fresh
 
 The AOT and explicit kernel compilers can run independent iterations four at a time, in 64-bit floats.
 
-**`--aot` gives the VM's results bit for bit, or refuses to compile.** It accepts numbers, booleans, typed arrays, config objects, functions, and ordinary control flow. Anything else (strings, closures over changing variables, recursion, dynamic arrays, `Math.random`) is a compile error that says what to change. Random programs and a fixed set are checked against both the VM and V8 ([`conformance/aot/`](conformance/aot/)).
+**`--aot` gives the VM's results bit for bit, or refuses to compile.** It accepts numbers, booleans, typed arrays, config objects, functions, and ordinary control flow. Unsupported kernels produce a compile error. The experimental `--aot-program` command below accepts a different subset. Random programs and a fixed set are checked against both the VM and V8 ([`conformance/aot/`](conformance/aot/)).
 
 **The JIT gives the VM's results bit for bit too, or runs the code in the VM.** It is checked against the VM with the same programs.
 
@@ -217,7 +219,7 @@ Measured on rented Linux x86-64 machines (4 cores of an AMD EPYC). All engines r
 | **JIT** (units on, 1,000 warmups) | V8 15.8 (`d8`) | **0.89×** (**1.12× faster**) | — | 3 alternating rounds (`d3039e1`); **1.02×** if `destructure_spread` is capped at 1×; 11 of 28 still >1.5× |
 | **VM** (`--jitless`, no JIT) | QuickJS-NG 0.19.0 | **1.85× faster** | **28 / 28** | 36 paired rounds (`e0d6848`, 95% CI 1.83–1.86×); closest: `spectral_norm` (1.06×), `classes` & `dictionary` (1.15×) |
 
-- **Caveats for the JIT:** whole-function compilation is on by default on ARM64 and Linux x86-64 (AVX2/BMI1/BMI2/FMA/LZCNT), but only without a step budget (`--unlimited` on the CLI). With a step limit, scripts stay in the interpreter (3.58× / 4.31× V8's time on the 28 programs). The largest remaining JIT gaps against V8 15.8 are `generators`, `expression_parser`, `linked_list`, `regex_scan`, and `matmul_nested_arrays`.
+- **Caveats for the JIT:** whole-function compilation is on by default on ARM64 and Linux x86-64 (AVX2/BMI1/BMI2/FMA/LZCNT), but only without a step budget (`--unlimited` on the CLI). The timings here do not cover step-limited runs. The largest remaining JIT gaps against V8 15.8 are `generators`, `expression_parser`, `linked_list`, `regex_scan`, and `matmul_nested_arrays`.
 - **Caveats for AOT:** all 28 small benchmark programs compile natively, but large real-world libraries (Marked, Acorn, TypeScript) are still refused by `--aot-program`.
 - **VM startup:** deferred compilation for plain and arrow functions in uncached scripts cut jitless startup time by **24.5%** on Vue (13.1 → 9.9 ms) and **25.7%** on ReactDOM (13.6 → 10.1 ms) on Linux x86-64 (`e833e50`, 60 paired rounds).
 
@@ -234,7 +236,7 @@ Measured earlier with `bloodjs` 0.5.0 on 19 small game and numeric workloads wri
 
 [QuickJS](https://github.com/quickjs-ng/quickjs) is the usual choice for a small C JavaScript engine that you embed. [Psychoscript](https://github.com/anomalyco/psychoscript) is a confined, resumable JavaScript bytecode VM written in TypeScript for AI agent tool calling.
 
-Pick BloodJS to run untrusted scripts in a Wasm or native sandbox with sub-millisecond snapshot resume, to run with an automatic JIT or `--aot`, or to embed in Blood. Pick QuickJS if you need the smallest C engine or the widest language coverage. Pick Psychoscript if you want pure JS/TS with no Wasm binary and the fastest fresh startup inside Node ≥ 24 or Bun ≥ 1.4.
+BloodJS offers snapshots, a native JIT and ahead-of-time compilation. QuickJS-NG has a smaller native binary and passed more tests in the Test262 run below. Psychoscript runs entirely in JavaScript and started a fresh sandbox faster in our host-call benchmark.
 
 ### vs. QuickJS-NG
 
@@ -251,7 +253,7 @@ Measured on rented Linux x86-64 machines (4 AMD EPYC cores) unless a row says ot
 | Pause → save → restore → resume | **0.09 ms**, 6 KB | Not built in |
 | Memory of a small script, whole process (macOS arm64) | 1.34 MB | **1.28 MB** |
 | Native command, stripped | 4.9 MB | **1.7 MB** |
-| Wasm module (BloodJS from this checkout) | 2.78 MB (1.01 MB gzipped) | **0.6 MB** (QuickJS-WASI 3.6.2) |
+| Wasm module (BloodJS 0.5.0) | 2.78 MB (1.01 MB gzipped) | **0.6 MB** (QuickJS-WASI 3.6.2) |
 
 How much faster depends on the program. The first 19 are the ones that the engine was tuned on most. The [ordinary programs](benchmarks/README.md#ordinary-programs) are parsers, sorting, maps, classes and strings, and we have sped up slow spots in them too, so expect less on your own code. On Linux x86-64 against QuickJS-NG 0.19.0, BloodJS VM (`--jitless`) now wins all 28 of 28 in every paired round; the closest cases are `spectral_norm` (1.06×), `classes` (1.15×), and `dictionary` (1.15×).
 
@@ -259,23 +261,24 @@ Start-up times are medians of five runs, and they depend on the machine: on a sl
 
 | | BloodJS | QuickJS-NG |
 |---|---|---|
-| **Language** | ES5.1 and ES2015–ES2020, with [gaps](#language-support) | Nearly all of modern JavaScript, with `Proxy`, `eval`, and `import` |
+| **Language** | [ECMAScript support](#language-support), including an embedding API for modules | ECMAScript with module support |
 | **Limits** | Steps, memory, call depth, and time | Memory, stack size, and a callback that can stop the script |
 | **Waiting scripts** | Can be saved to bytes and resumed on another machine | Stay in the process that started them |
 | **Compiled code** | Automatic whole-function JIT (ARM64, Linux x86-64) and `--aot` / `--aot-program` | None, bytecode only |
 | **Written in** | Blood | C |
 | **Embed from** | [Blood](#embed-it-in-a-blood-program), JavaScript, and Wasm | C, and other languages through bindings |
-| **Maturity** | New, and few programs use it yet | In use since 2019 |
 
-| [Test262](conformance/README.md#test262) on this checkout | BloodJS | QuickJS-NG 0.18.0 |
+| [Test262](conformance/README.md#test262) | BloodJS `0114675` | QuickJS-NG 0.18.0 |
 |---|---:|---:|
-| All 50,572 files run | 70.5% | 80.8% |
-| Language and built-ins (45,418 files) | 76.5% | 86.6% |
-| Language and built-ins after feature filtering (35,582 files) | 95.1% | 99.1% |
+| All 50,572 files run | 74.6% (37,746) | 80.8% |
+| Language and built-ins (45,418 files) | 80.7% (36,661) | 86.6% |
+| Language and built-ins after feature filtering (35,582 files) | 95.9% (34,127) | 99.1% |
+
+Both engines used [the same Test262 revision](https://github.com/tc39/test262/tree/3bdf15a6e251c469fea90cc613486b84272785a7). The last row uses the [original feature filter](https://github.com/bona-sh/bloodjs/blob/27c6855/conformance/test262.mjs) for comparability. The expanded filter at `0114675` includes 234 additional files; BloodJS passed 34,314 of 35,816 (95.8%) with that filter.
 
 ### vs. Psychoscript
 
-Measured on 28 December 2026 on macOS arm64 (M4 Max) under Bun 1.5.0, comparing the npm packages **`bloodjs` 0.6.0** (Wasm) and **`psychoscript` 0.22.0** (pure JS/TS bytecode VM) in the same process on identical scripts:
+Measured on 28 December 2026 on macOS arm64 (M4 Max) under Bun 1.5.0, comparing a local build of **`bloodjs` 0.6.0** (Wasm) and the npm package **`psychoscript` 0.22.0** (pure JS/TS bytecode VM) in the same process on identical scripts:
 
 | | BloodJS 0.6.0 (Wasm) | Psychoscript 0.22.0 |
 |---|---:|---:|
@@ -286,21 +289,22 @@ Measured on 28 December 2026 on macOS arm64 (M4 Max) under Bun 1.5.0, comparing 
 | Snapshot resume, 100 objects + `Map` (~15 KB state) | **0.14 ms** | 0.61 ms |
 | Snapshot resume, 500 chat msgs (~60 KB text) | **0.25 ms** | 0.73 ms |
 | Snapshot resume, 100 KB `Uint8Array` + 1,000 objects | **0.78 ms** | 19.32 ms |
-| Snapshot size raw (gzip), 1 `await` | 7.0 KB (3.2 KB) | **6.1 KB (1.6 KB)** |
-| Snapshot size raw (gzip), 10 concurrent `Promise.all` | **9.0 KB** (3.8 KB) | 17.5 KB (**2.9 KB**) |
-| Snapshot size raw (gzip), 500 chat msgs (~60 KB text) | **79.5 KB** (7.8 KB) | 112.2 KB (**5.0 KB**) |
-| Snapshot size raw (gzip), after 500 KB dead garbage | 19.3 KB (3.3 KB) | **6.6 KB (1.8 KB)** |
+| Snapshot resume after discarding temporary data | **0.24 ms** | 0.58 ms |
+| Snapshot size raw (gzip), 1 `await` | 7.0 KiB (3.2 KiB) | **6.1 KiB (1.6 KiB)** |
+| Snapshot size raw (gzip), 10 concurrent `Promise.all` | **9.0 KiB** (3.8 KiB) | 17.5 KiB (**2.9 KiB**) |
+| Snapshot size raw (gzip), 500 chat msgs (~60 KiB text) | **79.5 KiB** (7.8 KiB) | 112.2 KiB (**5.0 KiB**) |
+| Snapshot size raw (gzip), after 500 KiB dead garbage | 19.3 KiB (3.3 KiB) | **6.6 KiB (1.8 KiB)** |
 
-- **Speed:** BloodJS Wasm wins 20 of 28 ordinary programs (1.47× geometric mean, with a large win on `linked_list` and 1.3–4.8× wins on numeric, loop, and data-structure workloads). Psychoscript wins on `regex_scan` and `string_build` because it delegates RegExp and strings to the host JS engine, whereas BloodJS runs its own step-metered engine inside Wasm.
-- **Snapshots:** BloodJS restores and resumes **3–25× faster** across all tested workloads and produces smaller raw blobs for concurrent `Promise.all` and large object/message graphs; Psychoscript's snapshots compress smaller with gzip and strip dead garbage more aggressively. BloodJS pauses deterministically on any pending host call and feeds answers back via `step()` without re-running the call; Psychoscript suspends mid-flight and re-runs in-flight `idempotent` host calls on resume (and also offers experimental persistent sessions with lazy binding unloading).
-- **Runtime & deployment:** Psychoscript is pure JS/TS (no Wasm binary, ~1.7 MB unpacked, requires Node ≥ 24 or Bun ≥ 1.4). BloodJS ships a 3.4 MB Wasm module (1.3 MB tarball) that runs on Node ≥ 20, Bun, browsers, and Cloudflare Workers, plus a native binary with an automatic JIT and `--aot`.
+- **Speed:** Each program ran once to warm up and five times for measurement. The 1.47× geometric mean is sensitive to `linked_list` (about 395×). Psychoscript was faster on eight programs, including `regex_scan` and `string_build`.
+- **Snapshots:** We measured 12 resumes after three warmups. BloodJS supplies saved call IDs and answers to `step()`; Psychoscript replays pending `idempotent` calls. BloodJS resumed faster in these cases. Its byte counts exclude the pending-call metadata stored alongside the snapshot. Psychoscript produced smaller gzip files in the examples above.
+- **Deployment:** The `bloodjs` npm package uses Wasm. The native CLI, distributed separately, includes the JIT and AOT compiler. Psychoscript requires no Wasm binary.
 
 ## Embed it in a Blood program
 
 Add the package. `Clock` and `Random` are for the engine, the other three for its command-line program, which comes with it:
 
 ```sh
-blood pkg add github:bona-sh/bloodjs@v0.5.1 --caps Clock,Env,Fs,Random,Stdio
+blood pkg add github:bona-sh/bloodjs@v0.6.0 --caps Clock,Env,Fs,Random,Stdio
 ```
 
 Then give a script the functions it may call, and answer the calls:
@@ -385,7 +389,7 @@ later.resolve_call_json(calls[0].promise_id, "{\"name\":\"Ada\"}")?
 let result = later.pump()?
 ```
 
-**Run a game loop.** `GameHost` calls each exported system once a step, and keeps its state when you reload the module:
+**Run a game loop.** `GameHost` calls each exported system once per step. Reloading replaces the script variables while keeping the game world.
 
 ```blood
 let game: bloodjs.GameHost = bloodjs.GameHost.new(100)
@@ -434,19 +438,37 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **Deep code:** the longest and deepest programs of 83 kinds that BloodJS accepts must run on a native stack of 512 KB, so nested code can't crash the host.
 - **Endless loops:** 18 programs that never finish must hang when compiled too, because an optimizer that drops such a loop returns a result JavaScript never gives.
 - **Conformance against V8 (14.6):** BloodJS passes **3,080 of 3,096 snippets (99.5%)** in [our differential suite](conformance/). See the [16 known failures](conformance/baseline.json).
-- In [Test262](conformance/README.md#test262), the native CLI passes **35,633 of 50,572 files (70.5%)**. We skipped 3,539 sloppy-only or module files. Five tests hit the engine’s 10-second deadline and failed. No process crashed or reached the runner’s 20-second timeout. The higher **95.1%** score covers only language and built-in tests after filtering by feature tags.
+- **[Test262](#vs-quickjs-ng):** The runner skipped 847 module files and 2,692 sloppy-only files. Five Map and Set tests hit the engine deadline and counted as failures. No process crashed or reached the runner timeout.
 
 CI runs the core and JIT suites on Linux x64, Linux arm64, and macOS arm64. The Test262 and Wasm/npm jobs run on Linux x64.
 
 ## Language support
 
-BloodJS runs the commonly used parts of strict-mode **ES5.1 and ES2015–ES2020**: classes, closures, destructuring, spread, template literals, `async`/`await`, `Promise.{all,race,allSettled,any}`, optional chaining, `??`, labels, private class members, generators, async generators, `for await`, tagged templates, `Symbol`, property descriptors, `BigInt`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Reflect`, `JSON`, `Date`, and typed arrays (`Float32Array`, `Float64Array`, `Int32Array`, `Uint32Array`, `Int16Array`, `Uint16Array`, `Uint8Array`, `Int8Array`, `Uint8ClampedArray`, `BigInt64Array`, `BigUint64Array`), which can share an `ArrayBuffer`. The CLI and V8 enable `Float16Array`, `Math.f16round`, `DataView.prototype.getFloat16` and `setFloat16` by default. Other BloodJS hosts opt in with `vm.offer_float16()`. Compiled code leaves them to the VM. An entry of a `WeakMap` or `WeakSet` goes away, and its memory is free again, once its key is no longer used. Iterator helpers such as `map` and `take` work too. RegExp has lookahead, lookbehind, named groups, backreferences, `\p{…}`, and the `d` flag, and matching counts towards the step limit, so a bad pattern can't hang the host.
+BloodJS implements classes, closures, destructuring, generators, async iteration, promises, `Proxy`, `Reflect`, `BigInt`, typed arrays, `Map`, `Set`, weak collections, `WeakRef` and `FinalizationRegistry`. Newer built-ins include `Promise.withResolvers`, `Object.groupBy`, `Map.groupBy` and iterator helpers. See [Test262 results](conformance/README.md#test262) for the scope of the tests and known gaps.
 
-Some newer functions work too: `toSorted`, `toReversed`, `toSpliced`, and `with` of arrays, the `Set` methods such as `union`, `Object.groupBy`, `Map.groupBy`, and `structuredClone`. Every host has the same built-ins: the command, an engine in your program, and the npm package. The one exception is the 16-bit floats above, which a host has to turn on. The code behind some of them loads when a script first uses it, and counts towards the memory limit from then on. To load it ahead of time, call `host.vm.install_library()`.
+### Scripts and modules
+
+`Runtime.execute` runs a script. It accepts top-level `return` and `await`. The `import` statements in the npm examples run in your application, outside that script.
+
+The Blood embedding API supports ECMAScript modules. The engine parses `import` and `export`, links bindings and evaluates the module graph. The host decides which module each specifier names and supplies its source. For example, a host can resolve `./math.js` from an in-memory table without giving scripts filesystem access.
+
+1. Compile each source with `Vm.compile_source_module` and read its dependencies with `Vm.module_requests`.
+2. Resolve those requests in the host and pass the resulting module IDs to `Vm.module_link`.
+3. Call `Vm.module_instantiate` and `Vm.module_evaluate` on the entry module.
+
+`Vm.set_module_callbacks` lets a host handle dynamic `import()` and initialize `import.meta`. The default npm sandbox has no such loader. Package lookup, network requests and timers are host services.
+
+### Built-ins and host options
+
+The CLI enables `Float16Array`, `Math.f16round` and the `DataView` float16 methods. Blood embedders can enable them with `vm.offer_float16()`. Some built-ins load on first use and count toward the memory limit. Call `host.vm.install_library()` to load them in advance.
+
+The default sandbox restricts code generation from strings. A Blood host can register an evaluator and opt into direct `eval` with `SandboxHost.allow_direct_eval`. BloodJS also provides conveniences such as `structuredClone` and `queueMicrotask` outside the ECMAScript standard.
+
+### Shared memory and Atomics
 
 The VM supports `new.target` and subclasses of typed arrays, `Map`, `Set`, `WeakMap`, and `WeakSet`. On ordinary integer typed arrays, `Atomics` reads, writes, exchanges, and read-modify-write operations use the visible range of the view. On valid non-shared inputs `notify` returns zero and both wait methods throw a `TypeError`.
 
-Worker sharing is disabled. The experimental shared storage backend orders scalar accesses and entire atomic operations with one mutex per group. `Atomics.isLockFree` reports `true` only for the required width of 4 bytes, consistently across agents. V8 also reports 1, 2 and 8 on Linux x64. The required result for 4 does not imply native lock-free progress. Snapshots reject live external blocks; the default VM's local `SharedArrayBuffer` stores still restore as local copies.
+By default, a `SharedArrayBuffer` is local to one VM. The experimental shared storage backend orders scalar accesses and entire atomic operations with one mutex per group. `Atomics.isLockFree` reports `true` only for the required width of 4 bytes, consistently across agents. V8 also reports 1, 2 and 8 on Linux x64. The required result for 4 does not imply native lock-free progress. Snapshots reject live external blocks; the default VM's local `SharedArrayBuffer` stores still restore as local copies.
 
 Trusted hosts give several VMs one `bloodjs.SharedMemory` with `SandboxHost.run_with_shared_memory`, or use `bloodjs.with_shared_blocks(limit, count)` to run a fresh VM with a group byte limit and a block count limit. Keep the VM and its handles inside the callback. The group and each participating VM reserve the full `maxByteLength` once per block, including before growth. Views and `structuredClone` share the reservation; `slice` needs a separate block. Host reads copy the requested bytes. Mutable borrows reject external storage: encode privately and pass only the bytes written to `Vm.write_view_bytes`. A range copy consists of individual accesses and is not an atomic transaction.
 
@@ -454,62 +476,19 @@ Trusted hosts give several VMs one `bloodjs.SharedMemory` with `SandboxHost.run_
 
 `Atomics.waitAsync` waits in the same queue without blocking. The host's event loop has to help: call `vm.settle_waits()` in each turn and run the promise jobs, until it returns `false`. `vm.waits_sleep()` says how long the loop may sleep before the next time limit. Pass a `std.sys.Waker` to `SandboxHost.run_with_shared_memory` to end that sleep when another thread notifies; it is called without a lock held, perhaps still after the VM has ended. A pending wait does not keep its buffer: without a time limit it goes away with the buffer and never settles. A group holds up to 65,536 of these waits at once, and one more throws a `RangeError`. 256 further places are for threads that block. In a VM without external storage, `Atomics.waitAsync` returns at once.
 
-**Not supported**
+### Compatibility notes
 
-- `import` and some subclasses of built-ins, including `Array` and `Promise`
-- `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `SharedArrayBuffer`, and `setTimeout`
-- **Methods:** `Promise.withResolvers`, `Promise.try`, and `Error.captureStackTrace`
-- **RegExp:** the `v` flag
-- **Left out for safety:** `eval`, `import()`, and making functions from text. `Function` exists for `instanceof`, `f.constructor`, and its prototype, but calling it, with or without `new`, throws an `EvalError`, as do the constructors of async functions and generators
-- **Left out because new code doesn't use them:** sloppy mode, `with`, `__defineGetter__` and its three relatives, `getYear`, `setYear`, and `toGMTString` of dates, `compile` of a RegExp, and the HTML methods of strings, such as `"text".bold()`
-
-This list covers what we know about. Anything else added after ES2020 is probably missing too.
-
-**Works differently from V8:**
-
-- All code is strict: assigning to an undeclared name throws, and `this` is `undefined` in a plain call.
-- `return` is allowed at the top level. Without it, a script's result is its last expression statement. A value inside `if`, `try`, or a loop doesn't count.
-- Splitting an emoji by index (`"😀"[0]`) doesn't give the same half-character. Half of a surrogate pair on its own (`"\ud83d"`) is stored as U+FFFD, so two halves can't be joined back, and `isWellFormed` is always `true`.
-- Wrapper objects such as `new Number(1)` and `Object("a")` work, but `console.log` prints them like the plain value, and your program gets the plain value too.
-- Plain calls can nest 10,000 deep. Calls that go through a built-in function, such as a callback of `map`, a getter, or `toString`, use the host's stack and nest far less: from about 20 deep on a small thread. Going over throws a `RangeError`, which a script can catch.
-- Deleting keys from an object with many of them is slow, because the keys keep their order: with 20,000 keys, a delete takes about 100 times as long as in a `Map`. After a delete, finding keys in an object with 500 to 4,000 of them is slower too. Without deletes, objects are as fast as a `Map`, and about 300,000 short keys with numbers fit in the default 32 MB.
-- String methods look up pattern methods such as `Symbol.replace` only on objects, as in V8.
-- Every error has its own `stack` accessor, and `Error.prototype` has none. V8 does the same. The newer rule tested by Test262 puts it on `Error.prototype` only.
-- Async iteration over a sync iterator can miss cleanup after a rejected value or a missing `throw` method. `WeakMap.prototype` lacks `getOrInsert` and `getOrInsertComputed`.
-- `lastIndex` of a RegExp is a whole number: `re.lastIndex = -1` reads back as `0`, and an object converts to a number when it is assigned, not when the RegExp runs.
-- A snapshot does not hold `RegExp.$1`, `RegExp.lastMatch` and the like.
-- The state of a RegExp match counts towards the memory limit, about 300 bytes for each repeat of a group (`(?:a|b)*`). Repeating a single character or class (`[ab]*`) takes none. Groups can nest up to 255 deep. What `RegExp.$1` and the like need of the last match, less than 700 bytes in each vm context, doesn't count, but its text does.
-- `JSON.parse` throws a `RangeError` for data nested more than 500 deep, and so does making a prototype chain longer than 1,000 objects.
-- Every kind of object takes properties of your own, also functions, arrays, Maps, typed arrays, and promises. Where a built-in function would have to use such a property and can't, it throws a `TypeError`: resolving with a promise whose own `then` is not a function.
-- `localeCompare` and the `toLocale…` methods follow the rules of English. A locale with other rules throws an error: `es` for sorting, `tr` for upper case, `de` for numbers.
-- A `BigInt` can have at most 2^20 bits. Going over throws a `RangeError`.
-- An object used as a key in `o[key] += 1` or `o[key]++` converts to text once, as the standard says. V8 converts it for the read and again for the write.
-- A call can have any number of arguments, and a function about 30,000 parameters and variables. With more, it is refused with an error. Chains of operators, calls, members, `? :`, and `else if` can have any length.
-- Deeply nested code is refused with an error too, because the compiler uses the host's stack: about 110 parentheses, calls, or arrays inside each other, 140 `try`, 100 `if` or `while`, 60 `for` loops, functions, or classes, and 40 to 50 function or class expressions. `--aot` takes about 110 parentheses, but 45 `? :`, 28 `for` loops, and 27 function calls.
-- Built-in methods can't be replaced (`Array.prototype.map = …`), and neither can `Math`, those of its functions that compile to instructions (such as `Math.sin`), `NaN`, and `Infinity`: that throws a `TypeError`. The getters of built-in prototypes, such as `size` of `Map.prototype`, can't be replaced either. The property descriptors of all these say so: `writable` and `configurable` are false, where V8 gives true.
-- You can add properties to the prototypes of `Object`, `Array`, `String`, `Number`, `BigInt`, `Map`, `Set`, `RegExp`, `ArrayBuffer`, `Iterator`, the error types, and the typed arrays. All values see them, and `for…in` lists them. Accessors are refused there. The other built-in prototypes, such as those of `Boolean`, `Symbol`, `Date`, `Promise`, `WeakMap`, and functions, throw a `TypeError`.
-- Arrays, strings, and typed arrays don't see a number that is a name on `Object.prototype` (`Object.prototype[3] = 'x'`, then `[1, 2][3]`), and a read-only property there doesn't stop an object from getting its own by assignment.
-- The prototype of a function can only be another function: `Child.__proto__ = Parent` works. That of a class that extends another, an array, a `Map`, or another built-in value can't be changed, with `__proto__` or `Object.setPrototypeOf`, and such a value can't be the prototype of an object: all throw a `TypeError`. Built-in prototypes can: `Object.create(Array.prototype)` inherits `map` and the rest.
-- A method that a getter returns is read after the arguments of its call when the getter comes from `Object.defineProperty` and not from a class or object literal. That shows only if both do something visible.
-- Error messages show at most the first 1,000 bytes of a value.
-- `byteLength`, `byteOffset`, and `buffer` of an `ArrayBuffer` or `DataView` are properties of the object itself, and a script can assign to them.
-- `arguments` is a real array: `Array.isArray(arguments)` is `true`.
-- Functions keep no source text: `String(fn)` gives `function name() { [native code] }`.
-- `next` of one kind of built-in iterator also accepts an iterator of another kind.
-- `structuredClone` throws a plain `Error` for what it can't copy, such as a function or a symbol.
-- Iterator helpers close the iterator on a bad argument (`it.map(5)` calls `it.return()`, then throws), as in V8. `take` and `drop` throw a `RangeError` for finite counts over 2^53 − 1; V8 accepts them.
+- The default sandbox uses strict-mode rules. Assigning to an undeclared name throws. The embedding API also has options for running non-strict scripts.
+- RegExp matching counts toward the step budget. Snapshots omit legacy match properties such as `RegExp.$1` and `RegExp.lastMatch`.
+- Calls through built-ins, getters and callbacks use the host stack and can reach the recursion limit sooner than ordinary JavaScript calls. Excessive recursion throws a `RangeError`.
+- The parser limits nesting depth. The VM also limits the size of `BigInt` values and the depth of JSON input and prototype chains.
+- The [differential suite](conformance/baseline.json) records specific discrepancies. Its results and the broader Test262 results cover different sets of programs.
 
 ### WebAssembly inside the VM
 
-A host written in Blood can give scripts `WebAssembly` with `Vm.enable_webassembly()`, before it makes `vm` contexts. The command has `--webassembly` for trying it. It is off otherwise, and in the npm package. This is work in progress:
+The npm package runs BloodJS **as Wasm**. Separately, a Blood host can expose the **`WebAssembly` API to scripts** by calling `Vm.enable_webassembly()` before creating contexts. The CLI flag is `--webassembly`.
 
-- **Works:** `WebAssembly.Module` with `imports`, `exports`, and `customSections`, `WebAssembly.validate`, `CompileError`, `LinkError`, and `RuntimeError`. A module is checked completely before a script gets it.
-- **Not yet:** `Instance`, `Memory`, `Table`, `Global`, `compile`, and `instantiate`. They throw an error that says so (the last two reject), so no code of a module runs.
-- **Modules** can use WebAssembly 2.0 without SIMD: mutable globals, sign extension, saturating conversions, several results, bulk memory, and reference types. Constant expressions can also add, subtract, and multiply.
-- **Refused with a `CompileError`:** SIMD, threads and shared memory, exceptions, tail calls, garbage collection, typed references, tables with an initial value, more than one memory, and 64-bit memory. V8 compiles these. It also takes a segment of elements whose type is a number, which WebAssembly forbids.
-- **Limits** on the size of modules are those of V8. The memory and step limits of the VM count for checking too.
-- A `vm` context gets a `WebAssembly` of its own, and one made with `contextCodeGeneration: { wasm: false }` refuses to compile.
-- A VM with WebAssembly can't be saved in a snapshot.
+This experimental API supports validation, compilation, instantiation and execution of a subset of WebAssembly, including module imports and exports. A context with `contextCodeGeneration: { wasm: false }` refuses compilation. A VM with WebAssembly enabled cannot be saved in a snapshot.
 
 ## Limits
 
@@ -567,7 +546,7 @@ export const systems = [{
 
 The output is Blood source. Add it to a Blood package, call `aot_step` from a function you `@export`, and build it for any target Blood supports. We've built it for macOS, iOS, Linux x64, and Wasm.
 
-Compile a whole script into a program of its own (**experimental**, not in a release yet):
+Compile a whole script into a standalone program (experimental):
 
 ```js
 // calc.js
@@ -596,7 +575,7 @@ blood build aot_program.main -o calc
 
 Keep the package name `aot_program`, and let `rev` name the commit that your `bloodjs` was built from: the program uses its code for printing numbers.
 
-- **What it takes:** a strict script of at most 8 KB, made of functions over numbers (inside them also constant objects of numbers), `const` numbers computed from them, and one `console.log(number)` at the end. The program prints standard ECMAScript number formatting, `-0` included.
+- **What it takes:** a strict script of at most 8 KB, made of functions over numbers (inside them also constant objects of numbers), `const` numbers computed from them, and one `console.log(number)` at the end. The program prints the numeric result, preserving `-0`.
 - **Anything else is refused:** the command says why, exits with code 1, and leaves the output file as it was. It never runs the script, in the VM or otherwise. To run it in the VM, call `bloodjs` without this option.
 - **Only for scripts you trust:** compiled programs have no program-wide step, memory, or time budget. Recursive helpers and private arrays of records have fixed limits described below. All modes of `--aot-program` refuse VM limits such as `--max-steps`. As shown here it takes only `-o`. You can add one of the two options below, `--fresh-node` or `--fresh-node-timed`, but not both.
 
@@ -615,9 +594,9 @@ console.log(sums.odd());   // 2500
 
 With this option **you promise what the compiler cannot see**. If any of it is not so, the program can print something else than the script would:
 
-- The script runs once, as a classic script (not a module), in a new Node process of its own. Nothing ran there before it, such as a `--require`, and nothing else looks at it or calls into it.
+- The input is a classic script that runs once in a fresh environment, with no preload scripts or external callers.
 - Its top-level names are private to it: nothing on the global object or in a wrapper has the same names.
-- `console` and `performance` are those of Node, and reading them or their `log` and `now` has no effect. The built-in prototypes are unchanged.
+- The host provides the usual `console` and `performance` objects. Reading them or their `log` and `now` properties has no side effects. The built-in prototypes are unchanged.
 
 The function that is called takes no arguments and computes one number from its own variables. The others are checked for syntax but left out. The script can have at most 64 KB. Loops can run forever outside the private array cases with work limits described below.
 
@@ -625,7 +604,7 @@ Loops can be `for`, `while`, and `do`, also without an end of their own, as in `
 
 Local arrays of numbers can be filled in a counted loop, several at once. Outside the private recursive numeric array case below, each numeric array index needs a proof that the element exists. The compiler finds it by following the integers that variables and array elements can hold, through arithmetic, conditions, and loops. So `a[b[i]]` compiles if everything that is ever stored in `b` is an index of `a`.
 
-The same proof decides how numbers are kept. A local variable or array is held in 64-bit integers if everything that is ever stored in it is an integer within 2^53 that is never `-0`. Counters, hashes, bit operations, and lookup tables then run without conversions. All others stay 64-bit floating point, as do those that are only ever read as such, so every result is the one that V8 gives.
+The same proof decides how numbers are kept. A local variable or array is held in 64-bit integers if everything that is ever stored in it is an integer within 2^53 that is never `-0`. Counters, hashes, bit operations, and lookup tables then run without conversions. All others stay 64-bit floating point, as do those that are only ever read as such.
 
 In either fresh mode, a method can keep one private `new Map()` with ASCII string keys and numeric values. It can make up to 65,536 `set` calls, read with `get(key) || fallback`, and use `forEach` to update one numeric accumulator from the value and key length. Replacing a value keeps its original insertion order.
 
@@ -685,11 +664,11 @@ console.error(performance.now() - start);  // some milliseconds
 You promise all of the above, and more:
 
 - The global `Error` and how it captures a stack are untouched, and nothing handles or watches uncaught exceptions.
-- `performance.now`, `console.log`, and `console.error` are Node's own, and looking them up has no effect.
-- Both output streams work. If stderr cannot be written, **the program stops there with an error, while Node goes on**.
+- The host supplies unmodified `performance.now`, `console.log` and `console.error`. Looking them up has no side effects.
+- Both output streams work. A failed write to stderr stops the compiled program with an error.
 - The clock of the system never goes back.
 
-The program differs from Node in two things you can see. `performance.now()` counts milliseconds from the start of the program, not of Node, and with another resolution, so only differences between two reads mean something. And for an uncaught `Error`, stderr gets `Error: ` and the message, without the place in the script and the stack. The exit code is 1, as in Node. The throw has to be `if (…) throw Error('text')` in a function.
+Use differences between `performance.now()` readings to measure elapsed milliseconds. The clock starts when the compiled program starts. An uncaught `Error` prints `Error: ` followed by its message to stderr and exits with code 1. The diagnostic omits the source location and stack. The supported form is `if (…) throw Error('text')` inside a function.
 
 The same recursion and private array limits apply in timed mode. Other loops can still run forever, so this too is **only for scripts you trust**. Use one of the two options, not both. `bloodjs` never tries the other, and each takes some scripts that the other refuses.
 
