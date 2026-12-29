@@ -35,7 +35,7 @@ for (const root of ['.', ...(list ? process.argv.slice(3) : [])]) {
       if (root === '.' && /\blocked_octets\b/.test(line)) {
         // Only construction, declaration and two scalar accesses. In
         // particular, a slice, reference or alias needs explicit review.
-        const allowed = file === 'shared_blocks.blood' &&
+        const allowed = file === 'src/shared_blocks.blood' &&
           ((fn === 'BlockBytes' && line.trim() === 'locked_octets: Vec<u8>') ||
            (['empty_slot', 'create_block', 'release_block'].includes(fn) &&
             /BlockBytes \{ locked_octets: (?:\[\]|std\.Vec\.filled\(maximum, 0u8\)) \}/.test(line)) ||
