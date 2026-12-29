@@ -4,8 +4,7 @@
 //   node benchmarks/run_compare.mjs [--passes 3] [--bloodjs ./bloodjs] [--jit ./bloodjs-jit]
 //
 // Engines take turns; each row keeps its fastest pass, which filters out other load on the machine.
-// The JIT and `--aot` rows come from benchmark programs of their own (jit/main.blood, src/bench.blood), which run
-// the same kernels from the same start for the same number of frames.
+// AOT kernels contribute only scores and checksums. There is no native AOT peer here.
 // Exits 1 if any engine's score or checksum differs from Node's.
 
 import { execFileSync } from "node:child_process";
@@ -85,7 +84,7 @@ function check(id, name, score, checksum) {
   }
 }
 const measured = new Set();
-const nativeRow = /^(JIT_ROW|aot)\s+(\S+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s+(true|false)\s+(\S+)\s+(\S+))?/;
+const nativeRow = /^(JIT_ROW)\s+(\S+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s+(true|false)\s+(\S+)\s+(\S+))?/;
 const aotNames = {
   aot_2000_homing_bullets: "2000_homing_bullets",
   aot_1000_boids_flocking: "1000_boids_flocking",
@@ -110,15 +109,16 @@ for (let pass = 0; pass < passes; pass++) {
     }
     console.error(`pass ${pass + 1}/${passes}: ${id}`);
   }
-  for (const line of execFileSync(bloodjs, ["--quick"], { encoding: "utf8" }).split("\n")) {
-    const m = line.match(nativeRow);
-    const name = m && aotNames[m[2]];
-    if (!name) continue;
-    keepFastest("bloodjs_aot", name, Number(m[3]));
+  const pending = new Set(Object.keys(aotNames));
+  for (const line of execFileSync(bloodjs, ["--quick", "--suite", "aot"], { encoding: "utf8" }).split("\n")) {
+    const id = line.match(/^aot\s+(\S+)/)?.[1];
+    if (!Object.hasOwn(aotNames, id)) continue;
+    if (!pending.delete(id)) throw new Error(`Duplicate AOT result: ${id}`);
     const state = line.match(/score=(\S+), checksum=(\S+)/);
-    check("bloodjs_aot", name, Number(state?.[1]), Number(state?.[2]));
-    measured.add("bloodjs_aot");
+    check("bloodjs_aot", aotNames[id], Number(state?.[1]), Number(state?.[2]));
   }
+  if (pending.size) throw new Error(`Missing AOT results: ${[...pending].join(", ")}`);
+  measured.add("bloodjs_aot");
   if (!existsSync(bloodjsJit)) continue;
   for (const line of execFileSync(bloodjsJit, [], { encoding: "utf8" }).split("\n")) {
     const m = line.match(nativeRow);
@@ -145,7 +145,6 @@ const geomean = (id, base) => {
 results.geomean = {
   vs_bloodjs_vm: Object.fromEntries(["quickjs_ng", "hermes", "jsc_nojit"].map((id) => [id, geomean(id, "bloodjs_vm")])),
   vs_bloodjs_jit: Object.fromEntries(["d8", "bun_jsc"].map((id) => [id, geomean(id, "bloodjs_jit")])),
-  vs_bloodjs_aot: Object.fromEntries(["d8", "bun_jsc"].map((id) => [id, geomean(id, "bloodjs_aot")])),
 };
 
 writeFileSync(resolve(here, "results.json"), JSON.stringify(results, null, 2) + "\n");

@@ -1,18 +1,18 @@
 # AOT scoreboard
 
+See [native coverage](../../README.md#aot-coverage). Speed comparisons require
+native AOT peers, identical inputs and independent verification of timed work.
+
 From the repository root, use Node 26.15.1 (V8 14.6), npm and the Blood toolchain
-pinned in `workspace.blood`. Node checks outputs and runs the tools. For V8
-timings [install verified standalone d8 15.8.62](../README.md) on Linux x64:
+pinned in `workspace.blood`. Node checks outputs and runs the tools.
 
 ```sh
 npm ci --prefix benchmarks/scoreboard --ignore-scripts --no-audit --no-fund
-D8=$(bash benchmarks/install-d8.sh) || exit 1
-export D8
 node --test benchmarks/scoreboard/score.test.mjs
 node benchmarks/scoreboard/score.mjs --smoke
 ```
 
-For a comparison, build once and run on the same quiet host. The smoke command
+To check the nine game kernels, build once. The smoke command
 exercises every case with one pair per engine. Omit `--smoke` for nine pairs.
 
 ```sh
@@ -27,10 +27,10 @@ tail -1 .cache/score.jsonl
 Require exit 0 **and** a final `complete` record with 40 rows. Failures stop
 the run; discard partial output. The first record identifies the platform,
 Node oracle, d8 version or reason for absence, pinned packages, compiler executable digest and native build. Each
-case records raw times, median, units and A/A noise by engine and mode. Keep
+native measurement records raw times, median, units and A/A noise by mode. Keep
 the JSONL with the checkout commit and build command. There is no pooled score.
-Without d8, output checks and native measurements still run. A mode with no
-measured engine has an empty object. No Node times enter the samples.
+Node and optional d8 check results. Their times are discarded. A mode
+without native samples has an empty object.
 
 ## What runs
 
@@ -43,7 +43,7 @@ the isolated Blood package live under `.work/` for the duration of a run.
 * **28 general programs.** Each script keeps the entire definition prefix
   of `general.js` verbatim and calls one `T` entry. The pinned integers come
   from the last field of each stock Node row. The AOT probe compiles the
-  entire one-shot script. A refusal on the shared prelude (`typeof` today)
+  entire one-shot script. A refusal on the shared prelude
   says nothing about which individual function bodies would compile alone.
 * **Three standalone library-based tools.** Each script embeds one whole
   published bundle, a minimal CommonJS shell and real input. It runs to
@@ -84,15 +84,16 @@ Requires a compiler supporting `--aot-program --fresh-node`. For example:
 node benchmarks/scoreboard/score.mjs --compiler ./.cache/score-bloodjs --fresh-native --native --smoke > .cache/fresh.jsonl
 ```
 
-`--fresh-native` replaces the legacy probe for all 28 general rows. Tools
-keep their probe and `--native` independently controls the nine kernels.
-Node, d8 and the compiler receive the same `script(name, false)` file. Each
+`--fresh-native` replaces the legacy probe for all 28 general rows. The three
+library probes still use `--aot`; their refusals say nothing about
+`--aot-program` support. `--native` independently controls the nine kernels.
+Node, the compiler and optional [d8](../README.md) receive the same `script(name, false)` file. Each
 successful emission builds in its own workspace with the repository pin
 and the engine copied by the conformance harness. Node and native run once
 before sampling. Node must match the fixture; native preflight and every
 timed process must match Node's exit status and raw stdout and stderr.
-Only `native-fresh` earns `fresh.native` times. General warm runs remain
-d8-only unless `--warm-native` is also set.
+Only `native-fresh` earns `fresh.native` times. General warm runs report
+no times unless `--warm-native` is also set and the evidence checks pass.
 
 Exit 1 with stderr starting `AOT_UNSUPPORTED:`, `AOT_UNCLASSIFIED:` or
 `AOT_SYNTAX:`, empty stdout and no artifact records `unsupported`,
@@ -114,8 +115,8 @@ and emission digests and the Blood version when built. Both costs are
 single wall-time observations in ms, even in a nine-round run. They exclude
 workspace setup and version checks. OS file caches may be warm. Smoke
 checks correctness and sampling with one pair per engine; it cannot
-establish performance or build-time stability. Compare execution costs
-per row only; never extrapolate an overall speedup from the supported subset.
+establish performance or build-time stability. Verify equivalent work
+independently before comparing execution times.
 
 ## Optional warm native general programs
 
@@ -136,7 +137,7 @@ fixture bytes including LF and write only one finite positive decimal
 ns/call value with LF to stderr. Samples convert that value to µs/call.
 
 Output parity alone earns `work-unverified`. Native runs once for preflight;
-its time is discarded. Only d8 gets samples. Optional `--warm-export`
+its time is discarded. Optional `--warm-export`
 creates a new directory with `<name>/script.cjs` and `<name>/program` for
 each built candidate. Keep the JSONL with their SHA-256 digests.
 

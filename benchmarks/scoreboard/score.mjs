@@ -83,14 +83,16 @@ export function summarize(times) {
 }
 
 export function sample(suite, name, mode, commands, rounds, reference) {
-  const samples = Object.fromEntries(Object.keys(commands).map(engine => [engine, []]));
+  const native = [];
   for (let i = 0; i < rounds; i++) {
     const order = Object.keys(commands);
     if (i % 2) order.reverse();
-    for (const engine of [...order, ...order.toReversed()])
-      samples[engine].push(measure(commands[engine], suite, name, mode, reference));
+    for (const engine of [...order, ...order.toReversed()]) {
+      const time = measure(commands[engine], suite, name, mode, reference);
+      if (engine === 'native') native.push(time);
+    }
   }
-  return Object.fromEntries(Object.entries(samples).map(([engine, times]) => [engine, summarize(times)]));
+  return native.length ? {native: summarize(native)} : {};
 }
 
 // d8's console.error adds a prefix. Preserve the guest source and its raw
