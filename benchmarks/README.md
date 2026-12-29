@@ -1,7 +1,8 @@
 # BloodJS benchmarks
 
 Use Node 26.15.1 (V8 14.6.202.34-node.59) to drive the tools and check results.
-All new V8 speed comparisons use **standalone d8 15.8.62** on Linux x86-64.
+For JIT comparisons with V8, use **standalone d8 15.8.62** on Linux x86-64.
+For AOT, see [native coverage](../README.md#aot-coverage).
 From the repository root:
 
 ```sh
@@ -15,7 +16,7 @@ extracting a fresh directory. CI caches only the zip by digest. Keep `d8`,
 `snapshot_blob.bin` and `icudtl.dat` together; the runners verify all three
 and check `version()`. A wrong installation fails. With `D8` unset or on other
 platforms, multi-engine runs report the absence and omit V8 timings and ratios.
-The Wasm comparison requires d8. Node never supplies a speed sample.
+The Wasm score check requires d8. Node never supplies a speed sample.
 In new `results.json` artifacts, `oracle` identifies Node, `d8` records the
 shell version and digest or the reason for absence, and `engines.d8` holds
 the timings. Pulse host benchmarks have their own runtime requirements.
@@ -28,7 +29,7 @@ The [Benchmarks workflow](../.github/workflows/bench.yml) runs on GitHub's own s
 
 | Script | What it measures |
 |---|---|
-| `node benchmarks/run_compare.mjs --passes 6` | Tables 1 to 3. Writes [`results.json`](results.json). |
+| `node benchmarks/run_compare.mjs --passes 6` | VM and JIT workloads (tables 1 and 2). Writes `results.json`. |
 | `node benchmarks/call_tiers.mjs VM,./bloodjs,--jitless,--jit-stats Native,./bloodjs,--jit-stats` | One million method calls. Rotate fresh processes, time the guest, and check the result and tier counters on every run. Includes compilation during the measured loop. |
 | `node benchmarks/general_tiers.mjs ./bloodjs` | All 28 ordinary programs against d8 and the interpreter. Reports medians, the geometric mean of time ratios and per-program JIT coverage. Includes fallbacks. |
 | `node benchmarks/general_tiers.mjs ./bloodjs benchmarks/json_parse.js` | Parse records, nested values, numbers, escaped Unicode strings, and records with a reviver. Each process serializes its inputs once before warmup. Each timed call parses one string and reads part of the result. |
@@ -36,7 +37,7 @@ The [Benchmarks workflow](../.github/workflows/bench.yml) runs on GitHub's own s
 | `node benchmarks/run_big_program.mjs` | [A big program](#a-big-program) of many small functions, against QuickJS-NG. |
 | `bloodjs --max-steps 2000000000 benchmarks/game_tick.js`, and the same file in `qjs` | [A whole game tick](#a-whole-game-tick), against QuickJS-NG. |
 | `node benchmarks/run_sandbox.mjs [path/to/quickjs-wasi]` | Sandbox start-up and one host call, against QuickJS-WASI. |
-| `node benchmarks/run_wasm_aot.mjs` | Table 5. |
+| `node benchmarks/run_wasm_aot.mjs` | Checks that Wasm and JavaScript scores after five frames match Node’s result. |
 | `node benchmarks/run_cold_start.mjs` | Cold start of the native binary. |
 | `bloodjs --quick --suite sandbox` | `Promise.all` fan-out and snapshot round trip. |
 
@@ -60,7 +61,7 @@ Five programs exercise short-lived records, tuples, inlined updates and rest arg
 
 ## How the engines are compared
 
-The BloodJS VM and all other engines run the same file, [`zomi_workloads.js`](zomi_workloads.js), unchanged. The JIT and `--aot` rows come from benchmark programs of their own, which run the same kernels from the same start. The engines take turns for several passes (six for the tables below), and each row keeps its fastest pass, which filters out other load on the machine.
+The BloodJS VM and the other interpreters run [`zomi_workloads.js`](zomi_workloads.js) unchanged. The JIT runs the same kernels from the same start in a separate benchmark program. The engines take turns for several passes (six for the tables below), and each row keeps its fastest pass, which filters out other load on the machine.
 
 The first nine workloads are games that change as they run, and some frames cost more than others. So every engine times the same ones: the first 60, 300, or 600 frames of a fresh game, again and again.
 
@@ -189,25 +190,9 @@ What to know before you quote these:
 - **These are the kernels the JIT was built for.** It handles numeric loops over typed arrays. `json_roundtrip_100` and `oop_gc_churn_500` are missing because it can't compile them.
 - **`fib_28` measures a shortcut.** For `f(n - 1) + f(n - 2)`, the JIT turns the second recursive call into a loop. Change the function to `f(n - 1) + f(n - 2) + 1` and the lead over Bun, about 18×, is gone: the JIT then takes 1,487 µs and Bun 1,256 µs.
 
-## 3. `--aot` against V8 and JSC with their JITs on
+## 3. AOT correctness
 
-Like the JIT, `--aot` computes in 64-bit floats and runs independent loops four iterations at a time.
-
-| Workload | BloodJS `--aot` | Node V8 | Bun JSC | vs V8 | vs Bun |
-|---|---:|---:|---:|---:|---:|
-| `step_50` | 0.26 | 2.76 | 1.79 | 10.62× | 6.88× |
-| `step_500` | 2.39 | 25.62 | 18.03 | 10.72× | 7.54× |
-| `step_5000` | 25.18 | 236.73 | 172.74 | 9.40× | 6.86× |
-| `2000_homing_bullets` | 12.08 | 47.14 | 67.45 | 3.90× | 5.58× |
-| `1000_boids_flocking` | 255.69 | 370.79 | 337.42 | 1.45× | 1.32× |
-| `500_enemies_chase` | 7.35 | 9.07 | 14.87 | 1.23× | 2.02× |
-| `5000_particles_pool` | 12.22 | 22.46 | 22.28 | 1.84× | 1.82× |
-| `64_pvp_bots_ai` | 3.97 | 9.08 | 6.22 | 2.29× | 1.57× |
-| `tail_soa_1000` | 3.28 | 10.88 | 9.77 | 3.32× | 2.98× |
-| **Geomean** | | | | **3.61×** | **3.29×** |
-| **Rows won** | | | | 9/9 | 9/9 |
-
-Up to 0.3.0, `--aot` computed in 32-bit floats and could give different results from JavaScript.
+The [scoreboard](scoreboard/README.md#optional-fresh-native-general-programs) checks native programs against Node. Matching output alone cannot show whether the same work ran inside each timer. We omit AOT speed comparisons pending independent verification.
 
 ## 4. Sandbox
 
@@ -233,35 +218,15 @@ Native build, against the version before. Medians of five runs:
 
 An empty process takes 0.8 ms of each cold start. Version 0.5.0 is slower than 0.4.0 here because it has more built-ins to set up and to save.
 
-## 5. `--aot` compiled to Wasm
-
-The historical table used one Node 22 process. The current script runs both Wasm and JavaScript inside one standalone d8 process. Both scores after 5 frames must match Node's result.
-
-| Workload | V8 JIT | Wasm `--aot` | Ratio |
-|---|---:|---:|---:|
-| `step_50` | 2.63 | 0.65 | 4.03× |
-| `step_500` | 45.16 | 8.03 | 5.63× |
-| `step_5000` | 234.35 | 58.03 | 4.04× |
-| `2000_homing_bullets` | 71.26 | 32.72 | 2.18× |
-| `1000_boids_flocking` | 607.53 | 502.29 | 1.21× |
-| `500_enemies_chase` | 9.51 | 8.42 | 1.13× |
-| `5000_particles_pool` | 37.65 | 18.79 | 2.00× |
-| `64_pvp_bots_ai` | 12.99 | 8.80 | 1.48× |
-| `tail_soa_1000` | 13.77 | 6.78 | 2.03× |
-| **Geomean** | | | **2.28×** |
-| **Rows won** | | | 9/9 |
-
-[`cf-worker/`](../cf-worker/) runs the same comparison inside Cloudflare Workers. We haven't published numbers from there.
-
 ## Corrections
 
 Earlier versions of this page and the v0.2.0 release notes made claims that didn't hold up:
 
 - **"Exact numerical parity across all engines"** was false. The published VM gave a different result from Node on 14 of 19 workloads. That's now fixed and checked on every run.
-- **"17/17 against V8"** depended on JIT and AOT templates that matched the benchmark's own variable names in `1000_boids_flocking`, `64_pvp_bots_ai`, and `tail_soa_1000`. Renaming a variable lost the speedup. The templates are gone. Without them, the JIT is about as fast as V8 on the first and 1.5× to 2.5× faster on the other two.
+- **Earlier JIT results** depended on templates that matched the benchmark's own variable names in `1000_boids_flocking`, `64_pvp_bots_ai`, and `tail_soa_1000`. Renaming a variable lost the speedup. The templates are gone. Without them, the JIT is about as fast as V8 on the first and 1.5× to 2.5× faster on the other two.
 - **"58×", "189×", and "216×" faster than QuickJS-WASI** mostly measured starting a Worker for QuickJS and none for BloodJS.
 - **"80.3× on 291 real scripts, 291/291 parity"** used private scripts and mock tools. Of the 291, 232 finished in both engines and matched. The other 59 failed in both and were counted as matches.
 - **Psychoscript numbers** were removed, because nothing in this repo reproduces them.
 - **The tables for 0.2.0 and 0.3.0** let each engine time different frames of the games, and some frames cost more than others. The `--aot` rows also started from other positions. Every engine now times the same frames. Those tables came from a Mac, so their numbers can't be compared with these.
 - **"Hermes 0.13"**: the binary in that release reports version 0.12.0, so we name both.
-- **`--aot` "7.2× faster than V8"** (0.3.0) was measured with 32-bit math that could change results. The exact compiler is 3.6× faster on the machine above.
+- **Through 0.3.0**, `--aot` used 32-bit floats and could give different results from JavaScript. It now uses 64-bit floats.

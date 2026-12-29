@@ -203,22 +203,21 @@ Native Blood embedders can wrap a script or a longer session in `bloodjs_jit.run
 
 ## Benchmarks
 
-Measured on rented Linux x86-64 machines (4 cores of an AMD EPYC). All engines run the same files and produce identical results (verified against V8).
+### AOT coverage
+
+At `ed52004` on Linux x86-64, `--aot-program --fresh-node` compiled **28/28** unchanged [ordinary programs](benchmarks/general.js) to native executables. All 28 produced the same output as V8. The separate `--aot` library probes compiled **0/3** (Acorn, Marked and TypeScript). We’ll report comparative timings once we [verify the work performed](benchmarks/scoreboard/README.md#optional-warm-native-general-programs).
 
 ### 28 ordinary programs vs. V8 15.8 and QuickJS-NG 0.19
 
-[`benchmarks/general.js`](benchmarks/general.js) covers 28 ordinary JavaScript programs (parsers, sorting, maps, classes, strings, regex, generators, trees, and numeric loops). V8 timings use standalone `d8` 15.8.62; lower AOT/JIT ratios mean less time than V8:
+The JIT and VM measurements used Linux x86-64 machines (4 cores of an AMD EPYC). The engines ran the same programs and matched V8’s results. JIT ratios below 1 mean less time than standalone `d8` 15.8.62.
 
 | BloodJS tier | Baseline | Geometric mean | Programs won | Notes |
 |---|---|---:|---:|---|
-| **AOT** (`--aot-program`, warm) | V8 15.8 (`d8`) | **0.355×** (**2.82× faster**) | **26 / 28** | 9 paired rounds (`759e2d4`); only `vm_interpreter` (1.27×) and `heap_queue` (1.17×) trail |
-| **AOT** (`--aot-program`, cold start) | V8 15.8 (`d8`) | **0.165×** (**6.07× faster**) | **28 / 28** | Whole process from start to exit, 9 paired rounds (`759e2d4`) |
 | **JIT** (units on, 20 warmups) | V8 15.8 (`d8`) | **0.82×** (**1.22× faster**) | — | 3 alternating rounds (`d3039e1`); **0.94×** if `destructure_spread` (0.02×) is capped at 1×; 8 of 28 still >1.5× |
 | **JIT** (units on, 1,000 warmups) | V8 15.8 (`d8`) | **0.89×** (**1.12× faster**) | — | 3 alternating rounds (`d3039e1`); **1.02×** if `destructure_spread` is capped at 1×; 11 of 28 still >1.5× |
 | **VM** (`--jitless`, no JIT) | QuickJS-NG 0.19.0 | **1.85× faster** | **28 / 28** | 36 paired rounds (`e0d6848`, 95% CI 1.83–1.86×); closest: `spectral_norm` (1.06×), `classes` & `dictionary` (1.15×) |
 
 - **Caveats for the JIT:** whole-function compilation is on by default on ARM64 and Linux x86-64 (AVX2/BMI1/BMI2/FMA/LZCNT), but only without a step budget (`--unlimited` on the CLI). With a step limit, scripts stay in the interpreter (3.58× / 4.31× V8's time on the 28 programs). The largest remaining JIT gaps against V8 15.8 are `generators`, `expression_parser`, `linked_list`, `regex_scan`, and `matmul_nested_arrays`.
-- **Caveats for AOT:** all 28 small benchmark programs compile natively, but large real-world libraries (Marked, Acorn, TypeScript) are still refused by `--aot-program`.
 - **VM startup:** deferred compilation for plain and arrow functions in uncached scripts cut jitless startup time by **24.5%** on Vue (13.1 → 9.9 ms) and **25.7%** on ReactDOM (13.6 → 10.1 ms) on Linux x86-64 (`e833e50`, 60 paired rounds).
 
 ### Game workloads (v0.5.0)

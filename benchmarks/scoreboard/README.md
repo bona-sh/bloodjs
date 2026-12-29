@@ -1,18 +1,18 @@
 # AOT scoreboard
 
+See [native coverage](../../README.md#aot-coverage). Matching output alone
+does not establish that two engines timed equivalent work.
+
 From the repository root, use Node 26.15.1 (V8 14.6), npm and the Blood toolchain
-pinned in `workspace.blood`. Node checks outputs and runs the tools. For V8
-timings [install verified standalone d8 15.8.62](../README.md) on Linux x64:
+pinned in `workspace.blood`. Node checks outputs and runs the tools.
 
 ```sh
 npm ci --prefix benchmarks/scoreboard --ignore-scripts --no-audit --no-fund
-D8=$(bash benchmarks/install-d8.sh) || exit 1
-export D8
 node --test benchmarks/scoreboard/score.test.mjs
 node benchmarks/scoreboard/score.mjs --smoke
 ```
 
-For a comparison, build once and run on the same quiet host. The smoke command
+To check the nine game kernels, build once. The smoke command
 exercises every case with one pair per engine. Omit `--smoke` for nine pairs.
 
 ```sh
@@ -43,7 +43,7 @@ the isolated Blood package live under `.work/` for the duration of a run.
 * **28 general programs.** Each script keeps the entire definition prefix
   of `general.js` verbatim and calls one `T` entry. The pinned integers come
   from the last field of each stock Node row. The AOT probe compiles the
-  entire one-shot script. A refusal on the shared prelude (`typeof` today)
+  entire one-shot script. A refusal on the shared prelude
   says nothing about which individual function bodies would compile alone.
 * **Three standalone library-based tools.** Each script embeds one whole
   published bundle, a minimal CommonJS shell and real input. It runs to
@@ -86,7 +86,7 @@ node benchmarks/scoreboard/score.mjs --compiler ./.cache/score-bloodjs --fresh-n
 
 `--fresh-native` replaces the legacy probe for all 28 general rows. Tools
 keep their probe and `--native` independently controls the nine kernels.
-Node, d8 and the compiler receive the same `script(name, false)` file. Each
+Node, the compiler and optional [d8](../README.md) receive the same `script(name, false)` file. Each
 successful emission builds in its own workspace with the repository pin
 and the engine copied by the conformance harness. Node and native run once
 before sampling. Node must match the fixture; native preflight and every
@@ -114,8 +114,8 @@ and emission digests and the Blood version when built. Both costs are
 single wall-time observations in ms, even in a nine-round run. They exclude
 workspace setup and version checks. OS file caches may be warm. Smoke
 checks correctness and sampling with one pair per engine; it cannot
-establish performance or build-time stability. Compare execution costs
-per row only; never extrapolate an overall speedup from the supported subset.
+establish performance or build-time stability. Verify equivalent work
+independently before comparing execution times.
 
 ## Optional warm native general programs
 
