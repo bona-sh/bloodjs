@@ -11,6 +11,9 @@ const expected = new Set([
   'warning unwired_export bloodjs.Vm.capture_call_sites',
   'warning unwired_export bloodjs.Vm.compile_source_module',
   'warning unwired_export bloodjs.Vm.module_evaluate',
+  'warning unwired_export bloodjs.Vm.cover_start',
+  'warning unwired_export bloodjs.Vm.cover_stop',
+  'warning unwired_export bloodjs.Vm.cover_take',
   // Pulse's worker serializer marks both ends of a copied shared buffer.
   'warning unwired_export bloodjs.Vm.mark_worker_buffer',
   // Embedder opt-in and exact-range writes without lending shared storage.
