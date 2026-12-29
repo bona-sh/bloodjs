@@ -1,0 +1,151 @@
+namespace bloodjs
+
+// Separate from the block byte budget: bounded preallocated group slots
+// and a per-VM charge for each live wait. Order in the vector is FIFO
+// within each (block generation, byte address), independent of view width.
+priv const WAIT_LIMIT: u64 = 256u64
+priv const WAIT_BYTES: u64 = 128u64
+priv const WAIT_SLICE: u64 = 10_000_000u64
+
+priv linear struct BlockWaiter {
+    id: BlockId
+    at: u64
+    ticket: u64
+    flag: std.sync.Shared<std.sync.WaitFlag>
+}
+
+priv fn release_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move flag) { move f => f.close() }
+}
+
+priv fn retire_waiter(move w: BlockWaiter) {
+    let BlockWaiter { id, at, ticket, flag } = move w
+    release_flag(move flag)
+}
+
+priv fn release_group(move group: std.sync.Shared<std.sync.Mutex<BlockGroup>>) {
+    std.sync.Shared.release_mutex_with(move group) { move state =>
+        let BlockGroup { slots, free, available, queue, serial } = move state
+        assert queue.is_empty()
+        queue.drain_with(retire_waiter)
+    }
+}
+
+// None: quota exhausted. Zero: comparison failed. Otherwise the ticket
+// remains unique even if notification beats the first park.
+priv fn enqueue_wait(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: BlockId, at: u64, width: u64,
+    expected: u64, flag: std.sync.Shared<std.sync.WaitFlag>) -> Option<u64> {
+    std.sync.Shared.with_mutex<BlockGroup, Option<u64>>(group) { mut g =>
+        if locked_access(mut g, id, at, width, NAT_AT_LOAD, 0u64, 0u64) != expected { return .Some(0u64) }
+        if g.queue.len() == WAIT_LIMIT || g.serial == std.u64.MAX { return .None }
+        g.serial += 1u64
+        g.queue.push(BlockWaiter { id, at, ticket: g.serial, flag: flag.share() })
+        .Some(g.serial)
+    }
+}
+
+// Only the owner can withdraw. If absent, notify already won, even if
+// the notifier has yet to signal the flag. Retire outside the mutex.
+priv fn withdraw_wait(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, ticket: u64) -> bool {
+    let removed = std.sync.Shared.with_mutex<BlockGroup, Option<BlockWaiter>>(group) { mut g =>
+        for i in 0u64..g.queue.len() {
+            if g.queue[i].ticket == ticket { return g.queue.try_remove(i) }
+        }
+        .None
+    }
+    match move removed {
+        .Some(w) => { retire_waiter(move w); true },
+        .None => false,
+    }
+}
+
+// Takes at most `count` waiters of one address out of the queue, the
+// longest waiting first. From here on their waits end with "ok".
+priv fn take_waiters(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: BlockId, at: u64, count: u64) -> Vec<BlockWaiter> {
+    // Room for all of them before the lock is taken
+    let ready: Vec<BlockWaiter> = Vec.with_capacity(std.num.min(count, WAIT_LIMIT))
+    std.sync.Shared.with_mutex<BlockGroup, ()>(group) { mut g =>
+        let keep = 0u64
+        for i in 0u64..g.queue.len() {
+            if i - keep < count && g.queue[i].id.slot == id.slot && g.queue[i].id.generation == id.generation && g.queue[i].at == at { continue }
+            if keep != i { g.queue.swap(keep, i) }
+            keep += 1u64
+        }
+        while g.queue.len() > keep {
+            let .Some(w) = g.queue.try_pop() else { assert false }
+            ready.push(move w)
+        }
+    }
+    // The swaps keep the order of those that stay, not of those that leave
+    let n = ready.len()
+    for i in 0u64..n {
+        let first = i
+        for j in i + 1u64..n { if ready[j].ticket < ready[first].ticket { first = j } }
+        if first != i { ready.swap(i, first) }
+    }
+    move ready
+}
+
+priv fn notify_waiters(group: std.sync.Shared<std.sync.Mutex<BlockGroup>>, id: BlockId, at: u64, count: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    let ready = take_waiters(group, id, at, count)
+    let woken = ready.len()
+    ready.drain_with() { move w =>
+        std.sync.Shared.with(w.flag) { f => f.notify_all() }
+        retire_waiter(move w)
+    }
+    woken
+}
+
+// How long the next sleep may last, None once the wait has timed out. An
+// interrupt, a cancelled scope and the limits of the VM fail.
+priv fn wait_slice(mut vm: Vm, start: u64, timeout: f64) -> Option<u64> fails { JsError } {
+    charge_steps(mut vm, 0u64)?
+    if std.tasks.scope_cancelled() { fail js_runtime_err(vm.interrupt_msg) }
+    let now = std.perf.now_ns()
+    if vm.deadline_ns != 0u64 && now >= vm.deadline_ns { fail JsError.TimeoutExceeded { limit_ms: vm.deadline_ms } }
+    let left = timeout * 1_000_000.0 - (now - start).to_f64()
+    if left <= 0.0 { return .None }
+    // Also for NaN and Infinity, which wait without end
+    let ns = if left < WAIT_SLICE.to_f64() { std.num.max(1u64, left.to_u64()) } else { WAIT_SLICE }
+    .Some(if vm.deadline_ns != 0u64 { std.num.min(ns, vm.deadline_ns - now) } else { ns })
+}
+
+// Sleeps until notified (true) or timed out (false). Whoever takes the
+// entry out of the queue decides which, whatever ended the sleep.
+priv fn sleep_queued(mut vm: Vm, ticket: u64, flag: std.sync.Shared<std.sync.WaitFlag>, start: u64, timeout: f64) -> bool fails { JsError } {
+    let ended = try sleep_slices(mut vm, flag, start, timeout)
+    if ended is .Ok(true) { return true }
+    let mine = group_call<bool>(vm.block_key) { mut g => withdraw_wait(g, ticket) }
+    if !mine { return true }
+    ended?
+}
+
+priv fn flag_wait(flag: std.sync.Shared<std.sync.WaitFlag>, ns: u64) -> bool {
+    std.sync.Shared.with(flag) { f => f.wait_cancel(.Some(ns)) }
+}
+
+priv fn sleep_slices(mut vm: Vm, flag: std.sync.Shared<std.sync.WaitFlag>, start: u64, timeout: f64) -> bool fails { JsError } {
+    loop {
+        let .Some(ns) = wait_slice(mut vm, start, timeout)? else { return false }
+        if flag_wait(flag, ns) { return true }
+    }
+}
+
+priv fn queue_flag(key: u64, id: BlockId, at: u64, width: u64, expected: u64, flag: std.sync.Shared<std.sync.WaitFlag>) -> Option<u64> {
+    group_call<Option<u64>>(key) { mut g => enqueue_wait(g, id, at, width, expected, flag) }
+}
+
+priv fn wait_block(mut vm: Vm, store: u64, at: u64, width: u64, expected: u64, timeout: f64) -> str fails { JsError } {
+    if !vm.may_wait { fail vm_throw_type_err(mut vm, "Atomics.wait cannot be called in this context") }
+    let id = vm.blocks[as_id(store).to_u64()].id
+    vm.charge_mem(WAIT_BYTES)?
+    defer release_mem(mut vm, WAIT_BYTES)
+    let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer release_flag(move flag)
+    let start = std.perf.now_ns()
+    let queued = queue_flag(vm.block_key, id, at, width, expected, flag)
+    let .Some(ticket) = queued else { fail js_runtime_err("shared waiter quota exceeded") }
+    if ticket == 0u64 { return "not-equal" }
+    if sleep_queued(mut vm, ticket, flag, start, timeout)? { "ok" } else { "timed-out" }
+}
