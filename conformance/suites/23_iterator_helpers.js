@@ -87,9 +87,9 @@ export default {
         Iterator.prototype.isPrototypeOf(new Map().keys()), Object.getPrototypeOf(Object.getPrototypeOf([].values())) === Iterator.prototype];`),
     T("names_and_lengths", `
       const names = ["map", "filter", "flatMap", "take", "drop", "reduce", "toArray", "forEach", "some", "every", "find"];
-      // Node 26.15.1 lacks both proposals. Blood's own regression requires the extended list.
+      // Node 26.15.1 lacks these proposals. Blood's own regression requires the extended list.
       const proto = Iterator.prototype, actual = Object.getOwnPropertyNames(proto).sort();
-      const common = ["constructor", ...names].sort(), extensions = ["includes", "join"];
+      const common = ["constructor", ...names].sort(), extensions = ["chunks", "includes", "join", "windows"];
       const exact = (expected) => actual.length === expected.length && expected.every((n, i) => actual[i] === n);
       if (!exact(common)) {
         if (!exact([...common, ...extensions].sort())) throw new Error("Unexpected Iterator.prototype names: " + actual);
