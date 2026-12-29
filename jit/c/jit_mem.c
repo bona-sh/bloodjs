@@ -594,11 +594,11 @@ int32_t bjs_jit_x64_units(void) {
 #endif
 }
 
-// Whether a write to one word of a record leaves alone what was read from its other words: off, unless
-// BLOODJS_HEADER_WORDS is 1.
+// Whether a write to one word of a record leaves alone what was read from its other words: on by default,
+// off when BLOODJS_HEADER_WORDS is 0.
 int32_t bjs_jit_header_words(void) {
     const char *s = getenv("BLOODJS_HEADER_WORDS");
-    return s && strcmp(s, "1") == 0;
+    return !s || strcmp(s, "0") != 0;
 }
 
 int32_t bjs_jit_trace(void) { return getenv("JIT_TRACE") != NULL; }
