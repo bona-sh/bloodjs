@@ -12,7 +12,7 @@ priv fn run_vm_script(mut vm: Vm, name: str, src: str) -> u64 fails { JsError } 
     defer vm.temp_roots.truncate(mark)
     let none: [str; 0] = []
     let m: ModuleBytecode = load_code(mut vm, CODE_VM_SCRIPT, name, none, src, false, [])?
-    let cid: u32 = link_entry(mut vm, m)?
+    let cid: u32 = link_entry_mut(mut vm, mut m)?
     run_entry(mut vm, cid)?
 }
 
@@ -428,4 +428,193 @@ test "deferred: code cache, debugger, snapshot, and JIT safety" {
     assert !vm_j.jit_never(hot_pid)
     assert live_kept_units(vm_j) == 0u64
     assert gc_check(mut vm_j) == 0u64
+}
+
+test "deferred: KeptUnit ownership prevents leak on unlinked/OOM and UAF/ABA on link_entry retry" {
+    let none: [str; 0] = []
+
+    // 1) Unlinked `load_code` never installs or leaks a KeptUnit; read-only `link_entry` rejects deferred module
+    let vm1: Vm = deferred_vm(false)
+    let m1: ModuleBytecode = load_code(mut vm1, CODE_VM_SCRIPT, "unused.js", none, "function orphan(x) { return x + 1; }", false, [])?
+    assert !m1.kept.is_empty()
+    assert live_kept_units(vm1) == 0u64
+    let ro_err: Result<u32, JsError> = try link_entry(mut vm1, m1)
+    assert ro_err is .Err(JsError.BadBytecode { .. })
+    assert live_kept_units(vm1) == 0u64
+    assert gc_check(mut vm1) == 0u64
+
+    // 2) Early `link_closure_mut` OOM (before `link_module_ids_mut`) keeps `m.kept` intact and leaks nothing
+    let vm2: Vm = deferred_vm(false)
+    let m2: ModuleBytecode = load_code(mut vm2, CODE_VM_SCRIPT, "early_oom.js", none, "globalThis.triple = function triple(x) { return x * 3; };", false, [])?
+    assert !m2.kept.is_empty()
+    vm2.memory_limit = vm2.memory_used + 16u64
+    let early_err: Result<u32, JsError> = try link_closure_mut(mut vm2, mut m2)
+    assert early_err is .Err(JsError.MemoryLimitExceeded { .. })
+    assert !m2.kept.is_empty()
+    assert live_kept_units(vm2) == 0u64
+    assert gc_check(mut vm2) == 0u64
+    vm2.memory_limit = 0u64
+    let cid2: u32 = link_entry_mut(mut vm2, mut m2)?
+    let _ = run_entry(mut vm2, cid2)?
+    let r2: u64 = vm2.eval("r2.js", "triple(14)")?
+    assert vm2.val_to_str(r2) == "42"
+    assert live_kept_units(vm2) == 0u64
+    assert gc_check(mut vm2) == 0u64
+
+    // 3) `link_entry_mut` retry after idle `MemoryLimitExceeded` keeps `KeptUnit` valid (no UAF/ABA)
+    let vm3: Vm = deferred_vm(false)
+    let m3: ModuleBytecode = load_code(mut vm3, CODE_VM_SCRIPT, "retry.js", none, "globalThis.fnA = (x) => x + 100; globalThis.fnB = (y) => y * 7;", false, [])?
+    assert !m3.kept.is_empty()
+    let _ = vm3.eval("garb.js", "new Array(4000).fill(1)")?
+    let _ = vm3.eval("last.js", "({})")?
+    assert vm3.gc_held.len() >= 2u64
+    vm3.code_loaded = 0u64
+    // Tight limit: first `link_closure_mut` fails because `gc_held` pins the 4000-element array;
+    // `link_entry_mut` runs `keep_held(1); collect_unused()` and retries cleanly with the same `m3`.
+    vm3.memory_limit = vm3.memory_used + 512u64
+    let cid3: u32 = link_entry_mut(mut vm3, mut m3)?
+    assert vm3.gc_held.len() == 1u64
+    vm3.memory_limit = 0u64
+    let _ = run_entry(mut vm3, cid3)?
+    assert live_kept_units(vm3) == 1u64
+    assert deferred_proto_count(vm3) == 2u64
+    // Load another deferred script (would reuse slot 0 under ABA corruption)
+    let _ = run_vm_script(mut vm3, "second.js", "globalThis.fnC = (z) => z + 1000;")?
+    assert live_kept_units(vm3) == 2u64
+    let r3: u64 = vm3.eval("call3.js", "fnA(23) + fnB(6) + fnC(5)")?
+    assert vm3.val_to_str(r3) == "1170"
+    assert live_kept_units(vm3) == 0u64
+    assert gc_check(mut vm3) == 0u64
+}
+
+test "deferred: failed compile_later_fn on class does not leak compiler flags to sibling or retry" {
+    let src: str = """
+        class Base { constructor(v) { this.v = v; } }
+        globalThis.withDerived = function withDerived(x) {
+            class Sub extends Base {
+                extra = 5;
+                constructor(v) { let prep = v + 1; super(prep); }
+            }
+            const o = new Sub(x);
+            return o.v + o.extra;
+        };
+        globalThis.withPlain = function withPlain(x) {
+            class Box {
+                extra = 3;
+                constructor(v) { this.v = v; }
+            }
+            const o = new Box(x);
+            return o.v + o.extra;
+        };
+        globalThis.sibling = function sibling(n) {
+            // Sloppy mode + non-constructor: leaked `class_ctor`, `ctor_fields`, `guard_this`, or `in_class` breaks this!
+            return (this === globalThis) ? (n * 2 + 1) : -1;
+        };
+    """
+    let failed_derived: u64 = 0u64
+    let failed_plain: u64 = 0u64
+    let avail: u64 = 600u64
+    while avail <= 4200u64 {
+        // Test failing inside `withDerived` (sets `class_ctor`, `guard_this`, `in_class`)
+        let vm1: Vm = deferred_vm(false)
+        vm1.sloppy_scripts = true
+        let _ = run_vm_script(mut vm1, "cls1.js", src)?
+        let d_val: u64 = vm1.eval("gd.js", "withDerived")?
+        let d_pid: u64 = vm1.closures[as_id(d_val).to_u64()].proto_id.to_u64()
+        let saved1: u64 = vm1.native_stack
+        vm1.native_stack = vm1.native_used + avail
+        let res1: Result<(), JsError> = try compile_deferred(mut vm1, d_pid)
+        vm1.native_stack = saved1
+        if res1.is_err() {
+            failed_derived += 1u64
+            let sib: u64 = vm1.eval("s1.js", "sibling(20)")?
+            assert vm1.val_to_str(sib) == "41"
+            let retried: u64 = vm1.eval("r1.js", "withDerived(10) + withPlain(10)")?
+            assert vm1.val_to_str(retried) == "29"
+            assert live_kept_units(vm1) == 0u64
+            assert gc_check(mut vm1) == 0u64
+        }
+
+        // Test failing inside `withPlain` (sets `class_ctor`, `ctor_fields`, `in_class`)
+        let vm2: Vm = deferred_vm(false)
+        vm2.sloppy_scripts = true
+        let _ = run_vm_script(mut vm2, "cls2.js", src)?
+        let p_val: u64 = vm2.eval("gp.js", "withPlain")?
+        let p_pid: u64 = vm2.closures[as_id(p_val).to_u64()].proto_id.to_u64()
+        let saved2: u64 = vm2.native_stack
+        vm2.native_stack = vm2.native_used + avail
+        let res2: Result<(), JsError> = try compile_deferred(mut vm2, p_pid)
+        vm2.native_stack = saved2
+        if res2.is_err() {
+            failed_plain += 1u64
+            let sib: u64 = vm2.eval("s2.js", "sibling(20)")?
+            assert vm2.val_to_str(sib) == "41"
+            let retried: u64 = vm2.eval("r2.js", "withPlain(10) + withDerived(10)")?
+            assert vm2.val_to_str(retried) == "29"
+            assert live_kept_units(vm2) == 0u64
+            assert gc_check(mut vm2) == 0u64
+        }
+        avail += 200u64
+    }
+    assert failed_derived > 0u64
+    assert failed_plain > 0u64
+}
+
+test "deferred: failed Vm.debug_start rolls back cleanly and succeeds on retry; profiler and eval_vars safe" {
+    // 1) Failed `debug_start` leaves `debug.on == false`, `plain == 0`, and stubs intact for retry
+    let vm: Vm = deferred_vm(true)
+    let _ = run_vm_script(mut vm, "dbg_fail.js", "globalThis.f = (x) => x + 10; globalThis.g = function g(y) { return y * 4; };")?
+    assert deferred_proto_count(vm) == 2u64
+    assert live_kept_units(vm) == 1u64
+    let handler: u64 = vm.eval("h.js", "() => {}")?
+    vm.deadline_ms = 1u64
+    vm.deadline_ns = 1u64
+    let fail_dbg: Result<(), JsError> = try vm.debug_start(handler)
+    assert fail_dbg is .Err(JsError.TimeoutExceeded { .. })
+    assert !vm.debug.on
+    assert vm.plain == 0u8
+    assert vm.debug.handler == VAL_UNDEFINED
+    assert deferred_proto_count(vm) == 2u64
+    assert live_kept_units(vm) == 1u64
+    // Clear deadline and retry: must succeed cleanly
+    vm.deadline_ms = 0u64
+    vm.deadline_ns = 0u64
+    vm.debug_start(handler)?
+    assert vm.debug.on
+    assert vm.plain == PLAIN_DEBUG
+    assert deferred_proto_count(vm) == 0u64
+    assert live_kept_units(vm) == 0u64
+    vm.debug_end()
+    let r: u64 = vm.eval("after_dbg.js", "f(5) + g(6)")?
+    assert vm.val_to_str(r) == "39"
+    assert gc_check(mut vm) == 0u64
+
+    // 2) Profiler `end_plain` never marks uncompiled deferred stubs as call_tree
+    let vm_p: Vm = deferred_vm(false)
+    let _ = run_vm_script(mut vm_p, "prof.js", "globalThis.pf = (x) => x + 9;")?
+    let pf_val: u64 = vm_p.eval("gpf.js", "pf")?
+    let pf_pid: u64 = vm_p.closures[as_id(pf_val).to_u64()].proto_id.to_u64()
+    assert vm_p.protos[pf_pid].later != 0u32
+    vm_p.profile_heap_start(1024u64)?
+    vm_p.profile_heap_stop()
+    assert vm_p.protos[pf_pid].later != 0u32
+    assert !vm_p.protos[pf_pid].call_tree
+    let pr: u64 = vm_p.eval("rpf.js", "pf(33)")?
+    assert vm_p.val_to_str(pr) == "42"
+    assert live_kept_units(vm_p) == 0u64
+    assert gc_check(mut vm_p) == 0u64
+
+    // 3) Sloppy direct eval creating `var` inside an outer function (`BONA-441` eval_vars)
+    let h_e: SandboxHost = eval_host()?
+    h_e.vm.install_vm_context_host_fns("createContext", "compileScript")
+    let er: u64 = run_vm_script(mut h_e.vm, "ev.js", """
+        function outer(code) {
+            eval(code);
+            function reader() { return dyn + 1; }
+            return reader();
+        }
+        outer("var dyn = 41;");
+    """)?
+    assert h_e.vm.val_to_str(er) == "42"
+    assert gc_check(mut h_e.vm) == 0u64
 }
