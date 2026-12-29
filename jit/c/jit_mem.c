@@ -1535,7 +1535,17 @@ uint64_t bjs_jit_ctor_proto(uint64_t st_ptr, uint64_t fn_val) {
     const uint64_t *slots = *(const uint64_t *const *)(obj + (intptr_t)st[BJS_ST_LAY_O_SLOTS]);
     uint64_t p = slots[slot];
     if ((p >> 32) != (BJS_TAG_OBJ >> 32)) return 0xFFFFFFFFULL;
-    return p & 0xFFFFFFFFULL;
+    // Match short_instance_chain (src/props.blood): the new receiver's
+    // link counts toward FREE_LINKS. A miss resumes at new, before taking
+    // a spare or creating a record, so the VM can charge or throw.
+    uint32_t cur = (uint32_t)p;
+    for (unsigned links = 0; links < 16; ++links) {
+        if (cur >= st[BJS_ST_OBJS_N]) return UINT32_MAX;
+        uintptr_t base = (uintptr_t)st[BJS_ST_OBJS] + cur * st[BJS_ST_LAY_OBJ_SIZE];
+        cur = *(const uint32_t *)(base + (intptr_t)st[BJS_ST_LAY_O_PROTO]);
+        if (cur == UINT32_MAX) return (uint32_t)p;
+    }
+    return UINT32_MAX;
 }
 
 uint64_t bjs_jit_add_lookup_at(void) { return (uint64_t)(uintptr_t)bjs_jit_add_lookup; }
