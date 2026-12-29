@@ -399,7 +399,7 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **JIT against the VM:** the same programs, and modules that call the `Math` functions on hard inputs, must give the same results bit for bit.
 - **Deep code:** the longest and deepest programs of 83 kinds that BloodJS accepts must run on a native stack of 512 KB, so nested code can't crash the host.
 - **Endless loops:** 18 programs that never finish must hang when compiled too, because an optimizer that drops such a loop returns a result JavaScript never gives.
-- **Conformance against Node 26.15.1 (V8 14.6):** BloodJS passes **3,078 of 3,096 snippets (99.4%)** in [our differential suite](conformance/). See the [18 known failures](conformance/baseline.json) and [changes from Node 22](conformance/node-26.md).
+- **Conformance against Node 26.15.1 (V8 14.6):** BloodJS passes **3,080 of 3,096 snippets (99.5%)** in [our differential suite](conformance/). See the [16 known failures](conformance/baseline.json) and [changes from Node 22](conformance/node-26.md).
 - In [Test262](conformance/README.md#test262), the native CLI passes **35,633 of 50,572 files (70.5%)**. We skipped 3,539 sloppy-only or module files. Five tests hit the engine’s 10-second deadline and failed. No process crashed or reached the runner’s 20-second timeout. The higher **95.1%** score covers only language and built-in tests after filtering by feature tags.
 
 CI runs the core and JIT suites on Linux x64, Linux arm64, and macOS arm64. The Test262 and Wasm/npm jobs run on Linux x64.
@@ -424,7 +424,7 @@ Trusted hosts give several VMs one `bloodjs.SharedMemory` with `SandboxHost.run_
 
 - `import` and some subclasses of built-ins, including `Array` and `Promise`
 - `Proxy`, `Intl`, `WeakRef`, `FinalizationRegistry`, `SharedArrayBuffer`, and `setTimeout`
-- **Methods:** `Promise.withResolvers`, `Promise.try`, `Array.fromAsync`, and `Error.captureStackTrace`
+- **Methods:** `Promise.withResolvers`, `Promise.try`, and `Error.captureStackTrace`
 - **RegExp:** the `v` flag
 - **Left out for safety:** `eval`, `import()`, and making functions from text. `Function` exists for `instanceof`, `f.constructor`, and its prototype, but calling it, with or without `new`, throws an `EvalError`, as do the constructors of async functions and generators
 - **Left out because new code doesn't use them:** sloppy mode, `with`, `__defineGetter__` and its three relatives, `getYear`, `setYear`, and `toGMTString` of dates, `compile` of a RegExp, and the HTML methods of strings, such as `"text".bold()`
@@ -439,7 +439,6 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - Wrapper objects such as `new Number(1)` and `Object("a")` work, but `console.log` prints them like the plain value, and your program gets the plain value too.
 - Plain calls can nest 10,000 deep. Calls that go through a built-in function, such as a callback of `map`, a getter, or `toString`, use the host's stack and nest far less: from about 20 deep on a small thread. Going over throws a `RangeError`, which a script can catch.
 - Deleting keys from an object with many of them is slow, because the keys keep their order: with 20,000 keys, a delete takes about 100 times as long as in a `Map`. After a delete, finding keys in an object with 500 to 4,000 of them is slower too. Without deletes, objects are as fast as a `Map`, and about 300,000 short keys with numbers fit in the default 32 MB.
-- Without the `u` flag, a RegExp still treats an emoji as one character: `.` matches all of it, and `[\uD800-\uDFFF]` matches nothing.
 - String methods look up pattern methods such as `Symbol.replace` only on objects, as in Node 26.
 - Every error has its own `stack` accessor, and `Error.prototype` has none. Node 26 does the same. The newer rule tested by Test262 puts it on `Error.prototype` only.
 - Async iteration over a sync iterator can miss cleanup after a rejected value or a missing `throw` method. `WeakMap.prototype` lacks `getOrInsert` and `getOrInsertComputed`.
@@ -465,6 +464,18 @@ This list covers what we know about. Anything else added after ES2020 is probabl
 - `next` of one kind of built-in iterator also accepts an iterator of another kind.
 - `structuredClone` throws a plain `Error` for what it can't copy, such as a function or a symbol.
 - Iterator helpers close the iterator on a bad argument (`it.map(5)` calls `it.return()`, then throws), as in Node 26. `take` and `drop` throw a `RangeError` for finite counts over 2^53 − 1; Node 26 accepts them.
+
+### WebAssembly inside the VM
+
+A host written in Blood can give scripts `WebAssembly` with `Vm.enable_webassembly()`, before it makes `vm` contexts. The command has `--webassembly` for trying it. It is off otherwise, and in the npm package. This is work in progress:
+
+- **Works:** `WebAssembly.Module` with `imports`, `exports`, and `customSections`, `WebAssembly.validate`, `CompileError`, `LinkError`, and `RuntimeError`. A module is checked completely before a script gets it.
+- **Not yet:** `Instance`, `Memory`, `Table`, `Global`, `compile`, and `instantiate`. They throw an error that says so (the last two reject), so no code of a module runs.
+- **Modules** can use WebAssembly 2.0 without SIMD: mutable globals, sign extension, saturating conversions, several results, bulk memory, and reference types. Constant expressions can also add, subtract, and multiply.
+- **Refused with a `CompileError`:** SIMD, threads and shared memory, exceptions, tail calls, garbage collection, typed references, tables with an initial value, more than one memory, and 64-bit memory. Node 26 compiles these. It also takes a segment of elements whose type is a number, which WebAssembly forbids.
+- **Limits** on the size of modules are those of V8 in Node 26. The memory and step limits of the VM count for checking too.
+- A `vm` context gets a `WebAssembly` of its own, and one made with `contextCodeGeneration: { wasm: false }` refuses to compile.
+- A VM with WebAssembly can't be saved in a snapshot.
 
 ## Limits
 
