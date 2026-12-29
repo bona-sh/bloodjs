@@ -27,10 +27,10 @@ tail -1 .cache/score.jsonl
 Require exit 0 **and** a final `complete` record with 40 rows. Failures stop
 the run; discard partial output. The first record identifies the platform,
 Node oracle, d8 version or reason for absence, pinned packages, compiler executable digest and native build. Each
-case records raw times, median, units and A/A noise by engine and mode. Keep
+native measurement records raw times, median, units and A/A noise by mode. Keep
 the JSONL with the checkout commit and build command. There is no pooled score.
-Without d8, output checks and native measurements still run. A mode with no
-measured engine has an empty object. No Node times enter the samples.
+Node and optional d8 check results. Their times are discarded. A mode
+without native samples has an empty object.
 
 ## What runs
 
@@ -92,8 +92,8 @@ successful emission builds in its own workspace with the repository pin
 and the engine copied by the conformance harness. Node and native run once
 before sampling. Node must match the fixture; native preflight and every
 timed process must match Node's exit status and raw stdout and stderr.
-Only `native-fresh` earns `fresh.native` times. General warm runs remain
-d8-only unless `--warm-native` is also set.
+Only `native-fresh` earns `fresh.native` times. General warm runs report
+no times unless `--warm-native` is also set and the evidence checks pass.
 
 Exit 1 with stderr starting `AOT_UNSUPPORTED:`, `AOT_UNCLASSIFIED:` or
 `AOT_SYNTAX:`, empty stdout and no artifact records `unsupported`,
@@ -137,7 +137,7 @@ fixture bytes including LF and write only one finite positive decimal
 ns/call value with LF to stderr. Samples convert that value to µs/call.
 
 Output parity alone earns `work-unverified`. Native runs once for preflight;
-its time is discarded. Only d8 gets samples. Optional `--warm-export`
+its time is discarded. Optional `--warm-export`
 creates a new directory with `<name>/script.cjs` and `<name>/program` for
 each built candidate. Keep the JSONL with their SHA-256 digests.
 
