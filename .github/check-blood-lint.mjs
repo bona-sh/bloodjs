@@ -16,6 +16,17 @@ const expected = new Set([
   // Embedder opt-in and exact-range writes without lending shared storage.
   'warning unwired_export bloodjs.with_shared_blocks',
   'warning unwired_export bloodjs.Vm.encode_view_prefix',
+  // For the event loop of a host with shared memory.
+  'warning unwired_export bloodjs.Vm.settle_waits',
+  'warning unwired_export bloodjs.Vm.waits_sleep',
+  // Passing shared blocks between VMs in the same SharedMemory group.
+  'warning unwired_export bloodjs.SandboxHost.run_with_shared_memory',
+  'warning unwired_export bloodjs.SharedMemory.new',
+  'warning unwired_export bloodjs.SharedMemory.release',
+  'warning unwired_export bloodjs.SharedBlock.share',
+  'warning unwired_export bloodjs.SharedBlock.release',
+  'warning unwired_export bloodjs.Vm.export_shared_block',
+  'warning unwired_export bloodjs.Vm.import_shared_block',
   'warning unwired_export bloodjs.Vm.error_place',
   'warning unwired_export bloodjs.Vm.set_stack_formatter',
   'warning unwired_export bloodjs.Vm.debug_async',
