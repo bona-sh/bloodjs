@@ -3,9 +3,6 @@ export interface WorkloadSpec {
   name: string;
   entities: number;
   dt: number;
-  aotBatch: number;
-  interpBatch: number;
-  v8Batch: number;
   createRunner: () => (frames: number) => number;
 }
 
@@ -486,13 +483,13 @@ function makeTailSoa(): () => (frames: number) => number {
 }
 
 export const WORKLOADS: WorkloadSpec[] = [
-  { id: 0, name: "step_50", entities: 50, dt: 1 / 120, aotBatch: 4000, interpBatch: 80, v8Batch: 400, createRunner: makeTransformLoop(50) },
-  { id: 1, name: "step_500", entities: 500, dt: 1 / 120, aotBatch: 600, interpBatch: 15, v8Batch: 60, createRunner: makeTransformLoop(500) },
-  { id: 2, name: "step_5000", entities: 5000, dt: 1 / 120, aotBatch: 80, interpBatch: 4, v8Batch: 10, createRunner: makeTransformLoop(5000) },
-  { id: 3, name: "2000_homing_bullets", entities: 2000, dt: 1 / 60, aotBatch: 120, interpBatch: 4, v8Batch: 20, createRunner: makeHomingBullets() },
-  { id: 4, name: "1000_boids_flocking", entities: 1000, dt: 1 / 60, aotBatch: 20, interpBatch: 2, v8Batch: 8, createRunner: makeBoids() },
-  { id: 5, name: "500_enemies_chase", entities: 500, dt: 1 / 60, aotBatch: 400, interpBatch: 12, v8Batch: 60, createRunner: makeEnemies() },
-  { id: 6, name: "5000_particles_pool", entities: 5000, dt: 1 / 60, aotBatch: 120, interpBatch: 4, v8Batch: 30, createRunner: makeParticles() },
-  { id: 7, name: "64_pvp_bots_ai", entities: 64, dt: 1 / 60, aotBatch: 150, interpBatch: 10, v8Batch: 60, createRunner: makeBots() },
-  { id: 8, name: "tail_soa_1000", entities: 1000, dt: 1 / 60, aotBatch: 400, interpBatch: 15, v8Batch: 40, createRunner: makeTailSoa() },
+  { id: 0, name: "step_50", entities: 50, dt: 1 / 120, createRunner: makeTransformLoop(50) },
+  { id: 1, name: "step_500", entities: 500, dt: 1 / 120, createRunner: makeTransformLoop(500) },
+  { id: 2, name: "step_5000", entities: 5000, dt: 1 / 120, createRunner: makeTransformLoop(5000) },
+  { id: 3, name: "2000_homing_bullets", entities: 2000, dt: 1 / 60, createRunner: makeHomingBullets() },
+  { id: 4, name: "1000_boids_flocking", entities: 1000, dt: 1 / 60, createRunner: makeBoids() },
+  { id: 5, name: "500_enemies_chase", entities: 500, dt: 1 / 60, createRunner: makeEnemies() },
+  { id: 6, name: "5000_particles_pool", entities: 5000, dt: 1 / 60, createRunner: makeParticles() },
+  { id: 7, name: "64_pvp_bots_ai", entities: 64, dt: 1 / 60, createRunner: makeBots() },
+  { id: 8, name: "tail_soa_1000", entities: 1000, dt: 1 / 60, createRunner: makeTailSoa() },
 ];

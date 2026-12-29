@@ -5,7 +5,6 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { generalFresh, generalWarm, loadEvidence, measure, probe, sample, summarize } from './score.mjs';
-import { d8 } from '../d8.mjs';
 import { dir, fixtures, script } from './sources.mjs';
 
 const js = source => [process.execPath, '-e', source];
@@ -254,7 +253,7 @@ test('even perfect output earns only a preflight without independent work eviden
   assert.equal(warmAot.status, 'work-unverified');
   assert(warmAot.emitMs > 0 && warmAot.buildMs > 0);
   assert(!('node' in warm));
-  assert.equal(warm.d8?.times.length, d8 ? 2 : undefined);
+  assert(!('d8' in warm));
   assert(!('native' in warm));
   assert.equal(readFileSync(join(exportDir, 'nqueens/script.cjs'), 'utf8'), script('nqueens', true));
   assert.equal(digest(readFileSync(join(exportDir, 'nqueens/program'))), warmAot.executableSha256);
@@ -267,7 +266,7 @@ test('matching external report admits paired native us/call with A/A', t => {
   assert.equal(warmAot.evidence.reportSha256, digest(readFileSync(path)));
   assert.deepEqual(warm.native, {times: [1.5, 1.5], median: 1.5, aaPct: 0, aaMedianAbsPct: 0});
   assert(!('node' in warm));
-  assert.equal(warm.d8?.times.length, d8 ? 2 : undefined);
+  assert(!('d8' in warm));
 });
 
 test('reject malformed reports, stale bytes and wrong work or comparison counts', t => {
@@ -315,7 +314,7 @@ test('the exact fresh script earns paired native samples only after a pinned bui
   assert.equal(aot.emitRuns, 1);
   assert.equal(aot.buildRuns, 1);
   assert(aot.emitMs > 0 && aot.buildMs > 0);
-  assert.deepEqual(Object.keys(fresh), d8 ? ['d8', 'native'] : ['native']);
+  assert.deepEqual(Object.keys(fresh), ['native']);
   for (const engine of Object.values(fresh)) {
     assert.equal(engine.times.length, 2);
     assert(engine.times.every(ms => ms > 0));
@@ -363,9 +362,16 @@ test('each documented refusal keeps its reason without a build, Node or native t
     assert.equal(aot.reason, `AOT_${kind}: detail`);
     assert.equal(aot.buildRuns, 0);
     assert(!('node' in fresh));
-    assert.equal(fresh.d8?.times.length, d8 ? 2 : undefined);
+    assert(!('d8' in fresh));
     assert(!('native' in fresh));
   }
+});
+
+test('d8 output is validated without publishing its times alongside native samples', () => {
+  const native = js('console.log(40)');
+  const run = d8 => sample('general', 'nqueens', 'fresh', {d8, native}, 1);
+  assert.deepEqual(Object.keys(run(js('console.log(40)'))), ['native']);
+  assert.throws(() => run(js('console.log(41)')), /wrong stdout/);
 });
 
 test('compiler, artifact and build failures cannot become refusals or VM retries', t => {
