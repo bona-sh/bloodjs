@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { Worker } from 'node:worker_threads';
 
-const source = readFileSync(new URL('../block_wait_tests.blood', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../tests/block_wait_tests.blood', import.meta.url), 'utf8');
 const script = name => source.match(new RegExp(`^priv const ${name}: str = """([^]*?)"""`, 'm'))[1];
 const wanted = name => source.match(new RegExp(`^priv const ${name}_WANT: str = "(.*)"$`, 'm'))[1];
 const run = (name, me, buf) => new Promise((done, failed) => {

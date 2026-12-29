@@ -29,7 +29,7 @@ The [Benchmarks workflow](../.github/workflows/bench.yml) runs on GitHub's own s
 
 | Script | What it measures |
 |---|---|
-| `node benchmarks/run_compare.mjs --passes 6` | VM and JIT workloads (tables 1 and 2). Writes `results.json`. |
+| `node benchmarks/run_compare.mjs --passes 6` | VM and JIT workloads (tables 1 and 2), plus AOT kernels. Writes `results.json`. |
 | `node benchmarks/call_tiers.mjs VM,./bloodjs,--jitless,--jit-stats Native,./bloodjs,--jit-stats` | One million method calls. Rotate fresh processes, time the guest, and check the result and tier counters on every run. Includes compilation during the measured loop. |
 | `node benchmarks/general_tiers.mjs ./bloodjs` | All 28 ordinary programs against d8 and the interpreter. Reports medians, the geometric mean of time ratios and per-program JIT coverage. Includes fallbacks. |
 | `node benchmarks/general_tiers.mjs ./bloodjs benchmarks/json_parse.js` | Parse records, nested values, numbers, escaped Unicode strings, and records with a reviver. Each process serializes its inputs once before warmup. Each timed call parses one string and reads part of the result. |
@@ -192,7 +192,7 @@ What to know before you quote these:
 
 ## 3. AOT correctness
 
-The [scoreboard](scoreboard/README.md#optional-fresh-native-general-programs) checks native programs against Node. Matching output alone cannot show whether the same work ran inside each timer. We omit AOT speed comparisons pending independent verification.
+The [scoreboard](scoreboard/README.md#optional-fresh-native-general-programs) checks native programs against Node. The command-line tools also report timings and ratios. We omit those AOT comparisons here until we can verify equivalent work against other native AOT compilers on identical inputs.
 
 ## 4. Sandbox
 

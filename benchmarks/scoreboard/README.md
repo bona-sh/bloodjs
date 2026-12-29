@@ -1,7 +1,7 @@
 # AOT scoreboard
 
-See [native coverage](../../README.md#aot-coverage). Matching output alone
-does not establish that two engines timed equivalent work.
+See [native coverage](../../README.md#aot-coverage). Speed comparisons require
+native AOT peers, identical inputs and independent verification of timed work.
 
 From the repository root, use Node 26.15.1 (V8 14.6), npm and the Blood toolchain
 pinned in `workspace.blood`. Node checks outputs and runs the tools.
@@ -58,7 +58,7 @@ the isolated Blood package live under `.work/` for the duration of a run.
   or full host applications. Pulse alternatives require unavailable Node host
   APIs. No substitute stubs or reduced libraries are measured.
 * **Nine game kernels.** `--native` builds the checkout's `aot/aot_kernels.blood`
-  with the frozen `bench.blood` seed and row calls. With `--compiler`, first
+  with the frozen `src/bench.blood` seed and row calls. With `--compiler`, first
   require byte-identical `--emit-aot-kernels` regeneration. The corresponding
   JavaScript factories come unchanged from `zomi_workloads.js`. These are separate
   implementations: d8 loops inside a closure, Blood calls a step per frame.
@@ -84,8 +84,9 @@ Requires a compiler supporting `--aot-program --fresh-node`. For example:
 node benchmarks/scoreboard/score.mjs --compiler ./.cache/score-bloodjs --fresh-native --native --smoke > .cache/fresh.jsonl
 ```
 
-`--fresh-native` replaces the legacy probe for all 28 general rows. Tools
-keep their probe and `--native` independently controls the nine kernels.
+`--fresh-native` replaces the legacy probe for all 28 general rows. The three
+library probes still use `--aot`; their refusals say nothing about
+`--aot-program` support. `--native` independently controls the nine kernels.
 Node, the compiler and optional [d8](../README.md) receive the same `script(name, false)` file. Each
 successful emission builds in its own workspace with the repository pin
 and the engine copied by the conformance harness. Node and native run once

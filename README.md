@@ -205,7 +205,9 @@ Native Blood embedders can wrap a script or a longer session in `bloodjs_jit.run
 
 ### AOT coverage
 
-At `ed52004` on Linux x86-64, `--aot-program --fresh-node` compiled **28/28** unchanged [ordinary programs](benchmarks/general.js) to native executables. All 28 produced the same output as V8. The separate `--aot` library probes compiled **0/3** (Acorn, Marked and TypeScript). We’ll report comparative timings once we [verify the work performed](benchmarks/scoreboard/README.md#optional-warm-native-general-programs).
+At `759e2d4` on Linux x86-64, `--aot-program --fresh-node` compiled **28/28** unchanged [ordinary programs](benchmarks/general.js) to native executables. All 28 matched expected output. The [scoreboard](benchmarks/scoreboard/README.md) used `--aot` for the separate library probes and compiled **0/3** (Acorn, Marked and TypeScript).
+
+We’ll compare speeds once we can run native executables from other AOT compilers on identical inputs and [independently verify the work timed](benchmarks/scoreboard/README.md#optional-warm-native-general-programs).
 
 ### 28 ordinary programs vs. V8 15.8 and QuickJS-NG 0.19
 
@@ -714,8 +716,11 @@ cd jit && blood build bloodjs_jit.main --opt 3 --lto thin -o ../bloodjs-jit
 
 ## Repository
 
-- **Root `.blood` files:** the VM, compiler, sandbox, snapshots, RegExp engine, and AOT compiler
+- **[`src/`](src/):** the VM, compiler, sandbox, snapshots, and RegExp engine
+- **[`tests/`](tests/):** unit, property, and VM test suites
+- **[`aot/`](aot/):** the AOT compiler, kernels, and AOT tests
 - **[`jit/`](jit/):** the JIT, for ARM64 (NEON) and x86-64 (AVX2)
+- **[`native/`](native/):** native CLI entry point with JIT enabled
 - **[`wasm/`](wasm/):** WebAssembly build (zero imports)
 - **[`packages/bloodjs/`](packages/bloodjs/):** universal npm package (`bloodjs`)
 - **[`packages/bloodjs-jit/`](packages/bloodjs-jit/):** native JIT npm package (`bloodjs-jit`)
