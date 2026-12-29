@@ -57,7 +57,7 @@ the isolated Blood package live under `.work/` for the duration of a run.
   transformations. They measure library workloads, **not** the upstream CLIs
   or full host applications. Pulse alternatives require unavailable Node host
   APIs. No substitute stubs or reduced libraries are measured.
-* **Nine game kernels.** `--native` builds the checkout's `aot_kernels.blood`
+* **Nine game kernels.** `--native` builds the checkout's `aot/aot_kernels.blood`
   with the frozen `bench.blood` seed and row calls. With `--compiler`, first
   require byte-identical `--emit-aot-kernels` regeneration. The corresponding
   JavaScript factories come unchanged from `zomi_workloads.js`. These are separate
