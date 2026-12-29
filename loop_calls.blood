@@ -71,7 +71,7 @@ priv fn enter_call(
     let cid: u64 = as_id(fn_v).to_u64()
     if cid >= vm.closures.len() || !vm.closures[cid].alive || vm.frames.len() >= vm.frame_limit { return false }
     let pid: u64 = vm.closures[cid].proto_id.to_u64()
-    if pid >= protos.len() || ((protos[pid].call_tree || (protos[pid].opt_flags & PFLAG_ARR_TREE) != 0u8)
+    if pid >= protos.len() || protos[pid].later != 0u32 || ((protos[pid].call_tree || (protos[pid].opt_flags & PFLAG_ARR_TREE) != 0u8)
         && (cid != cur_closure || tree_for_self(vm, protos[pid], pid)) && holds_itself(vm, cid, fn_v)) { return false }
     let to: u64 = base + protos[cur_proto].max_regs.to_u64()
     if (protos[pid].opt_flags & PFLAG_PLAIN) != 0u8 {
@@ -182,10 +182,11 @@ priv fn list_steps(vm: Vm, r: u64) -> u64 { if is_arr(r) { array_len(vm, r) } el
 /// single bytecode, so entries cannot change while being copied.
 /// Tombstones mark deletions. Reinsertions keep their new position.
 priv fn append_set_in_loop(mut vm: Vm, to: u64, from: u64) -> bool {
-    if !is_arr(to) || vm.jit_step_limit() != 0u64 || vm.memory_limit != 0u64 || vm.gc_stress { return false }
+    if !is_arr(to) || vm.jit_has_step_budget() || vm.memory_limit != 0u64 || vm.gc_stress { return false }
     let (a, b) = (as_id(to).to_u64(), as_id(from).to_u64())
+    let max_set: u64 = if vm.jit_step_limit() != 0u64 { 256u64 } else { 65536u64 }
     if a >= vm.arrays.len() || !vm.arrays[a].alive || vm.arrays[a].level != OPEN || vm.arrays[a].props_oid != NO_PID
-        || b >= vm.sets.len() || !vm.sets[b].alive || vm.sets[b].items.len() > 65536u64
+        || b >= vm.sets.len() || !vm.sets[b].alive || vm.sets[b].items.len() > max_set
         || has_side_props(vm, from) || !iterates_as_built_in(mut vm, from) { return false }
     let n: u64 = vm.sets[b].index.len()
     let size: u64 = vm.arrays[a].elems.len() + n
@@ -599,7 +600,8 @@ priv fn method_in_loop(mut vm: Vm, recv: u64, key: u32, args: [u64]) -> u64 {
             // copied slot. Stay there under a budget, deadline or stress
             // collection. A plain source can otherwise be copied in place
             // into fresh, young storage, preserving holes and element kind.
-            if size > 65536u64 || vm.jit_step_limit() != 0u64 || vm.gc_stress || !vm.has_room(cost) { return VAL_TDZ }
+            let max_slice: u64 = if vm.jit_step_limit() != 0u64 { 256u64 } else { 65536u64 }
+            if size > max_slice || vm.jit_has_step_budget() || vm.gc_stress || !vm.has_room(cost) { return VAL_TDZ }
             vm.memory_used += cost
             let out: u32 = vm.alloc_arr_charged(size, cost)
             for i in 0u64..size { vm.arrays[out.to_u64()].elems.push(vm.arrays[id].elems[from + i]) }
@@ -655,7 +657,9 @@ priv fn method_in_loop(mut vm: Vm, recv: u64, key: u32, args: [u64]) -> u64 {
             // A non-ASCII source still has cheap adjacent ranges. Keep
             // the memory preflight in bytes and the new size in UTF-16.
             // Leave split surrogates and metered scans to the VM.
-            if !ascii && size > 131072u64 || hi - lo > 65536u64 || vm.gc_stress || vm.jit_step_limit() != 0u64 || !str_room(vm) { return VAL_TDZ }
+            let max_part: u64 = if vm.jit_step_limit() != 0u64 { 512u64 } else { 65536u64 }
+            let max_wide: u64 = if vm.jit_step_limit() != 0u64 { 512u64 } else { 131072u64 }
+            if !ascii && size > max_wide || hi - lo > max_part || vm.gc_stress || vm.jit_has_step_budget() || !str_room(vm) { return VAL_TDZ }
             let (start, end) = if ascii { (lo, hi) } else {
                 let .Some(range) = unicode_range(mut vm, id, lo, hi) else { return VAL_TDZ }
                 range
@@ -722,63 +726,138 @@ priv fn table_key_fast(mut vm: Vm, v: u64) -> Option<u64> {
     .Some(num_key(v))
 }
 
-/// `method_in_loop` for a Map, Set, WeakMap or WeakSet, or another value with a tag of its own.
+priv const REGEX_LOOP_SLICE: u64 = 16_384u64
+priv const REGEX_LOOP_MAX_LEN: u64 = 256u64
+
+/// Guarded in-loop `RegExp.prototype.test` on a short ASCII subject with an already-compiled program.
+/// Borrows `vm.regexes[rid].prog` in place and returns `(result, extra_steps)`, or `(VAL_TDZ, 0)` on fallback.
 @inline(never)
-priv fn table_in_loop(mut vm: Vm, recv: u64, key: u32, args: [u64]) -> u64 {
-    if vm.fn_objs.known_changed { return VAL_TDZ }
+priv fn regexp_test_in_loop(mut vm: Vm, recv: u64, rid: u64, key: u32, args: [u64], steps: u64) -> (u64, u64) {
+    if key != vm.wk.test_re || args.len() == 0u64 || !is_str(args[0])
+        || vm.gc_stress || vm.no_fast_paths || has_side_props(vm, recv)
+        || (vm.step_budget > 0u64 && steps >= vm.step_budget)
+        || rid >= vm.regexes.len() || !vm.regexes[rid].alive { return (VAL_TDZ, 0u64) }
+    let sid: u64 = as_id(args[0]).to_u64()
+    if sid >= vm.strings.len() || !vm.str_alive[sid] { return (VAL_TDZ, 0u64) }
+    let tlen: u64 = vm.strings[sid].len()
+    if tlen > REGEX_LOOP_MAX_LEN || vm.str_u16[sid].to_u64() != tlen { return (VAL_TDZ, 0u64) }
+    let groups: [Option<(u64, u64)>; 11] = [.None; 11]
+    // Outcome codes: 0 = fallback, 1 = hit, 2 = miss, 3 = tracked start past end
+    let (outcome, end_pos, extra, tracked, slots): (u8, u64, u64, bool, u64) = if vm.regexes[rid].prog is .Some(re) {
+        let sl: u64 = re.num_groups.to_u64() + 1u64
+        if sl > KEPT_GROUPS { (0u8, 0u64, 0u64, false, 0u64) }
+        else {
+            let tr: bool = re.global || re.sticky
+            let start: u64 = if tr { vm.regexes[rid].last_index.to_u64() } else { 0u64 }
+            if start > tlen {
+                (3u8, 0u64, 0u64, true, 0u64)
+            } else if vm.native_used + re.stack_bytes > vm.native_stack
+                || !vm.has_room(re.pattern.len() * RE_NODE_BYTES) {
+                (0u8, 0u64, 0u64, false, 0u64)
+            } else {
+                let cs: u64 = re.compile_steps
+                let slice: u64 = REGEX_LOOP_SLICE
+                let ok_budget: bool = true
+                if vm.step_budget > 0u64 {
+                    if vm.step_budget - steps < cs + 5122u64 {
+                        ok_budget = false
+                    } else {
+                        let avail: u64 = vm.step_budget - steps - cs - 2u64
+                        if avail < slice { slice = avail }
+                    }
+                }
+                if !ok_budget {
+                    (0u8, 0u64, 0u64, false, 0u64)
+                } else {
+                    let free: u64 = if vm.memory_limit == 0u64 { RE_MAX_STACKS }
+                        else if vm.memory_used >= vm.memory_limit { 0u64 }
+                        else { vm.memory_limit - vm.memory_used }
+                    let lim: ReLimits = ReLimits.of(slice, free)
+                    let res: Result<Option<(u64, u64)>, JsError> = try regex_test_ascii(re, vm.strings[sid], start, mut lim, mut groups)
+                    match res {
+                        .Ok(.Some((_, end))) => (1u8, end, cs + (slice - lim.left()) + 1u64, tr, sl),
+                        .Ok(.None) => (2u8, 0u64, cs + (slice - lim.left()) + 1u64, tr, sl),
+                        .Err(_) => (0u8, 0u64, 0u64, false, 0u64),
+                    }
+                }
+            }
+        }
+    } else {
+        (0u8, 0u64, 0u64, false, 0u64)
+    }
+    if outcome == 0u8 { return (VAL_TDZ, 0u64) }
+    if outcome == 3u8 {
+        vm.regexes[rid].last_index = 0u32
+        return (VAL_FALSE, 0u64)
+    }
+    if outcome == 1u8 {
+        if tracked { vm.regexes[rid].last_index = end_pos.to_u32() }
+        note_match_slice(mut vm, vm.regexes[rid].ctx, args[0], groups[0u64..slots])
+        return (VAL_TRUE, extra)
+    }
+    if tracked { vm.regexes[rid].last_index = 0u32 }
+    (VAL_FALSE, extra)
+}
+
+/// `method_in_loop` for a Map, Set, WeakMap, WeakSet, RegExp, or another value with a tag of its own.
+/// Returns `(result, extra_steps)` (or `(VAL_TDZ, 0)` on fallback).
+@inline(never)
+priv fn table_in_loop(mut vm: Vm, recv: u64, key: u32, args: [u64], steps: u64 = 0u64) -> (u64, u64) {
+    if vm.fn_objs.known_changed { return (VAL_TDZ, 0u64) }
     let id: u64 = as_id(recv).to_u64()
     let kind: u64 = as_ta_kind(recv)
+    if kind == TA_REGEX { return regexp_test_in_loop(mut vm, recv, id, key, args, steps) }
     let weak: bool = kind >= TA_WEAK_MAP
     let map: bool = kind == TA_MAP || weak
-    if (!map && kind != TA_SET) || has_side_props(vm, recv) { return VAL_TDZ }
-    if id >= (if map { vm.maps.len() } else { vm.sets.len() }) || !(if map { vm.maps[id].alive } else { vm.sets[id].alive }) { return VAL_TDZ }
+    if (!map && kind != TA_SET) || has_side_props(vm, recv) { return (VAL_TDZ, 0u64) }
+    if id >= (if map { vm.maps.len() } else { vm.sets.len() }) || !(if map { vm.maps[id].alive } else { vm.sets[id].alive }) { return (VAL_TDZ, 0u64) }
     if key == vm.wk.clear && !weak {
         clear_table(mut vm, recv)
-        return VAL_UNDEFINED
+        return (VAL_UNDEFINED, 0u64)
     }
-    if args.len() == 0u64 || !short_or_id(vm, args[0]) { return VAL_TDZ }
+    if args.len() == 0u64 || !short_or_id(vm, args[0]) { return (VAL_TDZ, 0u64) }
     let adds: bool = !map || kind == TA_WEAK_SET
     if !adds && key == vm.wk.get {
-        let .Some(tk) = table_key_fast(mut vm, args[0]) else { return VAL_UNDEFINED }
-        return vm.maps[id].get(tk) ?? VAL_UNDEFINED
+        let .Some(tk) = table_key_fast(mut vm, args[0]) else { return (VAL_UNDEFINED, 0u64) }
+        return (vm.maps[id].get(tk) ?? VAL_UNDEFINED, 0u64)
     }
     if key == vm.wk.has {
-        let .Some(tk) = table_key_fast(mut vm, args[0]) else { return VAL_FALSE }
-        return val_bool(if map { vm.maps[id].index.contains(tk) } else { vm.sets[id].index.contains(tk) })
+        let .Some(tk) = table_key_fast(mut vm, args[0]) else { return (VAL_FALSE, 0u64) }
+        return (val_bool(if map { vm.maps[id].index.contains(tk) } else { vm.sets[id].index.contains(tk) }), 0u64)
     }
-    if weak && !can_be_weak(vm, args[0]) { return VAL_TDZ }
+    if weak && !can_be_weak(vm, args[0]) { return (VAL_TDZ, 0u64) }
     if map && key == (if adds { vm.wk.add } else { vm.wk.set }) && args.len() == (if adds { 1u64 } else { 2u64 }) {
         let val: u64 = if adds { VAL_TRUE } else { args[1] }
         // A key that is new to every table may have to be interned first
-        let .Some(tk) = table_key_fast(mut vm, args[0]) else { return VAL_TDZ }
+        let .Some(tk) = table_key_fast(mut vm, args[0]) else { return (VAL_TDZ, 0u64) }
         if !vm.has_room(MAP_ENTRY_BYTES) {
-            let .Some(at) = vm.maps[id].index.get_cloned(tk) else { return VAL_TDZ }
+            let .Some(at) = vm.maps[id].index.get_cloned(tk) else { return (VAL_TDZ, 0u64) }
             vm.maps[id].vals[at] = val
         } else if vm.maps[id].put(tk, val) {
             vm.memory_used += MAP_ENTRY_BYTES
             vm.maps[id].charged[0] += MAP_ENTRY_BYTES
             gc_redo_map(mut vm, id)
-            return recv
+            return (recv, 0u64)
         }
         if gc_is_ref(val) { gc_redo_map(mut vm, id) }
-        return recv
+        return (recv, 0u64)
     }
     if key == vm.wk.delete {
-        let .Some(tk) = table_key_fast(mut vm, args[0]) else { return VAL_FALSE }
+        let .Some(tk) = table_key_fast(mut vm, args[0]) else { return (VAL_FALSE, 0u64) }
         let gone: bool = if map { vm.maps[id].del(tk) } else { vm.sets[id].del(tk) }
         if gone { release_table(mut vm, recv) }
-        return val_bool(gone)
+        return (val_bool(gone), 0u64)
     }
     if !map && key == vm.wk.add {
-        let .Some(tk) = table_key_fast(mut vm, args[0]) else { return VAL_TDZ }
-        if !vm.has_room(MAP_ENTRY_BYTES) { return if vm.sets[id].index.contains(tk) { recv } else { VAL_TDZ } }
-        if !vm.sets[id].include(tk) { return recv }
+        let .Some(tk) = table_key_fast(mut vm, args[0]) else { return (VAL_TDZ, 0u64) }
+        if !vm.has_room(MAP_ENTRY_BYTES) { return (if vm.sets[id].index.contains(tk) { recv } else { VAL_TDZ }, 0u64) }
+        if !vm.sets[id].include(tk) { return (recv, 0u64) }
         vm.memory_used += MAP_ENTRY_BYTES
         vm.sets[id].charged[0] += MAP_ENTRY_BYTES
         gc_redo_set(mut vm, id)
-        return recv
+        return (recv, 0u64)
     }
-    VAL_TDZ
+    (VAL_TDZ, 0u64)
 }
 
 /// Can the loop compare `v` or use it as a key: it is not long, and neither NaN nor undefined?

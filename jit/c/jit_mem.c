@@ -785,6 +785,7 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_GC_DIRTY      3u
 
 // State word indices matching jit/hot.blood
+#define BJS_ST_BUDGET         3
 #define BJS_ST_OBJS           5
 #define BJS_ST_EPOCH          8
 #define BJS_ST_INTERNED       9
@@ -949,7 +950,7 @@ static int64_t bjs_jit_decimal(uint64_t ptr, uint64_t lo, uint64_t hi) {
 
 uint64_t bjs_jit_decimal_at(void) { return (uint64_t)(uintptr_t)bjs_jit_decimal; }
 
-// Compare two ASCII strings via ST_STR_TAB: returns -1, 0, +1; 2 = uncached (stored in ST_TAV); 3 = non-string or non-ASCII.
+// Compare two ASCII strings via ST_STR_TAB: returns -1, 0, +1; 2 = uncached (stored in ST_TAV); 3 = non-string, non-ASCII, or metered long scan.
 static inline int64_t bjs_string_order(uint64_t st_ptr, uint64_t a, uint64_t b, int locale) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     if ((a >> 32) != (BJS_TAG_STR >> 32) || (b >> 32) != (BJS_TAG_STR >> 32)) return 3;
@@ -966,6 +967,8 @@ static inline int64_t bjs_string_order(uint64_t st_ptr, uint64_t a, uint64_t b, 
     uint64_t la = tab[2 * aid + 1];
     uint64_t lb = tab[2 * bid + 1];
     uint64_t m = la < lb ? la : lb;
+    // Leave long scans to the metered implementation when a limit is active.
+    if (m >= 512 && st[BJS_ST_BUDGET] != (uint64_t)INT64_MAX) return 3;
     if (locale) {
         // Same primary and case weights as compare_ascii. Control characters
         // with no weight can change alignment, so defer to full collation.
@@ -1276,9 +1279,12 @@ static uint64_t bjs_jit_cursor_next(uint64_t st_ptr) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     uint64_t *c = st + BJS_ST_CURSOR;
     const uint64_t *keys = (const uint64_t *)(uintptr_t)c[1];
-    uint64_t p = c[3];
-    while (p < c[0] && keys[p] == BJS_VAL_TDZ) ++p;
-    if (p >= c[0]) return 0;
+    uint64_t p = c[3], n = c[0];
+    if (p >= n) return 0;
+    uint64_t stop = n;
+    if (st[BJS_ST_BUDGET] != (uint64_t)INT64_MAX && stop - p > 64) stop = p + 64;
+    while (p < stop && keys[p] == BJS_VAL_TDZ) ++p;
+    if (p >= n || keys[p] == BJS_VAL_TDZ) return 0;
     *(uint64_t *)(uintptr_t)st[BJS_ST_GEN_LIST] = ((const uint64_t *)(uintptr_t)c[2])[p];
     c[3] = p + 1;
     return 1;
@@ -1316,8 +1322,11 @@ static uint64_t bjs_jit_map_first(uint64_t st_ptr, uint64_t tab, uint64_t field)
     uint64_t n = *bjs_map_field(m, o[1]);
     const uint64_t *keys = *(uint64_t **)(m + (intptr_t)o[0]);
     uint64_t p = o[13] == tab ? o[14] : 0;
-    while (p < n && keys[p] == BJS_VAL_TDZ) p++;
     if (p >= n) return BJS_VAL_TDZ;
+    uint64_t stop = n;
+    if (st[BJS_ST_BUDGET] != (uint64_t)INT64_MAX && stop - p > 64) stop = p + 64;
+    while (p < stop && keys[p] == BJS_VAL_TDZ) p++;
+    if (p >= n || keys[p] == BJS_VAL_TDZ) return BJS_VAL_TDZ;
     o[13] = tab;
     o[14] = p;
     return field == 0 ? keys[p] : (*(uint64_t **)(m + (intptr_t)lay[4]))[p];
