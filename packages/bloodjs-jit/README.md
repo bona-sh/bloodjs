@@ -64,14 +64,12 @@ npx bloodjs-jit --eval-fn fib 28 -e 'function fib(n){return n<=1?n:fib(n-1)+fib(
 ## Numeric results
 
 - **Functions and kernels give the BloodJS VM's result bit for bit.** They compute in 64-bit floats, as JavaScript does. Code for which the JIT can't guarantee that runs in the VM.
-- **`Math.sin` and similar functions** can differ from Node's in the last digit, because BloodJS has its own implementation of them.
+- **`Math.sin` and similar functions** use BloodJS's own implementations. The last digit can vary across engines.
 - **Up to 0.2.0**, kernels computed in 32-bit floats, so their results could differ from JavaScript.
 
 ## Performance
 
-On 17 numeric kernels, the JIT is **2.7× faster than Node's V8** and **2.4× faster than Bun's JSC** by geomean. It wins 15 of 17 against each. That was measured on Linux x86-64, where the same compiler emits AVX2 instead of NEON code. We haven't measured this version on a Mac yet.
-
-These are the kinds of loops the JIT was built for. [Full tables and scripts](https://github.com/bona-sh/bloodjs/tree/main/benchmarks).
+The [benchmark suite](https://github.com/bona-sh/bloodjs/tree/main/benchmarks) includes numeric kernels. Measure on your target CPU: the compiler uses NEON on ARM64 and AVX2 on supported x86-64 machines.
 
 ## License
 
