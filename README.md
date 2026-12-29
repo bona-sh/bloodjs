@@ -203,16 +203,36 @@ Native Blood embedders can wrap a script or a longer session in `bloodjs_jit.run
 
 ## Benchmarks
 
-Measured on rented Linux x86-64 machines (4 cores of an AMD EPYC) with `bloodjs` 0.5.0 and `bloodjs-jit` 0.4.0, using 19 small workloads written for this project, mostly game and number code. The historical V8 results below used Node 22.22. [Current benchmarks](benchmarks/) use standalone d8 15.8.62 for V8 timings and Node 26.15.1 for output checks.
+Measured on rented Linux x86-64 machines (4 cores of an AMD EPYC). All engines run the same files and produce identical results (verified against Node 26.15.1).
 
-**VM against other interpreters.** All engines run the same file and produce identical results. For ordinary programs, where the lead is smaller, see [compared with QuickJS](#compared-with-quickjs):
+### 28 ordinary programs vs. V8 15.8 and QuickJS-NG 0.19
+
+[`benchmarks/general.js`](benchmarks/general.js) covers 28 ordinary JavaScript programs (parsers, sorting, maps, classes, strings, regex, generators, trees, and numeric loops). V8 timings use standalone `d8` 15.8.62; lower AOT/JIT ratios mean less time than V8:
+
+| BloodJS tier | Baseline | Geometric mean | Programs won | Notes |
+|---|---|---:|---:|---|
+| **AOT** (`--aot-program`, warm) | V8 15.8 (`d8`) | **0.355×** (**2.82× faster**) | **26 / 28** | 9 paired rounds (`759e2d4`); only `vm_interpreter` (1.27×) and `heap_queue` (1.17×) trail |
+| **AOT** (`--aot-program`, cold start) | V8 15.8 (`d8`) | **0.165×** (**6.07× faster**) | **28 / 28** | Whole process from start to exit, 9 paired rounds (`759e2d4`) |
+| **JIT** (units on, 20 warmups) | V8 15.8 (`d8`) | **0.82×** (**1.22× faster**) | — | 3 alternating rounds (`d3039e1`); **0.94×** if `destructure_spread` (0.02×) is capped at 1×; 8 of 28 still >1.5× |
+| **JIT** (units on, 1,000 warmups) | V8 15.8 (`d8`) | **0.89×** (**1.12× faster**) | — | 3 alternating rounds (`d3039e1`); **1.02×** if `destructure_spread` is capped at 1×; 11 of 28 still >1.5× |
+| **VM** (`--jitless`, no JIT) | QuickJS-NG 0.19.0 | **1.85× faster** | **28 / 28** | 36 paired rounds (`e0d6848`, 95% CI 1.83–1.86×); closest: `spectral_norm` (1.06×), `classes` & `dictionary` (1.15×) |
+
+- **Caveats for the JIT:** whole-function compilation is on by default on ARM64 and Linux x86-64 (AVX2/BMI1/BMI2/FMA/LZCNT), but only without a step budget (`--unlimited` on the CLI). With a step limit, scripts stay in the interpreter (3.58× / 4.31× V8's time on the 28 programs). The largest remaining JIT gaps against V8 15.8 are `generators`, `expression_parser`, `linked_list`, `regex_scan`, and `matmul_nested_arrays`.
+- **Caveats for AOT:** all 28 small benchmark programs compile natively, but large real-world libraries (Marked, Acorn, TypeScript) are still refused by `--aot-program`.
+- **VM startup:** deferred compilation for plain and arrow functions in uncached scripts cut jitless startup time by **24.5%** on Vue (13.1 → 9.9 ms) and **25.7%** on ReactDOM (13.6 → 10.1 ms) on Linux x86-64 (`e833e50`, 60 paired rounds).
+
+### Game workloads and numeric kernels (v0.5.0)
+
+Measured earlier with `bloodjs` 0.5.0 and `bloodjs-jit` 0.4.0 on 19 small game and numeric workloads written for this project (historical V8 numbers below used Node 22.22 / V8 12.4):
+
+**VM against other interpreters:**
 
 | | Geomean | Rows won |
 |---|---:|---:|
 | vs QuickJS-NG 0.18 | **3.4× faster** (3.1× in a second run) | 19/19 |
 | vs Hermes (`-O`) | **2.5× faster** | 19/19 |
 
-**Numeric kernels against engines with a JIT.** `--aot` and the JIT give the same results as V8 on these kernels, bit for bit:
+**Explicit numeric kernels against engines with a JIT.** `--aot` and the JIT give the same results as V8 on these kernels, bit for bit:
 
 | | vs Node 22.22 (V8 12.4) | vs Bun JSC |
 |---|---:|---:|
@@ -220,19 +240,19 @@ Measured on rented Linux x86-64 machines (4 cores of an AMD EPYC) with `bloodjs`
 | `--aot` in Wasm, 9 kernels | **2.3×** (9/9 won) | not measured |
 | `bloodjs-jit`, 17 kernels | **2.7×** (15/17 won) | **2.4×** (15/17 won) |
 
-V8 and JSC with their JITs on are much faster than the BloodJS VM. V8 is 1.2–14× faster on these workloads, except the JSON round trip, where BloodJS wins.
+Without the JIT or `--aot`, V8 and JSC are still faster than the portable BloodJS VM on compute-heavy workloads (1.2–14× faster on these 19 workloads, except the JSON round trip, where BloodJS wins).
 
 ## Compared with QuickJS
 
-[QuickJS](https://github.com/quickjs-ng/quickjs) is the usual choice for a small JavaScript engine that you embed. Pick BloodJS to pause and save running scripts, to compile numeric game code, or to embed in Blood. Pick QuickJS if you need the whole language or the smallest engine.
+[QuickJS](https://github.com/quickjs-ng/quickjs) is the usual choice for a small JavaScript engine that you embed. Pick BloodJS to pause and save running scripts, to run with an automatic JIT or `--aot`, or to embed in Blood. Pick QuickJS if you need the whole language or the smallest engine.
 
-Measured on 25 December 2026 with `bloodjs` 0.5.0 and QuickJS-NG 0.18, on rented Linux x86-64 machines (4 AMD EPYC cores) unless a row says otherwise. [`benchmarks/`](benchmarks/) has the rows and the scripts:
+Measured on rented Linux x86-64 machines (4 AMD EPYC cores) unless a row says otherwise — the 28 ordinary programs on 28 December 2026 against QuickJS-NG 0.19.0, and the remaining rows on 25 December 2026 with `bloodjs` 0.5.0 and QuickJS-NG 0.18. [`benchmarks/`](benchmarks/) has the rows and the scripts:
 
 | | BloodJS | QuickJS-NG |
 |---|---:|---:|
 | Speed on 19 game and number workloads, no JIT | **3.4× faster** (19/19 won) | 1× |
-| Speed on 28 ordinary programs, no JIT | **1.6× faster** (25/28 won) | 1× |
-| The same on a Mac (M4 Max) | **2.1× faster** (28/28 won) | 1× |
+| Speed on 28 ordinary programs, no JIT | **1.85× faster** (28/28 won) | 1× |
+| The same on a Mac (M4 Max, v0.5.0) | **2.1× faster** (28/28 won) | 1× |
 | Speed on [one big program](benchmarks/README.md#a-big-program) of many small functions, no JIT | **1.2× faster** | 1× |
 | Cold start, whole process | **1.1 ms** | 1.4 ms |
 | Fresh Wasm sandbox + one async host call, on Node | **0.20 ms** | 0.58 ms (QuickJS-WASI 3.6.2) |
@@ -241,7 +261,7 @@ Measured on 25 December 2026 with `bloodjs` 0.5.0 and QuickJS-NG 0.18, on rented
 | Native command, stripped | 4.9 MB | **1.7 MB** |
 | Wasm module (BloodJS from this checkout) | 2.78 MB (1.01 MB gzipped) | **0.6 MB** (QuickJS-WASI 3.6.2) |
 
-How much faster depends on the program. The first 19 are the ones that the engine was tuned on most. The [ordinary programs](benchmarks/README.md#ordinary-programs) are parsers, sorting, maps, classes and strings, and we have sped up slow spots in them too, so expect less on your own code. On Linux, BloodJS wins clearly on destructuring, building strings, exceptions and linked lists (2.4–5×). It's about as fast as QuickJS on classes, closures and matrix code on plain arrays, and slightly slower on `spectral_norm` (9% more time) and `tak`, which is all recursion (6%).
+How much faster depends on the program. The first 19 are the ones that the engine was tuned on most. The [ordinary programs](benchmarks/README.md#ordinary-programs) are parsers, sorting, maps, classes and strings, and we have sped up slow spots in them too, so expect less on your own code. On Linux x86-64 against QuickJS-NG 0.19.0, BloodJS VM (`--jitless`) now wins all 28 of 28 in every paired round; the closest cases are `spectral_norm` (1.06×), `classes` (1.15×), and `dictionary` (1.15×).
 
 Start-up times are medians of five runs, and they depend on the machine: on a slower day we measured 2.4 ms against 2.7 ms for the cold start, and 0.32 ms against 0.86 ms for the sandbox. An empty process takes 0.8 ms of the 1.1 ms. Version 0.4.0 of BloodJS made a sandbox in 0.14 ms: it had fewer built-ins to set up.
 
@@ -250,7 +270,7 @@ Start-up times are medians of five runs, and they depend on the machine: on a sl
 | **Language** | ES5.1 and ES2015–ES2020, with [gaps](#language-support) | Nearly all of modern JavaScript, with `Proxy`, `eval`, and `import` |
 | **Limits** | Steps, memory, call depth, and time | Memory, stack size, and a callback that can stop the script |
 | **Waiting scripts** | Can be saved to bytes and resumed on another machine | Stay in the process that started them |
-| **Compiled code** | `--aot` and a JIT for numeric kernels | None, bytecode only |
+| **Compiled code** | Automatic whole-function JIT (ARM64, Linux x86-64) and `--aot` / `--aot-program` | None, bytecode only |
 | **Written in** | Blood | C |
 | **Embed from** | [Blood](#embed-it-in-a-blood-program), JavaScript, and Wasm | C, and other languages through bindings |
 | **Maturity** | New, and few programs use it yet | In use since 2019 |
