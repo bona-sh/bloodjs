@@ -11,11 +11,11 @@ const BLOCK = 32; // entries of a table between two entries of its index
 const dir = process.argv[2] ?? fs.mkdtempSync(path.join(os.tmpdir(), "ucd-"));
 fs.mkdirSync(dir, { recursive: true });
 
-async function lines(name) {
+async function lines(name, section = "ucd") {
   const file = path.join(dir, path.basename(name));
   if (!fs.existsSync(file)) {
-    const res = await fetch(`https://www.unicode.org/Public/${VERSION}/ucd/${name}`);
-    if (!res.ok) throw new Error(`${name}: ${res.status}`);
+    const res = await fetch(`https://www.unicode.org/Public/${VERSION}/${section}/${name}`);
+    if (!res.ok) throw new Error(`${section}/${name}: ${res.status}`);
     fs.writeFileSync(file, await res.text());
   }
   return fs.readFileSync(file, "utf8").split("\n").map((l) => l.replace(/#.*/, "").trim()).filter(Boolean)
@@ -24,6 +24,20 @@ async function lines(name) {
 const span = (text) => { const [a, b] = text.split("..").map((x) => parseInt(x, 16)); return [a, b ?? a]; };
 const utf8 = (cps) => [...Buffer.from(String.fromCodePoint(...cps))];
 const varint = (n) => { const out = []; for (; n > 127; n = Math.floor(n / 128)) out.push((n & 127) | 128); return [...out, n]; };
+const encodeRanges = (cps) => {
+  const sorted = [...new Set(cps)].sort((a, b) => a - b);
+  const out = [];
+  let prev = 0;
+  for (let i = 0; i < sorted.length;) {
+    const lo = sorted[i];
+    let hi = lo;
+    while (i + 1 < sorted.length && sorted[i + 1] === hi + 1) { i++; hi = sorted[i]; }
+    out.push(...varint(lo - prev), ...varint(hi - lo));
+    prev = hi + 1;
+    i++;
+  }
+  return out;
+};
 
 // Properties and their names
 const aliases = { gc: [], sc: [] };
@@ -173,6 +187,82 @@ array("COMPAT_INDEX", "u32", compatIndex, "The same as `CANON_INDEX` for `COMPAT
 bytes("COMPAT_BYTES", compatBytes, "Complete compatibility decompositions, where they differ from the canonical ones.");
 runTable("COMBINING", 8, runs((cp) => combining[cp]), "Canonical combining classes.");
 
+// Properties of strings (ECMA-262 RegExp `v` flag, UTS #51)
+const basicCp = [], basicVs = [], keycapBases = [], modMap = new Map(), flags = [], tags = [], zwjSeqs = [];
+for (const [cpsText, kind] of await lines("emoji-sequences.txt", "emoji")) {
+  if (kind === "Basic_Emoji") {
+    if (cpsText.includes(" ")) {
+      const cps = cpsText.split(/\s+/).map((x) => parseInt(x, 16));
+      if (cps.length !== 2 || cps[1] !== 0xFE0F) throw new Error(`unexpected Basic_Emoji sequence: ${cpsText}`);
+      basicVs.push(cps[0]);
+    } else {
+      const [a, b] = span(cpsText);
+      for (let cp = a; cp <= b; cp++) basicCp.push(cp);
+    }
+  } else if (kind === "Emoji_Keycap_Sequence") {
+    const cps = cpsText.split(/\s+/).map((x) => parseInt(x, 16));
+    if (cps.length !== 3 || cps[0] >= 128 || cps[1] !== 0xFE0F || cps[2] !== 0x20E3) throw new Error(`unexpected keycap: ${cpsText}`);
+    keycapBases.push(cps[0]);
+  } else if (kind === "RGI_Emoji_Modifier_Sequence") {
+    const cps = cpsText.split(/\s+/).map((x) => parseInt(x, 16));
+    if (cps.length !== 2 || cps[1] < 0x1F3FB || cps[1] > 0x1F3FF) throw new Error(`unexpected modifier seq: ${cpsText}`);
+    modMap.set(cps[0], (modMap.get(cps[0]) ?? 0) | (1 << (cps[1] - 0x1F3FB)));
+  } else if (kind === "RGI_Emoji_Flag_Sequence") {
+    const cps = cpsText.split(/\s+/).map((x) => parseInt(x, 16));
+    if (cps.length !== 2 || cps[0] < 0x1F1E6 || cps[0] > 0x1F1FF || cps[1] < 0x1F1E6 || cps[1] > 0x1F1FF) throw new Error(`unexpected flag: ${cpsText}`);
+    flags.push(65 + cps[0] - 0x1F1E6, 65 + cps[1] - 0x1F1E6);
+  } else if (kind === "RGI_Emoji_Tag_Sequence") {
+    const cps = cpsText.split(/\s+/).map((x) => parseInt(x, 16));
+    if (cps.length < 3 || cps[0] !== 0x1F3F4 || cps.at(-1) !== 0xE007F) throw new Error(`unexpected tag seq: ${cpsText}`);
+    const mid = cps.slice(1, -1).map((c) => c - 0xE0000);
+    if (mid.some((b) => b < 0x20 || b > 0x7E)) throw new Error(`unexpected tag char: ${cpsText}`);
+    tags.push(mid.length, ...mid);
+  }
+}
+const modBases = [];
+for (const [base, mask] of modMap) {
+  if (mask !== 0x1F) throw new Error(`incomplete modifier base U+${base.toString(16)}: mask=${mask}`);
+  modBases.push(base);
+}
+for (const [cpsText, kind] of await lines("emoji-zwj-sequences.txt", "emoji")) {
+  if (kind !== "RGI_Emoji_ZWJ_Sequence") continue;
+  const cps = cpsText.split(/\s+/).map((x) => parseInt(x, 16));
+  if (cps.length < 2 || cps.length > 255) throw new Error(`unexpected ZWJ seq len: ${cpsText}`);
+  zwjSeqs.push(cps);
+}
+const zwjFreq = new Map();
+for (const seq of zwjSeqs) for (const cp of seq) zwjFreq.set(cp, (zwjFreq.get(cp) ?? 0) + 1);
+const zwjPalette = [...zwjFreq.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([cp]) => cp);
+const zwjIndex = new Map(zwjPalette.map((cp, i) => [cp, i]));
+const zwjBytes = [];
+for (const seq of zwjSeqs) {
+  zwjBytes.push(seq.length);
+  for (const cp of seq) zwjBytes.push(...varint(zwjIndex.get(cp)));
+}
+
+// Verify every generated string property matches the host Node engine's /v tables
+const checkProp = (prop, seqs) => {
+  const re = new RegExp(`^\\p{${prop}}$`, "v");
+  const bad = seqs.filter((cps) => !re.test(String.fromCodePoint(...cps)));
+  if (bad.length) throw new Error(`${prop}: ${bad.length} sequences rejected by Node, e.g. ${bad[0].map((c) => c.toString(16)).join(" ")}`);
+};
+checkProp("Basic_Emoji", [...basicCp.map((c) => [c]), ...basicVs.map((c) => [c, 0xFE0F])]);
+checkProp("Emoji_Keycap_Sequence", keycapBases.map((b) => [b, 0xFE0F, 0x20E3]));
+checkProp("RGI_Emoji_Modifier_Sequence", modBases.flatMap((b) => [0x1F3FB, 0x1F3FC, 0x1F3FD, 0x1F3FE, 0x1F3FF].map((m) => [b, m])));
+const flagSeqs = [];
+for (let i = 0; i < flags.length; i += 2) flagSeqs.push([0x1F1E6 + flags[i] - 65, 0x1F1E6 + flags[i + 1] - 65]);
+checkProp("RGI_Emoji_Flag_Sequence", flagSeqs);
+checkProp("RGI_Emoji_ZWJ_Sequence", zwjSeqs);
+
+bytes("BASIC_EMOJI_CP", encodeRanges(basicCp), "Single code points of `Basic_Emoji` as `(gap, length - 1)` varint pairs.");
+bytes("BASIC_EMOJI_VS", encodeRanges(basicVs), "Code points `cp` where `[cp, U+FE0F]` is in `Basic_Emoji`, as `(gap, length - 1)` varint pairs.");
+bytes("EMOJI_KEYCAP_BASES", keycapBases.sort((a, b) => a - b), "ASCII base characters of `Emoji_Keycap_Sequence` (`[b, U+FE0F, U+20E3]`).");
+bytes("EMOJI_MOD_BASES", encodeRanges(modBases), "Base code points of `RGI_Emoji_Modifier_Sequence` (each paired with U+1F3FB..U+1F3FF), as `(gap, length - 1)` varint pairs.");
+bytes("EMOJI_FLAGS", flags, "Pairs of ASCII letters `'A'..'Z'` for `RGI_Emoji_Flag_Sequence` (`U+1F1E6 + (b - 'A')`).");
+bytes("EMOJI_TAGS", tags, "`RGI_Emoji_Tag_Sequence`: `len` followed by `len` ASCII bytes `b` for `[U+1F3F4, U+E0000+b..., U+E007F]`.");
+array("EMOJI_ZWJ_PALETTE", "u32", zwjPalette.map((cp) => `0x${cp.toString(16)}u32`), "Distinct code points in `RGI_Emoji_ZWJ_Sequence`, most frequent first.");
+bytes("EMOJI_ZWJ_SEQS", zwjBytes, "`RGI_Emoji_ZWJ_Sequence`: `len` followed by `len` varint indices into `EMOJI_ZWJ_PALETTE`.");
+
 const header = `namespace bloodjs
 
 // Tables of Unicode ${VERSION}, made by tools/unicode_tables.mjs. Do not edit.
@@ -180,4 +270,4 @@ const header = `namespace bloodjs
 
 `;
 fs.writeFileSync(path.join(import.meta.dirname, "..", "src", "unicode_tables.blood"), header + out.join("\n").trimEnd() + "\n");
-console.error({ gc: categories.length, scripts: scripts.length, canonical: canonBytes.length, compat: compatBytes.length, exceptions: exceptionBytes.length, pairs: composed.length });
+console.error({ gc: categories.length, scripts: scripts.length, canonical: canonBytes.length, compat: compatBytes.length, exceptions: exceptionBytes.length, pairs: composed.length, basicCp: basicCp.length, basicVs: basicVs.length, keycaps: keycapBases.length, modBases: modBases.length, flags: flags.length / 2, zwjPalette: zwjPalette.length, zwjSeqs: zwjSeqs.length, zwjBytes: zwjBytes.length });
