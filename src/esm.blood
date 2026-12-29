@@ -49,6 +49,7 @@ pub struct EsModuleRecord {
     dfs_index: u32 = NO_PID      // position while on the evaluation stack
     cycle_root: u32 = NO_PID     // assigned when the evaluation walk closes this component
     waits: bool = false          // it waits for an `await`, or for an import that does
+    await_pc: u64 = 0u64         // instruction after the suspended top-level `OP_AWAIT`, or 0
     parents: Vec<u32> = []       // one entry per pending edge, including aliases of a cycle root
     pending: u64 = 0u64
     order: u64 = 0u64
@@ -57,8 +58,8 @@ pub struct EsModuleRecord {
     source_object: u64 = VAL_UNDEFINED
 }
 
-// Source slots, deferred namespace, parent vector, counters and one worklist entry.
-priv const MODULE_SLOTS_BYTES: u64 = 72u64
+// Source slots, deferred namespace, parent vector, counters, await site and one worklist entry.
+priv const MODULE_SLOTS_BYTES: u64 = 80u64
 priv const PARENT_BYTES: u64 = 8u64  // u32 plus vector growth
 priv const REQUEST_PHASE_BYTES: u64 = 8u64 // i32 and alignment
 
@@ -841,6 +842,7 @@ priv fn esm_fail_module(mut vm: Vm, mid: u32, err_val: u64) {
     let mi: u64 = mid.to_u64()
     if vm.modules[mi].status == ESM_ERRORED || vm.modules[mi].status == ESM_EVALUATED { return }
     vm.modules[mi].status = ESM_ERRORED
+    vm.modules[mi].await_pc = 0u64
     vm.modules[mi].error = err_val
     let ep: u64 = vm.modules[mi].eval_promise
     if is_promise(ep) { vm.promise_reject_val(as_id(ep), err_val) }
@@ -850,8 +852,42 @@ priv fn esm_succeed_module(mut vm: Vm, mid: u32) fails { JsError } {
     let mi: u64 = mid.to_u64()
     if vm.modules[mi].status == ESM_ERRORED || vm.modules[mi].status == ESM_EVALUATED { return }
     vm.modules[mi].status = ESM_EVALUATED
+    vm.modules[mi].await_pc = 0u64
     let ep: u64 = vm.modules[mi].eval_promise
     if is_promise(ep) { vm.promise_resolve_val(as_id(ep), VAL_UNDEFINED)? }
+}
+
+/// If `closure_id` is an ES module's top-level body closure, return its index in `Vm.modules`.
+priv fn esm_body_module(vm: Vm, closure_id: u32, first_reg: u64) -> Option<u64> {
+    if vm.modules.is_empty() || !is_arr(first_reg) { return .None }
+    let aid: u64 = as_id(first_reg).to_u64()
+    if aid >= vm.arrays.len() || !vm.arrays[aid].alive || vm.arrays[aid].elems.is_empty() { return .None }
+    let cell_v: u64 = vm.arrays[aid].elems[0]
+    if !is_cell(cell_v) { return .None }
+    let ci: u64 = as_id(cell_v).to_u64()
+    if ci >= vm.cells.len() || !vm.cell_alive[ci] { return .None }
+    let mid_v: u64 = vm.cells[ci]
+    if !is_int(mid_v) { return .None }
+    let id: i32 = as_i32_raw(mid_v)
+    if id < 0i32 || id.to_u64() >= vm.modules.len() { return .None }
+    let mi: u64 = id.to_u64()
+    if vm.modules[mi].body_closure == val_closure(closure_id) { .Some(mi) } else { .None }
+}
+
+/// Record that an ES module body suspended at `OP_AWAIT` just before `pc`.
+priv fn esm_note_await(mut vm: Vm, closure_id: u32, first_reg: u64, pc: u64) {
+    if esm_body_module(vm, closure_id, first_reg) is .Some(mi) {
+        if vm.modules[mi].status == ESM_EVALUATING {
+            vm.modules[mi].await_pc = pc
+        }
+    }
+}
+
+/// Clear the recorded top-level `await` site when an ES module body resumes.
+priv fn esm_clear_await(mut vm: Vm, closure_id: u32, first_reg: u64) {
+    if esm_body_module(vm, closure_id, first_reg) is .Some(mi) {
+        vm.modules[mi].await_pc = 0u64
+    }
 }
 
 priv fn esm_run_body_with(mut vm: Vm, mid: u32, exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {}) fails { JsError } {
@@ -1116,7 +1152,7 @@ priv fn esm_eval_dfs_with(mut vm: Vm, mid: u32, mut stack: Vec<EsmVisit>, exec: 
     vm.modules[mi].eval_promise = pv
     vm.modules[mi].status = ESM_EVALUATING
     // A time limit ended it. As in V8 the promise stays pending, and there is no error. What the host ends stays as it was
-    errdefer { if vm.modules[mi].status == ESM_EVALUATING && vm.deadline_ns != 0u64 && std.perf.now_ns() >= vm.deadline_ns { vm.modules[mi].status = if vm.modules[mi].is_synthetic { ESM_EVALUATED } else { ESM_ERRORED } } }
+    errdefer { if vm.modules[mi].status == ESM_EVALUATING && vm.deadline_ns != 0u64 && std.perf.now_ns() >= vm.deadline_ns { vm.modules[mi].status = if vm.modules[mi].is_synthetic { ESM_EVALUATED } else { ESM_ERRORED }; vm.modules[mi].await_pc = 0u64 } }
 
     if vm.modules[mi].is_synthetic {
         let steps: u64 = vm.modules[mi].synth_steps
@@ -1692,6 +1728,89 @@ priv fn esm_source_object(mut vm: Vm, mid: u32) -> u64 fails { JsError } {
     source
 }
 
+priv fn esm_stalled_awaits(mut vm: Vm, mid: u32) -> u64 fails { JsError } {
+    let mod_n: u64 = vm.modules.len()
+    let root_i: u64 = mid.to_u64()
+    if root_i >= mod_n || vm.modules[root_i].is_synthetic || vm.module_status(mid) != ESM_EVALUATED {
+        let empty: Vec<u64> = []
+        return vm.new_array_of(empty)?
+    }
+    // Iterative DFS in forward request order with strictly bounded stack (<= mod_n + 1).
+    // Read-only on module state: never evaluates dependencies or mutates status/listeners.
+    let visited: Vec<bool> = std.Vec.filled(mod_n, false)
+    let todo: Vec<(u32, u64)> = [(mid, 0u64)]
+    let stalled: Vec<u32> = []
+    while !todo.is_empty() {
+        charge_steps(mut vm, 1u64)?
+        let (id, j) = todo.pop() catch { std.NotFound { .. } => break }
+        let ci: u64 = id.to_u64()
+        if j == 0u64 {
+            if ci >= mod_n || visited[ci] { continue }
+            visited[ci] = true
+            if !vm.modules[ci].is_synthetic
+                && vm.modules[ci].has_top_level_await
+                && vm.modules[ci].status == ESM_EVALUATING
+                && vm.modules[ci].waits
+                && vm.modules[ci].await_pc != 0u64
+            {
+                stalled.push(id)
+            }
+        }
+        if ci < mod_n && !vm.modules[ci].is_synthetic && j < vm.modules[ci].links.len() {
+            todo.push((id, j + 1u64))
+            if !(j < vm.modules[ci].requests.len() && vm.modules[ci].requests[j].phase == ESM_PHASE_SOURCE) {
+                let child: u32 = vm.modules[ci].links[j]
+                let child_i: u64 = child.to_u64()
+                if child_i < mod_n && !visited[child_i] {
+                    todo.push((child, 0u64))
+                }
+            }
+        }
+    }
+    if stalled.is_empty() {
+        let empty: Vec<u64> = []
+        return vm.new_array_of(empty)?
+    }
+    let mark: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(mark)
+    let out: Vec<u64> = Vec.with_capacity(stalled.len())
+    for smid in stalled {
+        let si: u64 = smid.to_u64()
+        let file: str = vm.modules[si].url.clone()
+        let await_pc: u64 = vm.modules[si].await_pc
+        let bfn: u64 = vm.modules[si].body_closure
+        let line: i64 = 1i64
+        let col: i64 = 0i64
+        let src_line: str = ""
+        if is_fn(bfn) && !is_native_fn(bfn) {
+            let cid: u64 = as_id(bfn).to_u64()
+            if cid < vm.closures.len() && vm.closures[cid].alive {
+                let pid: u32 = vm.closures[cid].proto_id
+                let src: u32 = proto_source(vm, pid)
+                if src != NO_PID {
+                    let pos: u32 = code_place(vm, pid.to_u64(), await_pc)
+                    let (ln, c1): (i64, i64) = line_and_col(mut vm, src, pos)
+                    let before: i64 = if ln == vm.sources[src.to_u64()].first_line.to_i64() + 1i64 { vm.sources[src.to_u64()].first_col.to_i64() } else { 0i64 }
+                    line = ln
+                    col = std.num.max(0i64, c1 - 1i64 - before)
+                    src_line = source_line(vm, src, ln)
+                }
+            }
+        }
+        let file_v: u64 = val_str(vm.alloc_dyn_str(move file)?)
+        vm.temp_roots.push(file_v)
+        let src_v: u64 = val_str(vm.alloc_dyn_str(move src_line)?)
+        vm.temp_roots.push(src_v)
+        let line_v: u64 = if line >= -2147483648i64 && line <= 2147483647i64 { val_int(line.to_i32()) } else { val_f64(line.to_f64()) }
+        let col_v: u64 = if col >= -2147483648i64 && col <= 2147483647i64 { val_int(col.to_i32()) } else { val_f64(col.to_f64()) }
+        let fields: Vec<u64> = [file_v, line_v, src_v, col_v]
+        let tuple: u64 = vm.new_array_of(fields)?
+        vm.temp_roots.push(tuple)
+        out.push(tuple)
+    }
+    vm.new_array_of(out)?
+}
+
 priv fn esm_host_op_with(mut vm: Vm, arg_base: u64, argc: u64, exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {}) -> u64 fails { JsError } {
     let h: u64 = arg_or_undef(vm, arg_base, argc, 0u64)
     let op_v: u64 = arg_or_undef(vm, arg_base, argc, 1u64)
@@ -1735,8 +1854,7 @@ priv fn esm_host_op_with(mut vm: Vm, arg_base: u64, argc: u64, exec: (u64, mut V
         return val_bool(esm_is_graph_async(vm, mid))
     }
     if op == "stalledAwaits" {
-        let empty: Vec<u64> = []
-        return vm.new_array_of(empty)?
+        return esm_stalled_awaits(mut vm, mid)?
     }
     if op == "error" && st == ESM_ERRORED { return vm.module_error(mid) }
     if op == "namespace" && st >= ESM_INSTANTIATED { return vm.module_namespace(mid)? }
