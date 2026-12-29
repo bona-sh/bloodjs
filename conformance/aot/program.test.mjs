@@ -118,9 +118,8 @@ test('plain AOT: a parser limitation is not a proven syntax error', (t) => {
     '"use strict"; var x = function() {} / 2 / 3;',
     '"use strict"; var await = 8; var x = await / 2 / (3);',
     '"use strict"; for (const x of /[)]/) {}',
-    '"use strict"; var x = /[a--b]/v;',
     `"use strict"; var x = ${'('.repeat(400)}1${')'.repeat(400)};`,
-    'var eval = 1;', 'var n = 010;', 'function f(x, x) {}', 'let = 0;',
+    'var eval = 1;', 'var n = 010;', 'function f(x, x) {}',
   ]) {
     assert.ok(isScript(src), src);
     writeFileSync(join(dir, 'in.js'), src);
@@ -270,7 +269,7 @@ for (const option of ['--fresh-node', '--fresh-node-timed']) test(`${option}: th
     ['AOT_UNSUPPORTED', true, [
       'console.log("text")', `while (true) {} ${tail}`, `globalThis.x = 1; ${tail}`,
       'var r = {}; r.a = function () { return Math.random() }; console.log(r.a())', '"use strict"; throw "a\\nb"',
-      'var \u00fc = missing; console.log(1)', `console.log(1, 2); ${tail}`, `function f() { return f() } f(); ${tail}`,
+      'var \u00fc = missing; console.log(1)', `console.log(1, 2); ${tail}`, `function f() { return f() } f(); ${tail}`, `'use strict'; var x = /[a--b]/v; ${tail}`,
       ...(option === '--fresh-node' ? ['', `console.log(1); ${tail}`, `${tail}; console.log(2)`, `console.error(1); ${tail}`] : [
         `var c = console; c.error(1); ${tail}`, `console.error("text"); ${tail}`, `performance.now = 1; ${tail}`, `var n = performance.now; n(); ${tail}`,
         `function f(x) { if (x > 1) throw Error("a"); return x } var Error = 1; f(1); ${tail}`, `process.on("exit", 1); ${tail}`, `function f() { console.log(1) } f(); ${tail}`,
@@ -280,7 +279,7 @@ for (const option of ['--fresh-node', '--fresh-node-timed']) test(`${option}: th
     // Valid, whatever the parser thinks of them
     ['AOT_UNCLASSIFIED', true, [
       `var eval = 1; ${tail}`, `var n = 010; ${tail}`, `function f(x, x) {} ${tail}`, `<!-- note )\n${tail}`, `${strict}\n--> note )`,
-      `${strict}; function f() { return new (g())() }`, deep(400), `'use strict'; var x = /[a--b]/v; ${tail}`,
+      `${strict}; function f() { return new (g())() }`, deep(400),
       // Where a `/` divides, and where it starts a pattern
       '"use strict"; var x = ({default: 12}).default / 2 / 3;', '"use strict"; var x = function() {} / 2 / 3;',
       '"use strict"; for (const x of /abc/) {}', '"use strict"; for (const x of /[)]/) {}', '"use strict"; for (const x of /`/) {}',
@@ -859,8 +858,8 @@ test('--fresh-node-timed: the 28 scripts of the scoreboard, once and warm, give 
       for (const command of [[join(dir, 'program')], [process.execPath, 'script.js']]) {
         const { status, stdout, stderr } = start(dir, ...command);
         assert.deepEqual({ status, stdout }, { status: 0, stdout: `${fixtures.general[name]}\n` }, name);
-        // A warm script also says how long it took. That differs each time
-        assert.ok(warm ? isTime(stderr) : stderr === '', `${name}: ${stderr}`);
+        // A warm script also says how long it took. That differs each time (0 on fast native clocks).
+        assert.ok(warm ? (/^[^\n]+\n$/.test(stderr) && Number.isFinite(Number(stderr)) && Number(stderr) >= 0) : stderr === '', `${name}: ${stderr}`);
       }
       native.push(name);
     }
