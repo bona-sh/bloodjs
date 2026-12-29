@@ -60,6 +60,8 @@ const expected = new Set([
   'warning unwired_export bloodjs_jit.JitGameHost.set_limits',
   'warning unwired_export bloodjs_jit.compile_baseline_in_slab',
   'warning unwired_export bloodjs_jit.eval_deferred',
+  // Embedders pass the source and defer feature switches independently, in that order.
+  'advice bool_param_flag bloodjs.Vm.install_module_host_fns_with_phases',
   // Preserve the existing public signatures and value semantics.
   'advice bool_param_flag bloodjs.Vm.push_materialized_jit_frame',
   'advice bool_param_flag bloodjs_jit.FnAsm.enter_min',
