@@ -237,7 +237,7 @@ function run(work) {
     const regen = join(work, 'regenerated.txt');
     const r = child([compiler, '--emit-aot-kernels', regen]);
     assert.equal(r.status, 0, r.err);
-    assert.equal(hash(readFileSync(regen)), hash(readFileSync(join(dir, '../../aot_kernels.blood'))),
+    assert.equal(hash(readFileSync(regen)), hash(readFileSync(join(dir, '../../aot/aot_kernels.blood'))),
       'checked-in kernels differ from compiler output');
   }
   const native = options.native && buildNative(work);

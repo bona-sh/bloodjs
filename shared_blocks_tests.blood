@@ -259,6 +259,24 @@ test "shared blocks: growth through an alias respects maximum and tracking views
     assert available_bytes(group) == 24u64
 }
 
+test "shared blocks: slots appear as needed, and unused blocks make room before the budget is refused" {
+    let group = block_group(1000u64, 40u64)
+    defer release_group(move group)
+    with_block_vm<()>(group) { mut vm =>
+        // Contents survive while the table grows
+        let kept = vm.eval("t.js", "globalThis.all = Array.from({ length: 30 }, (_, i) => new Uint8Array(new SharedArrayBuffer(4)).fill(i)); all.every((v, i) => v.join() === [i, i, i, i].join())")?
+        assert kept == VAL_TRUE
+        // 100 blocks through ten places, then 30 times almost all the bytes
+        let many = vm.eval("t.js", "for (let i = 0; i < 100; i++) (() => { new SharedArrayBuffer(8) })(); for (let i = 0; i < 30; i++) (() => { new SharedArrayBuffer(800) })(); all.every((v, i) => v[3] === i)")?
+        assert many == VAL_TRUE
+        let full = vm.eval("t.js", "let e; try { new SharedArrayBuffer(900) } catch (x) { e = x } `$${e}`")?
+        assert vm.val_to_str(full) == "RangeError: Array buffer allocation failed"
+        let count = vm.eval("t.js", "all.length = 0; let n = 0; try { for (;;) { all.push(new SharedArrayBuffer(0)); n++ } } catch {} n")?
+        assert count == val_int(40)
+    }?
+    assert available_bytes(group) == 1000u64
+}
+
 test "shared blocks: reserve maximum once, roll back denial, collect and reuse slots" {
     let group = block_group(32u64, 2u64)
     defer release_group(move group)
@@ -272,7 +290,12 @@ test "shared blocks: reserve maximum once, roll back denial, collect and reuse s
         assert vm.memory_used == before + 24u64
         assert available_bytes(group) == 8u64
         assert (try new_block_store(mut vm, 1u64, 9u64)) is .Err(_)
-        assert vm.memory_used == before + 24u64
+        // The refusal leaves its RangeError and nothing else, however often
+        let error = vm.memory_used - before - 24u64
+        assert (try new_block_store(mut vm, 1u64, 9u64)) is .Err(_)
+        assert vm.memory_used <= before + 24u64 + 2u64 * error && available_bytes(group) == 8u64
+        vm.gc_collect()
+        assert vm.memory_used <= before + 24u64
         with_block_vm<()>(group) { mut other =>
             other.memory_limit = other.memory_used + 8u64
             assert (try import_block_store(mut other, id)) is .Err(JsError.MemoryLimitExceeded { .. })
@@ -294,4 +317,106 @@ test "shared blocks: reserve maximum once, roll back denial, collect and reuse s
         assert access_store(vm, next, 0u64, 8u64, NAT_AT_LOAD, 0u64, 0u64) == 0u64
     }?
     assert available_bytes(group) == 32u64
+}
+
+test "shared blocks: host export and import preserve sharing, growth, group check and OOM rollback" {
+    let mem = SharedMemory.new(64u64, 2u64)
+    defer SharedMemory.release(move mem)
+    let other_mem = SharedMemory.new(64u64, 2u64)
+    defer SharedMemory.release(move other_mem)
+
+    // Plain VM without shared memory cannot export or import
+    let plain = Vm.new()
+    let plain_sab = plain.eval("p.js", "new SharedArrayBuffer(8)")?
+    if plain.export_shared_block(plain_sab) is .Some(b) {
+        SharedBlock.release(move b)
+        assert false
+    }
+
+    // Export from VM A, survive VM A closing, share for fan-out, import into VM B
+    let h1 = SandboxHost.new_default()
+    let maybe_blk = h1.run_with_shared_memory<Option<SharedBlock>>(mem, .None) { mut h =>
+        let sab = h.eval_sync("a.js", """
+            const b = new SharedArrayBuffer(8, { maxByteLength: 32 });
+            new Int32Array(b)[0] = 1234;
+            b
+        """)?
+        if h.vm.export_shared_block(h.eval_sync("ab.js", "new ArrayBuffer(8)")?) is .Some(b) {
+            SharedBlock.release(move b)
+            assert false
+        }
+        h.vm.export_shared_block(sab)
+    }?
+    let .Some(blk) = move maybe_blk else { assert false }
+    defer SharedBlock.release(move blk)
+
+    // Group mismatch and plain VM are refused without silent copy
+    assert (try plain.import_shared_block(blk)) is .Err(JsError.Runtime { .. })
+    let h_wrong = SandboxHost.new_default()
+    h_wrong.run_with_shared_memory<()>(other_mem, .None) { mut h =>
+        assert (try h.vm.import_shared_block(blk)) is .Err(JsError.Runtime { .. })
+    }?
+
+    // Share for a second handle, import into VM B with OOM rollback then success, grow and alias
+    let .Some(blk2) = SharedBlock.share(blk) else { assert false }
+    defer SharedBlock.release(move blk2)
+    let h2 = SandboxHost.new_default()
+    h2.run_with_shared_memory<()>(mem, .None) { mut h =>
+        h.vm.memory_limit = h.vm.memory_used + 8u64
+        assert (try h.vm.import_shared_block(blk)) is .Err(JsError.MemoryLimitExceeded { .. })
+        h.vm.memory_limit = 0u64
+        let mark = h.vm.temp_roots.len()
+        defer h.vm.temp_roots.truncate(mark)
+        let s1 = h.vm.import_shared_block(blk)?
+        h.vm.temp_roots.push(s1)
+        let before = h.vm.memory_used
+        let s2 = h.vm.import_shared_block(blk2)?
+        h.vm.temp_roots.push(s2)
+        // Distinct JS wrappers over one block; second import charges only the wrapper, not the 32-byte block
+        assert s1 != s2 && h.vm.memory_used < before + 256u64
+        h.vm.set_global("s1", s1)
+        h.vm.set_global("s2", s2)
+        assert text_of(mut h.vm, """
+            s1.grow(16);
+            new Int32Array(s2)[3] = 5678;
+            [s1 !== s2, s2.byteLength, s2.maxByteLength, s2.growable, new Int32Array(s1)[0], new Int32Array(s1)[3]].join()
+        """)? == "true,16,32,true,1234,5678"
+    }?
+}
+
+test "shared blocks: join_group rejects reentry and failure or close leaves no dangling keys or leaked charges" {
+    let mem1 = SharedMemory.new(64u64, 2u64)
+    defer SharedMemory.release(move mem1)
+    let mem2 = SharedMemory.new(64u64, 2u64)
+    defer SharedMemory.release(move mem2)
+
+    // Failure during sab_proto leaves block_key and inbox_key zeroed and releases the group cleanly.
+    let failing = SandboxHost.new_default()
+    failing.vm.memory_limit = 1u64
+    let failed = try failing.run_with_shared_memory<()>(mem1, .None) { _ => () }
+    assert failed is .Err(JsError.MemoryLimitExceeded { .. })
+    assert failing.vm.block_key == 0u64 && failing.vm.inbox_key == 0u64
+    assert failing.vm.waits_sleep().is_none()
+
+    // Reentry on an already-attached host is refused without disturbing the active group; closing resets all state.
+    let h = SandboxHost.new_default()
+    h.run_with_shared_memory<()>(mem1, .None) { mut inner =>
+        let nested = try inner.run_with_shared_memory<()>(mem2, .None) { _ => () }
+        assert nested is .Err(JsError.Runtime { .. })
+        let _ = inner.eval_sync("live.js", """
+            new SharedArrayBuffer(16); // unreachable young block must not crash or double-release on GC after close
+            globalThis.sab = new SharedArrayBuffer(16);
+            globalThis.v = new Int32Array(sab);
+            Atomics.waitAsync(v, 0, 0, 5000);
+        """)?
+        assert inner.vm.block_key != 0u64 && inner.vm.inbox_key != 0u64 && inner.vm.waits_sleep().is_some()
+    }?
+    assert h.vm.block_key == 0u64 && h.vm.inbox_key == 0u64
+    assert h.vm.waits_sleep().is_none() && h.vm.next_wait_end == NEVER
+    assert !h.vm.blocks.any(|b| b.alive)
+    assert !h.vm.settle_waits()? && !h.vm.settle_notified_waits()?
+    let mem_after_close = h.vm.memory_used
+    h.vm.gc_collect()
+    assert h.vm.memory_used <= mem_after_close
+    assert available_bytes(mem1.group) == 64u64 && queued(mem1.group) == 0u64
 }
