@@ -10,6 +10,7 @@ const decoder = new TextDecoder();
 
 const PLATFORM_PACKAGES = {
   "darwin-arm64": "bloodjs-jit-darwin-arm64",
+  "linux-x64": "bloodjs-jit-linux-x64",
 };
 
 let cachedPaths = undefined;
