@@ -6,7 +6,7 @@
 
 **An embeddable JavaScript engine with a resumable sandbox, a native JIT for ARM64 and x86-64, and an optional ahead-of-time compiler.**
 
-> **Work in progress.** Expect breaking changes and [language gaps](#language-support). On Linux x86-64 at `0114675`, the native CLI passed **37,746 of 50,572** executed Test262 files (74.6%). The [comparison with QuickJS-NG](#vs-quickjs-ng) breaks down the results by test set.
+> **Work in progress.** Expect breaking changes and [language gaps](#language-support). On Linux x86-64 at `0b1c51fd`, the native CLI passed **44,467 of 50,572** executed Test262 files (**87.9%**; **94.5%** on language and built-ins; **99.5%** after feature filtering), ahead of QuickJS-NG 0.18.0 on all three sets. The [comparison with QuickJS-NG](#vs-quickjs-ng) breaks down the results.
 
 The default sandbox gives scripts JavaScript built-ins and the functions you register. Your application controls access to files, the network, timers and other host services. When a script waits for a host call, you can save its state and resume it in another process or on another machine.
 
@@ -207,7 +207,7 @@ Native Blood embedders can wrap a script or a longer session in `bloodjs_jit.run
 
 ### AOT coverage
 
-At `759e2d4` on Linux x86-64, `--aot-program --fresh-node` compiled **28/28** unchanged [ordinary programs](benchmarks/general.js) to native executables. All 28 matched expected output. The [scoreboard](benchmarks/scoreboard/README.md) used `--aot` for the separate library probes and compiled **0/3** (Acorn, Marked and TypeScript).
+At `02c1b4c` on Linux x86-64, `--aot-program --fresh-node` compiled **28/28** unchanged [ordinary programs](benchmarks/general.js) to native executables; all 84 runs across native AOT, the default-limit VM, and standalone `d8` 15.8.62 matched byte for byte. Separate whole-library probes remain **0/3** (Acorn and Marked clear the size gate; TypeScript stays refused at the size gate).
 
 We’ll compare speeds once we can run native executables from other AOT compilers on identical inputs and [independently verify the work timed](benchmarks/scoreboard/README.md#optional-warm-native-general-programs).
 
@@ -217,11 +217,11 @@ The JIT and VM measurements used Linux x86-64 machines (4 cores of an AMD EPYC).
 
 | BloodJS tier | Baseline | Geometric mean | Programs won | Notes |
 |---|---|---:|---:|---|
-| **JIT** (units on, 20 warmups) | V8 15.8 (`d8`) | **0.82×** (**1.22× faster**) | — | 3 alternating rounds (`d3039e1`); **0.94×** if `destructure_spread` (0.02×) is capped at 1×; 8 of 28 still >1.5× |
-| **JIT** (units on, 1,000 warmups) | V8 15.8 (`d8`) | **0.89×** (**1.12× faster**) | — | 3 alternating rounds (`d3039e1`); **1.02×** if `destructure_spread` is capped at 1×; 11 of 28 still >1.5× |
-| **VM** (`--jitless`, no JIT) | QuickJS-NG 0.19.0 | **1.85× faster** | **28 / 28** | 36 paired rounds (`e0d6848`, 95% CI 1.83–1.86×); closest: `spectral_norm` (1.06×), `classes` & `dictionary` (1.15×) |
+| **JIT** (units on, 20 warmups) | V8 15.8 (`d8`) | **0.63×** (**1.58× faster**) | **19–21 / 28** | 3 rounds × 21 samples (`6b035205`, 9.0× vs `--jitless`); **0.73×** if `destructure_spread` (0.02×) is capped at 1×; **27 of 28 ≤ 1.36×** (only `linked_list` 2.47× >1.5×) |
+| **JIT** (units on, 1,000 warmups) | V8 15.8 (`d8`) | **0.69×** (**1.44× faster**) | **14–16 / 28** | 3 rounds × 21 samples (`6b035205`, 10.0× vs `--jitless`); **0.80×** if `destructure_spread` is capped at 1×; **27 of 28 ≤ 1.45×** (only `linked_list` 2.71× >1.5×) |
+| **VM** (`--jitless`, no JIT) | QuickJS-NG 0.19.0 | **1.90× faster** | **28 / 28** | 36 paired rounds (`dd220ab`, 95% CI 1.87–1.91×); closest: `spectral_norm` (1.03×), `classes` (1.14×), and `dictionary` (1.15×) |
 
-- **Caveats for the JIT:** whole-function compilation is on by default on ARM64 and Linux x86-64 (AVX2/BMI1/BMI2/FMA/LZCNT), but only without a step budget (`--unlimited` on the CLI). The timings here do not cover step-limited runs. The largest remaining JIT gaps against V8 15.8 are `generators`, `expression_parser`, `linked_list`, `regex_scan`, and `matmul_nested_arrays`.
+- **Caveats for the JIT:** whole-function compilation is on by default on ARM64 and Linux x86-64 (AVX2/BMI1/BMI2/FMA/LZCNT), but only without a step budget (`--unlimited` on the CLI). The timings here do not cover step-limited runs. Only `linked_list` (2.47× at 20 warmups, 2.71× at 1,000 warmups) remains above 1.5× of V8 15.8.
 - **VM startup:** deferred compilation for plain and arrow functions in uncached scripts cut jitless startup time by **24.5%** on Vue (13.1 → 9.9 ms) and **25.7%** on ReactDOM (13.6 → 10.1 ms) on Linux x86-64 (`e833e50`, 60 paired rounds).
 
 ### Game workloads (v0.5.0)
@@ -237,16 +237,16 @@ Measured earlier with `bloodjs` 0.5.0 on 19 small game and numeric workloads wri
 
 [QuickJS](https://github.com/quickjs-ng/quickjs) is the usual choice for a small C JavaScript engine that you embed. [Psychoscript](https://github.com/anomalyco/psychoscript) is a confined, resumable JavaScript bytecode VM written in TypeScript for AI agent tool calling.
 
-BloodJS offers snapshots, a native JIT and ahead-of-time compilation. QuickJS-NG has a smaller native binary and passed more tests in the Test262 run below. Psychoscript runs entirely in JavaScript and started a fresh sandbox faster in our host-call benchmark.
+BloodJS offers snapshots, a native JIT, ahead-of-time compilation, and higher Test262 coverage in the run below. QuickJS-NG has a smaller native and Wasm binary. Psychoscript runs entirely in JavaScript and started a fresh sandbox faster in our host-call benchmark.
 
 ### vs. QuickJS-NG
 
-Measured on rented Linux x86-64 machines (4 AMD EPYC cores) unless a row says otherwise — the 28 ordinary programs on 28 December 2026 against QuickJS-NG 0.19.0, and the remaining rows on 25 December 2026 with `bloodjs` 0.5.0 and QuickJS-NG 0.18. [`benchmarks/`](benchmarks/) has the rows and the scripts:
+Measured on rented Linux x86-64 machines (4 AMD EPYC cores) unless a row says otherwise — the 28 ordinary programs on 29 December 2026 against QuickJS-NG 0.19.0, and the remaining rows on 25 December 2026 with `bloodjs` 0.5.0 and QuickJS-NG 0.18. [`benchmarks/`](benchmarks/) has the rows and the scripts:
 
 | | BloodJS | QuickJS-NG |
 |---|---:|---:|
 | Speed on 19 game and number workloads, no JIT | **3.4× faster** (19/19 won) | 1× |
-| Speed on 28 ordinary programs, no JIT | **1.85× faster** (28/28 won) | 1× |
+| Speed on 28 ordinary programs, no JIT | **1.90× faster** (28/28 won) | 1× |
 | The same on a Mac (M4 Max, v0.5.0) | **2.1× faster** (28/28 won) | 1× |
 | Speed on [one big program](benchmarks/README.md#a-big-program) of many small functions, no JIT | **1.2× faster** | 1× |
 | Cold start, whole process | **1.1 ms** | 1.4 ms |
@@ -256,7 +256,7 @@ Measured on rented Linux x86-64 machines (4 AMD EPYC cores) unless a row says ot
 | Native command, stripped | 4.9 MB | **1.7 MB** |
 | Wasm module (BloodJS 0.5.0) | 2.78 MB (1.01 MB gzipped) | **0.6 MB** (QuickJS-WASI 3.6.2) |
 
-How much faster depends on the program. The first 19 are the ones that the engine was tuned on most. The [ordinary programs](benchmarks/README.md#ordinary-programs) are parsers, sorting, maps, classes and strings, and we have sped up slow spots in them too, so expect less on your own code. On Linux x86-64 against QuickJS-NG 0.19.0, BloodJS VM (`--jitless`) now wins all 28 of 28 in every paired round; the closest cases are `spectral_norm` (1.06×), `classes` (1.15×), and `dictionary` (1.15×).
+How much faster depends on the program. The first 19 are the ones that the engine was tuned on most. The [ordinary programs](benchmarks/README.md#ordinary-programs) are parsers, sorting, maps, classes and strings, and we have sped up slow spots in them too, so expect less on your own code. On Linux x86-64 against QuickJS-NG 0.19.0, BloodJS VM (`--jitless`) now wins all 28 of 28 in every paired round; the closest cases are `spectral_norm` (1.03×), `classes` (1.14×), and `dictionary` (1.15×).
 
 Start-up times are medians of five runs, and they depend on the machine: on a slower day we measured 2.4 ms against 2.7 ms for the cold start, and 0.32 ms against 0.86 ms for the sandbox. An empty process takes 0.8 ms of the 1.1 ms. Version 0.4.0 of BloodJS made a sandbox in 0.14 ms: it had fewer built-ins to set up.
 
@@ -269,13 +269,13 @@ Start-up times are medians of five runs, and they depend on the machine: on a sl
 | **Written in** | Blood | C |
 | **Embed from** | [Blood](#embed-it-in-a-blood-program), JavaScript, and Wasm | C, and other languages through bindings |
 
-| [Test262](conformance/README.md#test262) | BloodJS `0114675` | QuickJS-NG 0.18.0 |
+| [Test262](conformance/README.md#test262) | BloodJS `0b1c51fd` | QuickJS-NG 0.18.0 |
 |---|---:|---:|
-| All 50,572 files run | 74.6% (37,746) | 80.8% |
-| Language and built-ins (45,418 files) | 80.7% (36,661) | 86.6% |
-| Language and built-ins after feature filtering (35,582 files) | 95.9% (34,127) | 99.1% |
+| All 50,572 files run | **87.9%** (44,467) | 80.8% (40,848) |
+| Language and built-ins (45,418 files) | **94.5%** (42,925) | 86.6% (39,340) |
+| Language and built-ins after feature filtering (35,582 files) | **99.5%** (35,393) | 99.1% (35,276) |
 
-Both engines used [the same Test262 revision](https://github.com/tc39/test262/tree/3bdf15a6e251c469fea90cc613486b84272785a7). The last row uses the [original feature filter](https://github.com/bona-sh/bloodjs/blob/27c6855/conformance/test262.mjs) for comparability. The expanded filter at `0114675` includes 234 additional files; BloodJS passed 34,314 of 35,816 (95.8%) with that filter.
+Both engines used [the same Test262 revision](https://github.com/tc39/test262/tree/3bdf15a6e251c469fea90cc613486b84272785a7). The last row uses the [original feature filter](https://github.com/bona-sh/bloodjs/blob/27c6855/conformance/test262.mjs) for comparability. The expanded filter at `0b1c51fd` includes 234 additional files; BloodJS passed 35,623 of 35,816 (99.5%) with that filter.
 
 ### vs. Psychoscript
 
@@ -305,7 +305,7 @@ Measured on 28 December 2026 on macOS arm64 (M4 Max) under Bun 1.5.0, comparing 
 Add the package. `Clock` and `Random` are for the engine, the other three for its command-line program, which comes with it:
 
 ```sh
-blood pkg add github:bona-sh/bloodjs@v0.6.0 --caps Clock,Env,Fs,Random,Stdio
+blood pkg add github:bona-sh/bloodjs@v0.7.0 --caps Clock,Env,Fs,Random,Stdio
 ```
 
 Then give a script the functions it may call, and answer the calls:
@@ -438,8 +438,8 @@ BloodJS uses Blood's `pkg/verify` plus differential ECMA-262 conformance testing
 - **JIT against the VM:** the same programs, and modules that call the `Math` functions on hard inputs, must give the same results bit for bit.
 - **Deep code:** the longest and deepest programs of 83 kinds that BloodJS accepts must run on a native stack of 512 KB, so nested code can't crash the host.
 - **Endless loops:** 18 programs that never finish must hang when compiled too, because an optimizer that drops such a loop returns a result JavaScript never gives.
-- **Conformance against V8 (14.6):** BloodJS passes **3,080 of 3,096 snippets (99.5%)** in [our differential suite](conformance/). See the [16 known failures](conformance/baseline.json).
-- **[Test262](#vs-quickjs-ng):** The runner skipped 847 module files and 2,692 sloppy-only files. Five Map and Set tests hit the engine deadline and counted as failures. No process crashed or reached the runner timeout.
+- **Conformance against V8 (14.6):** BloodJS passes **3,083 of 3,096 snippets (99.6%)** in [our differential suite](conformance/). See the [13 known failures](conformance/baseline.json).
+- **[Test262](#vs-quickjs-ng):** The runner skipped 847 module files and 2,692 sloppy-only files. Zero tests hit the engine deadline, crashed, or reached the runner timeout.
 
 CI runs the core and JIT suites on Linux x64, Linux arm64, and macOS arm64. The Test262 and Wasm/npm jobs run on Linux x64.
 
