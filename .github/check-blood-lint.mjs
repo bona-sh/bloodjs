@@ -18,6 +18,8 @@ const expected = new Set([
   'warning unwired_export bloodjs.Vm.mark_worker_buffer',
   // The embedding host assigns ArrayBuffer detach keys via its buffer binding.
   'warning unwired_export bloodjs.Vm.set_detach_key',
+  // Embedder switch to hide immutable ArrayBuffer APIs without dirtying built-ins.
+  'warning unwired_export bloodjs.Vm.hide_immutable_buffers',
   // Embedder opt-in and exact-range writes without lending shared storage.
   'warning unwired_export bloodjs.with_shared_blocks',
   'warning unwired_export bloodjs.Vm.encode_view_prefix',
