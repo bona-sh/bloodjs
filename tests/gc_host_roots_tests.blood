@@ -1,0 +1,179 @@
+namespace bloodjs
+
+// Tests for generic embedder GC hooks:
+// - `set_root_marker` + `gc_mark_val` + `gc_remember_val` (O(young) minor GC without scanning old host graph)
+// - `add_root` / `set_root` / `get_root` / `remove_root` slot reuse and collection after removal
+// - Incremental `GC_MARK` write-barrier soundness and host-only interned string retention
+// - `gc_suspend` / `gc_resume` nesting and `gc_due`, plus snapshot refusal with active host roots
+
+priv struct TestHostRoots {
+    vals: Vec<u64>
+    minor_calls: u64
+    full_calls: u64
+}
+
+priv fn test_host_marker(mut vm: Vm, ctx: u64, is_full: bool) {
+    let to_mark: Vec<u64> = []
+    let _ = std.hot.try_with_box_mut<TestHostRoots, ()>(ctx) { mut st =>
+        if is_full {
+            st.full_calls += 1u64
+            for v in st.vals { to_mark.push(v) }
+        } else {
+            st.minor_calls += 1u64
+        }
+    }
+    for v in to_mark { vm.gc_mark_val(v) }
+}
+
+test "gc host roots: minor GC preserves remembered young values without scanning old host graph" {
+    let vm: Vm = Vm.new()
+    let box_id: u64 = match std.hot.try_box_new(TestHostRoots { vals: [], minor_calls: 0u64, full_calls: 0u64 }) { .Ok(k) => k, .Err(_) => 0u64 }
+    assert box_id != 0u64
+    defer { let _ = std.hot.box_into_inner<TestHostRoots>(box_id) }
+
+    vm.set_root_marker(.Some(test_host_marker), box_id)
+    // Allocate a young object + young string + young array reachable ONLY through the host table
+    let obj: u64 = vm.eval("h.js", "({ label: 'host_' + 42, items: [10, 20, 30] })")?
+    let key_str: u64 = vm.eval("s.js", "('dyn_' + 'interned_' + 7)")?
+    // Clear gc_held so ONLY our host root table keeps obj and key_str alive
+    vm.gc_held.clear()
+    vm.gc_held_at = 0u64
+    let _ = std.hot.try_with_box_mut<TestHostRoots, ()>(box_id) { mut st =>
+        st.vals.push(obj)
+        st.vals.push(key_str)
+    }
+    vm.gc_remember_val(obj)
+    vm.gc_remember_val(key_str)
+
+    // Run minor GC directly: marker skips full scan on !is_full, gc_young_roots keeps them alive & promotes them
+    gc_minor(mut vm)
+    assert gc_check(mut vm) == 0u64
+    assert vm.count_memory() == vm.memory_used
+    let (minors_1, fulls_1) = std.hot.try_with_box_mut<TestHostRoots, (u64, u64)>(box_id) { mut st => (st.minor_calls, st.full_calls) } ?? (0u64, 0u64)
+    assert minors_1 == 1u64
+    // gc_check called marker with is_full=true once
+    assert fulls_1 == 1u64
+
+    // Trigger several more minor GCs via script garbage without touching host roots
+    let _ = vm.eval("junk.js", "for (let i = 0; i < 20000; i++) ({ k: i }); 0")?
+    gc_minor(mut vm)
+    assert gc_check(mut vm) == 0u64
+
+    // Run full GC: marker marks all host roots and objects remain intact
+    vm.gc_collect()
+    assert gc_check(mut vm) == 0u64
+    assert vm.count_memory() == vm.memory_used
+
+    // Verify object & string contents are completely intact
+    vm.set_global("recheckObj", obj)
+    vm.set_global("recheckStr", key_str)
+    let out: u64 = vm.eval("v.js", "recheckObj.label + ':' + recheckObj.items.join(',') + ':' + recheckStr")?
+    assert vm.val_to_str(out) == "host_42:10,20,30:dyn_interned_7"
+
+    // Clear host marker cleanly
+    vm.set_root_marker(.None, 0u64)
+    assert gc_check(mut vm) == 0u64
+}
+
+test "gc host roots: incremental GC_MARK write barrier preserves newly remembered host value" {
+    let vm: Vm = Vm.new()
+    let box_id: u64 = match std.hot.try_box_new(TestHostRoots { vals: [], minor_calls: 0u64, full_calls: 0u64 }) { .Ok(k) => k, .Err(_) => 0u64 }
+    assert box_id != 0u64
+    defer { let _ = std.hot.box_into_inner<TestHostRoots>(box_id) }
+
+    vm.set_root_marker(.Some(test_host_marker), box_id)
+    let _ = vm.eval("seed.js", "globalThis.g = []; for (let i = 0; i < 500; i++) g.push({ n: i }); 0")?
+
+    // Start an incremental full mark cycle
+    gc_start_full(mut vm)
+    assert vm.gc_phase == GC_MARK
+
+    // Allocate a brand-new value mid-mark and remember it into host storage
+    let fresh: u64 = vm.eval("mid.js", "({ ok: 'survived_inc', v: 777 })")?
+    vm.gc_held.clear()
+    vm.gc_held_at = 0u64
+    let _ = std.hot.try_with_box_mut<TestHostRoots, ()>(box_id) { mut st => st.vals.push(fresh) }
+    vm.gc_remember_val(fresh)
+
+    // Finish incremental marking and sweep old generation
+    gc_finish_mark(mut vm, true)
+    gc_sweep_old(mut vm, GC_EVERYTHING)
+    assert gc_check(mut vm) == 0u64
+    assert vm.count_memory() == vm.memory_used
+
+    vm.set_global("freshOut", fresh)
+    let out: u64 = vm.eval("chk.js", "freshOut.ok + ':' + freshOut.v")?
+    assert vm.val_to_str(out) == "survived_inc:777"
+    vm.set_root_marker(.None, 0u64)
+}
+
+test "gc host roots: add_root, set_root, remove_root slot reuse, weak retention, and snapshot refusal" {
+    let vm: Vm = Vm.new()
+    let a: u64 = vm.eval("a.js", "({ name: 'alpha' })")?
+    let b: u64 = vm.eval("b.js", "({ name: 'beta' })")?
+    let r1: u32 = vm.add_root(a)
+    let r2: u32 = vm.add_root(b)
+    assert vm.get_root(r1) == a && vm.get_root(r2) == b
+
+    // Snapshot must refuse while active host root handles exist
+    assert (try vm.to_bytes()) is .Err(_)
+
+    // Drop gc_held, force minor + full GC: both roots survive
+    vm.gc_held.clear()
+    vm.gc_held_at = 0u64
+    gc_minor(mut vm)
+    vm.gc_collect()
+    assert gc_check(mut vm) == 0u64
+
+    // Update r1 to a new young object and verify it survives minor + full GC
+    let c: u64 = vm.eval("c.js", "({ name: 'gamma' })")?
+    vm.set_root(r1, c)
+    vm.gc_held.clear()
+    vm.gc_held_at = 0u64
+    gc_minor(mut vm)
+    vm.gc_collect()
+    assert gc_check(mut vm) == 0u64
+    vm.set_global("cOut", vm.get_root(r1))
+    vm.set_global("bOut", vm.get_root(r2))
+    let res: u64 = vm.eval("r.js", "cOut.name + ':' + bOut.name")?
+    assert vm.val_to_str(res) == "gamma:beta"
+
+    // Remove r1 and verify slot reuse, plus removed handle reads VAL_UNDEFINED and ignores set_root
+    vm.remove_root(r1)
+    assert vm.get_root(r1) == VAL_UNDEFINED
+    vm.set_root(r1, b)
+    assert vm.get_root(r1) == VAL_UNDEFINED
+    let r3: u32 = vm.add_root(VAL_UNDEFINED)
+    assert r3 == r1
+    vm.remove_root(r3)
+    vm.remove_root(r2)
+    assert vm.get_root(r2) == VAL_UNDEFINED
+
+    // Once all host roots are removed, snapshot succeeds cleanly
+    let snap: Vec<u8> = vm.to_bytes()?
+    let back: Vm = Vm.from_bytes(snap.view_of())?
+    assert gc_check(mut back) == 0u64
+}
+
+test "gc host roots: gc_suspend and gc_resume nest cleanly and guard snapshot" {
+    let vm: Vm = Vm.new()
+    vm.gc_suspend()
+    vm.gc_suspend()
+    assert (try vm.to_bytes()) is .Err(_)
+    let before: u64 = vm.gc_runs
+    let _ = vm.eval("s.js", "for (let i = 0; i < 12000; i++) ({ x: i }); 0")?
+    vm.gc_step()
+    vm.gc_collect()
+    vm.gc_collect_running()
+    assert vm.gc_runs == before
+    assert vm.gc_due()
+    vm.gc_resume()
+    // Still depth 1 -> still suspended
+    vm.gc_step()
+    assert vm.gc_runs == before
+    vm.gc_resume()
+    // Depth 0 -> GC runs normally now
+    vm.gc_collect()
+    assert gc_check(mut vm) == 0u64
+    let _ = vm.to_bytes()?
+}
