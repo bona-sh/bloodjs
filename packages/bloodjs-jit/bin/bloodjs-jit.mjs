@@ -5,7 +5,7 @@ import { resolveNativePaths } from "../dist/index.js";
 const native = await resolveNativePaths();
 if (!native) {
   console.error(
-    `bloodjs-jit: no prebuilt ARM64 JIT binary available for ${process.platform}-${process.arch}. ` +
+    `bloodjs-jit: no prebuilt JIT binary available for ${process.platform}-${process.arch}. ` +
       `Use the universal Wasm package "bloodjs" on this platform.`
   );
   process.exit(1);
