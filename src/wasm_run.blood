@@ -16,7 +16,7 @@ priv const WASM_TRAP_FLOAT: u32 = 6u32
 priv const WASM_TRAP_TABLE: u32 = 7u32
 priv const WASM_TRAP_TYPE: u32 = 8u32
 priv const WASM_TRAP_ELEM: u32 = 9u32
-priv const WASM_TRAP_THROW: u32 = 10u32
+priv const WASM_TRAP_NULL_EXN: u32 = 10u32
 
 /// What Node says.
 priv fn wasm_trap_text(trap: u32) -> str {
@@ -30,7 +30,7 @@ priv fn wasm_trap_text(trap: u32) -> str {
         WASM_TRAP_TABLE => "table index is out of bounds",
         WASM_TRAP_TYPE => "function signature mismatch",
         WASM_TRAP_ELEM => "element segment out of bounds",
-        WASM_TRAP_THROW => "WebAssembly exception throw is not yet implemented",
+        WASM_TRAP_NULL_EXN => "rethrowing null value",
         _ => "unknown trap",
     }
 }
@@ -70,6 +70,7 @@ priv struct WasmFn {
     ref_locals: Vec<u32> = []
     call_sites: Vec<WasmCallSite> = []
     call_refs: Vec<u32> = []
+    catches: Vec<WasmCatch> = []
     at: u32
     slots: u32 = 0u32
 }
@@ -122,7 +123,16 @@ priv enum WasmInvokeMode {
 priv enum WasmRunOutcome {
     Done { results: Vec<u64> }
     Trap { code: u32, ctx: u32 }
+    Throw { eid: u64, ctx: u32 }
     Suspended { handle: WasmPausedId, value: u64 }
+}
+
+/// Result of unwinding a thrown `WasmExn` through active Wasm frames down to `floor`.
+@derive(Copy, Eq)
+priv enum WasmUnwind {
+    Caught
+    Returned
+    Uncaught
 }
 
 /// A captured Wasm invocation suspended at a host import boundary.
@@ -149,6 +159,7 @@ priv struct WasmPaused {
     calls: Vec<WasmCall> = []
     func_refs: Vec<u64> = []
     extern_refs: Vec<u64> = []
+    exn_refs: Vec<u64> = []
     charged: u64 = 0u64
 }
 
@@ -156,7 +167,7 @@ priv struct WasmPaused {
 priv struct WasmTag { params: Vec<u8>, js_obj: u64 = VAL_UNDEFINED, owner_inst: u64 = WASM_NONE, alive: bool = true }
 
 /// A `WebAssembly.Exception`: its tag, which it keeps alive, and a slot for each type of that.
-priv struct WasmExn { tag: u64, vals: Vec<u64>, js_obj: u64 = VAL_UNDEFINED, alive: bool = true }
+priv struct WasmExn { tag: u64, vals: Vec<u64>, js_obj: u64 = VAL_UNDEFINED, alive: bool = true, mark: u8 = GC_NEW }
 
 /// Per-context prototypes and wrapper factory registered by `WASM_SOURCE`.
 priv struct WasmRealm {
@@ -170,6 +181,7 @@ priv struct WasmRealm {
     global_proto: u32
     inst_proto: u32
     tag_proto: u32
+    exn_proto: u32
     /// Its `WebAssembly.JSTag`, whatever a script does to that property
     js_tag: u64
     pending_source: Option<WasmSourceLinks> = .None
@@ -239,6 +251,8 @@ priv struct WasmRuntime {
     free_tags: Vec<u32> = []
     exns: Vec<WasmExn> = []
     free_exns: Vec<u32> = []
+    young_exns: Vec<u32> = []
+    dirty_exns: Vec<u32> = []
     fn_to_ref: Map<u64, u64> = Map.new()
     realms: Map<u32, WasmRealm> = Map.new()
     slots: Vec<u64> = []
@@ -279,6 +293,8 @@ priv enum WasmStop {
     Slow
     /// The memory grows by `arg` pages; the result and `pc` are for the caller
     Grow
+    /// Throw: `want == 0` -> `throw` (`arg` = local tag idx, `next` = args slot base); `want == 1` -> `throw_ref` (`arg` = non-null exnref)
+    Throw
 }
 
 /// Where the running function is.
@@ -564,6 +580,24 @@ priv fn wasm_go(m: WasmModule, inst: WasmInst, mut t: WasmState, mut s: [u64], m
                 globals[inst.globals[w >> 32].to_u64()] = s[wr_a(w, base)]
                 t.dirty = true
                 continue
+            },
+            WR_THROW => {
+                t.arg = w >> 32
+                t.next = wr_a(w, base)
+                t.want = 0u64
+                stop = .Throw
+                break
+            },
+            WR_THROW_REF => {
+                let r: u64 = s[wr_a(w, base)]
+                if r == 0u64 {
+                    trap = WASM_TRAP_NULL_EXN
+                    break
+                }
+                t.arg = r
+                t.want = 1u64
+                stop = .Throw
+                break
             },
             WR_TABLE_GET => {
                 let table: u64 = inst.tables[code[pc]].to_u64()
@@ -1917,7 +1951,7 @@ priv fn wasm_inst_bytes(i: WasmInst) -> u64 {
 }
 
 priv fn wasm_fn_bytes(f: WasmFn) -> u64 {
-    f.code.len() * 8u64 + (f.ref_locals.len() + f.call_refs.len()) * 4u64 + f.call_sites.len() * WR_CALL_SITE_BYTES
+    f.code.len() * 8u64 + (f.ref_locals.len() + f.call_refs.len()) * 4u64 + f.call_sites.len() * WR_CALL_SITE_BYTES + f.catches.len() * WR_CATCH_BYTES
 }
 
 /// What all of WebAssembly has charged, except for the memories, which are Uint8Arrays.
@@ -2054,7 +2088,7 @@ priv fn wasm_translate(mut vm: Vm, module: u64, f: u64) fails { JsError } {
         g.plain_jumps = true
     }
     let n: u64 = g.code.len()
-    let fn_cost: u64 = n * 8u64 + (g.ref_locals.len() + g.call_refs.len()) * 4u64 + g.call_sites.len() * WR_CALL_SITE_BYTES
+    let fn_cost: u64 = n * 8u64 + (g.ref_locals.len() + g.call_refs.len()) * 4u64 + g.call_sites.len() * WR_CALL_SITE_BYTES + g.catches.len() * WR_CATCH_BYTES
     vm.charge_mem(fn_cost)?
     errdefer release_mem(mut vm, fn_cost)
     let code: Vec<u64> = Vec.with_capacity(n)
@@ -2077,11 +2111,17 @@ priv fn wasm_translate(mut vm: Vm, module: u64, f: u64) fails { JsError } {
         if i % 65_536u64 == 65_535u64 { charge_steps(mut vm, 2_048u64)? }
         call_refs.push(g.call_refs[i])
     }
+    let catches: Vec<WasmCatch> = Vec.with_capacity(g.catches.len())
+    for i in 0u64..g.catches.len() {
+        if i % 65_536u64 == 65_535u64 { charge_steps(mut vm, 2_048u64)? }
+        catches.push(g.catches[i])
+    }
     vm.wasm.modules[module].fns[f].slots = std.num.max(wasm_gen_slots(g), 1u64).to_u32()
     vm.wasm.modules[module].fns[f].code = move code
     vm.wasm.modules[module].fns[f].ref_locals = move ref_locals
     vm.wasm.modules[module].fns[f].call_sites = move call_sites
     vm.wasm.modules[module].fns[f].call_refs = move call_refs
+    vm.wasm.modules[module].fns[f].catches = move catches
 }
 
 /// At least `n` slots. What they hold stays.
@@ -2155,13 +2195,13 @@ priv fn wasm_invoke_is_paused(vm: Vm, handle: WasmPausedId) -> bool {
 }
 
 /// Exact byte footprint of a `WasmPaused` record, or `.None` on arithmetic overflow.
-priv fn wasm_paused_cost(slots_len: u64, calls_len: u64, func_refs_len: u64, extern_refs_len: u64, result_types_len: u64) -> Option<u64> {
+priv fn wasm_paused_cost(slots_len: u64, calls_len: u64, func_refs_len: u64, extern_refs_len: u64, exn_refs_len: u64, result_types_len: u64) -> Option<u64> {
     if slots_len > WASM_MAX_SLOTS { return .None }
     let slots_bytes: u64 = slots_len * 8u64
     if calls_len > (0xFFFF_FFFF_FFFF_FFFFu64 / WASM_CALL_BYTES) { return .None }
     let calls_bytes: u64 = calls_len * WASM_CALL_BYTES
-    if func_refs_len > WASM_MAX_SLOTS || extern_refs_len > WASM_MAX_SLOTS { return .None }
-    let refs_bytes: u64 = (func_refs_len + extern_refs_len) * 8u64
+    if func_refs_len > WASM_MAX_SLOTS || extern_refs_len > WASM_MAX_SLOTS || exn_refs_len > WASM_MAX_SLOTS { return .None }
+    let refs_bytes: u64 = (func_refs_len + extern_refs_len + exn_refs_len) * 8u64
     let n: u64 = WASM_PAUSED_BYTES
     if slots_bytes > 0xFFFF_FFFF_FFFF_FFFFu64 - n { return .None }
     n += slots_bytes
@@ -2306,8 +2346,17 @@ priv fn wasm_validate_extern_ref(vm: Vm, r: u64) fails { JsError } {
     }
 }
 
+/// Validate a non-zero Wasm `exnref` slot value.
+priv fn wasm_validate_exn_ref(vm: Vm, r: u64) fails { JsError } {
+    if r == 0u64 { return }
+    let eid: u64 = r - 1u64
+    if eid >= vm.wasm.exns.len() || !vm.wasm.exns[eid].alive {
+        fail js_runtime_err("invalid exnref in suspended Wasm frame")
+    }
+}
+
 /// Count and validate non-zero typed references in one frame `(inst, func, pc, rel_base)` without allocating.
-priv fn wasm_count_frame_refs(vm: Vm, inst: u64, func: u64, pc: u64, rel_base: u64, top: u64, saved_len: u64, mut n_func: u64, mut n_extern: u64, mut scanned: u64) fails { JsError } {
+priv fn wasm_count_frame_refs(vm: Vm, inst: u64, func: u64, pc: u64, rel_base: u64, top: u64, saved_len: u64, mut n_func: u64, mut n_extern: u64, mut n_exn: u64, mut scanned: u64) fails { JsError } {
     if inst >= vm.wasm.insts.len() || !vm.wasm.insts[inst].alive {
         fail js_runtime_err("invalid Wasm instance in suspended frame")
     }
@@ -2323,7 +2372,10 @@ priv fn wasm_count_frame_refs(vm: Vm, inst: u64, func: u64, pc: u64, rel_base: u
         if (entry & WASM_SLOT_EXTERN) != 0u32 {
             wasm_validate_extern_ref(vm, raw)?
             n_extern += 1u64
-        } else if (entry & WASM_SLOT_EXN) == 0u32 {
+        } else if (entry & WASM_SLOT_EXN) != 0u32 {
+            wasm_validate_exn_ref(vm, raw)?
+            n_exn += 1u64
+        } else {
             wasm_validate_func_ref(vm, raw)?
             n_func += 1u64
         }
@@ -2341,7 +2393,10 @@ priv fn wasm_count_frame_refs(vm: Vm, inst: u64, func: u64, pc: u64, rel_base: u
             if (entry & WASM_SLOT_EXTERN) != 0u32 {
                 wasm_validate_extern_ref(vm, raw)?
                 n_extern += 1u64
-            } else if (entry & WASM_SLOT_EXN) == 0u32 {
+            } else if (entry & WASM_SLOT_EXN) != 0u32 {
+                wasm_validate_exn_ref(vm, raw)?
+                n_exn += 1u64
+            } else {
                 wasm_validate_func_ref(vm, raw)?
                 n_func += 1u64
             }
@@ -2349,8 +2404,8 @@ priv fn wasm_count_frame_refs(vm: Vm, inst: u64, func: u64, pc: u64, rel_base: u
     }
 }
 
-/// Append pre-validated non-zero typed references from one frame into `func_refs` / `extern_refs`.
-priv fn wasm_collect_frame_refs(vm: Vm, inst: u64, func: u64, pc: u64, rel_base: u64, top: u64, saved_len: u64, mut func_refs: Vec<u64>, mut extern_refs: Vec<u64>) {
+/// Append pre-validated non-zero typed references from one frame into `func_refs` / `extern_refs` / `exn_refs`.
+priv fn wasm_collect_frame_refs(vm: Vm, inst: u64, func: u64, pc: u64, rel_base: u64, top: u64, saved_len: u64, mut func_refs: Vec<u64>, mut extern_refs: Vec<u64>, mut exn_refs: Vec<u64>) {
     let m: u64 = vm.wasm.insts[inst].module
     let f: WasmFn = vm.wasm.modules[m].fns[func]
     for k in 0u64..f.ref_locals.len() {
@@ -2360,7 +2415,8 @@ priv fn wasm_collect_frame_refs(vm: Vm, inst: u64, func: u64, pc: u64, rel_base:
         let raw: u64 = vm.wasm.slots[top + rel]
         if raw == 0u64 { continue }
         if (entry & WASM_SLOT_EXTERN) != 0u32 { extern_refs.push(raw) }
-        else if (entry & WASM_SLOT_EXN) == 0u32 { func_refs.push(raw) }
+        else if (entry & WASM_SLOT_EXN) != 0u32 { exn_refs.push(raw) }
+        else { func_refs.push(raw) }
     }
     if wasm_find_call_site(f.call_sites.view_of(), pc.to_u32()) is .Some(cs) {
         let s: u64 = cs.start.to_u64()
@@ -2372,7 +2428,8 @@ priv fn wasm_collect_frame_refs(vm: Vm, inst: u64, func: u64, pc: u64, rel_base:
             let raw: u64 = vm.wasm.slots[top + rel]
             if raw == 0u64 { continue }
             if (entry & WASM_SLOT_EXTERN) != 0u32 { extern_refs.push(raw) }
-            else if (entry & WASM_SLOT_EXN) == 0u32 { func_refs.push(raw) }
+            else if (entry & WASM_SLOT_EXN) != 0u32 { exn_refs.push(raw) }
+            else { func_refs.push(raw) }
         }
     }
 }
@@ -2380,7 +2437,7 @@ priv fn wasm_collect_frame_refs(vm: Vm, inst: u64, func: u64, pc: u64, rel_base:
 /// Capture the active Wasm invocation at a suspending `.Far` host call.
 /// Rebases `rel_base`, `rel_next`, and saved caller `base` offsets relative to `top`,
 /// excludes the temporary host caller frame at `calls[t.depth]`, validates and records exact
-/// live `funcref`/`externref` roots, and enforces bounded count/byte caps before allocating.
+/// live `funcref`/`externref`/`exnref` roots, and enforces bounded count/byte caps before allocating.
 priv fn wasm_capture_frame(mut vm: Vm, t: WasmState, h: u64, top: u64, floor: u64, entry_results: u64) -> WasmPausedId fails { JsError } {
     wasm_validate_func_ref(vm, WASM_HOST_REF | h)?
     let i: u64 = t.inst
@@ -2393,15 +2450,16 @@ priv fn wasm_capture_frame(mut vm: Vm, t: WasmState, h: u64, top: u64, floor: u6
     let saved_calls_len: u64 = t.depth - floor
     let n_func: u64 = 0u64
     let n_extern: u64 = 0u64
+    let n_exn: u64 = 0u64
     let scanned: u64 = 0u64
-    wasm_count_frame_refs(vm, i, t.func, t.pc, rel_base, top, saved_len, mut n_func, mut n_extern, mut scanned)?
+    wasm_count_frame_refs(vm, i, t.func, t.pc, rel_base, top, saved_len, mut n_func, mut n_extern, mut n_exn, mut scanned)?
     for k in floor..t.depth {
         let c: WasmCall = vm.wasm.calls[k]
         let c_rel_base: u64 = c.base.to_u64() - top
-        wasm_count_frame_refs(vm, c.inst.to_u64(), c.func.to_u64(), c.pc.to_u64(), c_rel_base, top, saved_len, mut n_func, mut n_extern, mut scanned)?
+        wasm_count_frame_refs(vm, c.inst.to_u64(), c.func.to_u64(), c.pc.to_u64(), c_rel_base, top, saved_len, mut n_func, mut n_extern, mut n_exn, mut scanned)?
     }
     charge_steps(mut vm, 1u64 + (saved_len + saved_calls_len + scanned) / 64u64)?
-    let .Some(cost) = wasm_paused_cost(saved_len, saved_calls_len, n_func, n_extern, 0u64) else {
+    let .Some(cost) = wasm_paused_cost(saved_len, saved_calls_len, n_func, n_extern, n_exn, 0u64) else {
         fail JsError.MemoryLimitExceeded { limit: vm.wasm.max_paused_bytes, requested: 0xFFFF_FFFF_FFFF_FFFFu64 }
     }
     wasm_reserve_paused(mut vm, cost)?
@@ -2423,10 +2481,11 @@ priv fn wasm_capture_frame(mut vm: Vm, t: WasmState, h: u64, top: u64, floor: u6
     }
     let func_refs: Vec<u64> = Vec.with_capacity(n_func)
     let extern_refs: Vec<u64> = Vec.with_capacity(n_extern)
-    wasm_collect_frame_refs(vm, i, t.func, t.pc, rel_base, top, saved_len, mut func_refs, mut extern_refs)
+    let exn_refs: Vec<u64> = Vec.with_capacity(n_exn)
+    wasm_collect_frame_refs(vm, i, t.func, t.pc, rel_base, top, saved_len, mut func_refs, mut extern_refs, mut exn_refs)
     for k in 0u64..saved_calls.len() {
         let c: WasmCall = saved_calls[k]
-        wasm_collect_frame_refs(vm, c.inst.to_u64(), c.func.to_u64(), c.pc.to_u64(), c.base.to_u64(), top, saved_len, mut func_refs, mut extern_refs)
+        wasm_collect_frame_refs(vm, c.inst.to_u64(), c.func.to_u64(), c.pc.to_u64(), c.base.to_u64(), top, saved_len, mut func_refs, mut extern_refs, mut exn_refs)
     }
     wasm_commit_paused(mut vm, WasmPaused {
         host_only: false,
@@ -2442,6 +2501,7 @@ priv fn wasm_capture_frame(mut vm: Vm, t: WasmState, h: u64, top: u64, floor: u6
         calls: move saved_calls,
         func_refs: move func_refs,
         extern_refs: move extern_refs,
+        exn_refs: move exn_refs,
     }, cost)
 }
 
@@ -2665,6 +2725,12 @@ priv fn wasm_promising_step(mut vm: Vm, move outcome_res: Result<WasmRunOutcome,
             vm.temp_roots.push(err)
             vm.promise_reject_val(out_pid, err)
         },
+        .Ok(.Throw { eid, ctx: throw_ctx }) => {
+            let err: JsError = wasm_exn_to_js_throw(mut vm, throw_ctx, eid)
+            let reason: u64 = catchable(mut vm, move err)?
+            vm.temp_roots.push(reason)
+            vm.promise_reject_val(out_pid, reason)
+        },
         .Ok(.Done { results: raw_out }) => {
             let conv_res: Result<u64, JsError> = {
                 vm.wasm.active_calls += 1u64
@@ -2751,6 +2817,7 @@ priv fn wasm_invoke_ref(mut vm: Vm, r: u64, args: [u64], mut trap: u32) -> Optio
             trap = code
             .None
         },
+        .Throw { eid, ctx } => fail wasm_exn_to_js_throw(mut vm, ctx, eid),
         .Suspended { .. } => fail js_runtime_err("WebAssembly invocation suspended in synchronous mode"),
     }
 }
@@ -2919,6 +2986,68 @@ priv fn wasm_invoke_mode(mut vm: Vm, given: u64, args: [u64], mode: WasmInvokeMo
     wasm_run_loop(mut vm, mut t, top, floor, act_mark, ty.results.to_u64(), mode)?
 }
 
+/// Unwind a live `WasmExn` (`eid`) through active Wasm frames down to `floor`,
+/// dispatching into the innermost matching `try_table` catch clause or returning `.Uncaught`.
+priv fn wasm_unwind_exn(mut vm: Vm, mut t: WasmState, floor: u64, eid: u64) -> WasmUnwind fails { JsError } {
+    let exn_tag: u64 = vm.wasm.exns[eid].tag
+    let exn_ref: u64 = eid + 1u64
+    loop {
+        charge_steps(mut vm, 4u64)?
+        let inst: u64 = t.inst
+        let m: u64 = vm.wasm.insts[inst].module
+        let cur_pc: u32 = t.pc.to_u32()
+        let catches_len: u64 = vm.wasm.modules[m].fns[t.func].catches.len()
+        for ci in 0u64..catches_len {
+            if ci > 0u64 && (ci & 255u64) == 0u64 { charge_steps(mut vm, 64u64)? }
+            let c: WasmCatch = vm.wasm.modules[m].fns[t.func].catches[ci]
+            if !(c.start_pc < cur_pc && cur_pc <= c.end_pc) { continue }
+            let matched: bool = match c.kind {
+                WASM_CATCH_TAG | WASM_CATCH_REF => vm.wasm.insts[inst].tags[c.tag.to_u64()].to_u64() == exn_tag,
+                _ => true,
+            }
+            if !matched { continue }
+            let dst: u64 = t.base + c.target_slot.to_u64()
+            if c.kind == WASM_CATCH_TAG || c.kind == WASM_CATCH_REF {
+                let n: u64 = vm.wasm.exns[eid].vals.len()
+                charge_steps(mut vm, n / 16u64)?
+                for k in 0u64..n {
+                    vm.wasm.slots[dst + k] = vm.wasm.exns[eid].vals[k]
+                }
+                if c.kind == WASM_CATCH_REF {
+                    vm.wasm.slots[dst + n] = exn_ref
+                }
+            } else if c.kind == WASM_CATCH_ALL_REF {
+                vm.wasm.slots[dst] = exn_ref
+            }
+            vm.wasm.depth = t.depth
+            if c.is_return {
+                if t.depth == floor { return .Returned }
+                t.depth -= 1u64
+                vm.wasm.depth = t.depth
+                let back: WasmCall = vm.wasm.calls[t.depth]
+                t.inst = back.inst.to_u64()
+                t.func = back.func.to_u64()
+                t.pc = back.pc.to_u64()
+                t.base = back.base.to_u64()
+                return .Caught
+            }
+            t.pc = c.target_pc.to_u64()
+            return .Caught
+        }
+        if t.depth == floor {
+            vm.wasm.depth = floor
+            return .Uncaught
+        }
+        t.depth -= 1u64
+        vm.wasm.depth = t.depth
+        let back: WasmCall = vm.wasm.calls[t.depth]
+        t.inst = back.inst.to_u64()
+        t.func = back.func.to_u64()
+        t.pc = back.pc.to_u64()
+        t.base = back.base.to_u64()
+    }
+}
+
 /// Shared execution loop for starting and resuming Wasm invocations.
 priv fn wasm_run_loop(mut vm: Vm, mut t: WasmState, top: u64, floor: u64, act_mark: u64, entry_results: u64, mode: WasmInvokeMode) -> WasmRunOutcome fails { JsError } {
     let none: [u8; 0] = []
@@ -2992,6 +3121,23 @@ priv fn wasm_run_loop(mut vm: Vm, mut t: WasmState, top: u64, floor: u64, act_ma
             .Slow => {
                 let code: u32 = wasm_slow(mut vm, mut t)?
                 if code != WASM_TRAP_NONE { return .Trap { code, ctx: vm.wasm.insts[i].ctx } }
+            },
+            .Throw => {
+                let eid: u64 = if t.want == 0u64 {
+                    let tag_id: u64 = vm.wasm.insts[i].tags[t.arg].to_u64()
+                    let n: u64 = vm.wasm.tags[tag_id].params.len()
+                    charge_steps(mut vm, 1u64 + n / 16u64)?
+                    let vals: Vec<u64> = Vec.with_capacity(n)
+                    for k in 0u64..n { vals.push(vm.wasm.slots[t.next + k]) }
+                    wasm_new_exn(mut vm, tag_id, move vals)?
+                } else {
+                    t.arg - 1u64
+                }
+                match wasm_unwind_exn(mut vm, mut t, floor, eid)? {
+                    .Caught => {},
+                    .Returned => { break },
+                    .Uncaught => { return .Throw { eid, ctx: vm.wasm.insts[t.inst].ctx } },
+                }
             },
         }
     }
@@ -3296,6 +3442,21 @@ priv fn wasm_sweep_young_externs(mut vm: Vm) {
     vm.wasm.young_externs = move young
 }
 
+/// Release any newly-allocated unwrapped `WasmExn` that was not marked during minor GC.
+@cold
+priv fn wasm_sweep_young_exns(mut vm: Vm) {
+    let ep: u8 = vm.gc_epoch
+    let young: Vec<u32> = std.mem.take(mut vm.wasm.young_exns)
+    for eid32 in young {
+        let eid: u64 = eid32.to_u64()
+        if eid < vm.wasm.exns.len() && vm.wasm.exns[eid].alive && vm.wasm.exns[eid].js_obj == VAL_UNDEFINED && vm.wasm.exns[eid].mark != ep {
+            wasm_free_exn_id(mut vm, eid)
+        }
+    }
+    young.clear()
+    vm.wasm.young_exns = move young
+}
+
 /// Create a `WasmHostFn` entry for a JS callable imported with signature `(params, results)`.
 priv fn wasm_new_host_fn(mut vm: Vm, callable: u64, move params: Vec<u8>, move results: Vec<u8>, suspending: bool) -> u64 fails { JsError } {
     let mark: u64 = vm.temp_roots.len()
@@ -3491,6 +3652,9 @@ priv fn wasm_mark_paused(mut vm: Vm, pid: u64, ep: u8) {
     for k in 0u64..vm.wasm.paused[pid].extern_refs.len() {
         wasm_mark_extern(mut vm, vm.wasm.paused[pid].extern_refs[k], ep)
     }
+    for k in 0u64..vm.wasm.paused[pid].exn_refs.len() {
+        wasm_mark_exn_ref(mut vm, vm.wasm.paused[pid].exn_refs[k], ep)
+    }
 }
 
 priv fn wasm_mark_extern(mut vm: Vm, r: u64, ep: u8) {
@@ -3532,17 +3696,33 @@ priv fn wasm_mark_global_val(mut vm: Vm, gid: u64, ep: u8) {
     else if kind == WT_EXN { wasm_mark_exn_ref(mut vm, r, ep) }
 }
 
-/// Mark what the live exception `eid` holds.
-priv fn wasm_mark_exn(mut vm: Vm, eid: u64, ep: u8) {
-    let tag: u64 = vm.wasm.exns[eid].tag
-    if tag >= vm.wasm.tags.len() || !vm.wasm.tags[tag].alive { return }
-    gc_push_val(mut vm, vm.wasm.tags[tag].js_obj)
-    for k in 0u64..vm.wasm.exns[eid].vals.len() {
-        let kind: u8 = vm.wasm.tags[tag].params[k]
-        let r: u64 = vm.wasm.exns[eid].vals[k]
-        if kind == WT_FUNC { wasm_mark_func_ref(mut vm, r, ep) }
-        else if kind == WT_EXTERN { wasm_mark_extern(mut vm, r, ep) }
-        else if kind == WT_EXN { wasm_mark_exn_ref(mut vm, r, ep) }
+/// Iteratively mark the live exception `start_eid` and everything it holds (cycle-safe, no native recursion).
+priv fn wasm_mark_exn(mut vm: Vm, start_eid: u64, ep: u8) {
+    let stack: Vec<u64> = [start_eid]
+    while stack.len() > 0u64 {
+        let eid: u64 = stack.pop() ?? 0u64
+        if eid >= vm.wasm.exns.len() || !vm.wasm.exns[eid].alive { continue }
+        if vm.wasm.exns[eid].mark == ep { continue }
+        vm.wasm.exns[eid].mark = ep
+        if vm.wasm.exns[eid].js_obj != VAL_UNDEFINED { gc_push_val(mut vm, vm.wasm.exns[eid].js_obj) }
+        let tag: u64 = vm.wasm.exns[eid].tag
+        if tag >= vm.wasm.tags.len() || !vm.wasm.tags[tag].alive { continue }
+        if vm.wasm.tags[tag].js_obj != VAL_UNDEFINED { gc_push_val(mut vm, vm.wasm.tags[tag].js_obj) }
+        else if vm.wasm.tags[tag].owner_inst != WASM_NONE { wasm_mark_inst(mut vm, vm.wasm.tags[tag].owner_inst, ep) }
+        for k in 0u64..vm.wasm.exns[eid].vals.len() {
+            let kind: u8 = vm.wasm.tags[tag].params[k]
+            let r: u64 = vm.wasm.exns[eid].vals[k]
+            if r == 0u64 { continue }
+            if kind == WT_FUNC { wasm_mark_func_ref(mut vm, r, ep) }
+            else if kind == WT_EXTERN { wasm_mark_extern(mut vm, r, ep) }
+            else if kind == WT_EXN {
+                let child: u64 = r - 1u64
+                if child < vm.wasm.exns.len() && vm.wasm.exns[child].alive && vm.wasm.exns[child].mark != ep {
+                    if vm.wasm.exns[child].js_obj != VAL_UNDEFINED { gc_push_val(mut vm, vm.wasm.exns[child].js_obj) }
+                    else { stack.push(child) }
+                }
+            }
+        }
     }
 }
 
@@ -3566,6 +3746,7 @@ priv fn wasm_push_roots(mut vm: Vm) {
         vm.gc_worklist.push(val_obj(realm.global_proto))
         vm.gc_worklist.push(val_obj(realm.inst_proto))
         vm.gc_worklist.push(val_obj(realm.tag_proto))
+        vm.gc_worklist.push(val_obj(realm.exn_proto))
     }
     // Unowned resources (only used by direct low-level Rust/Blood tests without JS wrappers)
     for i in 0u64..vm.wasm.modules.len() {
@@ -3601,12 +3782,10 @@ priv fn wasm_push_roots(mut vm: Vm) {
         }
     }
     // While any active Wasm call or linking op holds raw refs on the live operand stack, trace all live instances,
-    // externrefs, and host_fns. Parked continuations with `active_calls == 0` do NOT pin unrelated instances or externs.
+    // externrefs, host_fns, tags, and exceptions. Parked continuations with `active_calls == 0` do NOT pin unrelated state.
     if vm.wasm.active_calls > 0u64 || vm.wasm.depth > 0u64 {
         for i in 0u64..vm.wasm.insts.len() {
-            if vm.wasm.insts[i].alive && vm.wasm.insts[i].js_obj != VAL_UNDEFINED {
-                gc_push_val(mut vm, vm.wasm.insts[i].js_obj)
-            }
+            if vm.wasm.insts[i].alive { wasm_mark_inst(mut vm, i, ep) }
         }
         for i in 0u64..vm.wasm.externs.len() {
             if vm.wasm.extern_alive[i] {
@@ -3617,19 +3796,40 @@ priv fn wasm_push_roots(mut vm: Vm) {
         for i in 0u64..vm.wasm.host_fns.len() {
             if vm.wasm.host_fns[i].alive { wasm_mark_host(mut vm, i, ep) }
         }
+        for i in 0u64..vm.wasm.tags.len() {
+            if vm.wasm.tags[i].alive && vm.wasm.tags[i].js_obj != VAL_UNDEFINED {
+                gc_push_val(mut vm, vm.wasm.tags[i].js_obj)
+            }
+        }
+        for i in 0u64..vm.wasm.exns.len() {
+            if vm.wasm.exns[i].alive { wasm_mark_exn_ref(mut vm, i + 1u64, ep) }
+        }
     }
 }
 
 priv fn wasm_push_dirty(mut vm: Vm) {
-    if vm.wasm.dirty_hosts.is_empty() { return }
     let ep: u8 = vm.gc_epoch
-    let dirty: Vec<u32> = std.mem.take(mut vm.wasm.dirty_hosts)
-    for hid in dirty {
-        let h: u64 = hid.to_u64()
-        if h < vm.wasm.host_fns.len() && vm.wasm.host_fns[h].alive { wasm_mark_host(mut vm, h, ep) }
+    if !vm.wasm.dirty_hosts.is_empty() {
+        let dirty: Vec<u32> = std.mem.take(mut vm.wasm.dirty_hosts)
+        for hid in dirty {
+            let h: u64 = hid.to_u64()
+            if h < vm.wasm.host_fns.len() && vm.wasm.host_fns[h].alive { wasm_mark_host(mut vm, h, ep) }
+        }
+        dirty.clear()
+        vm.wasm.dirty_hosts = move dirty
     }
-    dirty.clear()
-    vm.wasm.dirty_hosts = move dirty
+    if !vm.wasm.dirty_exns.is_empty() {
+        let dirty: Vec<u32> = std.mem.take(mut vm.wasm.dirty_exns)
+        for eid32 in dirty {
+            let eid: u64 = eid32.to_u64()
+            if eid < vm.wasm.exns.len() && vm.wasm.exns[eid].alive {
+                if vm.wasm.exns[eid].js_obj != VAL_UNDEFINED { gc_push_val(mut vm, vm.wasm.exns[eid].js_obj) }
+                else { wasm_mark_exn(mut vm, eid, ep) }
+            }
+        }
+        dirty.clear()
+        vm.wasm.dirty_exns = move dirty
+    }
 }
 
 @cold
@@ -3880,6 +4080,11 @@ priv fn wasm_sweep_unreachable(mut vm: Vm) {
             vm.wasm.free_externs.push(i.to_u32())
         }
     }
+    for i in 0u64..vm.wasm.exns.len() {
+        if vm.wasm.exns[i].alive && vm.wasm.exns[i].js_obj == VAL_UNDEFINED && vm.wasm.exns[i].mark != ep {
+            wasm_free_exn_id(mut vm, i)
+        }
+    }
 }
 
 priv fn wasm_check_inst(mut vm: Vm, iid: u64) -> u64 {
@@ -3905,6 +4110,9 @@ priv fn wasm_check_paused(mut vm: Vm, pid: u64) -> u64 {
     for k in 0u64..vm.wasm.paused[pid].extern_refs.len() {
         bad += wasm_check_extern(mut vm, vm.wasm.paused[pid].extern_refs[k])
     }
+    for k in 0u64..vm.wasm.paused[pid].exn_refs.len() {
+        bad += wasm_check_exn_ref(mut vm, vm.wasm.paused[pid].exn_refs[k])
+    }
     bad
 }
 
@@ -3923,6 +4131,7 @@ priv fn wasm_check_runtime(mut vm: Vm) -> u64 {
             vm.wasm.paused[i].calls.len(),
             vm.wasm.paused[i].func_refs.len(),
             vm.wasm.paused[i].extern_refs.len(),
+            vm.wasm.paused[i].exn_refs.len(),
             vm.wasm.paused[i].result_types.len(),
         )
         if expected != .Some(vm.wasm.paused[i].charged) { bad += 1u64 }
@@ -3967,10 +4176,41 @@ priv fn wasm_check_extern(mut vm: Vm, r: u64) -> u64 {
 
 priv fn wasm_check_exn_ref(mut vm: Vm, r: u64) -> u64 {
     if r == 0u64 { return 0u64 }
-    let eid: u64 = r - 1u64
-    if eid >= vm.wasm.exns.len() || !vm.wasm.exns[eid].alive { return 1u64 }
-    if vm.wasm.exns[eid].js_obj != VAL_UNDEFINED { vm.gc_worklist.push(vm.wasm.exns[eid].js_obj) }
-    0u64
+    let start: u64 = r - 1u64
+    if start >= vm.wasm.exns.len() || !vm.wasm.exns[start].alive { return 1u64 }
+    if vm.wasm.exns[start].js_obj != VAL_UNDEFINED {
+        vm.gc_worklist.push(vm.wasm.exns[start].js_obj)
+        return 0u64
+    }
+    let bad: u64 = 0u64
+    let stack: Vec<u64> = [start]
+    let seen: KeyTable = KeyTable.with_key(vm.sip_key)
+    while stack.len() > 0u64 {
+        let eid: u64 = stack.pop() ?? 0u64
+        if seen.contains(eid + 1u64) { continue }
+        seen.insert(eid + 1u64, 1u64)
+        if eid >= vm.wasm.exns.len() || !vm.wasm.exns[eid].alive { bad += 1u64; continue }
+        if vm.wasm.exns[eid].js_obj != VAL_UNDEFINED {
+            vm.gc_worklist.push(vm.wasm.exns[eid].js_obj)
+            continue
+        }
+        let tag: u64 = vm.wasm.exns[eid].tag
+        if tag >= vm.wasm.tags.len() || !vm.wasm.tags[tag].alive || vm.wasm.tags[tag].params.len() != vm.wasm.exns[eid].vals.len() {
+            bad += 1u64
+            continue
+        }
+        if vm.wasm.tags[tag].js_obj != VAL_UNDEFINED { vm.gc_worklist.push(vm.wasm.tags[tag].js_obj) }
+        else if vm.wasm.tags[tag].owner_inst != WASM_NONE { bad += wasm_check_inst(mut vm, vm.wasm.tags[tag].owner_inst) }
+        for k in 0u64..vm.wasm.exns[eid].vals.len() {
+            let kind: u8 = vm.wasm.tags[tag].params[k]
+            let v: u64 = vm.wasm.exns[eid].vals[k]
+            if v == 0u64 { continue }
+            if kind == WT_FUNC { bad += wasm_check_func_ref(mut vm, v) }
+            else if kind == WT_EXTERN { bad += wasm_check_extern(mut vm, v) }
+            else if kind == WT_EXN { stack.push(v - 1u64) }
+        }
+    }
+    bad
 }
 
 @cold
@@ -4075,7 +4315,8 @@ priv fn wasm_check_obj(mut vm: Vm, id: u64, okind: u8) -> u64 {
             if eid >= vm.wasm.exns.len() || !vm.wasm.exns[eid].alive || vm.wasm.exns[eid].js_obj != val_obj(id.to_u32()) { return 1u64 }
             let tag: u64 = vm.wasm.exns[eid].tag
             if tag >= vm.wasm.tags.len() || !vm.wasm.tags[tag].alive || vm.wasm.tags[tag].params.len() != vm.wasm.exns[eid].vals.len() { return 1u64 }
-            vm.gc_worklist.push(vm.wasm.tags[tag].js_obj)
+            if vm.wasm.tags[tag].js_obj != VAL_UNDEFINED { vm.gc_worklist.push(vm.wasm.tags[tag].js_obj) }
+            else if vm.wasm.tags[tag].owner_inst != WASM_NONE { bad += wasm_check_inst(mut vm, vm.wasm.tags[tag].owner_inst) }
             for k in 0u64..vm.wasm.exns[eid].vals.len() {
                 let kind: u8 = vm.wasm.tags[tag].params[k]
                 let r: u64 = vm.wasm.exns[eid].vals[k]
