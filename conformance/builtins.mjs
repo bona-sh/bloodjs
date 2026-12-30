@@ -35,7 +35,7 @@ export const BUILT_INS = {
     "toLocaleTimeString",
   Promise: "all allSettled any race resolve reject",
   "Promise.prototype": "then catch finally",
-  "RegExp.prototype": "exec toString test",
+  "RegExp.prototype": "compile exec toString test",
   "Error.prototype": "name message toString",
   "AggregateError.prototype": "name message",
   "EvalError.prototype": "name message",

@@ -10,6 +10,24 @@ namespace bloodjs
 @derive(Copy, Eq)
 priv enum TagKind { Unknown, Number, MaybeNumber, Character, Text, MaybeText, Record, Truth, Void, Array, Numbers, Texts, Records }
 
+@derive(Copy, Eq)
+priv enum TagMode { Closed, Entry }
+
+// Bytes for the storage of one invocation, see TAGGED_RUNTIME. Three times
+// this is 48 MiB, below the 64 MiB that the interpreter allows by default.
+priv const TAGGED_ROOM: u64 = 16_777_216
+
+// Shares of the native stack. A frame grows with the source emitted for its
+// function: the largest measured on x86-64 were 0.84 bytes for each byte of
+// it, and 3.0 with --opt 0. So each active call takes the size of its source
+// and TAGGED_FRAME, and it would need 4 bytes for each to fill 8 MiB.
+// A share is capped, so that TAGGED_CALLS calls are allowed however large a
+// function is. Functions over the cap need up to about 5.5 MiB for them, and
+// with --opt 0 up to 22.6 MiB, which overflows the usual stack.
+priv const TAGGED_STACK: u64 = 2_097_152
+priv const TAGGED_FRAME: u64 = 512
+priv const TAGGED_CALLS: u64 = 64
+
 priv struct TagLoop {
     in_switch: bool = false
     broke: bool = false
@@ -28,8 +46,10 @@ priv struct TagEmitter {
     ready: Set<u64> = Set.new()
     declared: Set<u64> = Set.new() // lexical bindings whose declaration precedes this point
     loops: Vec<TagLoop> = []
+    texts: Map<str, u64> = Map.new() // constant kept in a record or array -> string handle
     changed: bool = false
     final_pass: bool = false
+    has_text_to_num: bool = false
     code: str = ""
 }
 
@@ -102,18 +122,33 @@ priv fn tag_var(scan: AotScan, b: u64) -> str {
     if scan.bindings[b].captured { "arena.c$b" } else { "v$b" }
 }
 
-priv fn tagged_method(ast: Ast, closure: u32, throws: bool) -> Option<(str, str)> {
-    let .FuncExpr { body, params, name, is_arrow_expr: false, is_async: false, is_gen: false, has_rest: false, .. }
-        = ast.exprs[closure.to_u64()] else { return .None }
-    if !name.is_empty() || !params.is_empty() || ast.param_stmts.contains(body) || !nested_declarations(ast, body) { return .None }
-    (try tag_compile(ast, body, throws)).ok()
+priv fn tagged_method_closed(ast: Ast, closure: u32, throws: bool) -> Option<(str, str)> {
+    tagged_method_mode(ast, closure, throws, .Closed)
 }
 
-priv fn tag_compile(ast: Ast, body: u32, throws: bool) -> (str, str) fails { JsError } {
+priv fn tagged_method_entry(ast: Ast, closure: u32, throws: bool) -> Option<(str, str)> {
+    tagged_method_mode(ast, closure, throws, .Entry)
+}
+
+priv fn tagged_method_mode(ast: Ast, closure: u32, throws: bool, mode: TagMode) -> Option<(str, str)> {
+    let .FuncExpr { body, params, name, is_arrow_expr: false, is_async: false, is_gen: false, has_rest: false, .. }
+        = ast.exprs[closure.to_u64()] else { return .None }
+    if !name.is_empty() || !params.is_empty() || ast.param_stmts.contains(body) { return .None }
+    (try tag_compile(ast, body, throws, mode)).ok()
+}
+
+priv fn tag_compile(ast: Ast, body: u32, throws: bool, mode: TagMode) -> (str, str) fails { JsError } {
     let unit = ast.clone()
     let todo: Vec<Part> = [own_stmt(body)]
     let deferred: Vec<u32> = []
     let nodes: u64 = 0
+    let has_number_call = false
+    let has_text = false
+    let has_template = false
+    let has_lexical = false
+    let has_array = false
+    let has_math = false
+    let has_throw = false
     let g = TagEmitter { body, throws }
     while todo.try_pop() is .Some(at) {
         nodes += 1
@@ -121,26 +156,38 @@ priv fn tag_compile(ast: Ast, body: u32, throws: bool) -> (str, str) fails { JsE
         if at.is_stmt {
             // The general scanner checks numeric switches. Replace only case
             // constants in its private copy; emit from the untouched AST.
-            if ast.stmts[at.id.to_u64()] is .Switch { cases, .. } {
-                for c in cases {
-                    if c.cond == NO_NODE { continue }
-                    let .Str { val } = ast.exprs[c.cond.to_u64()] else { fail aot_err("dynamic tag case") }
-                    if val.len() > 128 || !str_is_ascii(val) { fail aot_err("expected ASCII case") }
-                    unit.exprs[c.cond.to_u64()] = .Int { val: 0 }
-                }
+            match ast.stmts[at.id.to_u64()] {
+                .Switch { cases, .. } => {
+                    for c in cases {
+                        if c.cond == NO_NODE { continue }
+                        let .Str { val } = ast.exprs[c.cond.to_u64()] else { fail aot_err("dynamic tag case") }
+                        if val.len() > 128 || !str_is_ascii(val) { fail aot_err("expected ASCII case") }
+                        unit.exprs[c.cond.to_u64()] = .Int { val: 0 }
+                    }
+                },
+                .VarDecl { kind, .. } if kind is .Let | .Const => { has_lexical = true },
+                .Throw { .. } => { has_throw = true },
+                _ => {},
             }
         } else {
             match ast.exprs[at.id.to_u64()] {
                 .FuncExpr { .. } => fail aot_err("escaping private closure"),
+                .Str { .. } => { has_text = true },
+                .Template { .. } => { has_text = true; has_template = true },
+                .ArrayLit { .. } => { has_array = true },
                 .Call { callee, args } => {
                     if ast.exprs[callee.to_u64()] is .Member { obj, prop, optional: false } {
-                        if prop == "slice" || prop == "charCodeAt" || prop == "push"
-                            || (prop == "imul" && args.len() == 2 && ast.exprs[obj.to_u64()] is .Ident { name: "Math" }) {
+                        if prop == "slice" || prop == "charCodeAt" || prop == "push" {
+                            deferred.push(at.id)
+                        } else if ast.exprs[obj.to_u64()] is .Ident { name: "Math" }
+                            && ((prop == "imul" && args.len() == 2) || ((prop == "floor" || prop == "sqrt") && args.len() == 1)) {
+                            has_math = true
                             deferred.push(at.id)
                         } else {
                             fail aot_err("unknown private method")
                         }
                     } else if ast.exprs[callee.to_u64()] is .Ident { name: "Number" } && args.len() == 1 {
+                        has_number_call = true
                         deferred.push(at.id)
                     }
                 },
@@ -163,19 +210,16 @@ priv fn tag_compile(ast: Ast, body: u32, throws: bool) -> (str, str) fails { JsE
         }
         push_below(ast, at, mut todo)
     }
-    if g.fields.is_empty() || g.fields.len() > 12 { fail aot_err("expected small private records") }
+    if g.fields.len() > 12 { fail aot_err("expected small private records") }
     let decl = unit.add_stmt(.FuncDecl { name: ":entry", params: [], body, exported: false,
         is_async: false, is_gen: false, has_rest: false })
     unit.root_stmts = [decl]
     unit.sloppy = false
     let scan = scan_tagged(unit, deferred)?
     if scan.functions.len() > 24 || scan.bindings.len() > 96 { fail aot_err("large private scope") }
-    let recursive = false
     for f in scan.functions {
         if f.escapes { fail aot_err("escaping function") }
-        if f.recursive { recursive = true }
     }
-    if !recursive { fail aot_err("expected recursive helpers") }
     for b in scan.bindings {
         if b.name.starts_with(TMP_PREFIX) || !(b.kind is .Var | .Let | .Const | .Parameter | .Function) {
             fail aot_err("unsupported private binding")
@@ -190,14 +234,20 @@ priv fn tag_compile(ast: Ast, body: u32, throws: bool) -> (str, str) fails { JsE
     for _ in 0..24 {
         g.changed = false
         g.code = ""
+        g.texts = Map.new()
         for f in 1..scan.functions.len() { tag_function(mut g, ast, scan, f)? }
         if g.changed { continue }
         if !g.final_pass { g.final_pass = true; continue }
         if g.results.lookup(1) != .Some(.Number) || g.kinds.len() != g.fields.len() { fail aot_err("unknown private result") }
-        let tagged = false
-        for kind in g.kinds.values_view() { if kind is .Character | .Text | .MaybeText { tagged = true } }
-        if !tagged { fail aot_err("missing private tag") }
-        let state = "\npriv struct Arena$body {\n    rows: Vec<Cell> = []\n    strings: Vec<str> = []\n    arrays: TagArrays = TagArrays {}\n    fuel: u64 = 1048576\n"
+        let has_nested_fn = scan.functions.len() > 2
+        let closed_ok = !g.fields.is_empty()
+            || has_number_call
+            || g.has_text_to_num
+            || has_throw
+            || (has_text && (has_template || has_lexical || has_nested_fn || has_array || has_math))
+            || (has_array && has_lexical)
+        if mode == .Closed && !closed_ok { fail aot_err("expected private value compute") }
+        let state = "\npriv struct Arena$body {\n    strings: Vec<str>\n    room: u64\n    rows: Vec<u64> = []\n    arrays: Vec<Vec<u64>> = []\n    fuel: u64 = 1048576\n"
         for b in 0..scan.bindings.len() {
             if scan.bindings[b].captured && scan.bindings[b].kind != .Function {
                 let .Some(k) = g.vars.lookup(b) else { fail aot_err("unknown capture") }
@@ -207,7 +257,13 @@ priv fn tag_compile(ast: Ast, body: u32, throws: bool) -> (str, str) fails { JsE
         state.push("}\n")
         state.push(g.code)
         if state.len() > 131072 { fail aot_err("large private output") }
-        return ("    let arena = Arena$body {}\n    return tagged_${body}_1(mut arena, $NESTED_DEPTH)?\n", move state)
+        let texts: Vec<str> = std.Vec.filled(g.texts.len(), "")
+        let room = TAGGED_ROOM
+        for (text, handle) in g.texts.entries() {
+            texts[handle - 129] = ascii_constant(text)?
+            room -= 24 + text.len()
+        }
+        return ("    let arena = Arena$body { strings: [${std.text.join(texts, ", ")}], room: $room }\n    return tagged_${body}_1(mut arena, $TAGGED_STACK)?\n", move state)
     }
     fail aot_err("unresolved private types")
 }
