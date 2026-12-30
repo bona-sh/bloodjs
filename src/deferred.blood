@@ -1,57 +1,77 @@
 namespace bloodjs
 
 // Compile plain functions and arrow functions of uncached classic scripts (`CODE_VM_SCRIPT`) when they are first
-// called. The compiler with its AST and `SourceFacts`, plus a persistent per-unit string link cache, stays in
-// `Vm.kept_units` (charged to `vm.memory_used`) until all deferred prototypes of that unit have been compiled or
-// collected. Until first call, each deferred function holds a minimal stub with its exact parameter count, rest flag,
-// captured parameters, upvalue descriptors, constructibility marker, and source span.
+// called. After top-level compilation finishes, the full `Ast`, `SourceFacts`, and `Compiler` are dropped immediately;
+// `Vm.kept_units` retains only a compact `KeptUnit` containing function source-slice offsets and deduplicated captured
+// binding metadata (reusing `Vm.sources[source].text` at zero extra bytes when `keep_source = true`, or holding the
+// raw source string when `keep_source = false`). On first call, only the single function slice is re-parsed, analyzed,
+// compiled, and linked, dropping its mini compiler right away.
 
-/// A deferred function waiting to be compiled on first call. `binds` are the enclosing bindings that it or a function
-/// nested inside it may reference; for captured cells, `reg` is the slot index in the stub's upvalues.
-priv struct LaterFn {
-    name: str
-    params: Vec<str>
-    body: u32
-    is_arrow: bool
-    has_rest: bool
-    outer_sloppy: bool
-    sup: SuperCtx
-    fn_sup: SuperCtx
-    binds: Vec<LocalVar>
-    captures: u8
+priv const LF_ARROW: u8 = 1u8
+priv const LF_OUTER_SLOPPY: u8 = 2u8
+priv const LF_ALLOW_DUP_PARAMS: u8 = 4u8
+
+priv const LB_CELL: u8 = 1u8
+priv const LB_CONST: u8 = 2u8
+priv const LB_PENDING: u8 = 4u8
+priv const LB_HAS_CONST_VAL: u8 = 8u8
+
+/// Compact enclosing binding captured by a deferred function (24 bytes, Copy, zero heap allocations).
+@derive(Copy)
+priv struct LaterBind {
+    name_id: u32
+    scope: u32
+    reg: u8
+    slot: u8
+    tdz: u8
+    flags: u8
+    const_val: u64
 }
 
-/// Retained compiler and shared link table for one deferred script unit.
+/// A deferred function waiting to be re-parsed and compiled on first call.
+priv struct LaterFn {
+    name: str
+    start: u32
+    end: u32
+    param_start: u32
+    flags: u8
+    captures: u8
+    sup: SuperCtx
+    fn_sup: SuperCtx
+    binds: Vec<LaterBind>
+}
+
+/// Compact retained metadata for one deferred script unit (no `Ast`, `SourceFacts`, or `Compiler`).
 priv struct KeptUnit {
-    compiler: Compiler
-    str_ids: Vec<u32>       // compiler.strings index -> VM interned str ID, or NO_PID
-    str_epoch: u64          // `Vm.layout_epoch` when `str_ids` entries were validated
-    name_use: TableUse      // reusable scratch mapping for `link_deferred` (no per-call O(strings) alloc)
+    own_source: str         // empty when `keep_source = true` (reuses `Vm.sources[source].text`)
+    src_len: u64
+    module_url: str
+    mode: ScriptMode
+    next_scope: u32
+    own_math: bool
+    uses_super: bool
+    computed_accessors: bool
+    accessor_names: Vec<(str, u32)>
+    bind_names: Vec<str>
+    later: Vec<LaterFn>
+    defers: bool
     remaining: u32          // live uncompiled deferred prototypes referencing this unit
     charged: u64            // bytes currently charged to `Vm.memory_used`
 }
 
 priv const MAX_LATER_CAPTURES: u64 = 200u64
 
-/// Fast conservative estimate of retaining `ast` before compilation.
-priv fn ast_keep_bytes(ast: Ast) -> u64 {
-    512u64
-        + ast.exprs.len() * 48u64
-        + ast.stmts.len() * 64u64
-        + (ast.stmt_lines.len() + ast.root_stmts.len() + ast.expr_pos.len() + ast.stmt_pos.len()) * 4u64
-        + ast.name_pool.len() * 40u64
-        + (ast.fn_spans.len() + ast.fn_lengths.len() + ast.fn_names.len() + ast.fn_guesses.len() + ast.param_stmts.len()) * 16u64
+/// Fast conservative estimate of retaining a compact `KeptUnit` before top-level compilation.
+priv fn unit_keep_estimate(src_len: u64, keep_source: bool) -> u64 {
+    512u64 + (if keep_source { 0u64 } else { src_len }) + src_len / 2u64
 }
 
-/// Honest conservative byte estimate for a retained `KeptUnit`.
-priv fn kept_unit_bytes(c: Compiler) -> u64 {
-    let n: u64 = ast_keep_bytes(c.ast)
-        + c.facts.fns.len() * 128u64
-        + c.facts.uses.len() * 64u64
-        + (c.facts.of_ident.len() + c.facts.named.len()) * 4u64
-        + c.strings.len() * 56u64
-    for s in c.strings { n += s.len() }
-    for l in c.later { n += 128u64 + l.name.len() + l.params.len() * 24u64 + l.binds.len() * 48u64 }
+/// Honest byte estimate for a retained compact `KeptUnit`.
+priv fn kept_unit_bytes(u: KeptUnit) -> u64 {
+    let n: u64 = 256u64 + u.own_source.len() + u.module_url.len()
+    for a in u.accessor_names { n += 32u64 + a.0.len() }
+    for s in u.bind_names { n += 24u64 + s.len() }
+    for l in u.later { n += 96u64 + l.name.len() + l.binds.len() * 24u64 }
     n
 }
 
@@ -79,19 +99,7 @@ priv fn release_deferred_proto(mut vm: Vm, unit: u32) {
 }
 
 /// Install a `KeptUnit` into `Vm.kept_units` after `link_module_ids_inner` has charged its bytes.
-priv fn install_kept_unit(mut vm: Vm, move u: KeptUnit, move str_ids: Vec<u32>, move names: TableUse, deferred_count: u32) -> u32 {
-    let need: u64 = u.compiler.strings.len()
-    if str_ids.len() < need {
-        str_ids.reserve(need - str_ids.len())
-        while str_ids.len() < need { str_ids.push(NO_PID) }
-    }
-    if names.local.len() < need {
-        names.local.reserve(need - names.local.len())
-        while names.local.len() < need { names.local.push(NO_PID) }
-    }
-    u.str_ids = move str_ids
-    u.str_epoch = vm.layout_epoch
-    u.name_use = move names
+priv fn install_kept_unit(mut vm: Vm, move u: KeptUnit, deferred_count: u32) -> u32 {
     u.remaining = deferred_count
     let unit_id: u32 = if !vm.free_units.is_empty() {
         let id: u32 = vm.free_units[vm.free_units.len() - 1u64]
@@ -116,6 +124,28 @@ priv fn deferred_limits(vm: Vm) -> CompileLimits {
         stack_base: MAX_SOURCE_STACK - std.num.min(available, MAX_SOURCE_STACK),
         ..NO_COMPILE_LIMITS
     }
+}
+
+/// Intern binding name `name` into `c.later_names`, deduplicating via `c.later_name_map`.
+priv fn intern_later_name(mut c: Compiler, name: str) -> u32 {
+    let map: std.SecureMap<str, u32> = match std.mem.replace(mut c.later_name_map, .None) {
+        .Some(m) => move m,
+        .None => {
+            let m: std.SecureMap<str, u32> = std.SecureMap.with_key(c.sip_key)
+            for i in 0u64..c.later_names.len() { m.insert(c.later_names[i].clone(), i.to_u32()) }
+            move m
+        },
+    }
+    let id: u32 = if map.get_cloned(name) is .Some(existing) {
+        existing
+    } else {
+        let next: u32 = c.later_names.len().to_u32()
+        c.later_names.push(name.clone())
+        map.insert(name.clone(), next)
+        next
+    }
+    c.later_name_map = .Some(move map)
+    id
 }
 
 /// Only the direct callee of a single expression script. In particular, never
@@ -145,8 +175,24 @@ priv fn defer_func(mut c: Compiler, name: str, params: Vec<str>, body: u32, has_
     if c.funcs.len() >= MAX_FN_NEST_DEPTH { return .None }
     let .Some(number) = c.facts.of_body.lookup(body) else { return .None }
     if c.facts.fns[number.to_u64()].eval_in || c.facts.fns[number.to_u64()].no_arguments { return .None }
+    let .Some(span) = c.ast.fn_spans.lookup(body) else { return .None }
+    let span_start: u32 = (span >> 32).to_u32()
+    let span_end: u32 = (span & 0xFFFF_FFFFu64).to_u32()
+    let param_start: u32 = 0u32
+    let allow_dups: bool = false
+    if !is_arrow {
+        let .Some(packed) = c.ast.fn_param_starts.lookup(body) else { return .None }
+        param_start = (packed >> 1u64).to_u32()
+        allow_dups = (packed & 1u64) != 0u64
+        if param_start < span_start || param_start >= span_end { return .None }
+    } else if span_start >= span_end {
+        return .None
+    }
     c.facts.new_marks()
     if !c.facts.mark_inside(body) { return .None }
+    // Tagged templates index into a script-wide `\x01templates` array; compile those functions eagerly.
+    let tpl_num: u32 = c.facts.number_of(TEMPLATES_VAR)
+    if tpl_num != NO_NODE && c.facts.is_marked(tpl_num) { return .None }
     if is_arrow {
         for hidden in ["this", VAR_TARGET] {
             let n: u32 = c.facts.number_of(hidden)
@@ -154,7 +200,7 @@ priv fn defer_func(mut c: Compiler, name: str, params: Vec<str>, body: u32, has_
         }
     }
     let parent: u64 = c.funcs.len() - 1u64
-    let binds: Vec<LocalVar> = []
+    let raw_binds: Vec<LocalVar> = []
     let upvals: Vec<UpvalDesc> = []
     let i: u64 = 0u64
     while i < c.facts.marked.len() {
@@ -177,7 +223,19 @@ priv fn defer_func(mut c: Compiler, name: str, params: Vec<str>, body: u32, has_
             }
             v.reg = slot
         } else if v.const_val.is_none() { continue }
-        binds.push(move v)
+        raw_binds.push(move v)
+    }
+
+    let binds: Vec<LaterBind> = Vec.with_capacity(raw_binds.len())
+    for v in raw_binds {
+        let bname: str = c.facts.text(v.number).to_owned()
+        let name_id: u32 = intern_later_name(mut c, bname)
+        let bflags: u8 = (if v.is_cell { LB_CELL } else { 0u8 })
+            | (if v.is_const { LB_CONST } else { 0u8 })
+            | (if v.pending { LB_PENDING } else { 0u8 })
+            | (if v.const_val.is_some() { LB_HAS_CONST_VAL } else { 0u8 })
+        let cv: u64 = v.const_val ?? VAL_TDZ
+        binds.push(LaterBind { name_id, scope: v.scope, reg: v.reg, slot: v.slot, tdz: v.tdz, flags: bflags, const_val: cv })
     }
 
     let needs_arguments: bool = !is_arrow && !params_bind_name(c.ast, params.view_of(), body, "arguments") && c.facts.fns[number.to_u64()].uses_arguments
@@ -185,9 +243,9 @@ priv fn defer_func(mut c: Compiler, name: str, params: Vec<str>, body: u32, has_
     if needs_arguments { if c.facts.captures(number, c.facts.number_of("arguments")) { boxed.push(0u8) } }
     else { for k in 0u64..params.len() { if c.facts.captures(number, c.facts.number_of(params[k])) { boxed.push(k.to_u8()) } } }
     let text: SourceSpan = SourceSpan {}
-    if c.ast.fn_spans.lookup(body) is .Some(span) {
-        text.start = (span >> 32).to_u32()
-        text.end = (span & 0xFFFF_FFFFu64).to_u32()
+    if !c.ast.src.is_empty() {
+        text.start = span_start
+        text.end = span_end
         if c.ast.fn_guesses.lookup(body) is .Some(ni) { text.guess = c.ast.name_pool[ni.to_u64()].clone() }
     }
     let js_length: u32 = if has_rest { params.len() - 1u64 } else { params.len() }.to_u32()
@@ -201,7 +259,20 @@ priv fn defer_func(mut c: Compiler, name: str, params: Vec<str>, body: u32, has_
     let stub_regs: u8 = if param_count == 0u8 { 1u8 } else { param_count }
     let id: u32 = c.protos.len().to_u32()
     let captures: u8 = upvals.len().to_u8()
-    c.later.push(LaterFn { name: name.clone(), params: params.clone(), body, is_arrow, has_rest, outer_sloppy, sup: c.sup, fn_sup: c.fn_sup, binds, captures })
+    let lflags: u8 = (if is_arrow { LF_ARROW } else { 0u8 })
+        | (if outer_sloppy { LF_OUTER_SLOPPY } else { 0u8 })
+        | (if allow_dups { LF_ALLOW_DUP_PARAMS } else { 0u8 })
+    c.later.push(LaterFn {
+        name: name.clone(),
+        start: span_start,
+        end: span_end,
+        param_start,
+        flags: lflags,
+        captures,
+        sup: c.sup,
+        fn_sup: c.fn_sup,
+        binds,
+    })
     c.fn_sup = NO_SUPER
     c.protos.push(FuncProto {
         name: name.clone(),
@@ -232,50 +303,99 @@ priv fn bare_local(v: LocalVar) -> LocalVar {
     }
 }
 
-/// Compile deferred function `f` into `c.protos[1]` (with any nested functions after it).
-/// Restores `c.funcs` / `c.facts.uses` bindings and `c.given` on both success and failure.
-priv fn compile_later_fn(mut c: Compiler, f: LaterFn, limits: CompileLimits) fails { JsError } {
-    c.limits = limits
-    c.stack_used = limits.stack_base
-    c.code_done = 0u64
-    c.unused_expr = NO_NODE
-    if c.protos.is_empty() {
-        c.protos.push(FuncProto {
+/// Re-parse and compile deferred function `f` from its source slice inside `src`, returning a self-contained
+/// `ModuleBytecode` whose `protos[1..]` holds the compiled function (and any nested functions).
+/// Drops the mini `Compiler`, `Ast`, and `SourceFacts` before returning.
+priv fn compile_later_slice(src: str, f: LaterFn, mut unit: KeptUnit, sip_key: std.crypto.SipKey, limits: CompileLimits) -> ModuleBytecode fails { JsError } {
+    let (ast, params, body, has_rest) = parse_deferred_slice(src, f.start, f.end, f.param_start, f.flags, unit.src_len, unit.mode, limits)?
+    ast.own_math = unit.own_math
+
+    let facts: SourceFacts = SourceFacts.new(sip_key)
+    let _ = facts.scan(ast, ast.root_stmts)
+
+    let acc_map: std.SecureMap<str, u32> = std.SecureMap.with_key(sip_key)
+    for pair in unit.accessor_names { acc_map.insert(pair.0.clone(), pair.1) }
+
+    let c: Compiler = Compiler {
+        ast,
+        facts,
+        sip_key,
+        strings: Vec.with_capacity(16),
+        str_map: std.SecureMap.with_key(sip_key),
+        protos: [FuncProto {
             name: "", param_count: 0u8, js_length: 0u32, max_regs: 0u8, ic_count: 0u8, is_async: false, gen: GEN_NONE, has_rest: false,
             code: [enc_op(OP_RET_UNDEF, 0u8, 0u8, 0u8, 0u32)], consts: [], upvals: [], captured_params: [],
-        })
-    } else {
-        c.protos.truncate(1u64)
+        }],
+        obj_templates: [],
+        funcs: [],
+        is_top_level: false,
+        stack_used: limits.stack_base,
+        limits,
+        code_done: 0u64,
+        sup: f.sup,
+        fn_sup: f.fn_sup,
+        class_ctor: false,
+        ctor_fields: false,
+        guard_this: false,
+        unused_expr: NO_NODE,
+        next_scope: unit.next_scope,
+        fold_pending: false,
+        accessor_names: move acc_map,
+        own_names: std.SecureMap.with_key(sip_key),
+        computed_accessors: unit.computed_accessors,
+        uses_super: unit.uses_super,
+        shared_brands: [],
+        script: NAMES_OF_SCRIPT,
+        module_url: unit.module_url.clone(),
+        defers: unit.defers,
+        later: std.mem.take(mut unit.later),
+        later_names: std.mem.take(mut unit.bind_names),
+        given: f.captures,
     }
-    c.obj_templates.clear()
-    let around: FuncComp = new_around_comp(c.sip_key, f.binds.len())
-    around.sloppy = f.outer_sloppy
-    c.funcs.clear()
-    c.funcs.push(move around)
     defer {
-        pop_all_funcs(mut c)
-        c.given = NO_REG
-        c.sup = NO_SUPER
-        c.fn_sup = NO_SUPER
-        c.class_ctor = false
-        c.ctor_fields = false
-        c.guard_this = false
-        c.in_class = false
-        c.fold_pending = false
-        c.unused_expr = NO_NODE
-        c.result = NO_REG
-        c.shared_brands.clear()
+        unit.later = std.mem.take(mut c.later)
+        unit.bind_names = std.mem.take(mut c.later_names)
     }
-    for v in f.binds { bind_in(mut c, bare_local(v)) }
-    c.sup = f.sup
-    c.fn_sup = f.fn_sup
-    c.given = f.captures
-    let _ = compile_func_proto(mut c, f.name, f.params, f.body, false, false, f.has_rest, f.is_arrow)?
+
+    let around: FuncComp = new_around_comp(sip_key, f.binds.len())
+    around.sloppy = (f.flags & LF_OUTER_SLOPPY) != 0u8
+    c.funcs.push(move around)
+    for b in f.binds {
+        let bname: str = c.later_names[b.name_id.to_u64()].clone()
+        let num: u32 = c.facts.use_of(bname).to_u32()
+        let cv: Option<u64> = if (b.flags & LB_HAS_CONST_VAL) != 0u8 { .Some(b.const_val) } else { .None }
+        bind_in(mut c, LocalVar {
+            name: "",
+            reg: b.reg,
+            depth: 0u32,
+            is_cell: (b.flags & LB_CELL) != 0u8,
+            is_const: (b.flags & LB_CONST) != 0u8,
+            const_val: cv,
+            pending: (b.flags & LB_PENDING) != 0u8,
+            scope: b.scope,
+            slot: b.slot,
+            outer: NO_LOCAL,
+            tdz: b.tdz,
+            esm_idx: NO_ESM_IDX,
+            number: num,
+        })
+    }
+
+    let is_arrow: bool = (f.flags & LF_ARROW) != 0u8
+    let _ = compile_func_proto(mut c, f.name, params, body, false, false, has_rest, is_arrow)?
     if c.protos[1].upvals.len() != f.captures.to_u64() { fail js_compile_err("deferred function '${f.name}' captures more than was planned") }
+    unit.next_scope = c.next_scope
+    ModuleBytecode {
+        name: "",
+        strings: std.mem.take(mut c.strings),
+        protos: std.mem.take(mut c.protos),
+        obj_templates: std.mem.take(mut c.obj_templates),
+    }
 }
 
 /// Compile an uncached `CODE_VM_SCRIPT` with deferred plain and arrow functions.
-/// Falls back cleanly to eager compilation when `vm.memory_limit` is too tight to retain the AST.
+/// Drops the full `Ast`, `SourceFacts`, and `Compiler` immediately after top-level compilation, retaining only
+/// compact slice offsets and captured binding metadata. Falls back to eager compilation if `vm.memory_limit` is tight.
 priv fn load_deferring(mut vm: Vm, name: str, src: str, import_ok: bool, mode: ScriptMode) -> ModuleBytecode fails { JsError } {
     if is_interrupted(vm) { fail js_runtime_err(vm.interrupt_msg) }
     if vm.deadline_ns > 0u64 && std.perf.now_ns() > vm.deadline_ns { fail JsError.TimeoutExceeded { limit_ms: vm.deadline_ms } }
@@ -284,12 +404,13 @@ priv fn load_deferring(mut vm: Vm, name: str, src: str, import_ok: bool, mode: S
         make_code_room(mut vm)
     }
     let limits: CompileLimits = deferred_limits(vm)
-    let parsed: Result<Ast, JsError> = try parse_within(src, limits, false, false, import_ok, mode, true)
+    let src_len: u64 = src.len()
+    let parsed: Result<Ast, JsError> = try parse_within(src, limits, false, false, import_ok, mode, true, false, [], true)
     if parsed.is_err() && is_interrupted(vm) { fail js_runtime_err(vm.interrupt_msg) }
     let ast: Ast = parsed?
 
-    // Under a tight memory limit, fall back to eager compilation if retaining the AST would not fit.
-    let keep_est: u64 = ast_keep_bytes(ast)
+    // Under a tight memory limit, fall back to eager compilation if retaining the compact unit would not fit.
+    let keep_est: u64 = unit_keep_estimate(src_len, mode.track)
     if vm.memory_limit > 0u64 && (vm.memory_used > vm.memory_limit || keep_est > vm.memory_limit - vm.memory_used) {
         let eager: Result<(ModuleBytecode, Ast), JsError> = try compile_ast_with_ast(name, move ast, vm.sip_key, false, limits, NAMES_OF_SCRIPT)
         if eager.is_err() && is_interrupted(vm) { fail js_runtime_err(vm.interrupt_msg) }
@@ -305,12 +426,33 @@ priv fn load_deferring(mut vm: Vm, name: str, src: str, import_ok: bool, mode: S
     let (m, c): (ModuleBytecode, Compiler) = compiled?
     if c.later.is_empty() { return m }
 
-    let bytes: u64 = kept_unit_bytes(c)
+    let acc_pairs: Vec<(str, u32)> = Vec.with_capacity(c.accessor_names.len())
+    c.accessor_names.for_each { k, v => acc_pairs.push((k.clone(), v)) }
+
+    let unit: KeptUnit = KeptUnit {
+        own_source: if mode.track { "" } else { src.clone() },
+        src_len,
+        module_url: std.mem.take(mut c.module_url),
+        mode,
+        next_scope: c.next_scope,
+        own_math: c.ast.own_math,
+        uses_super: c.uses_super,
+        computed_accessors: c.computed_accessors,
+        accessor_names: move acc_pairs,
+        bind_names: std.mem.take(mut c.later_names),
+        later: std.mem.take(mut c.later),
+        defers: true,
+        remaining: 0u32,
+        charged: 0u64,
+    }
+    let bytes: u64 = kept_unit_bytes(unit)
+    unit.charged = bytes
+
     if vm.memory_limit > 0u64 {
         let link_est: u64 = bytes + m.protos.len() * PROTO_BYTES + m.strings.len() * 48u64 + module_text_bytes(m)
         let room: Result<(), JsError> = try vm.check_room(link_est)
         if room is .Err(JsError.MemoryLimitExceeded { .. }) {
-            // Retained AST did not fit after GC: fall back to eager compilation of the already-parsed AST.
+            // Compact unit did not fit after GC: fall back to eager compilation of the already-parsed AST.
             c.ast.src = std.mem.take(mut m.source)
             let eager: Result<(ModuleBytecode, Ast), JsError> = try compile_ast_with_ast(name, move c.ast, vm.sip_key, false, limits, NAMES_OF_SCRIPT)
             if eager.is_err() && is_interrupted(vm) { fail js_runtime_err(vm.interrupt_msg) }
@@ -318,14 +460,8 @@ priv fn load_deferring(mut vm: Vm, name: str, src: str, import_ok: bool, mode: S
         }
         room?
     }
-    m.kept.push(KeptUnit {
-        compiler: move c,
-        str_ids: [],
-        str_epoch: vm.layout_epoch,
-        name_use: TableUse { local: [], used: [] },
-        remaining: 0u32,
-        charged: bytes,
-    })
+    // `c` (with its full Ast, SourceFacts, strings, str_map) drops on return!
+    m.kept.push(move unit)
     m
 }
 
@@ -349,27 +485,24 @@ priv fn compile_deferred(mut vm: Vm, at: u64) fails { JsError } {
         fail js_compile_err("the compiler of a deferred function is gone")
     }
     let later_idx: u64 = later_num.to_u64() - 1u64
-    let saved_later_len: u64 = u.compiler.later.len()
-    let empty_fn: LaterFn = LaterFn { name: "", params: [], body: 0u32, is_arrow: false, has_rest: false, outer_sloppy: false, sup: NO_SUPER, fn_sup: NO_SUPER, binds: [], captures: 0u8 }
-    let f: LaterFn = std.mem.replace(mut u.compiler.later[later_idx], move empty_fn)
+    let saved_later_len: u64 = u.later.len()
+    let saved_names_len: u64 = u.bind_names.len()
+    let saved_next_scope: u32 = u.next_scope
+    let empty_fn: LaterFn = LaterFn { name: "", start: 0u32, end: 0u32, param_start: 0u32, flags: 0u8, captures: 0u8, sup: NO_SUPER, fn_sup: NO_SUPER, binds: [] }
+    let f: LaterFn = std.mem.replace(mut u.later[later_idx], move empty_fn)
     let committed: bool = false
     let new_deferred: u32 = 0u32
 
+    let source: u32 = if at < vm.proto_text.len() { vm.proto_text[at].source } else { NO_PID }
+    let src: view str = if source != NO_PID && source.to_u64() < vm.sources.len() && !vm.sources[source.to_u64()].text.is_empty() {
+        vm.sources[source.to_u64()].text
+    } else {
+        u.own_source
+    }
+
     let done: Result<(), JsError> = try {
-        compile_later_fn(mut u.compiler, f, limits)?
-        let m: ModuleBytecode = ModuleBytecode {
-            name: "",
-            strings: std.mem.take(mut u.compiler.strings),
-            protos: std.mem.take(mut u.compiler.protos),
-            obj_templates: std.mem.take(mut u.compiler.obj_templates),
-        }
-        let linked: Result<u32, JsError> = try link_deferred(mut vm, at, unit_u32, mut u, m)
-        u.compiler.strings = std.mem.take(mut m.strings)
-        u.compiler.protos = std.mem.take(mut m.protos)
-        u.compiler.protos.truncate(1u64)
-        u.compiler.obj_templates = std.mem.take(mut m.obj_templates)
-        u.compiler.obj_templates.clear()
-        new_deferred = linked?
+        let m: ModuleBytecode = compile_later_slice(src, f, mut u, vm.sip_key, limits)?
+        new_deferred = link_deferred(mut vm, at, unit_u32, mut u, m)?
         committed = true
     }
 
@@ -379,11 +512,18 @@ priv fn compile_deferred(mut vm: Vm, at: u64) fails { JsError } {
             release_mem(mut vm, u.charged)
             vm.free_units.push(unit_u32)
         } else {
+            let now_bytes: u64 = kept_unit_bytes(u)
+            if now_bytes < u.charged {
+                release_mem(mut vm, u.charged - now_bytes)
+                u.charged = now_bytes
+            }
             vm.kept_units[unit_id] = .Some(move u)
         }
     } else {
-        u.compiler.later.truncate(saved_later_len)
-        u.compiler.later[later_idx] = move f
+        u.later.truncate(saved_later_len)
+        u.bind_names.truncate(saved_names_len)
+        u.next_scope = saved_next_scope
+        u.later[later_idx] = move f
         vm.kept_units[unit_id] = .Some(move u)
         if is_interrupted(vm) { fail js_runtime_err(vm.interrupt_msg) }
         done?
@@ -397,14 +537,14 @@ priv fn compile_all_deferred(mut vm: Vm) fails { JsError } {
     let n_units: u64 = vm.kept_units.len()
     for ui in 0u64..n_units {
         if std.mem.replace(mut vm.kept_units[ui], .None) is .Some(u) {
-            u.compiler.defers = false
+            u.defers = false
             vm.kept_units[ui] = .Some(move u)
         }
     }
     errdefer {
         for ui in 0u64..vm.kept_units.len() {
             if std.mem.replace(mut vm.kept_units[ui], .None) is .Some(u) {
-                u.compiler.defers = true
+                u.defers = true
                 vm.kept_units[ui] = .Some(move u)
             }
         }
@@ -418,7 +558,7 @@ priv fn compile_all_deferred(mut vm: Vm) fails { JsError } {
     }
 }
 
-/// Link `m.protos[1..]` for deferred prototype `at` using `unit`'s persistent string mapping and scratch table.
+/// Link `m.protos[1..]` for deferred prototype `at` using a tiny per-function string table (dropped on return).
 /// Returns the number of newly created nested deferred prototypes in `m.protos[2..]`.
 priv fn link_deferred(mut vm: Vm, at: u64, unit_u32: u32, mut unit: KeptUnit, m: ModuleBytecode) -> u32 fails { JsError } {
     verify_module_bytecode(m)?
@@ -426,27 +566,9 @@ priv fn link_deferred(mut vm: Vm, at: u64, unit_u32: u32, mut unit: KeptUnit, m:
         fail JsError.BadBytecode { msg: "prototype table overflow" }
     }
 
-    // Invalidate cached string IDs if an idle full GC freed permanent names since last link.
-    if unit.str_epoch != vm.layout_epoch {
-        for s in mut unit.str_ids { s = NO_PID }
-        unit.str_epoch = vm.layout_epoch
-    }
     let n_strs: u64 = m.strings.len()
-    if unit.str_ids.len() < n_strs {
-        unit.str_ids.reserve(n_strs - unit.str_ids.len())
-        while unit.str_ids.len() < n_strs { unit.str_ids.push(NO_PID) }
-    }
-    let names: TableUse = std.mem.replace(mut unit.name_use, TableUse { local: [], used: [] })
-    if names.local.len() < n_strs {
-        names.local.reserve(n_strs - names.local.len())
-        while names.local.len() < n_strs { names.local.push(NO_PID) }
-    }
-
-    defer {
-        for ui in 0u64..names.used.len() { names.local[names.used[ui].to_u64()] = NO_PID }
-        names.used.clear()
-        unit.name_use = move names
-    }
+    let str_ids: Vec<u32> = std.Vec.filled(n_strs, NO_PID)
+    let names: TableUse = table_use(n_strs)
 
     let tpl_shapes: Vec<u32> = []
     let literals: TableUse = TableUse { local: [], used: [] }
@@ -454,16 +576,17 @@ priv fn link_deferred(mut vm: Vm, at: u64, unit_u32: u32, mut unit: KeptUnit, m:
         for tpl in m.obj_templates {
             for k in tpl.key_str_indices {
                 let ki: u64 = k.to_u64()
-                if unit.str_ids[ki] == NO_PID { unit.str_ids[ki] = vm.intern_checked(m.strings[ki])? }
+                if str_ids[ki] == NO_PID { str_ids[ki] = vm.intern_checked(m.strings[ki])? }
             }
         }
         tpl_shapes = Vec.with_capacity(m.obj_templates.len())
-        for tpl in m.obj_templates { tpl_shapes.push(literal_shape(mut vm, template_keys(tpl, unit.str_ids))?) }
+        for tpl in m.obj_templates { tpl_shapes.push(literal_shape(mut vm, template_keys(tpl, str_ids))?) }
         literals = table_use(tpl_shapes.len())
     }
 
     let source: u32 = if at < vm.proto_text.len() { vm.proto_text[at].source } else { NO_PID }
     let linked: Vec<RuntimeProto> = Vec.with_capacity(m.protos.len() - 1u64)
+    let spans: Vec<SourceSpan> = if source != NO_PID { Vec.with_capacity(m.protos.len() - 1u64) } else { [] }
     let bytes: u64 = 0u64
     let new_deferred: u32 = 0u32
     let own_shapes: Vec<u32> = []
@@ -486,7 +609,7 @@ priv fn link_deferred(mut vm: Vm, at: u64, unit_u32: u32, mut unit: KeptUnit, m:
         for e in mut evals { e.name = use_entry(mut names, e.name) }
         for u in names.used {
             let ui: u64 = u.to_u64()
-            if unit.str_ids[ui] == NO_PID { unit.str_ids[ui] = vm.intern_checked(m.strings[ui])? }
+            if str_ids[ui] == NO_PID { str_ids[ui] = vm.intern_checked(m.strings[ui])? }
         }
         let own_tpls: Vec<u32> = []
         if !literals.used.is_empty() {
@@ -494,7 +617,7 @@ priv fn link_deferred(mut vm: Vm, at: u64, unit_u32: u32, mut unit: KeptUnit, m:
             own_tpls = own_table(mut literals, tpl_shapes)
             for k in 0u64..uses.len() {
                 if own_tpls[k] != NO_PID { continue }
-                own_tpls[k] = owned_shape(mut vm, LITERAL_OWNER, template_keys(m.obj_templates[uses[k].to_u64()], unit.str_ids), OPEN, true)?
+                own_tpls[k] = owned_shape(mut vm, LITERAL_OWNER, template_keys(m.obj_templates[uses[k].to_u64()], str_ids), OPEN, true)?
                 own_shapes.push(own_tpls[k])
             }
         }
@@ -502,6 +625,7 @@ priv fn link_deferred(mut vm: Vm, at: u64, unit_u32: u32, mut unit: KeptUnit, m:
         let arr_flag: u8 = if p.later == 0u32 && vm.plain == 0u8 && !is_tree && native_array_tree_info(code, p.consts, p.max_regs, p.param_count).is_some() { PFLAG_ARR_TREE } else { 0u8 }
         if p.later != 0u32 { new_deferred += 1u32 }
         let strict_ranges: Vec<u64> = moved_strict_ranges(p.code.view_of(), code.view_of(), p.strict_ranges.view_of())
+        let pos: Vec<u64> = if source != NO_PID { moved_positions(p.code, code, p.text.positions) } else { [] }
         let rp: RuntimeProto = RuntimeProto {
             name: p.name.clone(),
             source_url: vm.protos[at].source_url.clone(),
@@ -518,7 +642,7 @@ priv fn link_deferred(mut vm: Vm, at: u64, unit_u32: u32, mut unit: KeptUnit, m:
             consts: p.consts.clone(),
             upvals: if i == 1u64 { vm.protos[at].upvals.clone() } else { p.upvals.clone() },
             captured_params: p.captured_params.clone(),
-            str_ids: own_table(mut names, unit.str_ids),
+            str_ids: own_table(mut names, str_ids),
             tpl_shapes: own_tpls,
             kids,
             sloppy: p.sloppy,
@@ -528,11 +652,24 @@ priv fn link_deferred(mut vm: Vm, at: u64, unit_u32: u32, mut unit: KeptUnit, m:
             unit: if p.later != 0u32 { unit_u32 } else { NO_PID },
         }
         bytes += code_bytes(rp, p.ic_count.to_u64())
-        if source != NO_PID { bytes += span_bytes(p.text) }
+        if source != NO_PID {
+            let sp: SourceSpan = if i == 1u64 {
+                let old: view SourceSpan = vm.proto_text[at].span
+                SourceSpan { start: old.start, end: old.end, head: old.head.clone(), guess: old.guess.clone(), positions: move pos }
+            } else {
+                SourceSpan { start: p.text.start, end: p.text.end, head: "", guess: p.text.guess.clone(), positions: move pos }
+            }
+            bytes += span_bytes(sp)
+            spans.push(move sp)
+        }
         linked.push(move rp)
     }
 
-    vm.charge_mem(bytes)?
+    // Charge any compact KeptUnit growth (from newly deferred nested functions) atomically with the linked code.
+    let new_unit_bytes: u64 = kept_unit_bytes(unit)
+    let unit_delta: u64 = if new_unit_bytes > unit.charged { new_unit_bytes - unit.charged } else { 0u64 }
+    vm.charge_mem(sat_add_u64(bytes, unit_delta))?
+    if unit_delta > 0u64 { unit.charged = new_unit_bytes }
     note_kept(mut vm, bytes)
     vm.code_loaded += bytes
     release_mem(mut vm, code_bytes(vm.protos[at], vm.proto_ics[at].len()))
@@ -557,10 +694,8 @@ priv fn link_deferred(mut vm: Vm, at: u64, unit_u32: u32, mut unit: KeptUnit, m:
         for k in mut p.kids { k = ids[k.to_u64()] }
         let to: u64 = ids[n + 1u64].to_u64()
         if source != NO_PID {
-            vm.proto_text[to] = ProtoText {
-                source,
-                span: SourceSpan { start: from.text.start, end: from.text.end, head: "", guess: from.text.guess.clone(), positions: moved_positions(from.code, p.code, from.text.positions) },
-            }
+            let sp: SourceSpan = std.mem.replace(mut spans[n], SourceSpan {})
+            vm.proto_text[to] = ProtoText { source, span: move sp }
         }
         if n > 0u64 {
             if has_imp_id {
