@@ -599,7 +599,7 @@ With this option **you promise what the compiler cannot see**. If any of it is n
 - Its top-level names are private to it: nothing on the global object or in a wrapper has the same names.
 - The host provides the usual `console` and `performance` objects. Reading them or their `log` and `now` properties has no side effects. The built-in prototypes are unchanged.
 
-The function that is called takes no arguments and computes one number from its own variables. The others are checked for syntax but left out. The script can have at most 64 KB. Loops can run forever outside the private array cases with work limits described below.
+The function that is called takes no arguments and computes one number from its own variables. The others are checked for syntax but left out. The script can have at most 512 KB. Loops can run forever outside the private array cases with work limits described below.
 
 Loops can be `for`, `while`, and `do`, also without an end of their own, as in `for (;;)` and `while (true)`. `break` can leave the nearest loop, and `return` any of them. `continue`, labels, and a `break` from the middle of a `switch` clause are refused.
 
