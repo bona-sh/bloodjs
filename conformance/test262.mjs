@@ -45,14 +45,19 @@ if (!existsSync(path.join(suite, "harness"))) {
 }
 
 const ARGS = {
-  bloodjs: ["--max-steps", "2000000000", "--max-mem", String(512 * 1024 * 1024), "--deadline-ms", String(TIMEOUT_MS / 2)],
+  bloodjs: ["--allow-eval", "--test262-host", "--max-steps", "2000000000", "--max-mem", String(512 * 1024 * 1024), "--deadline-ms", String(TIMEOUT_MS / 2)],
   qjs: ["--script"],
   node: ["--expose-gc", path.join(ROOT, "conformance", "test262_node.cjs")],
 }[engine];
 
-// What a test may expect of its host. BloodJS has no way to make realms, detach a buffer or start agents from a script.
+// What a test may expect of its host. With --test262-host, BloodJS already provides $262 (with detachArrayBuffer,
+// evalScript and gc); other engines get a minimal fallback here without overwriting host-supplied hooks.
 const HOST = `Object.defineProperty(globalThis, "print", { value: (x) => { console.log(String(x)); }, writable: true, configurable: true, enumerable: false });
-Object.defineProperty(globalThis, "$262", { value: { global: globalThis, gc() { throw new Error("no host hook: gc"); } }, writable: true, configurable: true, enumerable: false });
+if (typeof globalThis.$262 !== "object" || globalThis.$262 === null) {
+  Object.defineProperty(globalThis, "$262", { value: { global: globalThis, gc() { throw new Error("no host hook: gc"); } }, writable: true, configurable: true, enumerable: false });
+} else if (!("global" in globalThis.$262)) {
+  globalThis.$262.global = globalThis;
+}
 `;
 const END = "T262-reached-the-end";
 
