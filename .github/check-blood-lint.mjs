@@ -46,10 +46,9 @@ const expected = new Set([
   'warning unwired_export bloodjs.Vm.debug_step',
   'warning unwired_export bloodjs.Vm.debug_stop_each',
   'warning unwired_export bloodjs.Vm.gc_collect_running',
-  // Generic embedder root marking, generational barrier, removable roots, and GC suspension.
+  // Generic embedder root marking, removable roots, and GC suspension.
   'warning unwired_export bloodjs.Vm.set_root_marker',
   'warning unwired_export bloodjs.Vm.gc_mark_val',
-  'warning unwired_export bloodjs.Vm.gc_remember_val',
   'warning unwired_export bloodjs.Vm.add_root',
   'warning unwired_export bloodjs.Vm.remove_root',
   'warning unwired_export bloodjs.Vm.get_root',
