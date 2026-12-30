@@ -11,8 +11,9 @@ BloodJS passes **99.5% of Test262** (filtered; **94.5%** language & built-ins, *
 | Tier | Baseline | Result (Linux x86-64, 28 ordinary programs) |
 |---|---|---|
 | **JIT** (native, 20 / 1,000 warmups) | V8 15.8 (`d8`) | **1.58× faster** (`0.63×`) / **1.44× faster** (`0.69×`) — 27/28 ≤ 1.45× |
-| **VM** (`--jitless`, no JIT) | QuickJS-NG 0.19 | **1.90× faster** (28/28 won) |
+| **AOT** (`--aot-program`, fresh / warm) | V8 15.8 (`d8`) | **8.53× faster** (`0.12×`, 28/28 fresh) / **2.78× faster** (`0.36×`, 27/27 warm) |
 | **AOT** (`--aot-program`, fresh process) | Static Hermes | **4.86× faster** (`0.21×`, 28/28 won, start to exit) |
+| **VM** (`--jitless`, no JIT) | QuickJS-NG 0.19 | **1.90× faster** (28/28 ordinary) · **4.77× faster** (19/19 game workloads) |
 | **Test262** | QuickJS-NG 0.18 | **99.5%** filtered / **94.5%** core / **87.9%** all (ahead on all 3) |
 
 See [Benchmarks](#benchmarks) and [Compared with QuickJS and Psychoscript](#compared-with-quickjs-and-psychoscript) for methodology, caveats, and full tables.
@@ -166,14 +167,14 @@ game.restore_from_bytes(save)?
 - **Where JITs are forbidden:** the VM makes no machine code at run time, and `--aot` compiles your hot loops into the app before it ships.
 - **Fast enough for a frame:** at 60 frames a second you have 16.7 ms. The VM alone, without the JIT or `--aot`, takes:
 
-| One frame, on Linux x86-64 | BloodJS VM | QuickJS-NG |
+| One frame, on Linux x86-64 (`63105cc8`) | BloodJS VM | QuickJS-NG 0.19 |
 |---|---:|---:|
-| A [whole game tick](benchmarks/game_tick.js): 150 walkers with AI, shots, a spatial grid, events, and text | **0.74 ms** | 1.40 ms |
-| AI of 64 bots | **0.09 ms** | 0.25 ms |
-| 5,000 particles | **0.28 ms** | 1.18 ms |
-| 1,000 flocking boids | **1.88 ms** | 5.59 ms |
+| A [whole game tick](benchmarks/game_tick.js): 150 walkers with AI, shots, a spatial grid, events, and text | **1.22 ms** | 2.05 ms |
+| AI of 64 bots | **0.11 ms** | 0.33 ms |
+| 5,000 particles | **0.54 ms** | 1.50 ms |
+| 1,000 flocking boids | **2.74 ms** | 6.51 ms |
 
-The slowest 1% of the game ticks took about 1.1 ms, garbage collection included. [`benchmarks/`](benchmarks/) has the rest. For loops over thousands of entities, use `--aot` or the JIT.
+The slowest 1% of the game ticks took about 1.8 ms, garbage collection included. [`benchmarks/`](benchmarks/) has the rest. For loops over thousands of entities, use `--aot` or the JIT.
 
 ## VM, AOT, and JIT
 
@@ -214,9 +215,15 @@ Native Blood embedders can wrap a script or a longer session in `bloodjs_jit.run
 
 ## Benchmarks
 
-### AOT coverage
+### AOT coverage and speed
 
-At `02c1b4c` on Linux x86-64, `--aot-program --fresh-node` compiled **28/28** unchanged [ordinary programs](benchmarks/general.js) to native executables; all 84 runs across native AOT, the default-limit VM, and standalone `d8` 15.8.62 matched byte for byte. Against Static Hermes `01b15c6` (Release, JIT off) on identical fresh process start-to-exit runs (9 rotating paired rounds, 1,008 executions on Linux x86-64 EPYC), BloodJS AOT took **0.21×** the time (**4.86× faster**, winning **28/28**). Separate whole-library probes remain **0/3** (Acorn and Marked clear the size gate; TypeScript stays refused at the size gate).
+At `63105cc8` on Linux x86-64 (4-core AMD EPYC), `--aot-program --fresh-node` compiled **28/28** unchanged [ordinary programs](benchmarks/general.js) to native executables matching standalone `d8` 15.8.62 and Node byte for byte:
+
+- **vs. V8 15.8 (`d8` 15.8.62), fresh process start-to-exit** (7 rotating paired rounds, 14 samples/engine/program): BloodJS AOT took **0.12×** the time (**8.53× faster**, winning **28/28**, range `5.41×`–`12.63×`; `0.66–1.82 ms` vs. `6.95–13.49 ms`).
+- **vs. V8 15.8 (`d8` 15.8.62), warm steady-state** (`--fresh-node-timed`, 100 warmups + 200 timed calls, 7 rotating paired rounds): BloodJS AOT took **0.36×** the time (**2.78× faster**, winning **27/27** excluding `destructure_spread`, which LLVM constant-folds to `0.2 ns/call`; **0.37×** / **2.68× faster** with `destructure_spread` capped at `1×`; closest: `mandelbrot` `0.94×`, `levenshtein` `0.90×`, `quicksort_ints` `0.85×`).
+- **vs. Static Hermes `01b15c6`** (Release, JIT off, fresh process start-to-exit, 9 rotating paired rounds at `02c1b4c`): BloodJS AOT took **0.21×** the time (**4.86× faster**, winning **28/28**).
+
+Separate whole-library probes remain **0/3** (Acorn and Marked clear the size gate; TypeScript stays refused at the size gate).
 
 ### 28 ordinary programs vs. V8 15.8 and QuickJS-NG 0.19
 
@@ -224,6 +231,8 @@ The JIT and VM measurements used Linux x86-64 machines (4 cores of an AMD EPYC).
 
 | BloodJS tier | Baseline | Geometric mean | Programs won | Notes |
 |---|---|---:|---:|---|
+| **AOT** (`--aot-program`, fresh process) | V8 15.8 (`d8`) | **0.12×** (**8.53× faster**) | **28 / 28** | 7 rotating paired rounds (`63105cc8`, start to exit; `0.66–1.82 ms` vs. `6.95–13.49 ms`) |
+| **AOT** (`--aot-program`, warm steady-state) | V8 15.8 (`d8`) | **0.36×** (**2.78× faster**) | **27 / 27** | 7 rotating paired rounds (`63105cc8`, 100 warmups + 200 calls, excl. constant-folded `destructure_spread`; **0.37×** if capped at 1×) |
 | **JIT** (units on, 20 warmups) | V8 15.8 (`d8`) | **0.63×** (**1.58× faster**) | **19–21 / 28** | 3 rounds × 21 samples (`6b035205`, 9.0× vs `--jitless`); **0.73×** if `destructure_spread` (0.02×) is capped at 1×; **27 of 28 ≤ 1.36×** (only `linked_list` 2.47× >1.5×) |
 | **JIT** (units on, 1,000 warmups) | V8 15.8 (`d8`) | **0.69×** (**1.44× faster**) | **14–16 / 28** | 3 rounds × 21 samples (`6b035205`, 10.0× vs `--jitless`); **0.80×** if `destructure_spread` is capped at 1×; **27 of 28 ≤ 1.45×** (only `linked_list` 2.71× >1.5×) |
 | **VM** (`--jitless`, no JIT) | QuickJS-NG 0.19.0 | **1.90× faster** | **28 / 28** | 36 paired rounds (`dd220ab`, 95% CI 1.87–1.91×); closest: `spectral_norm` (1.03×), `classes` (1.14×), and `dictionary` (1.15×) |
@@ -231,14 +240,14 @@ The JIT and VM measurements used Linux x86-64 machines (4 cores of an AMD EPYC).
 - **Caveats for the JIT:** whole-function compilation is on by default on ARM64 and Linux x86-64 (AVX2/BMI1/BMI2/FMA/LZCNT), but only without a step budget (`--unlimited` on the CLI). The timings here do not cover step-limited runs. Only `linked_list` (2.47× at 20 warmups, 2.71× at 1,000 warmups) remains above 1.5× of V8 15.8.
 - **VM startup:** deferred compilation for plain and arrow functions in uncached scripts cut jitless startup time by **24.5%** on Vue (13.1 → 9.9 ms) and **25.7%** on ReactDOM (13.6 → 10.1 ms) on Linux x86-64 (`e833e50`, 60 paired rounds).
 
-### Game workloads (v0.5.0)
+### Game workloads
 
-Measured earlier with `bloodjs` 0.5.0 on 19 small game and numeric workloads written for this project, comparing the portable VM (no JIT) against other embeddable interpreters (all engines run the same file and produce identical results):
+Measured on Linux x86-64 (4 AMD EPYC cores, `63105cc8`, 6 passes) on 19 small game and numeric workloads written for this project, comparing the portable VM (`--jitless`, no JIT) against other embeddable interpreters (all engines run the same file and produce identical results):
 
 | | Geomean | Rows won |
 |---|---:|---:|
-| vs QuickJS-NG 0.18 | **3.4× faster** (3.1× in a second run) | 19/19 |
-| vs Hermes (`-O`) | **2.5× faster** | 19/19 |
+| vs QuickJS-NG 0.19.0 | **4.77× faster** | 19/19 |
+| vs Hermes (`-O`, v0.13.0) | **3.14× faster** | 19/19 |
 
 ## Compared with QuickJS and Psychoscript
 
@@ -248,24 +257,24 @@ BloodJS offers snapshots, a native JIT, ahead-of-time compilation, and higher Te
 
 ### vs. QuickJS-NG
 
-Measured on rented Linux x86-64 machines (4 AMD EPYC cores) unless a row says otherwise — the 28 ordinary programs on 29 December 2026 against QuickJS-NG 0.19.0, and the remaining rows on 25 December 2026 with `bloodjs` 0.5.0 and QuickJS-NG 0.18. [`benchmarks/`](benchmarks/) has the rows and the scripts:
+Measured on Linux x86-64 machines (4 AMD EPYC cores) unless a row says otherwise — the 28 ordinary programs on 29 December 2026 (`dd220ab`), and the remaining rows on 30 December 2026 (`63105cc8`, `bloodjs` 0.7.1) against QuickJS-NG 0.19.0 and QuickJS-WASI 3.12.0. [`benchmarks/`](benchmarks/) has the rows and the scripts:
 
 | | BloodJS | QuickJS-NG |
 |---|---:|---:|
-| Speed on 19 game and number workloads, no JIT | **3.4× faster** (19/19 won) | 1× |
+| Speed on 19 game and number workloads, no JIT | **4.77× faster** (19/19 won) | 1× |
 | Speed on 28 ordinary programs, no JIT | **1.90× faster** (28/28 won) | 1× |
-| The same on a Mac (M4 Max, v0.5.0) | **2.1× faster** (28/28 won) | 1× |
-| Speed on [one big program](benchmarks/README.md#a-big-program) of many small functions, no JIT | **1.2× faster** | 1× |
-| Cold start, whole process | **1.1 ms** | 1.4 ms |
-| Fresh Wasm sandbox + one async host call, on Node | **0.20 ms** | 0.58 ms (QuickJS-WASI 3.6.2) |
-| Pause → save → restore → resume | **0.09 ms**, 6 KB | Not built in |
-| Memory of a small script, whole process (macOS arm64) | 1.34 MB | **1.28 MB** |
-| Native command, stripped | 4.9 MB | **1.7 MB** |
-| Wasm module (BloodJS 0.5.0) | 2.78 MB (1.01 MB gzipped) | **0.6 MB** (QuickJS-WASI 3.6.2) |
+| The same on a Mac (M4 Max, `63105cc8`) | **1.89× faster** (28/28 won) | 1× |
+| Speed on [one big program](benchmarks/README.md#a-big-program) of many small functions, no JIT | **1.16× faster** | 1× |
+| Cold start, whole process | 4.0 ms | **2.7 ms** |
+| Fresh Wasm sandbox + one async host call, on Node | **0.31 ms** | 0.92 ms (QuickJS-WASI 3.12.0) |
+| Pause → save → restore → resume | **0.13 ms**, 6.5 KB | Not built in |
+| Memory of a small script, whole process (macOS arm64) | 1.93 MB | **1.28 MB** (QuickJS-NG 0.18) |
+| Native command, stripped | 13.3 MB | **1.8 MB** |
+| Wasm module (BloodJS 0.7.1) | 6.54 MB (2.35 MB gzipped) | **0.68 MB** (QuickJS-WASI 3.12.0) |
 
 How much faster depends on the program. The first 19 are the ones that the engine was tuned on most. The [ordinary programs](benchmarks/README.md#ordinary-programs) are parsers, sorting, maps, classes and strings, and we have sped up slow spots in them too, so expect less on your own code. On Linux x86-64 against QuickJS-NG 0.19.0, BloodJS VM (`--jitless`) now wins all 28 of 28 in every paired round; the closest cases are `spectral_norm` (1.03×), `classes` (1.14×), and `dictionary` (1.15×).
 
-Start-up times are medians of five runs, and they depend on the machine: on a slower day we measured 2.4 ms against 2.7 ms for the cold start, and 0.32 ms against 0.86 ms for the sandbox. An empty process takes 0.8 ms of the 1.1 ms. Version 0.4.0 of BloodJS made a sandbox in 0.14 ms: it had fewer built-ins to set up.
+Start-up times are medians of five runs, and they depend on the machine: an empty process took 1.8 ms of the 4.0 ms cold start on this host.
 
 | | BloodJS | QuickJS-NG |
 |---|---|---|
@@ -286,24 +295,24 @@ Both engines used [the same Test262 revision](https://github.com/tc39/test262/tr
 
 ### vs. Psychoscript
 
-Measured on 28 December 2026 on macOS arm64 (M4 Max) under Bun 1.5.0, comparing a local build of **`bloodjs` 0.6.0** (Wasm) and the npm package **`psychoscript` 0.22.0** (pure JS/TS bytecode VM) in the same process on identical scripts:
+Measured on 30 December 2026 on macOS arm64 (M4 Max) under Bun 1.5.0, comparing **`bloodjs` 0.7.1** (Wasm, `63105cc8`) and the npm package **`psychoscript` 0.22.0** (pure JS/TS bytecode VM) in the same process on identical scripts:
 
-| | BloodJS 0.6.0 (Wasm) | Psychoscript 0.22.0 |
+| | BloodJS 0.7.1 (Wasm) | Psychoscript 0.22.0 |
 |---|---:|---:|
-| 28 ordinary programs ([`benchmarks/general.js`](benchmarks/general.js)) | **1.47× faster** (**20/28 won**) | 1× (8/28 won) |
-| Fresh sandbox + 1 async host call | 0.21 ms | **0.05 ms** |
-| Snapshot resume (`fromBytes` → finish), 1 `await` | **0.08 ms** | 0.69 ms |
-| Snapshot resume, 10 concurrent `Promise.all` `await`s | **0.10 ms** | 0.66 ms |
-| Snapshot resume, 100 objects + `Map` (~15 KB state) | **0.14 ms** | 0.61 ms |
-| Snapshot resume, 500 chat msgs (~60 KB text) | **0.25 ms** | 0.73 ms |
-| Snapshot resume, 100 KB `Uint8Array` + 1,000 objects | **0.78 ms** | 19.32 ms |
-| Snapshot resume after discarding temporary data | **0.24 ms** | 0.58 ms |
-| Snapshot size raw (gzip), 1 `await` | 7.0 KiB (3.2 KiB) | **6.1 KiB (1.6 KiB)** |
-| Snapshot size raw (gzip), 10 concurrent `Promise.all` | **9.0 KiB** (3.8 KiB) | 17.5 KiB (**2.9 KiB**) |
-| Snapshot size raw (gzip), 500 chat msgs (~60 KiB text) | **79.5 KiB** (7.8 KiB) | 112.2 KiB (**5.0 KiB**) |
-| Snapshot size raw (gzip), after 500 KiB dead garbage | 19.3 KiB (3.3 KiB) | **6.6 KiB (1.8 KiB)** |
+| 28 ordinary programs ([`benchmarks/general.js`](benchmarks/general.js)) | **1.90× faster** (**20/28 won**) | 1× (8/28 won) |
+| Fresh sandbox + 1 async host call | 0.17 ms | **0.03 ms** |
+| Snapshot resume (`fromBytes` → finish), 1 `await` | **0.09 ms** | 0.78 ms |
+| Snapshot resume, 10 concurrent `Promise.all` `await`s | **0.21 ms** | 1.16 ms |
+| Snapshot resume, 100 objects + `Map` (~15 KB state) | **0.53 ms** | 0.89 ms |
+| Snapshot resume, 500 chat msgs (~60 KB text) | **0.36 ms** | 0.81 ms |
+| Snapshot resume, 100 KB `Uint8Array` + 1,000 objects | **0.66 ms** | 2.01 ms |
+| Snapshot resume after discarding temporary data | **0.11 ms** | 0.45 ms |
+| Snapshot size raw (gzip), 1 `await` | 6.7 KiB (3.2 KiB) | **6.1 KiB (1.6 KiB)** |
+| Snapshot size raw (gzip), 10 concurrent `Promise.all` | **7.3 KiB** (3.5 KiB) | 11.3 KiB (**2.1 KiB**) |
+| Snapshot size raw (gzip), 500 chat msgs (~60 KiB text) | **79.8 KiB** (8.8 KiB) | 108.1 KiB (**6.1 KiB**) |
+| Snapshot size raw (gzip), after 500 KiB dead garbage | 7.9 KiB (3.4 KiB) | **6.2 KiB (1.7 KiB)** |
 
-- **Speed:** Each program ran once to warm up and five times for measurement. The 1.47× geometric mean is sensitive to `linked_list` (about 395×). Psychoscript was faster on eight programs, including `regex_scan` and `string_build`.
+- **Speed:** Each program ran once to warm up and five times for measurement. The 1.90× geometric mean is sensitive to `linked_list` (about 540×). Psychoscript was faster on eight programs, including `regex_scan` and `string_build`.
 - **Snapshots:** We measured 12 resumes after three warmups. BloodJS supplies saved call IDs and answers to `step()`; Psychoscript replays pending `idempotent` calls. BloodJS resumed faster in these cases. Its byte counts exclude the pending-call metadata stored alongside the snapshot. Psychoscript produced smaller gzip files in the examples above.
 - **Deployment:** The `bloodjs` npm package uses Wasm. The native CLI, distributed separately, includes the JIT and AOT compiler. Psychoscript requires no Wasm binary.
 
