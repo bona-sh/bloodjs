@@ -2713,17 +2713,143 @@ priv fn JsonRecords.remember(mut records: JsonRecords, mut vm: Vm, kind: u64, ho
 }
 
 /// Fast single-pass RFC 8259 JSON parser with shape-transition key prediction,
-/// Clinger's exact IEEE-754 decimal fast path, zero-copy unescaped string scanning,
-/// and full depth/memory/GC safety!
-priv fn parse_json_val(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64, mut records: JsonRecords) -> (u64, u64) fails { JsError } {
+/// template-shape speculation for homogeneous objects, per-parse key/string
+/// deduplication, Clinger's exact IEEE-754 decimal fast path, zero-copy
+/// unescaped string scanning, and full depth/memory/GC safety.
+priv const JSON_TPL_SLOTS: u64 = 32u64
+priv const JSON_TPL_MAX_KEYS: u64 = 64u64
+priv const JSON_STR_CACHE_MASK: u64 = 1023u64
+priv const JSON_KEY_CACHE_MASK: u64 = 255u64
+
+@derive(Copy)
+priv struct JsonTemplate {
+    shape_id: u32 = NO_PID
+    first_len: u16 = 0u16
+    first_byte: u8 = 0u8
+    count: u8 = 0u8
+}
+
+priv struct JsonParseState {
+    layout_epoch: u64
+    templates: Vec<JsonTemplate> = []
+    str_cache: Vec<u32> = []
+    key_cache: Vec<u32> = []
+    nodes: u64 = 0u64
+    use_templates: bool = false
+    use_str_cache: bool = false
+}
+
+@inline(always)
+priv fn json_ws(data: [u8], pos: u64) -> u64 {
+    if pos < data.len() && data[pos] > ' ' { return pos }
+    json_skip_ws(data, pos)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn json_bytes_hash(bs: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0u64..bs.len() {
+        h = (h ^ bs[i].to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+priv fn json_tpl_key_is_plain(key: [u8]) -> bool {
+    for b in key {
+        if b < 0x20u8 || b >= 0x80u8 || b == '"' || b == '\\' { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn json_tpl_matches_k0(vm: Vm, tpl: JsonTemplate, data: [u8], ks: u64) -> bool {
+    let klen: u64 = tpl.first_len.to_u64()
+    if ks + klen >= data.len() || data[ks + klen] != '"' { return false }
+    if klen > 0u64 && data[ks] != tpl.first_byte { return false }
+    let expected: [u8] = vm.strings[vm.shapes[tpl.shape_id.to_u64()].keys[0u64].to_u64()]
+    data[ks..ks + klen] == expected
+}
+
+@inline(always)
+priv fn json_match_template(vm: Vm, mut state: JsonParseState, depth: u64, data: [u8], ks0: u64) -> JsonTemplate {
+    if state.templates.is_empty() { return JsonTemplate {} }
+    if state.layout_epoch != vm.layout_epoch {
+        state.templates.clear()
+        state.layout_epoch = vm.layout_epoch
+        return JsonTemplate {}
+    }
+    let base: u64 = (depth & 15u64) * 2u64
+    let t0: JsonTemplate = state.templates[base]
+    if t0.shape_id != NO_PID && json_tpl_matches_k0(vm, t0, data, ks0) { return t0 }
+    let t1: JsonTemplate = state.templates[base + 1u64]
+    if t1.shape_id != NO_PID && json_tpl_matches_k0(vm, t1, data, ks0) {
+        state.templates[base + 1u64] = t0
+        state.templates[base] = t1
+        return t1
+    }
+    JsonTemplate {}
+}
+
+priv fn json_record_template(vm: Vm, mut state: JsonParseState, depth: u64, sid: u32) {
+    if sid == 0u32 || sid.to_u64() >= vm.shapes.len() { return }
+    if state.layout_epoch != vm.layout_epoch {
+        state.templates.clear()
+        state.layout_epoch = vm.layout_epoch
+    }
+    let base: u64 = (depth & 15u64) * 2u64
+    if !state.templates.is_empty() {
+        if state.templates[base].shape_id == sid || state.templates[base + 1u64].shape_id == sid { return }
+    }
+    let sh: view Shape = vm.shapes[sid.to_u64()]
+    if sh.owner != NO_PID || sh.level != OPEN || sh.marked { return }
+    let kcount: u64 = sh.keys.len()
+    if kcount == 0u64 || kcount > JSON_TPL_MAX_KEYS { return }
+    let walk_sh: u32 = 0u32
+    for k in sh.keys {
+        if !json_tpl_key_is_plain(vm.strings[k.to_u64()]) { return }
+        walk_sh = next_shape(vm, walk_sh, k)
+        if walk_sh == NO_PID { return }
+    }
+    if walk_sh != sid { return }
+    let k0: [u8] = vm.strings[sh.keys[0u64].to_u64()]
+    if k0.len() > 65535u64 { return }
+    let tpl: JsonTemplate = JsonTemplate {
+        shape_id: sid,
+        first_len: k0.len().to_u16(),
+        first_byte: if k0.is_empty() { 0u8 } else { k0[0u64] },
+        count: kcount.to_u8(),
+    }
+    if state.templates.is_empty() {
+        state.templates = std.Vec.filled(JSON_TPL_SLOTS, JsonTemplate {})
+    }
+    state.templates[base + 1u64] = state.templates[base]
+    state.templates[base] = tpl
+}
+
+@cold
+priv fn rewind_json_obj(mut vm: Vm, oi: u64, tpl_sid: u32, filled: u64, kcount: u64) -> u32 {
+    let sh: u32 = 0u32
+    for k in 0u64..filled {
+        sh = next_shape(vm, sh, vm.shapes[tpl_sid.to_u64()].keys[k])
+    }
+    vm.objects[oi].shape_id = sh
+    vm.objects[oi].slots.truncate(filled)
+    let unused: u64 = (kcount - filled) * 8u64
+    vm.objects[oi].charged[0u64] -= unused
+    release_mem(mut vm, unused)
+    sh
+}
+
+priv fn parse_json_val(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64, mut records: JsonRecords, mut state: JsonParseState) -> (u64, u64) fails { JsError } {
     if depth > MAX_JSON_DEPTH { fail vm_throw_range_err(mut vm, "JSON.parse maximum depth exceeded") }
     let n: u64 = data.len()
     if p >= n { fail js_runtime_err("JSON.parse unexpected EOF") }
     let c: u8 = data[p]
     match c {
-        '"' => parse_json_text(mut vm, src, data, p)?,
-        '{' => parse_json_object(mut vm, src, data, p, depth, mut records)?,
-        '[' => parse_json_array(mut vm, src, data, p, depth, mut records)?,
+        '"' => parse_json_text(mut vm, src, data, p, mut state)?,
+        '{' => parse_json_object(mut vm, src, data, p, depth, mut records, mut state)?,
+        '[' => parse_json_array(mut vm, src, data, p, depth, mut records, mut state)?,
         't' => {
             if n - p >= 4u64 && data[p + 1u64] == 'r' && data[p + 2u64] == 'u' && data[p + 3u64] == 'e' {
                 (VAL_TRUE, p + 4u64)
@@ -2752,18 +2878,55 @@ priv fn parse_json_val(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64, mut
     }
 }
 
-@inline(never)
-priv fn parse_json_text(mut vm: Vm, src: str, data: [u8], p: u64) -> (u64, u64) fails { JsError } {
+priv fn parse_json_text(mut vm: Vm, src: str, data: [u8], p: u64, mut state: JsonParseState) -> (u64, u64) fails { JsError } {
     let s_start: u64 = p + 1u64
     let (i, ascii) = json_plain_end(data, s_start)
     if i >= data.len() { fail js_runtime_err("JSON.parse unterminated string") }
     if data[i] == '"' {
-        let s: str = src[s_start..i].clone()
         let len: u64 = i - s_start
-        if !ascii || len <= 1u64 { return (val_str(vm.alloc_dyn_str(move s)?), i + 1u64) }
+        if len <= 1u64 {
+            let at: u64 = if len == 0u64 { EMPTY_STR } else { data[s_start].to_u64() }
+            if !vm.tiny_strs.is_empty() && vm.tiny_strs[at] != VAL_TDZ {
+                return (vm.tiny_strs[at], i + 1u64)
+            }
+            return (tiny_str(mut vm, at)?, i + 1u64)
+        }
+        if !ascii {
+            return (val_str(vm.alloc_dyn_str(src[s_start..i].clone())?), i + 1u64)
+        }
+        if state.use_str_cache && len <= 48u64 {
+            if state.str_cache.is_empty() {
+                state.str_cache = std.Vec.filled(JSON_STR_CACHE_MASK + 1u64, NO_PID)
+            }
+            let raw: [u8] = data[s_start..i]
+            let slot: u64 = json_bytes_hash(raw) & JSON_STR_CACHE_MASK
+            let cached: u32 = state.str_cache[slot]
+            if cached != NO_PID {
+                let ci: u64 = cached.to_u64()
+                if ci < vm.strings.len() && vm.str_alive[ci]
+                    && (vm.str_mark[ci] == GC_NEW || vm.str_mark[ci] == vm.gc_epoch) {
+                    let cand_bs: [u8] = vm.strings[ci]
+                    if cand_bs == raw { return (val_str(cached), i + 1u64) }
+                }
+            }
+            let need: u64 = len + 24u64
+            let sid: u32 = if !vm.gc_stress && (vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && need <= vm.memory_limit - vm.memory_used)) {
+                vm.memory_used = sat_add_u64(vm.memory_used, need)
+                vm.take_str(src[s_start..i].clone(), len)
+            } else {
+                vm.alloc_dyn_str_units(src[s_start..i].clone(), len)?
+            }
+            state.str_cache[slot] = sid
+            return (val_str(sid), i + 1u64)
+        }
         // The charge of `alloc_dyn_str` for finding out how long it is
         if len >= LONG_STR { charge_steps(mut vm, len / 1024u64)? }
-        return (val_str(vm.alloc_dyn_str_units(move s, len)?), i + 1u64)
+        let need: u64 = len + 24u64
+        if !vm.gc_stress && len < 128u64 && (vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && need <= vm.memory_limit - vm.memory_used)) {
+            vm.memory_used = sat_add_u64(vm.memory_used, need)
+            return (val_str(vm.take_str(src[s_start..i].clone(), len)), i + 1u64)
+        }
+        return (val_str(vm.alloc_dyn_str_units(src[s_start..i].clone(), len)?), i + 1u64)
     }
     if data[i] == '\\' {
         let (s, end_p) = json_parse_str_escaped(mut vm, src, data, s_start, i)?
@@ -2773,25 +2936,142 @@ priv fn parse_json_text(mut vm: Vm, src: str, data: [u8], p: u64) -> (u64, u64) 
 }
 
 @inline(never)
-priv fn parse_json_object(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64, mut records: JsonRecords) -> (u64, u64) fails { JsError } {
+priv fn parse_json_object(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64, mut records: JsonRecords, mut state: JsonParseState) -> (u64, u64) fails { JsError } {
     let n: u64 = data.len()
-    if vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && 64u64 <= vm.memory_limit - vm.memory_used) {
+    state.nodes += 1u64
+    if (state.nodes & 4095u64) == 0u64 && (vm.deadline_ns > 0u64 || vm.interrupt_fn.is_some()) { charge_steps(mut vm, 0u64)? }
+    let i: u64 = json_ws(data, p + 1u64)
+    if i < n && data[i] == '}' {
+        if !vm.gc_stress && (vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && 64u64 <= vm.memory_limit - vm.memory_used)) {
+            vm.memory_used = sat_add_u64(vm.memory_used, 64u64)
+        } else {
+            vm.charge_mem(64u64)?
+        }
+        let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+        if !records.tables.is_empty() { vm.temp_roots.push(val_obj(oid)) }
+        return (val_obj(oid), i + 1u64)
+    }
+    if i < n && data[i] == '"' && state.use_templates {
+        let tpl: JsonTemplate = json_match_template(vm, mut state, depth, data, i + 1u64)
+        if tpl.shape_id != NO_PID {
+            let tpl_sid: u32 = tpl.shape_id
+            let kcount: u64 = tpl.count.to_u64()
+            let obj_cost: u64 = 64u64 + kcount * 8u64
+            let charged_ok: bool = true
+            if !vm.gc_stress && (vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && obj_cost <= vm.memory_limit - vm.memory_used)) {
+                vm.memory_used = sat_add_u64(vm.memory_used, obj_cost)
+            } else {
+                vm.charge_mem(obj_cost)?
+                if vm.layout_epoch != state.layout_epoch {
+                    release_mem(mut vm, obj_cost)
+                    state.templates.clear()
+                    state.layout_epoch = vm.layout_epoch
+                    charged_ok = false
+                }
+            }
+            if charged_ok {
+                return parse_json_object_template(mut vm, src, data, i, depth, mut records, mut state, tpl_sid, tpl.first_len.to_u64(), kcount, obj_cost)?
+            }
+        }
+    }
+    if !vm.gc_stress && (vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && 64u64 <= vm.memory_limit - vm.memory_used)) {
         vm.memory_used = sat_add_u64(vm.memory_used, 64u64)
     } else {
         vm.charge_mem(64u64)?
     }
     let oid: u32 = vm.alloc_obj_with_shape_charged(0u32, 0u64, 64u64)
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(val_obj(oid))
+    defer { if records.tables.is_empty() { vm.temp_roots.truncate(mark) } }
+    let end_p: u64 = parse_json_object_rest(mut vm, src, data, i, depth, oid, 0u32, mut records, mut state)?
+    if state.use_templates { json_record_template(vm, mut state, depth, vm.objects[oid.to_u64()].shape_id) }
+    (val_obj(oid), end_p)
+}
+
+@inline(never)
+priv fn parse_json_object_template(mut vm: Vm, src: str, data: [u8], first_i: u64, depth: u64, mut records: JsonRecords, mut state: JsonParseState, tpl_sid: u32, k0_len: u64, kcount: u64, obj_cost: u64) -> (u64, u64) fails { JsError } {
+    let n: u64 = data.len()
+    let oid: u32 = vm.alloc_obj_with_shape_charged(tpl_sid, kcount, obj_cost)
     let oi: u64 = oid.to_u64()
     let mark: u64 = vm.temp_roots.len()
     vm.temp_roots.push(val_obj(oid))
     defer { if records.tables.is_empty() { vm.temp_roots.truncate(mark) } }
-    let cur_shape: u32 = 0u32
+    let i: u64 = first_i
+    for idx in 0u64..kcount {
+        let k_end: u64 = if idx == 0u64 {
+            i + 1u64 + k0_len + 1u64
+        } else {
+            if i >= n || data[i] != '"' {
+                let sh: u32 = rewind_json_obj(mut vm, oi, tpl_sid, idx, kcount)
+                let end_p: u64 = parse_json_object_rest(mut vm, src, data, i, depth, oid, sh, mut records, mut state)?
+                if state.use_templates { json_record_template(vm, mut state, depth, vm.objects[oi].shape_id) }
+                return (val_obj(oid), end_p)
+            }
+            let ks: u64 = i + 1u64
+            let expected: [u8] = vm.strings[vm.shapes[tpl_sid.to_u64()].keys[idx].to_u64()]
+            let klen: u64 = expected.len()
+            if ks + klen >= n || data[ks + klen] != '"' || data[ks..ks + klen] != expected {
+                let sh: u32 = rewind_json_obj(mut vm, oi, tpl_sid, idx, kcount)
+                let end_p: u64 = parse_json_object_rest(mut vm, src, data, i, depth, oid, sh, mut records, mut state)?
+                if state.use_templates { json_record_template(vm, mut state, depth, vm.objects[oi].shape_id) }
+                return (val_obj(oid), end_p)
+            }
+            ks + klen + 1u64
+        }
+        let after_k: u64 = if k_end < n && data[k_end] == ':' { k_end } else { json_ws(data, k_end) }
+        if after_k >= n || data[after_k] != ':' { fail js_runtime_err("JSON.parse expected ':'") }
+        let begin: u64 = json_ws(data, after_k + 1u64)
+        let (ev, after_v) = if begin < n && depth < MAX_JSON_DEPTH {
+            let vc: u8 = data[begin]
+            if vc == '"' {
+                parse_json_text(mut vm, src, data, begin, mut state)?
+            } else if vc == '-' || (vc >= '0' && vc <= '9') {
+                json_parse_number(src, data, begin)?
+            } else {
+                parse_json_val(mut vm, src, data, begin, depth + 1u64, mut records, mut state)?
+            }
+        } else {
+            parse_json_val(mut vm, src, data, begin, depth + 1u64, mut records, mut state)?
+        }
+        vm.objects[oi].slots[idx] = ev; gc_wrote_obj(mut vm, oi, ev)
+        if !records.tables.is_empty() {
+            let kid: u32 = vm.shapes[tpl_sid.to_u64()].keys[idx]
+            records.remember(mut vm, 0u64, oi, kid.to_u64(), ev, begin, after_v)?
+        }
+        let d_pos: u64 = json_ws(data, after_v)
+        if idx + 1u64 < kcount {
+            if d_pos < n && data[d_pos] == ',' {
+                i = json_ws(data, d_pos + 1u64)
+            } else if d_pos < n && data[d_pos] == '}' {
+                let _ = rewind_json_obj(mut vm, oi, tpl_sid, idx + 1u64, kcount)
+                return (val_obj(oid), d_pos + 1u64)
+            } else {
+                fail js_runtime_err("JSON.parse expected ',' or '}'")
+            }
+        } else {
+            if d_pos < n && data[d_pos] == '}' {
+                return (val_obj(oid), d_pos + 1u64)
+            } else if d_pos < n && data[d_pos] == ',' {
+                let next_i: u64 = json_ws(data, d_pos + 1u64)
+                let end_p: u64 = parse_json_object_rest(mut vm, src, data, next_i, depth, oid, tpl_sid, mut records, mut state)?
+                if state.use_templates { json_record_template(vm, mut state, depth, vm.objects[oi].shape_id) }
+                return (val_obj(oid), end_p)
+            } else {
+                fail js_runtime_err("JSON.parse expected ',' or '}'")
+            }
+        }
+    }
+    (val_obj(oid), i)
+}
+
+@inline(never)
+priv fn parse_json_object_rest(mut vm: Vm, src: str, data: [u8], start_i: u64, depth: u64, oid: u32, start_shape: u32, mut records: JsonRecords, mut state: JsonParseState) -> u64 fails { JsError } {
+    let n: u64 = data.len()
+    let oi: u64 = oid.to_u64()
+    let cur_shape: u32 = start_shape
     // As long as the keys are the first of this shape, they are neither looked up nor given to the object
     let table: u32 = NO_PID
-    let i: u64 = json_skip_ws(data, p + 1u64)
-    if i < n && data[i] == '}' {
-        return (val_obj(oid), i + 1u64)
-    }
+    let i: u64 = start_i
     loop {
         if i >= n || data[i] != '"' { fail js_runtime_err("JSON.parse expected string key") }
         let ks: u64 = i + 1u64
@@ -2800,7 +3080,7 @@ priv fn parse_json_object(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64, 
         if j < n && data[j] < 0x20u8 { fail js_runtime_err("JSON.parse unescaped control character") }
         let (key, k_end) = if has_esc { json_parse_str_escaped(mut vm, src, data, ks, j)? } else { ("", j + 1u64) }
         if !has_esc && j >= n { fail js_runtime_err("JSON.parse unterminated key") }
-        let after_k: u64 = json_skip_ws(data, k_end)
+        let after_k: u64 = if k_end < n && data[k_end] == ':' { k_end } else { json_ws(data, k_end) }
         if after_k >= n || data[after_k] != ':' { fail js_runtime_err("JSON.parse expected ':'") }
         let count: u64 = vm.objects[oi].slots.len()
         if count == MAX_SHARED_KEYS && starts_table(vm, cur_shape) { table = vm.json_table }
@@ -2810,10 +3090,32 @@ priv fn parse_json_object(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64, 
             table = NO_PID
         }
         let matched_shape: u32 = if has_esc { IC_INVALID_SHAPE } else if table != NO_PID { cur_shape } else { predicted_shape(vm, cur_shape, data[ks..j]) }
-        let begin: u64 = json_skip_ws(data, after_k + 1u64)
-        let (ev, after_v) = parse_json_val(mut vm, src, data, begin, depth + 1u64, mut records)?
+        let cached_kid: u32 = NO_PID
+        let kslot: u64 = 0u64
+        if matched_shape == IC_INVALID_SHAPE && !has_esc && table == NO_PID && state.use_str_cache {
+            if state.key_cache.is_empty() {
+                state.key_cache = std.Vec.filled(JSON_KEY_CACHE_MASK + 1u64, NO_PID)
+            }
+            let raw: [u8] = data[ks..j]
+            kslot = json_bytes_hash(raw) & JSON_KEY_CACHE_MASK
+            let cand: u32 = state.key_cache[kslot]
+            if cand != NO_PID {
+                let ci: u64 = cand.to_u64()
+                if ci < vm.strings.len() && vm.str_alive[ci] && vm.str_is_interned[ci] && !vm.str_is_key[ci]
+                    && names_itself(vm, cand) {
+                    let cand_bs: [u8] = vm.strings[ci]
+                    if cand_bs == raw {
+                        cached_kid = cand
+                        let ns: u32 = next_shape(vm, cur_shape, cand)
+                        if ns != NO_PID { matched_shape = ns }
+                    }
+                }
+            }
+        }
+        let begin: u64 = json_ws(data, after_k + 1u64)
+        let (ev, after_v) = parse_json_val(mut vm, src, data, begin, depth + 1u64, mut records, mut state)?
         if matched_shape != IC_INVALID_SHAPE && vm.objects[oi].shape_id == cur_shape {
-            if vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && 8u64 <= vm.memory_limit - vm.memory_used) {
+            if !vm.gc_stress && (vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && 8u64 <= vm.memory_limit - vm.memory_used)) {
                 vm.memory_used = sat_add_u64(vm.memory_used, 8u64)
             } else {
                 charge_rooted(mut vm, [ev], 8u64)?
@@ -2828,26 +3130,38 @@ priv fn parse_json_object(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64, 
                 records.remember(mut vm, 0u64, oi, kid.to_u64(), ev, begin, after_v)?
             }
         } else {
-            let kid: u32 = set_json_key(mut vm, oid, if has_esc { key } else { src[ks..j].clone() }, ev)?
+            let kid: u32 = if cached_kid != NO_PID {
+                let rmark: u64 = vm.temp_roots.len()
+                vm.temp_roots.push(ev)
+                defer vm.temp_roots.truncate(rmark)
+                vm.obj_set_by_id_checked(oid, cached_kid, ev)?
+                cached_kid
+            } else {
+                let id: u32 = set_json_key(mut vm, oid, if has_esc { key } else { src[ks..j].clone() }, ev)?
+                if !has_esc && table == NO_PID && !state.key_cache.is_empty() && names_itself(vm, id) {
+                    state.key_cache[kslot] = id
+                }
+                id
+            }
             cur_shape = vm.objects[oi].shape_id
             if !records.tables.is_empty() {
                 records.remember(mut vm, 0u64, oi, kid.to_u64(), ev, begin, after_v)?
             }
         }
-        i = json_skip_ws(data, after_v)
+        i = json_ws(data, after_v)
         if i < n && data[i] == ',' {
-            i = json_skip_ws(data, i + 1u64)
+            i = json_ws(data, i + 1u64)
         } else if i < n && data[i] == '}' {
             let count: u64 = vm.objects[oi].slots.len()
             if count > MAX_SHARED_KEYS {
                 if table == NO_PID { share_table(mut vm, oid) } else if count == vm.shapes[table.to_u64()].keys.len() { vm.objects[oi].shape_id = table } else { leave_table(mut vm, oid, table)? }
             }
-            return (val_obj(oid), i + 1u64)
+            return i + 1u64
         } else {
             fail js_runtime_err("JSON.parse expected ',' or '}'")
         }
     }
-    (val_obj(oid), i)
+    i
 }
 
 /// Are the MAX_SHARED_KEYS keys of `shape`, which objects share, the first ones of `Vm.json_table`?
@@ -2894,9 +3208,11 @@ priv fn set_json_key(mut vm: Vm, oid: u32, move key: str, val: u64) -> u32 fails
 }
 
 @inline(never)
-priv fn parse_json_array(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64, mut records: JsonRecords) -> (u64, u64) fails { JsError } {
+priv fn parse_json_array(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64, mut records: JsonRecords, mut state: JsonParseState) -> (u64, u64) fails { JsError } {
     let n: u64 = data.len()
-    if vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && 32u64 <= vm.memory_limit - vm.memory_used) {
+    state.nodes += 1u64
+    if (state.nodes & 4095u64) == 0u64 && (vm.deadline_ns > 0u64 || vm.interrupt_fn.is_some()) { charge_steps(mut vm, 0u64)? }
+    if !vm.gc_stress && (vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && 32u64 <= vm.memory_limit - vm.memory_used)) {
         vm.memory_used = sat_add_u64(vm.memory_used, 32u64)
     } else {
         vm.charge_mem(32u64)?
@@ -2906,19 +3222,28 @@ priv fn parse_json_array(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64, m
     let mark: u64 = vm.temp_roots.len()
     vm.temp_roots.push(val_arr(aid))
     defer { if records.tables.is_empty() { vm.temp_roots.truncate(mark) } }
-    let i: u64 = json_skip_ws(data, p + 1u64)
+    let i: u64 = json_ws(data, p + 1u64)
     if i < n && data[i] == ']' {
         return (val_arr(aid), i + 1u64)
     }
     loop {
-        // Numbers need no JS object or recursive call. Scan them in the
-        // array loop, with the usual depth check on the last level.
-        let (ev, after_v) = if i < n && depth < MAX_JSON_DEPTH && (data[i] == '-' || (data[i] >= '0' && data[i] <= '9')) {
-            json_parse_number(src, data, i)?
+        // Dispatch common element kinds directly without an extra parse_json_val call,
+        // keeping the exact depth check on the last level.
+        let (ev, after_v) = if i < n && depth < MAX_JSON_DEPTH {
+            let ec: u8 = data[i]
+            if ec == '{' {
+                parse_json_object(mut vm, src, data, i, depth + 1u64, mut records, mut state)?
+            } else if ec == '"' {
+                parse_json_text(mut vm, src, data, i, mut state)?
+            } else if ec == '-' || (ec >= '0' && ec <= '9') {
+                json_parse_number(src, data, i)?
+            } else {
+                parse_json_val(mut vm, src, data, i, depth + 1u64, mut records, mut state)?
+            }
         } else {
-            parse_json_val(mut vm, src, data, i, depth + 1u64, mut records)?
+            parse_json_val(mut vm, src, data, i, depth + 1u64, mut records, mut state)?
         }
-        if vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && 8u64 <= vm.memory_limit - vm.memory_used) {
+        if !vm.gc_stress && (vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && 8u64 <= vm.memory_limit - vm.memory_used)) {
             vm.memory_used = sat_add_u64(vm.memory_used, 8u64)
         } else {
             charge_rooted(mut vm, [ev], 8u64)?
@@ -2928,9 +3253,9 @@ priv fn parse_json_array(mut vm: Vm, src: str, data: [u8], p: u64, depth: u64, m
         if !records.tables.is_empty() {
             records.remember(mut vm, 1u64, ai, vm.arrays[ai].elems.len() - 1u64, ev, i, after_v)?
         }
-        i = json_skip_ws(data, after_v)
+        i = json_ws(data, after_v)
         if i < n && data[i] == ',' {
-            i = json_skip_ws(data, i + 1u64)
+            i = json_ws(data, i + 1u64)
         } else if i < n && data[i] == ']' {
             return (val_arr(aid), i + 1u64)
         } else {
@@ -2947,10 +3272,16 @@ pub fn parse_json_str(mut vm: Vm, src: str) -> u64 fails { JsError } {
 
 priv fn read_json(mut vm: Vm, src: str, mut records: JsonRecords) -> u64 fails { JsError } {
     let data: [u8] = src
-    let begin: u64 = json_skip_ws(data, 0u64)
-    let (v, end_p) = parse_json_val(mut vm, src, data, begin, vm.start_depth(MAX_JSON_DEPTH, JSON_PARSE_FRAME), mut records)?
+    vm.jit_descs_dirty = true
+    let state: JsonParseState = JsonParseState {
+        layout_epoch: vm.layout_epoch,
+        use_templates: !vm.no_fast_paths && data.len() >= 24u64,
+        use_str_cache: !vm.no_fast_paths && data.len() >= 64u64,
+    }
+    let begin: u64 = json_ws(data, 0u64)
+    let (v, end_p) = parse_json_val(mut vm, src, data, begin, vm.start_depth(MAX_JSON_DEPTH, JSON_PARSE_FRAME), mut records, mut state)?
     if !records.tables.is_empty() { records.root = JsonRecord { value: v, begin, end: end_p } }
-    let tail: u64 = json_skip_ws(data, end_p)
+    let tail: u64 = json_ws(data, end_p)
     if tail != data.len() {
         fail js_runtime_err("JSON.parse trailing data")
     }
