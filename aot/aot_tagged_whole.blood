@@ -1,0 +1,186 @@
+namespace bloodjs
+
+// Counters and cursors of private values, kept as 64-bit integers.
+//
+// A binding qualifies if every write gives it a whole number: a small literal,
+// a length, another such binding, or one of these plus or minus a small
+// literal. The largest set that satisfies this is found by removal, and it is
+// sound by induction over the writes of a run. No such value is ever -0 or
+// undefined, since none of these steps yields one.
+//
+// Nor can a value leave the exact range of a Number. Loops, calls and callbacks
+// pay from 2^20 units of work, and a method has at most 2^11 nodes, so a run
+// makes fewer than 2^31 of these steps. Each adds at most 2^20 to a literal or
+// to a length, both far below 2^51, which keeps everything within 2^53.
+priv const TAGGED_WHOLE_STEP: i32 = 1_048_576
+
+priv struct TagWrites {
+    seen: Vec<u64> // writes counted per binding, to compare with the scanner
+    refused: Set<u64> = Set.new()
+    values: Vec<(u64, u32)> = [] // binding, assigned expression
+}
+
+priv fn tag_small_int(ast: Ast, id: u32) -> bool {
+    id != NO_NODE && ast.exprs[id.to_u64()] is .Int { val } && val >= -TAGGED_WHOLE_STEP && val <= TAGGED_WHOLE_STEP
+}
+
+priv fn tag_collect_writes(ast: Ast, scan: AotScan, body: u32) -> TagWrites {
+    let w = TagWrites { seen: std.Vec.filled(scan.bindings.len(), 0u64) }
+    let todo: Vec<Part> = [own_stmt(body)]
+    while todo.try_pop() is .Some(at) {
+        if at.is_stmt {
+            if ast.stmts[at.id.to_u64()] is .VarDecl { kind, items, .. } {
+                if scan.declarations.get_view(at.id) is .Some(ids) {
+                    for i in 0..ids.len() {
+                        if i >= items.len() || items[i].init == NO_NODE { continue }
+                        if kind == .Var { w.seen[ids[i]] += 1 }
+                        w.values.push((ids[i], items[i].init))
+                    }
+                }
+            } else if scan.declarations.get_view(at.id) is .Some(ids) {
+                // The loop or the catch clause writes these.
+                for b in ids { let _ = w.refused.insert(b) }
+            }
+        } else {
+            match ast.exprs[at.id.to_u64()] {
+                .Assign { left, right, op } => {
+                    if scan.uses.lookup(left) is .Some(b) {
+                        w.seen[b] += 1
+                        if op == .Assign { w.values.push((b, right)) }
+                        else if !((op is .AddAssign | .SubAssign) && tag_small_int(ast, right)) {
+                            let _ = w.refused.insert(b)
+                        }
+                    }
+                },
+                .Update { arg, .. } => {
+                    if scan.uses.lookup(arg) is .Some(b) { w.seen[b] += 1 }
+                },
+                _ => {},
+            }
+        }
+        push_below(ast, at, mut todo)
+    }
+    w
+}
+
+priv fn tag_find_whole(mut g: TagEmitter, ast: Ast, scan: AotScan) {
+    let w = tag_collect_writes(ast, scan, g.body)
+    for b in 0..scan.bindings.len() {
+        let binding = scan.bindings[b]
+        if (binding.kind is .Var | .Let | .Const) && w.seen[b] == binding.writes && !w.refused.contains(b) {
+            let _ = g.whole.insert(b)
+        }
+    }
+    let removed = true
+    while removed {
+        removed = false
+        for (b, value) in w.values {
+            if g.whole.contains(b) && !tag_is_whole(g, ast, scan, value, 0) {
+                let _ = g.whole.remove(b)
+                removed = true
+            }
+        }
+    }
+    // Without a write there is only undefined.
+    let written: Set<u64> = Set.new()
+    for (b, _) in w.values { let _ = written.insert(b) }
+    for b in 0..scan.bindings.len() {
+        if !written.contains(b) { let _ = g.whole.remove(b) }
+    }
+}
+
+// Is it a whole number that tag_whole can emit as an i64?
+priv fn tag_is_whole(g: TagEmitter, ast: Ast, scan: AotScan, id: u32, depth: u64) -> bool {
+    if id == NO_NODE || depth >= 8 { return false }
+    match ast.exprs[id.to_u64()] {
+        .Int { .. } => tag_small_int(ast, id),
+        .Ident { .. } => scan.uses.lookup(id) is .Some(b) && g.whole.contains(b),
+        .Update { arg, .. } => scan.uses.lookup(arg) is .Some(b) && g.whole.contains(b),
+        .Binary { op, left, right } if op is .Add | .Sub =>
+            tag_small_int(ast, right) && tag_is_whole(g, ast, scan, left, depth + 1),
+        // A record can have a property of that name, with any value.
+        .Member { obj, prop: "length", optional: false } => obj != NO_NODE && !g.fields.contains("length"),
+        _ => false,
+    }
+}
+
+// Snapshots such an expression as `t$id`, an i64.
+priv fn tag_whole(mut g: TagEmitter, ast: Ast, scan: AotScan, id: u32, depth: u64) fails { JsError } {
+    if id == NO_NODE || depth >= 40 { fail aot_err("missing or deep private expression") }
+    let value = match ast.exprs[id.to_u64()] {
+        .Int { val } => "${val}i64",
+        .Ident { .. } => {
+            let .Some(b) = scan.uses.lookup(id) else { fail aot_err("unknown private name") }
+            tag_whole_read(g, scan, b)?
+        },
+        .Update { arg, is_inc, is_prefix } => {
+            let .Some(b) = scan.uses.lookup(arg) else { fail aot_err("unknown private counter") }
+            tag_whole_update(mut g, scan, id, b, is_inc, is_prefix)?
+        },
+        .Binary { op, left, right } => {
+            tag_whole(mut g, ast, scan, left, depth + 1)?
+            tag_whole(mut g, ast, scan, right, depth + 1)?
+            if op == .Add { "t$left + t$right" } else { "t$left - t$right" }
+        },
+        .Member { obj, .. } => {
+            if tag_is_raw_handle(g, ast, scan, obj) {
+                "(tag_handle_len(arena.strings, ${tag_emit_raw_handle(mut g, ast, scan, obj, depth)?})?).to_i64()"
+            } else {
+                let (base, value) = tag_receiver(mut g, ast, scan, obj, depth)?
+                if base == .Unknown { "0i64" }
+                else if base == .Text { "$value.len().to_i64()" }
+                else if base == .MaybeText { "(tag_opt_len($value)?).to_i64()" }
+                else if base == .Character { "(tag_char_len($value)?).to_i64()" }
+                else if tag_array(base) { "tag_array_count(arena.arrays, $value)?" }
+                else { fail aot_err("unknown private property") }
+            }
+        },
+        _ => fail aot_err("expected private whole number"),
+    }
+    tag_step(mut g, 1)?
+    g.code.push("    let t$id: i64 = $value\n")
+}
+
+priv fn tag_whole_read(g: TagEmitter, scan: AotScan, b: u64) -> str fails { JsError } {
+    if scan.bindings[b].owner == g.owner && !g.ready.contains(b) { fail aot_err("uninitialized private local") }
+    tag_var(scan, b)
+}
+
+priv fn tag_whole_update(mut g: TagEmitter, scan: AotScan, id: u32, b: u64, is_inc: bool, is_prefix: bool) -> str fails { JsError } {
+    let value = tag_whole_read(g, scan, b)?
+    let op = if is_inc { "+" } else { "-" }
+    tag_step(mut g, 2)?
+    g.code.push("    let old$id: i64 = $value\n    let next$id: i64 = old$id $op 1\n")
+    tag_write(mut g, scan, b, .Number, "next$id")?
+    if is_prefix { "next$id" } else { "old$id" }
+}
+
+// The assigned value of a binding, as its storage takes it.
+priv fn tag_assigned(mut g: TagEmitter, ast: Ast, scan: AotScan, b: u64, id: u32) -> TagKind fails { JsError } {
+    if !g.whole.contains(b) { return tag_expr(mut g, ast, scan, id, 0)? }
+    tag_whole(mut g, ast, scan, id, 0)?
+    .Number
+}
+
+// An index, position or bound: `t$id` is an i64 when the result is true.
+priv fn tag_position(mut g: TagEmitter, ast: Ast, scan: AotScan, id: u32, depth: u64) -> bool fails { JsError } {
+    if tag_is_whole(g, ast, scan, id, 0) {
+        tag_whole(mut g, ast, scan, id, depth)?
+        return true
+    }
+    tag_require(tag_expr(mut g, ast, scan, id, depth)?, .Number)?
+    false
+}
+
+// True if all are whole numbers, and then each is an i64 `t$id`.
+priv fn tag_whole_bounds(mut g: TagEmitter, ast: Ast, scan: AotScan, args: [u32], depth: u64) -> bool fails { JsError } {
+    for id in args { if !tag_is_whole(g, ast, scan, id, 0) { return false } }
+    for id in args { tag_whole(mut g, ast, scan, id, depth)? }
+    true
+}
+
+// The two ends which slice(start) or slice(start, end) reads of a text.
+priv fn tag_whole_range(text: str, args: [u32]) -> str {
+    let end = if args.len() == 2 { "tag_offset($text.len(), t${args[1]})" } else { "$text.len()" }
+    "$text, tag_offset($text.len(), t${args[0]}), $end"
+}

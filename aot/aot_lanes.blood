@@ -1,0 +1,456 @@
+namespace bloodjs
+
+// Counted loops that repeat a calculation of its own length for each value of the counter, such as the points of an
+// escape-time picture or the roots of many numbers:
+//
+//     for (var x = 0; x < n; x++) {
+//         var z = 0, k = 0;
+//         while (k < 60 && z * z < 4) { z = z * z + x / n; k++; }
+//         sum += k;
+//     }
+//
+// Each step of the inner loop waits for the one before, so one iteration alone leaves most of the processor idle. A copy
+// ahead of the loop runs 8 iterations at once, another one 4, each in a lane of a vector, and the loop itself does the
+// rest. A lane performs the same binary64 operations in the same order as the loop, and nothing is fused.
+//
+// Nothing in the body can be observed apart from the variables it writes: only arithmetic, comparisons and assignments
+// to numbers are accepted. Each variable is one of these:
+// - The counter, an integer. No lane has a value that binary64 cannot hold, because the limit is at most 2^52.
+// - Never written in the loop.
+// - Private: written before each read in the same iteration, so no iteration sees another one. If something outside of
+//   the loop reads it, or the first statement of the loop, which runs ahead of all iterations, it must have been written in every iteration, and the last one is left to the loop itself.
+// - A sum: one statement of the body `s += e`, and nothing else in the loop reads or writes it. The lanes are added one
+//   by one in the order of the iterations, so the rounding is the same.
+//
+// An inner loop goes on until all lanes are done. A lane that is done keeps the variables that are read later, and runs
+// on with the others, which nobody reads again. Once done it stays done, whatever its condition then says.
+//
+// Lanes only pay if most of them are busy. Inner loops of a few rounds and those of integers alone, which a processor
+// does fast enough one by one, get none. The copies count their rounds and the steps that were of use. If too few were,
+// they drop the iterations at hand, of which nothing has been stored yet, and leave everything to the loop itself.
+// The masks are kept as numbers: boolean vectors that live across blocks are packed and unpacked in each round.
+
+priv const LANE_STEPS: u64 = 64
+priv const LANE_LIMIT: f64 = 4503599627370496.0
+priv const LANE_ROUNDS: f64 = 8.0 // an inner loop with fewer is too short
+priv const LANES: str = "simd<f64, 4>"
+
+@derive(Copy)
+priv struct LaneStep {
+    var: u64 = 0
+    math: Option<BinOp> = .None // `var = var math value`
+    value: u32 = NO_NODE // or 1
+    cond: u32 = NO_NODE // of an inner loop, whose body is the `inner` steps behind this one
+    inner: u64 = 0
+    sum: bool = false
+}
+
+priv struct LanePlan {
+    id: u32
+    counter: u64
+    stride: u64 = 1
+    symbol: str = ""
+    limit: u32 = NO_NODE
+    steps: Vec<LaneStep> = []
+    written: Set<u64> = Set.new()
+    outer: Map<u64, u32> = Map.new() // never written in the loop -> one read of it
+    leaks: bool = false
+}
+
+// The body as a list of assignments. False if it has anything else.
+priv fn lane_steps(ast: Ast, facts: AotScan, sid: u32, inside: bool, mut out: Vec<LaneStep>, depth: u64) -> bool {
+    if sid == NO_NODE { return true }
+    if depth > 16 || out.len() > LANE_STEPS { return false }
+    match ast.stmts[sid.to_u64()] {
+        .Empty => true,
+        .Block { stmts } => {
+            for s in stmts { if !lane_steps(ast, facts, s, inside, mut out, depth + 1) { return false } }
+            true
+        },
+        .VarDecl { items, exported: false, .. } => {
+            let .Some(ids) = facts.declarations.get_view(sid) else { return false }
+            // One without a value is no step: a read before the first write is refused anyway
+            for i in 0..items.len() {
+                if items[i].init != NO_NODE { out.push(LaneStep { var: ids[i], value: items[i].init }) }
+            }
+            true
+        },
+        .ExprStmt { expr } => lane_effect(ast, facts, expr, mut out, depth + 1),
+        .While { cond, body } if !inside => lane_inner(ast, facts, cond, NO_NODE, body, mut out, depth + 1),
+        .For { init_stmt, cond, update, body } if !inside => {
+            lane_steps(ast, facts, init_stmt, true, mut out, depth + 1)
+                && lane_inner(ast, facts, cond, update, body, mut out, depth + 1)
+        },
+        _ => false,
+    }
+}
+
+priv fn lane_inner(ast: Ast, facts: AotScan, cond: u32, update: u32, body: u32, mut out: Vec<LaneStep>, depth: u64) -> bool {
+    if cond == NO_NODE { return false }
+    let at = out.len()
+    out.push(LaneStep { cond })
+    if !lane_steps(ast, facts, body, true, mut out, depth) { return false }
+    if update != NO_NODE && !lane_effect(ast, facts, update, mut out, depth) { return false }
+    out[at] = LaneStep { cond, inner: out.len() - at - 1 }
+    true
+}
+
+priv fn lane_effect(ast: Ast, facts: AotScan, id: u32, mut out: Vec<LaneStep>, depth: u64) -> bool {
+    if depth > 16 { return false }
+    match ast.exprs[id.to_u64()] {
+        .Comma { left, right } => {
+            lane_effect(ast, facts, left, mut out, depth + 1) && lane_effect(ast, facts, right, mut out, depth + 1)
+        },
+        .Update { is_inc, arg, .. } => {
+            let .Some(b) = facts.uses.lookup(arg) else { return false }
+            out.push(LaneStep { var: b, math: .Some(if is_inc { .Add } else { .Sub }) })
+            true
+        },
+        .Assign { op: .Assign, left, right } => {
+            let .Some(b) = facts.uses.lookup(left) else { return false }
+            // `s = s + e` is `s += e`
+            if ast.exprs[right.to_u64()] is .Binary { op, left: old, right: by } && (op is .Add | .Sub | .Mul | .Div)
+                && facts.uses.lookup(old) == .Some(b) { out.push(LaneStep { var: b, math: .Some(op), value: by }) }
+            else { out.push(LaneStep { var: b, value: right }) }
+            true
+        },
+        .Assign { op, left, right } if op is .AddAssign | .SubAssign | .MulAssign | .DivAssign => {
+            let .Some(b) = facts.uses.lookup(left) else { return false }
+            out.push(LaneStep { var: b, math: .Some(aot_assign_bin(op)), value: right })
+            true
+        },
+        _ => false,
+    }
+}
+
+// The variables that a Number is computed from. False if anything but arithmetic is in it.
+priv fn lane_reads(ast: Ast, facts: AotScan, id: u32, mut into: Map<u64, u32>, depth: u64) -> bool {
+    if id == NO_NODE || depth > 24 { return false }
+    match ast.exprs[id.to_u64()] {
+        .Int { .. } | .Num { .. } => true,
+        .Ident { .. } => {
+            let .Some(b) = facts.uses.lookup(id) else { return false }
+            into.insert(b, id)
+            true
+        },
+        .Unary { op, arg } if op == .Neg || op == .Pos => lane_reads(ast, facts, arg, mut into, depth + 1),
+        .Binary { op, left, right } if op is .Add | .Sub | .Mul | .Div => {
+            lane_reads(ast, facts, left, mut into, depth + 1) && lane_reads(ast, facts, right, mut into, depth + 1)
+        },
+        .Cond { cond, cons, alt } => {
+            lane_test_reads(ast, facts, cond, mut into, depth + 1) && lane_reads(ast, facts, cons, mut into, depth + 1)
+                && lane_reads(ast, facts, alt, mut into, depth + 1)
+        },
+        _ => false,
+    }
+}
+
+// All parts of a condition can run, whether JS gets to them or not: they have no effect.
+priv fn lane_test_reads(ast: Ast, facts: AotScan, id: u32, mut into: Map<u64, u32>, depth: u64) -> bool {
+    if id == NO_NODE || depth > 24 { return false }
+    let .Binary { op, left, right } = ast.exprs[id.to_u64()] else { return false }
+    match op {
+        .And | .Or => {
+            lane_test_reads(ast, facts, left, mut into, depth + 1) && lane_test_reads(ast, facts, right, mut into, depth + 1)
+        },
+        .Lt | .Le | .Gt | .Ge | .Eq | .StrictEq => {
+            lane_reads(ast, facts, left, mut into, depth + 1) && lane_reads(ast, facts, right, mut into, depth + 1)
+        },
+        _ => false,
+    }
+}
+
+// What a step reads, its own variable included if it only changes that.
+priv fn lane_step_reads(ast: Ast, facts: AotScan, s: LaneStep, mut into: Map<u64, u32>) -> bool {
+    if s.cond != NO_NODE { return lane_test_reads(ast, facts, s.cond, mut into, 0) }
+    if s.value == NO_NODE { return s.math.is_some() }
+    lane_reads(ast, facts, s.value, mut into, 0)
+}
+
+// An integer, but not -0: the first lane adds +0 to it.
+priv fn lane_start(ast: Ast, id: u32) -> bool {
+    if id == NO_NODE { return false }
+    let (value, minus) = if ast.exprs[id.to_u64()] is .Unary { op: .Neg, arg } { (arg, true) } else { (id, false) }
+    let .Some(n) = flow_literal(ast, value) else { return false }
+    n.abs() <= 2147483648.0 && n.trunc() == n && (n != 0.0 || (!minus && 1.0 / n > 0.0))
+}
+
+// The counter starts at an integer, and this is the step and the test of the loop.
+priv fn lane_header(g: ScalarEmitter, ast: Ast, facts: AotScan, sid: u32) -> Option<LanePlan> {
+    let .For { init_stmt, cond, update, .. } = ast.stmts[sid.to_u64()] else { return .None }
+    if init_stmt == NO_NODE || cond == NO_NODE || update == NO_NODE { return .None }
+    let ahead: Vec<LaneStep> = []
+    let step: Vec<LaneStep> = []
+    if !lane_steps(ast, facts, init_stmt, true, mut ahead, 0) || !lane_effect(ast, facts, update, mut step, 0) || step.len() != 1 { return .None }
+    let c = step[0].var
+    if step[0].math != .Some(.Add) { return .None }
+    let stride = if step[0].value == NO_NODE { 1.0 } else { flow_literal(ast, step[0].value) ?? 0.0 }
+    if !(stride >= 1.0 && stride <= 65536.0 && stride.trunc() == stride) { return .None }
+    let first = false
+    for s in ahead {
+        if s.var != c { continue }
+        first = s.math.is_none() && lane_start(ast, s.value)
+    }
+    if !first && !g.dense.whole.vars.contains(c) { return .None }
+    let .Binary { op, left, right } = ast.exprs[cond.to_u64()] else { return .None }
+    if !(op is .Lt | .Le | .Gt | .Ge) { return .None }
+    let ahead_of = op is .Lt | .Le
+    let (own, limit) = if ahead_of { (left, right) } else { (right, left) }
+    if facts.uses.lookup(own) != .Some(c) { return .None }
+    .Some(LanePlan { id: sid, counter: c, stride: stride.to_u64(), symbol: if op == .Lt || op == .Gt { "<" } else { "<=" }, limit })
+}
+
+priv fn lane_plan(g: ScalarEmitter, ast: Ast, facts: AotScan, sid: u32, body: u32) -> Option<LanePlan> {
+    let .Some(p) = lane_header(g, ast, facts, sid) else { return .None }
+    let steps: Vec<LaneStep> = []
+    if !lane_steps(ast, facts, body, false, mut steps, 0) || steps.len() > LANE_STEPS { return .None }
+    let loops: u64 = 0
+    let writes: Map<u64, u64> = Map.new()
+    let reads: Map<u64, u64> = Map.new() // by how many steps, but not as the variable that a step only changes
+    for s in steps {
+        if s.cond != NO_NODE { loops += 1 } else { writes.insert(s.var, (writes.lookup(s.var) ?? 0) + 1) }
+        let found: Map<u64, u32> = Map.new()
+        if !lane_step_reads(ast, facts, s, mut found) { return .None }
+        for b in found.keys_view() { reads.insert(b, (reads.lookup(b) ?? 0) + 1) }
+    }
+    if loops == 0 || writes.contains(p.counter) { return .None }
+    for i in 0..steps.len() {
+        if steps[i].cond != NO_NODE && !lane_pays(g, ast, facts, steps, i) { return .None }
+    }
+    if flow_literal(ast, p.limit).is_none() {
+        let .Some(b) = facts.uses.lookup(p.limit) else { return .None }
+        if b == p.counter || writes.contains(b) { return .None }
+        p.outer.insert(b, p.limit)
+    }
+    // Written in every iteration up to the present step, and up to the present step of the inner loop
+    let always: Set<u64> = Set.new()
+    let within: Set<u64> = Set.new()
+    let left: u64 = 0
+    for i in 0..steps.len() {
+        let s = steps[i]
+        let nested = left > 0
+        let known = if nested { within.clone() } else { always.clone() }
+        let found: Map<u64, u32> = Map.new()
+        let _ = lane_step_reads(ast, facts, s, mut found)
+        for (b, id) in found.entries() {
+            if b == p.counter || known.contains(b) { continue }
+            if writes.contains(b) { return .None }
+            p.outer.insert(b, id)
+        }
+        if s.cond != NO_NODE {
+            within = always.clone()
+            left = s.inner
+            continue
+        }
+        if s.math.is_some() && !known.contains(s.var) {
+            if nested || writes.lookup(s.var) != .Some(1) || reads.contains(s.var) || !g.ready.contains(s.var) { return .None }
+            if g.dense.whole.vars.contains(s.var) && s.math != .Some(.Add) && s.math != .Some(.Sub) { return .None }
+            steps[i] = LaneStep { var: s.var, math: s.math, value: s.value, sum: true }
+        } else {
+            if nested { let _ = within.insert(s.var) } else { let _ = always.insert(s.var) }
+            let _ = p.written.insert(s.var)
+        }
+        if nested { left -= 1 }
+    }
+    for b in p.outer.keys_view() { if !g.ready.contains(b) || !lane_plain(g, facts, b) { return .None } }
+    for b in writes.keys_view() { if !lane_plain(g, facts, b) || facts.bindings[b].captured { return .None } }
+    if !lane_plain(g, facts, p.counter) || facts.bindings[p.counter].captured || !g.ready.contains(p.counter) { return .None }
+    let inside: Set<u32> = Set.new()
+    let .For { cond, update, .. } = ast.stmts[sid.to_u64()] else { return .None }
+    let todo: Vec<Part> = [own_expr(cond), own_expr(update), own_stmt(body)]
+    while todo.try_pop() is .Some(at) {
+        if !at.is_stmt { let _ = inside.insert(at.id) }
+        push_below(ast, at, mut todo)
+    }
+    for id in facts.uses.keys_view() {
+        let .Some(b) = facts.uses.lookup(id) else { continue }
+        if !p.written.contains(b) || inside.contains(id) { continue }
+        if !always.contains(b) { return .None }
+        p.leaks = true
+    }
+    p.steps = move steps
+    .Some(move p)
+}
+
+// False if the inner loop at `at` has only integers, no multiplication/division/fractions,
+// or a counter that ends it after a few rounds.
+priv fn lane_pays(g: ScalarEmitter, ast: Ast, facts: AotScan, steps: Vec<LaneStep>, at: u64) -> bool {
+    let float = false
+    let heavy = lane_heavy(ast, steps[at].cond)
+    for k in 0..at {
+        if !steps[k].sum && steps[k].cond == NO_NODE && ((steps[k].math is .Some(.Mul) | .Some(.Div)) || lane_heavy(ast, steps[k].value)) {
+            heavy = true
+        }
+    }
+    for k in at + 1..at + steps[at].inner + 1 {
+        if !g.dense.whole.vars.contains(steps[k].var) { float = true }
+        if (steps[k].math is .Some(.Mul) | .Some(.Div)) || lane_heavy(ast, steps[k].value) { heavy = true }
+    }
+    if !float || !heavy { return false }
+    let todo: Vec<u32> = [steps[at].cond]
+    while todo.try_pop() is .Some(id) {
+        let .Binary { op, left, right } = ast.exprs[id.to_u64()] else { continue }
+        if op == .And {
+            todo.push(left)
+            todo.push(right)
+            continue
+        }
+        let (own, limit) = if op is .Lt | .Le { (left, right) } else if op is .Gt | .Ge { (right, left) } else { continue }
+        let .Some(n) = flow_literal(ast, limit) else { continue }
+        let .Some(b) = facts.uses.lookup(own) else { continue }
+        let start = 0.0
+        for k in 0..at { if steps[k].var == b && steps[k].cond == NO_NODE { start = flow_literal(ast, steps[k].value) ?? 0.0 } }
+        for k in at + 1..at + steps[at].inner + 1 {
+            if steps[k].var != b || steps[k].math != .Some(.Add) { continue }
+            let by = if steps[k].value == NO_NODE { 1.0 } else { flow_literal(ast, steps[k].value) ?? 0.0 }
+            if by > 0.0 && (n - start) / by < LANE_ROUNDS { return false }
+        }
+    }
+    true
+}
+
+// True if `id` does multiplication or division, or carries a non-integer literal.
+priv fn lane_heavy(ast: Ast, id: u32) -> bool {
+    if id == NO_NODE { return false }
+    if flow_literal(ast, id) is .Some(n) { return n.trunc() != n }
+    match ast.exprs[id.to_u64()] {
+        .Unary { arg, .. } => lane_heavy(ast, arg),
+        .Binary { op, left, right } => (op is .Mul | .Div) || lane_heavy(ast, left) || lane_heavy(ast, right),
+        .Cond { cond, cons, alt } => lane_heavy(ast, cond) || lane_heavy(ast, cons) || lane_heavy(ast, alt),
+        _ => false,
+    }
+}
+
+// A Number of its own, kept as f64 or as i64.
+priv fn lane_plain(g: ScalarEmitter, facts: AotScan, b: u64) -> bool {
+    !g.counters.contains(b) && !g.dense.mod_counters.contains(b) && !g.dense.lengths.contains(b) && !g.dense.params.contains(b)
+        && (facts.bindings[b].kind is .Var | .Let | .Const | .Parameter)
+}
+
+priv fn lane_number(n: f64) -> str { "std.simd.f64x4.splat(std.f64.from_bits(${n.to_bits()}u64))" }
+
+priv fn lane_expr(p: LanePlan, ast: Ast, facts: AotScan, id: u32, part: u64) -> str fails { JsError } {
+    if flow_literal(ast, id) is .Some(n) { return lane_number(n) }
+    match ast.exprs[id.to_u64()] {
+        .Ident { .. } => {
+            let .Some(b) = facts.uses.lookup(id) else { fail aot_err("unknown lane variable") }
+            if b == p.counter || p.written.contains(b) { "x${p.id}_${b}_$part" } else { "x${p.id}_$b" }
+        },
+        .Unary { op, arg } => {
+            let a = lane_expr(p, ast, facts, arg, part)?
+            if op == .Neg { "std.simd.f64x4.neg($a)" } else { a }
+        },
+        .Binary { op, left, right } => lane_math(op, lane_expr(p, ast, facts, left, part)?, lane_expr(p, ast, facts, right, part)?)?,
+        .Cond { cond, cons, alt } => {
+            let test_of = lane_test(p, ast, facts, cond, part)?
+            "std.simd.f64x4.select($test_of, ${lane_expr(p, ast, facts, cons, part)?}, ${lane_expr(p, ast, facts, alt, part)?})"
+        },
+        _ => fail aot_err("unsupported lane expression"),
+    }
+}
+
+priv fn lane_math(op: BinOp, a: str, b: str) -> str fails { JsError } {
+    match op { .Add => "($a + $b)", .Sub => "($a - $b)", .Mul => "($a * $b)", .Div => "($a / $b)", _ => fail aot_err("unsupported lane operator") }
+}
+
+priv fn lane_test(p: LanePlan, ast: Ast, facts: AotScan, id: u32, part: u64) -> str fails { JsError } {
+    let .Binary { op, left, right } = ast.exprs[id.to_u64()] else { fail aot_err("unsupported lane condition") }
+    if op == .And || op == .Or {
+        return "(${lane_test(p, ast, facts, left, part)?} ${if op == .And { "&" } else { "|" }} ${lane_test(p, ast, facts, right, part)?})"
+    }
+    "(${lane_expr(p, ast, facts, left, part)?} ${flow_symbol(op)?} ${lane_expr(p, ast, facts, right, part)?})"
+}
+
+// The new value of the variable of a step.
+priv fn lane_value(p: LanePlan, ast: Ast, facts: AotScan, s: LaneStep, part: u64) -> str fails { JsError } {
+    let by = if s.value == NO_NODE { lane_number(1.0) } else { lane_expr(p, ast, facts, s.value, part)? }
+    if !s.sum && s.math is .Some(op) { lane_math(op, "x${p.id}_${s.var}_$part", by)? } else { by }
+}
+
+// Emits the copies for the loop that comes next, if it is one of these. Its first statement has already run.
+priv fn lane_ahead(mut g: ScalarEmitter, ast: Ast, facts: AotScan, sid: u32, body: u32) fails { JsError } {
+    if !g.fresh || g.recursion.active || g.queue.active || g.text.active || g.dict.active || g.factories.active || g.round_products { return }
+    let .Some(p) = lane_plan(g, ast, facts, sid, body) else { return }
+    let c = p.counter
+    for (b, id) in p.outer.entries() {
+        let value = scalar_expr(mut g, ast, facts, id, 0)?
+        g.source.push("    let k${sid}_$b: f64 = $value\n    let x${sid}_$b: $LANES = std.simd.f64x4.splat(k${sid}_$b)\n")
+    }
+    let limit = if flow_literal(ast, p.limit) is .Some(n) { "std.f64.from_bits(${n.to_bits()}u64)" }
+        else if facts.uses.lookup(p.limit) is .Some(b) { "k${sid}_$b" }
+        else { fail aot_err("missing lane limit") }
+    let whole = g.dense.whole.vars.contains(c)
+    let now = if whole { "v$c.to_f64()" } else { "v$c" }
+    g.source.push("    let go$sid = true\n")
+    for parts in [2u64, 1u64] {
+        g.source.push("    let rounds${sid}_$parts: u64 = 0\n    let busy${sid}_$parts: $LANES = std.simd.f64x4.splat(0.0)\n")
+        // The last lane, or one more iteration that stays for the loop
+        let reach = (4 * parts - (if p.leaks { 0u64 } else { 1u64 })) * p.stride
+        g.source.push("    while go$sid && $now + ${reach}.0 ${p.symbol} $limit && $limit <= ${lane_big()} {\n")
+        for part in 0..parts {
+            let at: Vec<str> = ["${(4 * part + k) * p.stride}.0" for k in 0u64..4u64]
+            g.source.push("    let x${sid}_${c}_$part: $LANES = std.simd.f64x4.splat($now) + std.simd.f64x4.from_array([${std.text.join(at, ", ")}])\n")
+            for b in p.written.items_view() { g.source.push("    let x${sid}_${b}_$part: $LANES = std.simd.f64x4.splat(0.0)\n") }
+        }
+        for s in p.steps { if s.sum { g.source.push("    let w${sid}_${s.var} = v${s.var}\n") } }
+        lane_chunk(mut g, ast, facts, p, parts)?
+        for s in p.steps { if s.sum { g.source.push("    v${s.var} = w${sid}_${s.var}\n") } }
+        let next = 4 * parts * p.stride
+        let decay = "    if rounds${sid}_$parts >= 32 { rounds${sid}_$parts = rounds${sid}_$parts >> 1; busy${sid}_$parts = busy${sid}_$parts * std.simd.f64x4.splat(0.5) }\n"
+        g.source.push(if whole { "    v$c = v$c.wrapping_add(${next}i64)\n${lane_check(sid, parts)}$decay    }\n" } else { "    v$c = v$c + ${next}.0\n${lane_check(sid, parts)}$decay    }\n" })
+    }
+}
+
+// A round of 8 lanes takes about as long as 2 or 3 steps alone, one of 4 lanes up to 2. The first rounds are free.
+priv fn lane_check(sid: u32, parts: u64) -> str {
+    let name = "${sid}_$parts"
+    "    let of$name: [f64; 4] = std.simd.f64x4.to_array(busy$name)\n    if of$name[0] + of$name[1] + of$name[2] + of$name[3] + 64.0 < rounds$name.to_f64() * ${parts + 1}.0 { go$sid = false }\n"
+}
+
+priv fn lane_big() -> str { "std.f64.from_bits(${LANE_LIMIT.to_bits()}u64)" }
+
+priv fn lane_chunk(mut g: ScalarEmitter, ast: Ast, facts: AotScan, p: LanePlan, parts: u64) fails { JsError } {
+    let i: u64 = 0
+    while i < p.steps.len() {
+        let s = p.steps[i]
+        if s.sum {
+            for part in 0..parts { g.source.push("    let r${i}_$part: [f64; 4] = std.simd.f64x4.to_array(${lane_value(p, ast, facts, s, part)?})\n") }
+            let whole = g.dense.whole.vars.contains(s.var)
+            for lane in 0..4 * parts {
+                let e = "r${i}_${lane / 4}[${lane % 4}]"
+                let next = if s.math is .Some(op) { if whole { whole_math(op, "w${p.id}_${s.var}", "$e.to_i64()")? } else { lane_math(op, "w${p.id}_${s.var}", e)? } } else { fail aot_err("missing lane sum") }
+                g.source.push("    w${p.id}_${s.var} = $next\n")
+            }
+        } else if s.cond == NO_NODE {
+            for part in 0..parts { g.source.push("    x${p.id}_${s.var}_$part = ${lane_value(p, ast, facts, s, part)?}\n") }
+        } else {
+            let later: Map<u64, u32> = Map.new()
+            for k in i + s.inner + 1..p.steps.len() {
+                let _ = lane_step_reads(ast, facts, p.steps[k], mut later)
+                if p.steps[k].math.is_some() { later.insert(p.steps[k].var, NO_NODE) }
+            }
+            for part in 0..parts { g.source.push("    let on${i}_$part: $LANES = std.simd.f64x4.splat(1.0)\n") }
+            // One block without a branch in it, so that LLVM keeps the masks as they are. The round in which the last
+            // lane finds its condition false changes nothing that is read later.
+            let count = "${p.id}_$parts"
+            g.source.push("    while true {\n    rounds$count = rounds$count.wrapping_add(1)\n")
+            g.source.push("    if rounds$count & 63 == 0 {\n${lane_check(p.id, parts)}    if !go${p.id} { break }\n    }\n")
+            let running: Vec<str> = []
+            for part in 0..parts {
+                g.source.push("    let run$part: simd<bool, 4> = (on${i}_$part > std.simd.f64x4.splat(0.0)) & ${lane_test(p, ast, facts, s.cond, part)?}\n")
+                g.source.push("    on${i}_$part = std.simd.f64x4.select(run$part, on${i}_$part, std.simd.f64x4.splat(0.0))\n")
+                g.source.push("    busy$count = busy$count + on${i}_$part\n")
+                for k in i + 1..i + s.inner + 1 {
+                    let name = "x${p.id}_${p.steps[k].var}_$part"
+                    let value = lane_value(p, ast, facts, p.steps[k], part)?
+                    if later.contains(p.steps[k].var) { g.source.push("    $name = std.simd.f64x4.select(run$part, $value, $name)\n") }
+                    else { g.source.push("    $name = $value\n") }
+                }
+                running.push("run$part")
+            }
+            g.source.push("    if !std.simd.boolx4.any(${std.text.join(running, " | ")}) { break }\n    }\n    if !go${p.id} { break }\n")
+            i += s.inner
+        }
+        i += 1
+    }
+}
