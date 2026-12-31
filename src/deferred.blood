@@ -1,11 +1,18 @@
 namespace bloodjs
 
-// Compile plain functions and arrow functions of uncached classic scripts (`CODE_VM_SCRIPT`) when they are first
-// called. After top-level compilation finishes, the full `Ast`, `SourceFacts`, and `Compiler` are dropped immediately;
+// Compile plain functions and arrow functions of uncached scripts (`CODE_VM_SCRIPT`, large `CODE_SCRIPT`,
+// direct/indirect `eval`, and `new Function`) when they are first called. After top-level compilation finishes,
+// the full `Ast`, `SourceFacts`, and `Compiler` are dropped immediately;
 // `Vm.kept_units` retains only a compact `KeptUnit` containing function source-slice offsets and deduplicated captured
 // binding metadata (reusing `Vm.sources[source].text` at zero extra bytes when `keep_source = true`, or holding the
 // raw source string when `keep_source = false`). On first call, only the single function slice is re-parsed, analyzed,
 // compiled, and linked, dropping its mini compiler right away.
+
+priv const DEFER_MIN_LEN: u64 = 4096u64
+
+priv fn can_defer_source(vm: Vm, src_len: u64, mode: ScriptMode) -> bool {
+    src_len >= DEFER_MIN_LEN && !mode.cover && !mode.debug && vm.plain == 0u8 && !vm.watch.on
+}
 
 priv const LF_ARROW: u8 = 1u8
 priv const LF_OUTER_SLOPPY: u8 = 2u8
@@ -39,6 +46,7 @@ priv struct LaterFn {
     sup: SuperCtx
     fn_sup: SuperCtx
     binds: Vec<LaterBind>
+    around_vars: Vec<(u32, u32)> = []
 }
 
 /// Compact retained metadata for one deferred script unit (no `Ast`, `SourceFacts`, or `Compiler`).
@@ -47,6 +55,7 @@ priv struct KeptUnit {
     src_len: u64
     module_url: str
     mode: ScriptMode
+    script: u8
     next_scope: u32
     own_math: bool
     uses_super: bool
@@ -71,7 +80,7 @@ priv fn kept_unit_bytes(u: KeptUnit) -> u64 {
     let n: u64 = 256u64 + u.own_source.len() + u.module_url.len()
     for a in u.accessor_names { n += 32u64 + a.0.len() }
     for s in u.bind_names { n += 24u64 + s.len() }
-    for l in u.later { n += 96u64 + l.name.len() + l.binds.len() * 24u64 }
+    for l in u.later { n += 96u64 + l.name.len() + l.binds.len() * 24u64 + l.around_vars.len() * 8u64 }
     n
 }
 
@@ -164,12 +173,73 @@ priv fn small_script_callee(c: Compiler, body: u32) -> bool {
     c.ast.func_at(target) is .Some(FuncLit { body: called, .. }) && called == body
 }
 
+/// Does expression `expr` immediately invoke function `body` (direct call, `.call`/`.apply`, UMD factory arg,
+/// unary-prefixed IIFE like `!function(){...}()`, assignment/comma/logical wrapper)?
+priv fn expr_invokes_body(ast: Ast, expr: u32, body: u32, depth: u32) -> bool {
+    if expr == NO_NODE || depth > 4u32 { return false }
+    match ast.exprs[expr.to_u64()] {
+        .Call { callee, args } | .OptCall { callee, args } => {
+            if ast.func_at(callee) is .Some(FuncLit { body: b, .. }) && b == body { return true }
+            if ast.exprs[callee.to_u64()] is .Member { obj, prop } && (prop == "call" || prop == "apply") {
+                if ast.func_at(obj) is .Some(FuncLit { body: b, .. }) && b == body { return true }
+            }
+            for a in args {
+                if ast.func_at(a) is .Some(FuncLit { body: b, .. }) && b == body { return true }
+            }
+            false
+        },
+        .Unary { arg, .. } => expr_invokes_body(ast, arg, body, depth + 1u32),
+        .Assign { right, .. } => expr_invokes_body(ast, right, body, depth + 1u32),
+        .Comma { left, right } | .Binary { left, right, .. } => {
+            expr_invokes_body(ast, left, body, depth + 1u32) || expr_invokes_body(ast, right, body, depth + 1u32)
+        },
+        _ => false,
+    }
+}
+
+priv fn stmts_invoke_body(ast: Ast, stmts: [u32], body: u32) -> bool {
+    for sid in stmts {
+        match ast.stmts[sid.to_u64()] {
+            .ExprStmt { expr } => { if expr_invokes_body(ast, expr, body, 0u32) { return true } },
+            .Return { arg } => { if arg != NO_NODE && expr_invokes_body(ast, arg, body, 0u32) { return true } },
+            .VarDecl { items, .. } => {
+                for it in items { if it.init != NO_NODE && expr_invokes_body(ast, it.init, body, 0u32) { return true } }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Compile a large (`>= 4KB`) outermost IIFE eagerly once (avoiding immediate double-parse + double-scan
+/// of the entire bundle on first call) while still deferring every nested function inside it.
+/// Strictly bounded to the outermost top-level frame so nesting cannot grow compiler stack depth.
+priv fn is_large_top_level_iife(c: Compiler, body: u32, span_start: u32, span_end: u32) -> bool {
+    if span_end <= span_start || (span_end - span_start).to_u64() < DEFER_MIN_LEN { return false }
+    if c.limits.stack_base > MAX_SOURCE_STACK - DEFAULT_NATIVE_STACK { return false }
+    if c.funcs.len() == c.root + 1u64 {
+        return stmts_invoke_body(c.ast, c.ast.root_stmts.view_of(), body)
+    }
+    if c.skip_outer_defer && c.funcs.len() == c.root + 2u64 && !c.ast.root_stmts.is_empty() {
+        let last: u32 = c.ast.root_stmts[c.ast.root_stmts.len() - 1u64]
+        if c.ast.stmts[last.to_u64()] is .ExprStmt { expr } {
+            if c.ast.func_at(expr) is .Some(FuncLit { body: outer_body, .. }) {
+                if c.ast.stmts[outer_body.to_u64()] is .Block { stmts } {
+                    return stmts_invoke_body(c.ast, stmts.view_of(), body)
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Build a deferred stub for function `body`, or return `.None` if it must be compiled eagerly now.
 @inline(never)
 priv fn defer_func(mut c: Compiler, name: str, params: Vec<str>, body: u32, has_rest: bool, is_arrow: bool) -> Option<u32> fails { JsError } {
+    if c.skip_outer_defer && c.funcs.len() == c.root + 1u64 { return .None }
     if small_script_callee(c, body) { return .None }
     if c.class_ctor || c.guard_this || c.ctor_fields || c.in_class || params.len() > MAX_REG_NAMES || c.ast.debug { return .None }
-    if !c.around_vars.is_empty() || c.funcs.any(|fc| !fc.eval_vars.is_empty()) { return .None }
+    if c.funcs.any(|fc| !fc.eval_vars.is_empty()) || !c.shared_brands.is_empty() { return .None }
     let sup: SuperCtx = if is_arrow { c.sup } else { c.fn_sup }
     if c.uses_super && sup.home != SUPER_NONE { return .None }
     if c.funcs.len() >= MAX_FN_NEST_DEPTH { return .None }
@@ -178,6 +248,7 @@ priv fn defer_func(mut c: Compiler, name: str, params: Vec<str>, body: u32, has_
     let .Some(span) = c.ast.fn_spans.lookup(body) else { return .None }
     let span_start: u32 = (span >> 32).to_u32()
     let span_end: u32 = (span & 0xFFFF_FFFFu64).to_u32()
+    if is_large_top_level_iife(c, body, span_start, span_end) { return .None }
     let param_start: u32 = 0u32
     let allow_dups: bool = false
     if !is_arrow {
@@ -187,6 +258,12 @@ priv fn defer_func(mut c: Compiler, name: str, params: Vec<str>, body: u32, has_
         if param_start < span_start || param_start >= span_end { return .None }
     } else if span_start >= span_end {
         return .None
+    }
+    let parent: u64 = c.funcs.len() - 1u64
+    if !c.around_vars.is_empty() {
+        if c.around_vars.len() >= MAX_LATER_CAPTURES || c.funcs[parent].upvals.len() + c.around_vars.len() >= MAX_BJSB_UPVALS {
+            return .None
+        }
     }
     c.facts.new_marks()
     if !c.facts.mark_inside(body) { return .None }
@@ -199,8 +276,12 @@ priv fn defer_func(mut c: Compiler, name: str, params: Vec<str>, body: u32, has_
             if n != NO_NODE { c.facts.mark(n) }
         }
     }
-    let parent: u64 = c.funcs.len() - 1u64
-    let raw_binds: Vec<LocalVar> = []
+    for av in c.around_vars {
+        let vn: u32 = c.facts.number_of(av.1)
+        if vn == NO_NODE { return .None }
+        c.facts.mark(vn)
+    }
+    let raw_binds: Vec<(u64, u64, LocalVar)> = []
     let upvals: Vec<UpvalDesc> = []
     let i: u64 = 0u64
     while i < c.facts.marked.len() {
@@ -223,19 +304,52 @@ priv fn defer_func(mut c: Compiler, name: str, params: Vec<str>, body: u32, has_
             }
             v.reg = slot
         } else if v.const_val.is_none() { continue }
-        raw_binds.push(move v)
+        raw_binds.push((home, at, move v))
     }
 
     let binds: Vec<LaterBind> = Vec.with_capacity(raw_binds.len())
-    for v in raw_binds {
-        let bname: str = c.facts.text(v.number).to_owned()
-        let name_id: u32 = intern_later_name(mut c, bname)
-        let bflags: u8 = (if v.is_cell { LB_CELL } else { 0u8 })
-            | (if v.is_const { LB_CONST } else { 0u8 })
-            | (if v.pending { LB_PENDING } else { 0u8 })
-            | (if v.const_val.is_some() { LB_HAS_CONST_VAL } else { 0u8 })
-        let cv: u64 = v.const_val ?? VAL_TDZ
-        binds.push(LaterBind { name_id, scope: v.scope, reg: v.reg, slot: v.slot, tdz: v.tdz, flags: bflags, const_val: cv })
+    let later_around_vars: Vec<(u32, u32)> = []
+    if c.around_vars.is_empty() {
+        for item in raw_binds {
+            binds.push(make_later_bind(mut c, item.2))
+        }
+    } else {
+        // Bindings from inside the eval (`home > 0`) precede all `around_vars` cells; bindings from
+        // `c.funcs[0]` (`home == 0`) keep their exact relative order against `c.around_vars` thresholds.
+        let home0: Vec<(u64, LaterBind)> = []
+        for item in raw_binds {
+            let lb: LaterBind = make_later_bind(mut c, item.2)
+            if item.0 > 0u64 {
+                binds.push(lb)
+            } else {
+                home0.push((item.1, lb))
+            }
+        }
+        let j: u64 = 1u64
+        while j < home0.len() {
+            let k: u64 = j
+            while k > 0u64 && home0[k - 1u64].0 > home0[k].0 {
+                let tmp: (u64, LaterBind) = home0[k]
+                home0[k] = home0[k - 1u64]
+                home0[k - 1u64] = tmp
+                k -= 1u64
+            }
+            j += 1u64
+        }
+        let av_i: u64 = 0u64
+        for item in home0 {
+            while av_i < c.around_vars.len() && c.around_vars[av_i].0 <= item.0 {
+                let av_id: u32 = intern_later_name(mut c, c.around_vars[av_i].1.clone())
+                later_around_vars.push((binds.len().to_u32(), av_id))
+                av_i += 1u64
+            }
+            binds.push(item.1)
+        }
+        while av_i < c.around_vars.len() {
+            let av_id: u32 = intern_later_name(mut c, c.around_vars[av_i].1.clone())
+            later_around_vars.push((binds.len().to_u32(), av_id))
+            av_i += 1u64
+        }
     }
 
     let needs_arguments: bool = !is_arrow && !params_bind_name(c.ast, params.view_of(), body, "arguments") && c.facts.fns[number.to_u64()].uses_arguments
@@ -272,6 +386,7 @@ priv fn defer_func(mut c: Compiler, name: str, params: Vec<str>, body: u32, has_
         sup: c.sup,
         fn_sup: c.fn_sup,
         binds,
+        around_vars: later_around_vars,
     })
     c.fn_sup = NO_SUPER
     c.protos.push(FuncProto {
@@ -301,6 +416,17 @@ priv fn bare_local(v: LocalVar) -> LocalVar {
         name: "", reg: v.reg, depth: 0u32, is_cell: v.is_cell, is_const: v.is_const, const_val: v.const_val, pending: v.pending,
         scope: v.scope, slot: v.slot, outer: NO_LOCAL, tdz: v.tdz, esm_idx: v.esm_idx, number: v.number,
     }
+}
+
+priv fn make_later_bind(mut c: Compiler, v: LocalVar) -> LaterBind {
+    let bname: str = c.facts.text(v.number).to_owned()
+    let name_id: u32 = intern_later_name(mut c, bname)
+    let bflags: u8 = (if v.is_cell { LB_CELL } else { 0u8 })
+        | (if v.is_const { LB_CONST } else { 0u8 })
+        | (if v.pending { LB_PENDING } else { 0u8 })
+        | (if v.const_val.is_some() { LB_HAS_CONST_VAL } else { 0u8 })
+    let cv: u64 = v.const_val ?? VAL_TDZ
+    LaterBind { name_id, scope: v.scope, reg: v.reg, slot: v.slot, tdz: v.tdz, flags: bflags, const_val: cv }
 }
 
 /// Re-parse and compile deferred function `f` from its source slice inside `src`, returning a self-contained
@@ -345,7 +471,7 @@ priv fn compile_later_slice(src: str, f: LaterFn, mut unit: KeptUnit, sip_key: s
         computed_accessors: unit.computed_accessors,
         uses_super: unit.uses_super,
         shared_brands: [],
-        script: NAMES_OF_SCRIPT,
+        script: unit.script,
         module_url: unit.module_url.clone(),
         defers: unit.defers,
         later: std.mem.take(mut unit.later),
@@ -355,6 +481,13 @@ priv fn compile_later_slice(src: str, f: LaterFn, mut unit: KeptUnit, sip_key: s
     defer {
         unit.later = std.mem.take(mut c.later)
         unit.bind_names = std.mem.take(mut c.later_names)
+    }
+
+    if !f.around_vars.is_empty() {
+        c.around_vars = Vec.with_capacity(f.around_vars.len())
+        for av in f.around_vars {
+            c.around_vars.push((av.0.to_u64(), c.later_names[av.1.to_u64()].clone()))
+        }
     }
 
     let around: FuncComp = new_around_comp(sip_key, f.binds.len())
@@ -405,26 +538,76 @@ priv fn load_deferring(mut vm: Vm, name: str, src: str, import_ok: bool, mode: S
         make_code_room(mut vm)
     }
     let limits: CompileLimits = deferred_limits(vm)
-    let src_len: u64 = src.len()
     let parsed: Result<Ast, JsError> = try parse_within(src, limits, false, false, import_ok, mode, true, false, [], true)
     if parsed.is_err() && is_interrupted(vm) { fail js_runtime_err(vm.interrupt_msg) }
     let ast: Ast = parsed?
+    compile_deferring_ast(mut vm, name, src, move ast, limits, mode, NAMES_OF_SCRIPT, false)?
+}
+
+/// Compile a large uncached `CODE_SCRIPT` with deferred plain and arrow functions.
+priv fn load_deferring_script(mut vm: Vm, name: str, src: str, is_async: bool, import_ok: bool, mode: ScriptMode) -> ModuleBytecode fails { JsError } {
+    if is_interrupted(vm) { fail js_runtime_err(vm.interrupt_msg) }
+    if vm.deadline_ns > 0u64 && std.perf.now_ns() > vm.deadline_ns { fail JsError.TimeoutExceeded { limit_ms: vm.deadline_ms } }
+    if is_idle(vm) {
+        tidy(mut vm)
+        make_code_room(mut vm)
+    }
+    let limits: CompileLimits = deferred_limits(vm)
+    let parsed: Result<Ast, JsError> = try parse_within(src, limits, is_async || name.ends_with(".mjs"), false, import_ok, mode, false, false, [], true)
+    if parsed.is_err() && is_interrupted(vm) { fail js_runtime_err(vm.interrupt_msg) }
+    let ast: Ast = parsed?
+    compile_deferring_ast(mut vm, name, src, move ast, limits, mode, NAMES_LOCAL, is_async)?
+}
+
+/// Shared deferred compilation pipeline for already-parsed ASTs (`CODE_VM_SCRIPT`, `CODE_SCRIPT`,
+/// indirect `eval`, direct `eval`, and `new Function`). Validates early errors eagerly, optionally
+/// reuses pre-scanned `SourceFacts`, checks global declarations when requested, and falls back to
+/// eager compilation under tight `vm.memory_limit`.
+priv fn compile_deferring_ast(
+    mut vm: Vm,
+    name: str,
+    src: str,
+    move ast: Ast,
+    limits: CompileLimits,
+    mode: ScriptMode,
+    script: u8,
+    top_async: bool,
+    around: [Around] = [],
+    move pre_facts: Option<(SourceFacts, u32)> = .None,
+    check_global: bool = false,
+    sup_home: bool = false,
+    sup_ctor: bool = false,
+    forbid_arguments: bool = false,
+    skip_outer_defer: bool = false,
+) -> ModuleBytecode fails { JsError } {
+    if is_interrupted(vm) { fail js_runtime_err(vm.interrupt_msg) }
+    if vm.deadline_ns > 0u64 && std.perf.now_ns() > vm.deadline_ns { fail JsError.TimeoutExceeded { limit_ms: vm.deadline_ms } }
+    let src_len: u64 = src.len()
 
     // Under a tight memory limit, fall back to eager compilation if retaining the compact unit would not fit.
     let keep_est: u64 = unit_keep_estimate(src_len, mode.track)
     if vm.memory_limit > 0u64 && (vm.memory_used > vm.memory_limit || keep_est > vm.memory_limit - vm.memory_used) {
-        let eager: Result<(ModuleBytecode, Ast), JsError> = try compile_ast_with_ast(name, move ast, vm.sip_key, false, limits, NAMES_OF_SCRIPT)
+        let eager: Result<(ModuleBytecode, Compiler), JsError> = match move pre_facts {
+            .Some(pf) => try compile_keeping_with_facts(name, move ast, vm.sip_key, top_async, limits, script, false, around, move pf.0, pf.1),
+            .None => try compile_keeping(name, move ast, vm.sip_key, top_async, limits, script, false, around),
+        }
         if eager.is_err() && is_interrupted(vm) { fail js_runtime_err(vm.interrupt_msg) }
-        return eager?.0
+        let (em, ec): (ModuleBytecode, Compiler) = eager?
+        if check_global { check_global_declarations_with_vars(mut vm, ec.ast, script, ec.facts.fns[0u64].vars.view_of())? }
+        return em
     }
 
-    let valid: Result<(), JsError> = try validate_early_errors(ast, limits, vm.sip_key, vm.interrupt_fn, vm.interrupt_arg)
+    let valid: Result<(), JsError> = try validate_early_errors(ast, limits, vm.sip_key, vm.interrupt_fn, vm.interrupt_arg, top_async, sup_home, sup_ctor, forbid_arguments)
     if valid.is_err() && is_interrupted(vm) { fail js_runtime_err(vm.interrupt_msg) }
     valid?
 
-    let compiled: Result<(ModuleBytecode, Compiler), JsError> = try compile_keeping(name, move ast, vm.sip_key, false, limits, NAMES_OF_SCRIPT, true)
+    let compiled: Result<(ModuleBytecode, Compiler), JsError> = match move pre_facts {
+        .Some(pf) => try compile_keeping_with_facts(name, move ast, vm.sip_key, top_async, limits, script, true, around, move pf.0, pf.1, skip_outer_defer),
+        .None => try compile_keeping(name, move ast, vm.sip_key, top_async, limits, script, true, around, skip_outer_defer),
+    }
     if compiled.is_err() && is_interrupted(vm) { fail js_runtime_err(vm.interrupt_msg) }
     let (m, c): (ModuleBytecode, Compiler) = compiled?
+    if check_global { check_global_declarations_with_vars(mut vm, c.ast, script, c.facts.fns[0u64].vars.view_of())? }
     if c.later.is_empty() { return m }
 
     let acc_pairs: Vec<(str, u32)> = Vec.with_capacity(c.accessor_names.len())
@@ -435,6 +618,7 @@ priv fn load_deferring(mut vm: Vm, name: str, src: str, import_ok: bool, mode: S
         src_len,
         module_url: std.mem.take(mut c.module_url),
         mode,
+        script,
         next_scope: c.next_scope,
         own_math: c.ast.own_math,
         uses_super: c.uses_super,
@@ -455,7 +639,7 @@ priv fn load_deferring(mut vm: Vm, name: str, src: str, import_ok: bool, mode: S
         if room is .Err(JsError.MemoryLimitExceeded { .. }) {
             // Compact unit did not fit after GC: fall back to eager compilation of the already-parsed AST.
             c.ast.src = std.mem.take(mut m.source)
-            let eager: Result<(ModuleBytecode, Ast), JsError> = try compile_ast_with_ast(name, move c.ast, vm.sip_key, false, limits, NAMES_OF_SCRIPT)
+            let eager: Result<(ModuleBytecode, Ast), JsError> = try compile_ast_with_ast(name, move c.ast, vm.sip_key, top_async, limits, script, around)
             if eager.is_err() && is_interrupted(vm) { fail js_runtime_err(vm.interrupt_msg) }
             return eager?.0
         }
@@ -489,7 +673,7 @@ priv fn compile_deferred(mut vm: Vm, at: u64) fails { JsError } {
     let saved_later_len: u64 = u.later.len()
     let saved_names_len: u64 = u.bind_names.len()
     let saved_next_scope: u32 = u.next_scope
-    let empty_fn: LaterFn = LaterFn { name: "", start: 0u32, end: 0u32, param_start: 0u32, flags: 0u8, captures: 0u8, sup: NO_SUPER, fn_sup: NO_SUPER, binds: [] }
+    let empty_fn: LaterFn = LaterFn { name: "", start: 0u32, end: 0u32, param_start: 0u32, flags: 0u8, captures: 0u8, sup: NO_SUPER, fn_sup: NO_SUPER, binds: [], around_vars: [] }
     let f: LaterFn = std.mem.replace(mut u.later[later_idx], move empty_fn)
     let committed: bool = false
     let new_deferred: u32 = 0u32
