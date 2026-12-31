@@ -1,10 +1,11 @@
 namespace bloodjs
 
 // A JS product rounds to a Number before a following addition, even if
-// the only eventual observer is ToInt32. Keep it out of fused operations.
+// the only eventual observer is ToInt32. Blood emits strict IEEE-754 fmul
+// without FP contraction, so inlining preserves exact rounding.
 priv const FACTORY_PRODUCT: str = """
 
-    @inline(never)
+    @inline(always)
     priv fn factory_product(x: f64, y: f64) -> f64 { x * y }
 
 """
@@ -18,7 +19,12 @@ priv fn factory_locals(mut g: ScalarEmitter, scan: AotScan, f: u64) fails { JsEr
         // JS arguments are local copies. A var initializer can also write
         // the parameter itself before the returned function captures it.
         if b.kind == .Parameter {
-            g.source.push(if g.dense.whole.vars.contains(id) { "    let v$id: i64 = input$id\n" } else { "    let v$id: f64 = input$id\n" })
+            if g.dense.whole.vars.contains(id) {
+                let init = if g.recursion.active { "input$id" } else { "input$id.to_i64()" }
+                g.source.push("    let v$id: i64 = $init\n")
+            } else {
+                g.source.push("    let v$id: f64 = input$id\n")
+            }
             let _ = g.open.insert(id)
             let _ = g.ready.insert(id)
         }
@@ -39,7 +45,7 @@ priv fn factory_locals(mut g: ScalarEmitter, scan: AotScan, f: u64) fails { JsEr
         }
     }
     if g.dense.transfer_src is .Some(src) && scan.bindings[src].owner == f && g.dense.lengths.lookup(src) is .Some(capacity) {
-        let element = if g.dense.whole.arrays.contains(src) { "i64" } else { "f64" }
+        let element = if g.dense.whole.bytes.contains(src) { "u8" } else if g.dense.whole.arrays.contains(src) { "i64" } else { "f64" }
         g.source.push("    let a$src: Vec<$element> = Vec.with_capacity($capacity)\n")
     }
 }
@@ -55,6 +61,236 @@ priv fn factory_parameters(scan: AotScan, f: u64) -> Vec<str> {
     args
 }
 
+// Conservative upper bound on |x| for finite f64 expressions inside factory
+// bodies. Below 2^62 (half of 2^63), f64.to_i64() never overflows and its low
+// 32 bits match JS ToInt32 identically (both truncate toward zero).
+priv const FACTORY_I64_SAFE_BOUND: f64 = 4611686018427387904.0
+
+priv fn factory_signed_literal(ast: Ast, id: u32) -> Option<f64> {
+    if id == NO_NODE { return .None }
+    match ast.exprs[id.to_u64()] {
+        .Unary { op: .Pos, arg } => flow_literal(ast, arg),
+        .Unary { op: .Neg, arg } => {
+            let .Some(v) = flow_literal(ast, arg) else { return .None }
+            .Some(-v)
+        },
+        _ => flow_literal(ast, id),
+    }
+}
+
+priv fn factory_is_exact_i32_lit(ast: Ast, id: u32) -> bool {
+    let .Some(v) = factory_signed_literal(ast, id) else { return false }
+    v.is_finite() && v.to_bits() != 0x8000000000000000u64
+        && v.trunc() == v && v >= -2147483648.0 && v <= 2147483647.0
+}
+
+priv fn factory_param_is_i32_lit(ast: Ast, scan: AotScan, f: u64, param: u64) -> bool {
+    let maker: Option<u64> = .None
+    let param_idx: u64 = 0
+    let arity: u64 = 0
+    let found_param = false
+    for id in 0..scan.bindings.len() {
+        let b = scan.bindings[id]
+        if b.target == .Some(f) { maker = .Some(id) }
+        if b.owner == f && b.kind == .Parameter {
+            if id == param {
+                param_idx = arity
+                found_param = true
+            }
+            arity += 1
+        }
+    }
+    let .Some(maker_b) = maker else { return false }
+    if !found_param { return false }
+    let calls: u64 = 0
+    for expr in ast.exprs {
+        let .Call { callee, args } = expr else { continue }
+        if scan.uses.lookup(callee) != .Some(maker_b) { continue }
+        calls += 1
+        if args.len() != arity || !factory_is_exact_i32_lit(ast, args[param_idx]) { return false }
+    }
+    calls > 0
+}
+
+priv fn factory_is_i32_expr(ast: Ast, scan: AotScan, i32_vars: Set<u64>, id: u32, depth: u64) -> bool {
+    if id == NO_NODE || depth >= 48 { return false }
+    if factory_is_exact_i32_lit(ast, id) { return true }
+    match ast.exprs[id.to_u64()] {
+        .Ident { .. } => scan.uses.lookup(id) is .Some(b) && i32_vars.contains(b),
+        .Unary { op: .BitNot, .. } => true,
+        .Unary { op: .Pos, arg } => factory_is_i32_expr(ast, scan, i32_vars, arg, depth + 1),
+        .Binary { op, right, .. } if flow_bitwise(op) => {
+            if op != .UShr { return true }
+            factory_signed_literal(ast, right) is .Some(v) && (aot_const_i32(v) & 31i32) >= 1i32
+        },
+        .Call { .. } if helper_math_unbound(ast, scan, id) is .Some(.Imul { .. }) => true,
+        .Cond { cons, alt, .. } =>
+            factory_is_i32_expr(ast, scan, i32_vars, cons, depth + 1)
+                && factory_is_i32_expr(ast, scan, i32_vars, alt, depth + 1),
+        .Assign { op: .Assign, left, right } =>
+            scan.uses.lookup(left) is .Some(b) && i32_vars.contains(b)
+                && factory_is_i32_expr(ast, scan, i32_vars, right, depth + 1),
+        _ => false,
+    }
+}
+
+priv fn factory_i32_vars(ast: Ast, scan: AotScan, f: u64, inner: u64, stmts: [u32], step: u32) -> Set<u64> {
+    let i32_vars: Set<u64> = Set.new()
+    for id in 0..scan.bindings.len() {
+        let b = scan.bindings[id]
+        if b.owner != f && b.owner != inner { continue }
+        if b.name.starts_with(TMP_PREFIX) || b.kind == .Function { continue }
+        if b.kind == .Parameter {
+            if b.owner == f && factory_param_is_i32_lit(ast, scan, f, id) {
+                let _ = i32_vars.insert(id)
+            }
+        } else {
+            let _ = i32_vars.insert(id)
+        }
+    }
+    if i32_vars.is_empty() { return i32_vars }
+    let writes: Vec<(u64, u32)> = []
+    let counts: Map<u64, u64> = Map.new()
+    let todo: Vec<Part> = [own_stmt(step)]
+    for i in 0..(stmts.len() - 1) { todo.push(own_stmt(stmts[i])) }
+    while todo.try_pop() is .Some(at) {
+        if at.is_stmt {
+            if ast.stmts[at.id.to_u64()] is .VarDecl { kind, items, .. } {
+                if scan.declarations.get_view(at.id) is .Some(ids) {
+                    for i in 0..items.len() {
+                        let init = items[i].init
+                        if init == NO_NODE { continue }
+                        let b = ids[i]
+                        writes.push((b, init))
+                        if kind == .Var { counts.insert(b, (counts.lookup(b) ?? 0) + 1) }
+                    }
+                }
+            }
+        } else if ast.exprs[at.id.to_u64()] is .Assign { op: .Assign, left, right } {
+            if scan.uses.lookup(left) is .Some(b) {
+                writes.push((b, right))
+                counts.insert(b, (counts.lookup(b) ?? 0) + 1)
+            }
+        }
+        push_below(ast, at, mut todo)
+    }
+    for b in i32_vars.items_view().to_vec() {
+        if (counts.lookup(b) ?? 0) != scan.bindings[b].writes {
+            let _ = i32_vars.remove(b)
+        }
+    }
+    while true {
+        let changed = false
+        for pair in writes {
+            if i32_vars.contains(pair.0) && !factory_is_i32_expr(ast, scan, i32_vars, pair.1, 0) {
+                let _ = i32_vars.remove(pair.0)
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    i32_vars
+}
+
+priv fn factory_populate_whole(mut g: ScalarEmitter, ast: Ast, scan: AotScan, stmts: [u32], step: u32, i32_vars: Set<u64>) {
+    for b in i32_vars.items_view() { let _ = g.dense.whole.vars.insert(b) }
+    let todo: Vec<Part> = [own_stmt(step)]
+    for i in 0..(stmts.len() - 1) { todo.push(own_stmt(stmts[i])) }
+    while todo.try_pop() is .Some(at) {
+        if !at.is_stmt && factory_is_i32_expr(ast, scan, i32_vars, at.id, 0) {
+            let _ = g.dense.whole.exprs.insert(at.id)
+            let _ = g.dense.whole.exact.insert(at.id)
+            g.dense.whole.spans.insert(at.id, Span { lo: -2147483648, hi: 2147483647 })
+            if ast.exprs[at.id.to_u64()] is .Unary { op: .Neg | .Pos, arg } && flow_literal(ast, arg).is_some() {
+                let _ = g.dense.whole.exprs.insert(arg)
+            }
+        }
+        push_below(ast, at, mut todo)
+    }
+}
+
+priv fn factory_i64_safe(g: ScalarEmitter, ast: Ast, facts: AotScan, id: u32, depth: u64) -> bool {
+    factory_abs_bound(g, ast, facts, id, depth) is .Some(bound) && bound <= FACTORY_I64_SAFE_BOUND
+}
+
+priv fn factory_abs_bound(g: ScalarEmitter, ast: Ast, facts: AotScan, id: u32, depth: u64) -> Option<f64> {
+    if id == NO_NODE || depth >= 48 { return .None }
+    if flow_literal(ast, id) is .Some(v) {
+        if !v.is_finite() { return .None }
+        let mag = v.abs()
+        return if mag <= FACTORY_I64_SAFE_BOUND { .Some(mag) } else { .None }
+    }
+    match ast.exprs[id.to_u64()] {
+        .Ident { .. } => {
+            if facts.uses.lookup(id) is .Some(b) && g.factories.i32_vars.contains(b) {
+                return .Some(2147483648.0)
+            }
+            .None
+        },
+        .Unary { op: .Pos | .Neg, arg } => factory_abs_bound(g, ast, facts, arg, depth + 1),
+        .Unary { op: .BitNot, .. } => .Some(2147483648.0),
+        .Binary { op, left, right } if flow_bitwise(op) => {
+            if op == .UShr { return .Some(4294967295.0) }
+            if op == .BitAnd {
+                let top = 2147483648.0
+                for operand in [left, right] {
+                    if flow_literal(ast, operand) is .Some(mask) && mask >= 0.0 && mask <= 2147483647.0 && mask.trunc() == mask {
+                        if mask < top { top = mask }
+                    }
+                }
+                return .Some(top)
+            }
+            .Some(2147483648.0)
+        },
+        .Call { .. } if g.fresh && helper_math_unbound(ast, facts, id) is .Some(.Imul { .. }) => .Some(2147483648.0),
+        .Binary { op: .Add | .Sub, left, right } => {
+            let .Some(a) = factory_abs_bound(g, ast, facts, left, depth + 1) else { return .None }
+            let .Some(b) = factory_abs_bound(g, ast, facts, right, depth + 1) else { return .None }
+            let bound = (a + b) * 1.0001
+            if bound.is_finite() && bound <= FACTORY_I64_SAFE_BOUND { .Some(bound) } else { .None }
+        },
+        .Binary { op: .Mul, left, right } => {
+            let .Some(a) = factory_abs_bound(g, ast, facts, left, depth + 1) else { return .None }
+            let .Some(b) = factory_abs_bound(g, ast, facts, right, depth + 1) else { return .None }
+            let bound = (a * b) * 1.0001
+            if bound.is_finite() && bound <= FACTORY_I64_SAFE_BOUND { .Some(bound) } else { .None }
+        },
+        .Cond { cons, alt, .. } => {
+            let .Some(a) = factory_abs_bound(g, ast, facts, cons, depth + 1) else { return .None }
+            let .Some(b) = factory_abs_bound(g, ast, facts, alt, depth + 1) else { return .None }
+            .Some(if a > b { a } else { b })
+        },
+        .Assign { op: .Assign, right, .. } => factory_abs_bound(g, ast, facts, right, depth + 1),
+        _ => .None,
+    }
+}
+
+priv fn factory_emit_writebacks(mut g: ScalarEmitter) {
+    for pair in g.factories.cell_writebacks {
+        g.source.push("    cell${pair.0} = v${pair.1}.to_i32()\n")
+    }
+}
+
+priv fn factory_return_u32(mut g: ScalarEmitter, ast: Ast, facts: AotScan, arg: u32) -> str fails { JsError } {
+    if arg == NO_NODE { fail aot_err("missing natural return expression") }
+    match ast.exprs[arg.to_u64()] {
+        .Binary { op: .UShr, left, right } => {
+            let a = flow_bits(mut g, ast, facts, left, 1)?
+            let b = flow_bits(mut g, ast, facts, right, 1)?
+            return flow_bit_op(.UShr, a, b)?
+        },
+        .Binary { op: .BitAnd, .. } => {
+            return "${flow_bits(mut g, ast, facts, arg, 0)?}.to_u32()"
+        },
+        _ => {},
+    }
+    if g.dense.whole.exprs.contains(arg) {
+        return "(${whole_expr(mut g, ast, facts, arg, 0)?}).to_u32()"
+    }
+    let value = scalar_expr(mut g, ast, facts, arg, 0)?
+    "(${value}).to_u32()"
+}
+
 // Generate one pair of functions per declaration and method, independent
 // of how often either is called. The creator copies its initialized captures
 // out once; the step borrows those exact cells, including on early returns.
@@ -67,11 +303,20 @@ priv fn factory_helpers(mut caller: ScalarEmitter, ast: Ast, scan: AotScan, f: u
     let inner = nested[0]
     let captures = scan.functions[inner].free
     if captures.is_empty() || captures.len() > 8 { fail aot_err("unsupported factory environment") }
+    let i32_vars = factory_i32_vars(ast, scan, f, inner, stmts, step)
+    let i32_cells: u8 = 0u8
+    for i in 0..captures.len() {
+        if i32_vars.contains(captures[i]) { i32_cells = i32_cells | (1u8 << i.to_u8()) }
+    }
+    let natural = word_natural(ast, scan, step)
     let g = ScalarEmitter { fresh: true, calls: Map.new(), ready: Set.new(), source: "", entry: 0,
-        factories: FactorySites { active: true } }
+        factories: FactorySites { active: true, in_body: true, i32_vars: i32_vars.clone() } }
+    factory_populate_whole(mut g, ast, scan, stmts, step, i32_vars)
     let args = factory_parameters(scan, f)
     let arity = args.len()
-    for i in 0..captures.len() { args.push("mut out$i: f64") }
+    for i in 0..captures.len() {
+        args.push(if factory_cell_is_i32(i32_cells, i) { "mut out$i: i32" } else { "mut out$i: f64" })
+    }
     if args.len() > 16 { fail aot_err("large factory signature") }
     let suffix = "${caller.factories.entry}_$f"
     g.source.push("\npriv fn create_$suffix(${std.text.join(args, ", ")}) {\n")
@@ -84,29 +329,47 @@ priv fn factory_helpers(mut caller: ScalarEmitter, ast: Ast, scan: AotScan, f: u
     for i in 0..captures.len() {
         let b = captures[i]
         if scan.bindings[b].owner != f || !g.ready.contains(b) { fail aot_err("uninitialized factory capture") }
-        g.source.push("    out$i = v$b\n")
+        if factory_cell_is_i32(i32_cells, i) {
+            g.source.push("    out$i = v$b.to_i32()\n")
+        } else {
+            g.source.push("    out$i = v$b\n")
+        }
     }
     g.source.push("}\n")
     g.ready.clear()
     g.open.clear()
     let inputs = factory_parameters(scan, inner)
     let step_arity = inputs.len()
-    for b in captures {
-        inputs.push("mut v$b: f64")
+    for i in 0..captures.len() {
+        let b = captures[i]
+        if factory_cell_is_i32(i32_cells, i) {
+            inputs.push("mut cell$i: i32")
+        } else {
+            inputs.push("mut v$b: f64")
+        }
         let _ = g.ready.insert(b)
         if scan.bindings[b].kind != .Const { let _ = g.open.insert(b) }
     }
     if inputs.len() > 16 { fail aot_err("large closure signature") }
-    g.source.push("\npriv fn invoke_$suffix(${std.text.join(inputs, ", ")}) -> f64 {\n")
+    let ret_ty = if natural { "u32" } else { "f64" }
+    g.factories.returning_u32 = natural
+    g.source.push("\n@inline\npriv fn invoke_$suffix(${std.text.join(inputs, ", ")}) -> $ret_ty {\n")
+    for i in 0..captures.len() {
+        let b = captures[i]
+        if factory_cell_is_i32(i32_cells, i) {
+            g.source.push("    let v$b: i64 = cell$i.to_i64()\n")
+            if scan.bindings[b].kind != .Const { g.factories.cell_writebacks.push((i, b)) }
+        }
+    }
     factory_locals(mut g, scan, inner)?
     if flow_statement(mut g, ast, scan, step, 0)? { fail aot_err("missing closure result") }
     g.source.push("}\n")
     caller.remainder = caller.remainder || g.remainder
     caller.factories.helpers.push(g.source)
-    FactorySite { factory: f, cells: captures.len(), local: 0, arity, step_arity, natural: word_natural(ast, scan, step) }
+    FactorySite { factory: f, cells: captures.len(), local: 0, arity, step_arity, natural, i32_cells }
 }
 
-priv fn factory_call(mut g: ScalarEmitter, ast: Ast, scan: AotScan, id: u32, depth: u64) -> str fails { JsError } {
+priv fn factory_call_raw(mut g: ScalarEmitter, ast: Ast, scan: AotScan, id: u32, depth: u64) -> str fails { JsError } {
     let start = g.factories.starts.contains(id)
     let found = if start { g.factories.starts.lookup(id) } else { g.factories.steps.lookup(id) }
     let .Some(site) = found else { fail aot_err("unresolved factory site") }
@@ -121,4 +384,12 @@ priv fn factory_call(mut g: ScalarEmitter, ast: Ast, scan: AotScan, id: u32, dep
     for j in 0..site.cells { values.push("mut cell${site.local}_$j") }
     let op = if start { "create" } else { "invoke" }
     "${op}_${g.factories.entry}_${site.factory}(${std.text.join(values, ", ")})"
+}
+
+priv fn factory_call(mut g: ScalarEmitter, ast: Ast, scan: AotScan, id: u32, depth: u64) -> str fails { JsError } {
+    let call = factory_call_raw(mut g, ast, scan, id, depth)?
+    if !g.factories.starts.contains(id) && g.factories.steps.lookup(id) is .Some(site) && site.natural {
+        return "${call}.to_f64()"
+    }
+    call
 }

@@ -78,8 +78,20 @@ priv fn nested_helpers(mut ast: Ast, move plan: AotNested, call: u32, bounded: b
     }
     if !gen.caught.active && !trees {
         nested_whole_plan(mut gen, mut ast, mut scan, entry, reachable, calls, move inner_calls)
+        if bounded && gen.search.lengths.is_empty() {
+            nested_i64_plan(mut gen, ast, scan, entry, reachable, calls)
+        }
+    }
+    if !gen.search.lengths.is_empty() && (!gen.search.bitsets.is_empty() || gen.search.i64_mode) {
+        search_emit_unit(mut gen, ast, scan, entry, calls)?
+        gen.ready.clear()
+        return gen
     }
     for f in reachable.items_view() {
+        if gen.nested_i64.contains(f) {
+            nested_i64_emit_fn(mut gen, ast, scan, f)?
+            continue
+        }
         let id = scan.functions[f].body
         gen.ready.clear()
         gen.open.clear()
@@ -362,4 +374,1212 @@ priv fn nested_whole_plan(mut g: ScalarEmitter, mut ast: Ast, mut scan: AotScan,
     }
     whole_plan_nested(mut p, ast, scan, reachable, entry, move search_arrays)
     g.dense = move p
+}
+
+// Integer sentinel-ABI lowering for bounded direct self-recursive numeric
+// nested helpers. When every external argument and capture is proven to be an
+// exact non-negative-zero integer and every intermediate and return value stays
+// strictly within [-2^53 + 1, 2^53 - 1] across all depth <= NESTED_DEPTH,
+// lowering the helper to `(i64..., remaining: u64) -> i64` with a sentinel
+// depth result eliminates f64 conversions, per-call error-effect checks, and
+// enables tail-call optimization on terminal self-calls while preserving exact
+// JS evaluation order, numeric semantics, and depth-limit failure behavior.
+
+priv const NESTED_I64_SAFE_MAX: i64 = 9007199254740991
+priv const NESTED_I64_ENTRY_MAX: i64 = 1000000000
+priv const NESTED_I64_CONST_MAX: i64 = 1000000
+priv const NESTED_I64_MUL_MAX: i64 = 16
+priv const NESTED_I64_SENTINEL_STR: str = "(-4611686018427387904i64)"
+
+priv fn ni64_abs(v: i64) -> i64 { if v < 0 { -v } else { v } }
+
+priv fn ni64_lit(v: i64) -> str { if v < 0 { "(${v}i64)" } else { "${v}i64" } }
+
+priv fn ni64_span_max_abs(sp: Span) -> i64 { std.num.max(ni64_abs(sp.lo), ni64_abs(sp.hi)) }
+
+priv fn ni64_safe_add(a: i64, b: i64) -> Option<i64> {
+    if a < 0 || b < 0 || a > NESTED_I64_SAFE_MAX - b { return .None }
+    .Some(a + b)
+}
+
+priv fn ni64_safe_mul(a: i64, b: i64) -> Option<i64> {
+    if a < 0 || b < 0 { return .None }
+    if a == 0 || b == 0 { return .Some(0) }
+    if a > NESTED_I64_SAFE_MAX / b { return .None }
+    .Some(a * b)
+}
+
+// Exact non-negative-zero integer constant literal (including unary - on nonzero literal).
+priv fn ni64_const(ast: Ast, id: u32, max_abs: i64) -> Option<i64> {
+    if id == NO_NODE { return .None }
+    match ast.exprs[id.to_u64()] {
+        .Int { val } => {
+            let v = val.to_i64()
+            if ni64_abs(v) <= max_abs { .Some(v) } else { .None }
+        },
+        .Num { val } => {
+            if val.to_bits() != 0x8000000000000000u64 && val.is_finite()
+                && val.trunc() == val && val.abs() <= max_abs.to_f64() {
+                .Some(val.to_i64())
+            } else { .None }
+        },
+        .Unary { op: .Pos, arg } => ni64_const(ast, arg, max_abs),
+        .Unary { op: .Neg, arg } => {
+            let .Some(val) = flow_literal(ast, arg) else { return .None }
+            if val != 0.0 && val.is_finite() && val.trunc() == val && val.abs() <= max_abs.to_f64() {
+                .Some((-val).to_i64())
+            } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn ni64_pos_mul_const(ast: Ast, id: u32) -> Option<i64> {
+    let .Some(v) = ni64_const(ast, id, NESTED_I64_MUL_MAX) else { return .None }
+    if v >= 1 && v <= NESTED_I64_MUL_MAX { .Some(v) } else { .None }
+}
+
+priv fn ni64_collect_inits(ast: Ast, scan: AotScan) -> Map<u64, u32> {
+    let inits: Map<u64, u32> = Map.new()
+    for sid in scan.declarations.keys_view() {
+        if sid.to_u64() >= ast.stmts.len() { continue }
+        let .VarDecl { items, .. } = ast.stmts[sid.to_u64()] else { continue }
+        let .Some(ids) = scan.declarations.get_view(sid) else { continue }
+        for i in 0..items.len() {
+            let b = scan.bindings[ids[i]]
+            if b.kind is .Var | .Let | .Const
+                && b.writes <= (if b.kind == .Var { 1 } else { 0 })
+                && items[i].init != NO_NODE {
+                inits.insert(ids[i], items[i].init)
+            }
+        }
+    }
+    inits
+}
+
+// Prove an external argument or capture initializer evaluates to an exact
+// non-negative-zero integer within [-NESTED_I64_ENTRY_MAX, NESTED_I64_ENTRY_MAX].
+priv fn ni64_ext_span(g: ScalarEmitter, ast: Ast, scan: AotScan, inits: Map<u64, u32>, id: u32, depth: u64) -> Option<Span> {
+    if id == NO_NODE || depth >= 48 { return .None }
+    if ni64_const(ast, id, NESTED_I64_ENTRY_MAX) is .Some(v) {
+        return .Some(Span { lo: v, hi: v })
+    }
+    match ast.exprs[id.to_u64()] {
+        .Ident { .. } => {
+            let .Some(b) = scan.uses.lookup(id) else { return .None }
+            if inits.lookup(b) is .Some(init) {
+                return ni64_ext_span(g, ast, scan, inits, init, depth + 1)
+            }
+            if g.dense.whole.exact.contains(id) && whole_span(g.dense.whole, id) is .Some(sp)
+                && ni64_span_max_abs(sp) <= NESTED_I64_ENTRY_MAX {
+                return .Some(sp)
+            }
+            .None
+        },
+        .Unary { op: .Pos, arg } => ni64_ext_span(g, ast, scan, inits, arg, depth + 1),
+        .Unary { op: .Neg, arg } => {
+            let .Some(sp) = ni64_ext_span(g, ast, scan, inits, arg, depth + 1) else { return .None }
+            // Never allow -0.0 when operand can be zero.
+            if sp.lo > 0 || sp.hi < 0 {
+                let res = Span { lo: -sp.hi, hi: -sp.lo }
+                if ni64_span_max_abs(res) <= NESTED_I64_ENTRY_MAX { return .Some(res) }
+            }
+            .None
+        },
+        .Binary { op, left, right } if op is .Add | .Sub => {
+            let .Some(a) = ni64_ext_span(g, ast, scan, inits, left, depth + 1) else { return .None }
+            let .Some(b) = ni64_ext_span(g, ast, scan, inits, right, depth + 1) else { return .None }
+            let .Some(res) = span_binary(op, .Some(a), .Some(b)) else { return .None }
+            if ni64_span_max_abs(res) <= NESTED_I64_ENTRY_MAX { .Some(res) } else { .None }
+        },
+        .Binary { op: .Mul, left, right } => {
+            let .Some(a) = ni64_ext_span(g, ast, scan, inits, left, depth + 1) else { return .None }
+            let .Some(b) = ni64_ext_span(g, ast, scan, inits, right, depth + 1) else { return .None }
+            // Product can be -0.0 iff one side can be 0 while the other can be negative.
+            if !(a.lo > 0 || a.hi < 0 || b.lo >= 0) || !(b.lo > 0 || b.hi < 0 || a.lo >= 0) { return .None }
+            let .Some(res) = span_binary(.Mul, .Some(a), .Some(b)) else { return .None }
+            if ni64_span_max_abs(res) <= NESTED_I64_ENTRY_MAX { .Some(res) } else { .None }
+        },
+        .Binary { op, left, right } if flow_bitwise(op) => {
+            let a = ni64_ext_span(g, ast, scan, inits, left, depth + 1)
+            let b = ni64_ext_span(g, ast, scan, inits, right, depth + 1)
+            let .Some(res) = span_binary(op, a, b) else { return .None }
+            if ni64_span_max_abs(res) <= NESTED_I64_ENTRY_MAX { .Some(res) } else { .None }
+        },
+        .Cond { cons, alt, .. } => {
+            let .Some(a) = ni64_ext_span(g, ast, scan, inits, cons, depth + 1) else { return .None }
+            let .Some(b) = ni64_ext_span(g, ast, scan, inits, alt, depth + 1) else { return .None }
+            .Some(span_hull(a, b))
+        },
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+priv struct NI64Growth {
+    p_coef: i64
+    r_coef: i64
+    add: i64
+    sum_pr: i64
+}
+
+priv struct NI64BodyWalk {
+    owner: u64
+    params: Vec<u64>
+    captures: Map<u64, i64>
+    locals: Map<u64, NI64Growth> = Map.new()
+    has_nested_call: bool = false
+    arg_max_p: i64 = 0
+    arg_max_r: i64 = 0
+    arg_max_add: i64 = 0
+    ret_max_p: i64 = 0
+    ret_max_r: i64 = 0
+    ret_max_add: i64 = 0
+    base_max_p: i64 = 0
+    base_max_add: i64 = 0
+    has_base_ret: bool = false
+    expr_max_p: i64 = 0
+    expr_max_r: i64 = 0
+    expr_max_add: i64 = 0
+    max_sum_pr: i64 = 0
+    self_calls: Vec<u32> = []
+    failed: bool = false
+}
+
+priv fn ni64_observe_expr(mut w: NI64BodyWalk, gr: NI64Growth) {
+    w.expr_max_p = std.num.max(w.expr_max_p, gr.p_coef)
+    w.expr_max_r = std.num.max(w.expr_max_r, gr.r_coef)
+    w.expr_max_add = std.num.max(w.expr_max_add, gr.add)
+    w.max_sum_pr = std.num.max(w.max_sum_pr, gr.sum_pr)
+}
+
+priv fn ni64_growth_add(a: NI64Growth, b: NI64Growth) -> Option<NI64Growth> {
+    let .Some(p_coef) = ni64_safe_add(a.p_coef, b.p_coef) else { return .None }
+    let .Some(r_coef) = ni64_safe_add(a.r_coef, b.r_coef) else { return .None }
+    let .Some(add) = ni64_safe_add(a.add, b.add) else { return .None }
+    let .Some(sum_pr) = ni64_safe_add(a.sum_pr, b.sum_pr) else { return .None }
+    .Some(NI64Growth { p_coef, r_coef, add, sum_pr })
+}
+
+priv fn ni64_growth_mul(a: NI64Growth, c: i64) -> Option<NI64Growth> {
+    let .Some(p_coef) = ni64_safe_mul(a.p_coef, c) else { return .None }
+    let .Some(r_coef) = ni64_safe_mul(a.r_coef, c) else { return .None }
+    let .Some(add) = ni64_safe_mul(a.add, c) else { return .None }
+    let .Some(sum_pr) = ni64_safe_mul(a.sum_pr, c) else { return .None }
+    .Some(NI64Growth { p_coef, r_coef, add, sum_pr })
+}
+
+priv fn ni64_body_cond(mut w: NI64BodyWalk, g: ScalarEmitter, ast: Ast, scan: AotScan, id: u32, depth: u64) {
+    if w.failed || id == NO_NODE || depth >= 48 { w.failed = true; return }
+    match ast.exprs[id.to_u64()] {
+        .Unary { op: .Not, arg } => ni64_body_cond(mut w, g, ast, scan, arg, depth + 1),
+        .Binary { op, left, right } if op == .And || op == .Or => {
+            ni64_body_cond(mut w, g, ast, scan, left, depth + 1)
+            ni64_body_cond(mut w, g, ast, scan, right, depth + 1)
+        },
+        .Binary { op, left, right } if op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe => {
+            let _ = ni64_body_expr(mut w, g, ast, scan, left, false, depth + 1)
+            let _ = ni64_body_expr(mut w, g, ast, scan, right, false, depth + 1)
+        },
+        _ => { let _ = ni64_body_expr(mut w, g, ast, scan, id, false, depth + 1) },
+    }
+}
+
+priv fn ni64_body_expr(mut w: NI64BodyWalk, g: ScalarEmitter, ast: Ast, scan: AotScan, id: u32, in_call_arg: bool, depth: u64) -> NI64Growth {
+    let zero = NI64Growth { p_coef: 0, r_coef: 0, add: 0, sum_pr: 0 }
+    if w.failed || id == NO_NODE || depth >= 48 { w.failed = true; return zero }
+    if ni64_const(ast, id, NESTED_I64_CONST_MAX) is .Some(v) {
+        let gr = NI64Growth { p_coef: 0, r_coef: 0, add: ni64_abs(v), sum_pr: 0 }
+        ni64_observe_expr(mut w, gr)
+        return gr
+    }
+    let gr = match ast.exprs[id.to_u64()] {
+        .Ident { .. } => {
+            let .Some(b) = scan.uses.lookup(id) else { w.failed = true; return zero }
+            if w.params.contains(b) {
+                NI64Growth { p_coef: 1, r_coef: 0, add: 0, sum_pr: 1 }
+            } else if w.captures.lookup(b) is .Some(bound) {
+                NI64Growth { p_coef: 0, r_coef: 0, add: bound, sum_pr: 0 }
+            } else if w.locals.lookup(b) is .Some(loc) {
+                loc
+            } else {
+                w.failed = true
+                return zero
+            }
+        },
+        .Unary { op: .Pos, arg } => ni64_body_expr(mut w, g, ast, scan, arg, in_call_arg, depth + 1),
+        .Unary { op: .BitNot, arg } => {
+            let _ = ni64_body_expr(mut w, g, ast, scan, arg, in_call_arg, depth + 1)
+            NI64Growth { p_coef: 0, r_coef: 0, add: 2147483648, sum_pr: 0 }
+        },
+        .Binary { op, left, right } if flow_bitwise(op) => {
+            let _ = ni64_body_expr(mut w, g, ast, scan, left, in_call_arg, depth + 1)
+            let _ = ni64_body_expr(mut w, g, ast, scan, right, in_call_arg, depth + 1)
+            NI64Growth { p_coef: 0, r_coef: 0, add: if op == .UShr { 4294967295 } else { 2147483648 }, sum_pr: 0 }
+        },
+        .Binary { op, left, right } if op is .Add | .Sub => {
+            let a = ni64_body_expr(mut w, g, ast, scan, left, in_call_arg, depth + 1)
+            let b = ni64_body_expr(mut w, g, ast, scan, right, in_call_arg, depth + 1)
+            let .Some(sum) = ni64_growth_add(a, b) else { w.failed = true; return zero }
+            sum
+        },
+        .Binary { op: .Mul, left, right } => {
+            if ni64_pos_mul_const(ast, right) is .Some(c) {
+                let a = ni64_body_expr(mut w, g, ast, scan, left, in_call_arg, depth + 1)
+                let .Some(prod) = ni64_growth_mul(a, c) else { w.failed = true; return zero }
+                prod
+            } else if ni64_pos_mul_const(ast, left) is .Some(c) {
+                let b = ni64_body_expr(mut w, g, ast, scan, right, in_call_arg, depth + 1)
+                let .Some(prod) = ni64_growth_mul(b, c) else { w.failed = true; return zero }
+                prod
+            } else {
+                w.failed = true
+                return zero
+            }
+        },
+        .Cond { cond, cons, alt } => {
+            ni64_body_cond(mut w, g, ast, scan, cond, depth + 1)
+            let a = ni64_body_expr(mut w, g, ast, scan, cons, in_call_arg, depth + 1)
+            let b = ni64_body_expr(mut w, g, ast, scan, alt, in_call_arg, depth + 1)
+            NI64Growth {
+                p_coef: std.num.max(a.p_coef, b.p_coef),
+                r_coef: std.num.max(a.r_coef, b.r_coef),
+                add: std.num.max(a.add, b.add),
+                sum_pr: std.num.max(a.sum_pr, b.sum_pr),
+            }
+        },
+        .Call { args, .. } => {
+            if g.calls.lookup(id) != .Some(w.owner) || args.len() != w.params.len() {
+                w.failed = true
+                return zero
+            }
+            if in_call_arg { w.has_nested_call = true }
+            for arg in args {
+                let ag = ni64_body_expr(mut w, g, ast, scan, arg, true, depth + 1)
+                if ag.r_coef > 0 { w.has_nested_call = true }
+                w.arg_max_p = std.num.max(w.arg_max_p, ag.p_coef)
+                w.arg_max_r = std.num.max(w.arg_max_r, ag.r_coef)
+                w.arg_max_add = std.num.max(w.arg_max_add, ag.add)
+            }
+            w.self_calls.push(id)
+            NI64Growth { p_coef: 0, r_coef: 1, add: 0, sum_pr: 1 }
+        },
+        _ => {
+            w.failed = true
+            return zero
+        },
+    }
+    ni64_observe_expr(mut w, gr)
+    gr
+}
+
+priv fn ni64_body_return(mut w: NI64BodyWalk, g: ScalarEmitter, ast: Ast, scan: AotScan, id: u32, depth: u64) {
+    if w.failed || id == NO_NODE || depth >= 48 { w.failed = true; return }
+    if ast.exprs[id.to_u64()] is .Cond { cond, cons, alt } {
+        ni64_body_cond(mut w, g, ast, scan, cond, depth + 1)
+        ni64_body_return(mut w, g, ast, scan, cons, depth + 1)
+        ni64_body_return(mut w, g, ast, scan, alt, depth + 1)
+        return
+    }
+    let gr = ni64_body_expr(mut w, g, ast, scan, id, false, depth + 1)
+    if gr.r_coef == 0 {
+        w.has_base_ret = true
+        w.base_max_p = std.num.max(w.base_max_p, gr.p_coef)
+        w.base_max_add = std.num.max(w.base_max_add, gr.add)
+    } else {
+        w.ret_max_p = std.num.max(w.ret_max_p, gr.p_coef)
+        w.ret_max_r = std.num.max(w.ret_max_r, gr.r_coef)
+        w.ret_max_add = std.num.max(w.ret_max_add, gr.add)
+    }
+}
+
+priv fn ni64_body_stmts(mut w: NI64BodyWalk, g: ScalarEmitter, ast: Ast, scan: AotScan, stmts: [u32], depth: u64) -> bool {
+    if w.failed || depth > FLOW_MAX_DEPTH { w.failed = true; return false }
+    let falls = true
+    for sid in stmts {
+        if w.failed { return false }
+        if !falls { w.failed = true; return false }
+        falls = ni64_body_stmt(mut w, g, ast, scan, sid, depth)
+    }
+    falls
+}
+
+priv fn ni64_body_stmt(mut w: NI64BodyWalk, g: ScalarEmitter, ast: Ast, scan: AotScan, sid: u32, depth: u64) -> bool {
+    if w.failed || depth > FLOW_MAX_DEPTH { w.failed = true; return false }
+    match ast.stmts[sid.to_u64()] {
+        .Empty | .FuncDecl { .. } => true,
+        .Block { stmts } => ni64_body_stmts(mut w, g, ast, scan, stmts, depth + 1),
+        .VarDecl { items, .. } => {
+            let .Some(ids) = scan.declarations.get_view(sid) else { w.failed = true; return false }
+            for i in 0..items.len() {
+                let init = items[i].init
+                if init == NO_NODE { w.failed = true; return false }
+                let gr = ni64_body_expr(mut w, g, ast, scan, init, false, 0)
+                w.locals.insert(ids[i], gr)
+            }
+            true
+        },
+        .Return { arg } => {
+            ni64_body_return(mut w, g, ast, scan, arg, 0)
+            false
+        },
+        .If { cond, cons, alt } => {
+            ni64_body_cond(mut w, g, ast, scan, cond, 0)
+            let cons_falls = ni64_body_stmt(mut w, g, ast, scan, cons, depth + 1)
+            let alt_falls = if alt == NO_NODE { true } else { ni64_body_stmt(mut w, g, ast, scan, alt, depth + 1) }
+            cons_falls || alt_falls
+        },
+        _ => { w.failed = true; false },
+    }
+}
+
+// Interval abstract interpreter for bounded recursive helpers (Proof B,
+// decreasing-parameter depth guard in Proof A, and base-case verification in Proof C).
+priv struct NI64IvWalk {
+    owner: u64
+    params: Vec<u64>
+    ret_span: Span
+    allow_calls: bool
+    had_call: bool = false
+    failed: bool = false
+    obs_ret: Span = Span { lo: 1, hi: 0 }
+    obs_args: Vec<Span> = []
+    call_args: Vec<Vec<Span>> = []
+    track_param: Option<u64> = .None
+    min_call_param_lo: i64 = NESTED_I64_SAFE_MAX
+}
+
+priv fn ni64_iv_span_binary(op: BinOp, a: Span, b: Span) -> Option<Span> {
+    if !span_known(a) || !span_known(b) { return .Some(Span { lo: 1, hi: 0 }) }
+    let .Some(v) = span_binary(op, .Some(a), .Some(b)) else { return .None }
+    if v.lo >= -NESTED_I64_SAFE_MAX && v.hi <= NESTED_I64_SAFE_MAX { .Some(v) } else { .None }
+}
+
+priv fn ni64_iv_narrow_var(mut state: Map<u64, Span>, b: u64, lo: i64, hi: i64) -> bool {
+    let cur = state.lookup(b) ?? Span { lo: -NESTED_I64_SAFE_MAX, hi: NESTED_I64_SAFE_MAX }
+    let nlo = std.num.max(cur.lo, lo)
+    let nhi = std.num.min(cur.hi, hi)
+    if nlo > nhi { return false }
+    state.insert(b, Span { lo: nlo, hi: nhi })
+    true
+}
+
+priv fn ni64_iv_apply_cmp(mut state: Map<u64, Span>, lb: Option<u64>, rb: Option<u64>, op: BinOp, a: Span, b: Span) -> bool {
+    match op {
+        .Lt => {
+            if a.hi < b.lo { return true }
+            if a.lo >= b.hi { return false }
+            if lb is .Some(id) && !ni64_iv_narrow_var(mut state, id, a.lo, b.hi - 1) { return false }
+            if rb is .Some(id) && !ni64_iv_narrow_var(mut state, id, a.lo + 1, b.hi) { return false }
+            true
+        },
+        .Le => {
+            if a.hi <= b.lo { return true }
+            if a.lo > b.hi { return false }
+            if lb is .Some(id) && !ni64_iv_narrow_var(mut state, id, a.lo, b.hi) { return false }
+            if rb is .Some(id) && !ni64_iv_narrow_var(mut state, id, a.lo, b.hi) { return false }
+            true
+        },
+        .Gt => {
+            if a.lo > b.hi { return true }
+            if a.hi <= b.lo { return false }
+            if lb is .Some(id) && !ni64_iv_narrow_var(mut state, id, b.lo + 1, a.hi) { return false }
+            if rb is .Some(id) && !ni64_iv_narrow_var(mut state, id, b.lo, a.hi - 1) { return false }
+            true
+        },
+        .Ge => {
+            if a.lo >= b.hi { return true }
+            if a.hi < b.lo { return false }
+            if lb is .Some(id) && !ni64_iv_narrow_var(mut state, id, b.lo, a.hi) { return false }
+            if rb is .Some(id) && !ni64_iv_narrow_var(mut state, id, b.lo, a.hi) { return false }
+            true
+        },
+        .Eq | .StrictEq => {
+            if a.lo == a.hi && b.lo == b.hi && a.lo == b.lo { return true }
+            if a.hi < b.lo || b.hi < a.lo { return false }
+            let lo = std.num.max(a.lo, b.lo)
+            let hi = std.num.min(a.hi, b.hi)
+            if lb is .Some(id) && !ni64_iv_narrow_var(mut state, id, lo, hi) { return false }
+            if rb is .Some(id) && !ni64_iv_narrow_var(mut state, id, lo, hi) { return false }
+            true
+        },
+        .Ne | .StrictNe => {
+            if a.hi < b.lo || b.hi < a.lo { return true }
+            if a.lo == a.hi && b.lo == b.hi && a.lo == b.lo { return false }
+            if b.lo == b.hi && lb is .Some(id) {
+                if a.lo == b.lo && !ni64_iv_narrow_var(mut state, id, a.lo + 1, a.hi) { return false }
+                else if a.hi == b.lo && !ni64_iv_narrow_var(mut state, id, a.lo, a.hi - 1) { return false }
+            }
+            if a.lo == a.hi && rb is .Some(id) {
+                if b.lo == a.lo && !ni64_iv_narrow_var(mut state, id, b.lo + 1, b.hi) { return false }
+                else if b.hi == a.lo && !ni64_iv_narrow_var(mut state, id, b.lo, b.hi - 1) { return false }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+priv fn ni64_iv_neg_op(op: BinOp) -> BinOp {
+    match op {
+        .Lt => .Ge,
+        .Le => .Gt,
+        .Gt => .Le,
+        .Ge => .Lt,
+        .Eq | .StrictEq => .Ne,
+        _ => .Eq,
+    }
+}
+
+priv fn ni64_iv_branch(mut w: NI64IvWalk, g: ScalarEmitter, ast: Ast, scan: AotScan, id: u32, state: Map<u64, Span>, depth: u64) -> (Option<Map<u64, Span>>, Option<Map<u64, Span>>) {
+    if w.failed || id == NO_NODE || depth >= 48 { w.failed = true; return (.None, .None) }
+    match ast.exprs[id.to_u64()] {
+        .Unary { op: .Not, arg } => {
+            let (y, n) = ni64_iv_branch(mut w, g, ast, scan, arg, state, depth + 1)
+            (move n, move y)
+        },
+        .Binary { op: .And, left, right } => {
+            let (ly, ln) = ni64_iv_branch(mut w, g, ast, scan, left, state, depth + 1)
+            let (ry, rn): (Option<Map<u64, Span>>, Option<Map<u64, Span>>) = if ly is .Some(s) { ni64_iv_branch(mut w, g, ast, scan, right, s, depth + 1) } else { (.None, .None) }
+            (move ry, span_join(move ln, move rn))
+        },
+        .Binary { op: .Or, left, right } => {
+            let (ly, ln) = ni64_iv_branch(mut w, g, ast, scan, left, state, depth + 1)
+            let (ry, rn): (Option<Map<u64, Span>>, Option<Map<u64, Span>>) = if ln is .Some(s) { ni64_iv_branch(mut w, g, ast, scan, right, s, depth + 1) } else { (.None, .None) }
+            (span_join(move ly, move ry), move rn)
+        },
+        .Binary { op, left, right } if op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe => {
+            let a = ni64_iv_expr(mut w, g, ast, scan, left, state, depth + 1)
+            let b = ni64_iv_expr(mut w, g, ast, scan, right, state, depth + 1)
+            if w.failed || !span_known(a) || !span_known(b) { return (.None, .None) }
+            let lb = scan.uses.lookup(left)
+            let rb = scan.uses.lookup(right)
+            let yes_s = state.clone()
+            let yes: Option<Map<u64, Span>> = if ni64_iv_apply_cmp(mut yes_s, lb, rb, op, a, b) { .Some(move yes_s) } else { .None }
+            let no_s = state.clone()
+            let no: Option<Map<u64, Span>> = if ni64_iv_apply_cmp(mut no_s, lb, rb, ni64_iv_neg_op(op), a, b) { .Some(move no_s) } else { .None }
+            (move yes, move no)
+        },
+        _ => {
+            let v = ni64_iv_expr(mut w, g, ast, scan, id, state, depth + 1)
+            if w.failed || !span_known(v) { return (.None, .None) }
+            if v.lo > 0 || v.hi < 0 { return (.Some(state.clone()), .None) }
+            if v.lo == 0 && v.hi == 0 { return (.None, .Some(state.clone())) }
+            let yes_s = state.clone()
+            let yes_ok = if scan.uses.lookup(id) is .Some(b) {
+                if v.lo == 0 { ni64_iv_narrow_var(mut yes_s, b, 1, v.hi) }
+                else if v.hi == 0 { ni64_iv_narrow_var(mut yes_s, b, v.lo, -1) }
+                else { true }
+            } else { true }
+            let yes: Option<Map<u64, Span>> = if yes_ok { .Some(move yes_s) } else { .None }
+            let no_s = state.clone()
+            let no_ok = if scan.uses.lookup(id) is .Some(b) { ni64_iv_narrow_var(mut no_s, b, 0, 0) } else { true }
+            let no: Option<Map<u64, Span>> = if no_ok { .Some(move no_s) } else { .None }
+            (move yes, move no)
+        },
+    }
+}
+
+priv fn ni64_iv_expr(mut w: NI64IvWalk, g: ScalarEmitter, ast: Ast, scan: AotScan, id: u32, state: Map<u64, Span>, depth: u64) -> Span {
+    let bottom = Span { lo: 1, hi: 0 }
+    if w.failed || id == NO_NODE || depth >= 48 { w.failed = true; return bottom }
+    if ni64_const(ast, id, NESTED_I64_CONST_MAX) is .Some(v) { return Span { lo: v, hi: v } }
+    match ast.exprs[id.to_u64()] {
+        .Ident { .. } => {
+            let .Some(b) = scan.uses.lookup(id) else { w.failed = true; return bottom }
+            let .Some(sp) = state.lookup(b) else { w.failed = true; return bottom }
+            sp
+        },
+        .Unary { op: .Pos, arg } => ni64_iv_expr(mut w, g, ast, scan, arg, state, depth + 1),
+        .Unary { op: .BitNot, arg } => {
+            let a = ni64_iv_expr(mut w, g, ast, scan, arg, state, depth + 1)
+            if w.failed || !span_known(a) { return bottom }
+            Span { lo: -2147483648, hi: 2147483647 }
+        },
+        .Binary { op, left, right } if flow_bitwise(op) => {
+            let a = ni64_iv_expr(mut w, g, ast, scan, left, state, depth + 1)
+            let b = ni64_iv_expr(mut w, g, ast, scan, right, state, depth + 1)
+            if w.failed || !span_known(a) || !span_known(b) { return bottom }
+            let .Some(res) = ni64_iv_span_binary(op, a, b) else { w.failed = true; return bottom }
+            res
+        },
+        .Binary { op, left, right } if op is .Add | .Sub | .Mul => {
+            let a = ni64_iv_expr(mut w, g, ast, scan, left, state, depth + 1)
+            let b = ni64_iv_expr(mut w, g, ast, scan, right, state, depth + 1)
+            if w.failed || !span_known(a) || !span_known(b) { return bottom }
+            let .Some(res) = ni64_iv_span_binary(op, a, b) else { w.failed = true; return bottom }
+            res
+        },
+        .Cond { cond, cons, alt } => {
+            let (yes, no) = ni64_iv_branch(mut w, g, ast, scan, cond, state, depth + 1)
+            let a = if yes is .Some(s) { ni64_iv_expr(mut w, g, ast, scan, cons, s, depth + 1) } else { bottom }
+            let b = if no is .Some(s) { ni64_iv_expr(mut w, g, ast, scan, alt, s, depth + 1) } else { bottom }
+            span_hull(a, b)
+        },
+        .Call { args, .. } => {
+            if g.calls.lookup(id) != .Some(w.owner) || args.len() != w.params.len() {
+                w.failed = true
+                return bottom
+            }
+            let arg_spans: Vec<Span> = []
+            let all_known = true
+            for i in 0..args.len() {
+                let sp = ni64_iv_expr(mut w, g, ast, scan, args[i], state, depth + 1)
+                if w.failed { return bottom }
+                if !span_known(sp) { all_known = false }
+                arg_spans.push(sp)
+            }
+            if !all_known { return bottom }
+            w.had_call = true
+            if !w.allow_calls {
+                w.failed = true
+                return bottom
+            }
+            if w.track_param is .Some(pb) && state.lookup(pb) is .Some(psp) {
+                w.min_call_param_lo = std.num.min(w.min_call_param_lo, psp.lo)
+            }
+            for i in 0..arg_spans.len() {
+                w.obs_args[i] = span_hull(w.obs_args[i], arg_spans[i])
+            }
+            w.call_args.push(move arg_spans)
+            w.ret_span
+        },
+        _ => { w.failed = true; bottom },
+    }
+}
+
+priv fn ni64_iv_stmts(mut w: NI64IvWalk, g: ScalarEmitter, ast: Ast, scan: AotScan, stmts: [u32], state: Map<u64, Span>, depth: u64) -> Option<Map<u64, Span>> {
+    if w.failed || depth > FLOW_MAX_DEPTH { w.failed = true; return .None }
+    let cur: Option<Map<u64, Span>> = .Some(state.clone())
+    for sid in stmts {
+        if w.failed { return .None }
+        let next = if cur is .Some(s) { ni64_iv_stmt(mut w, g, ast, scan, sid, s, depth) } else { return .None }
+        cur = move next
+    }
+    cur
+}
+
+priv fn ni64_iv_stmt(mut w: NI64IvWalk, g: ScalarEmitter, ast: Ast, scan: AotScan, sid: u32, state: Map<u64, Span>, depth: u64) -> Option<Map<u64, Span>> {
+    if w.failed || depth > FLOW_MAX_DEPTH { w.failed = true; return .None }
+    match ast.stmts[sid.to_u64()] {
+        .Empty | .FuncDecl { .. } => .Some(state.clone()),
+        .Block { stmts } => ni64_iv_stmts(mut w, g, ast, scan, stmts, state, depth + 1),
+        .VarDecl { items, .. } => {
+            let .Some(ids) = scan.declarations.get_view(sid) else { w.failed = true; return .None }
+            let next = state.clone()
+            for i in 0..items.len() {
+                let sp = ni64_iv_expr(mut w, g, ast, scan, items[i].init, next, 0)
+                if w.failed || !span_known(sp) { return .None }
+                next.insert(ids[i], sp)
+            }
+            .Some(move next)
+        },
+        .Return { arg } => {
+            let sp = ni64_iv_expr(mut w, g, ast, scan, arg, state, 0)
+            if !w.failed && span_known(sp) { w.obs_ret = span_hull(w.obs_ret, sp) }
+            .None
+        },
+        .If { cond, cons, alt } => {
+            let (yes, no) = ni64_iv_branch(mut w, g, ast, scan, cond, state, 0)
+            let after_cons: Option<Map<u64, Span>> = if yes is .Some(s) { ni64_iv_stmt(mut w, g, ast, scan, cons, s, depth + 1) } else { .None }
+            let after_alt: Option<Map<u64, Span>> = if no is .Some(s) {
+                if alt == NO_NODE { .Some(s.clone()) } else { ni64_iv_stmt(mut w, g, ast, scan, alt, s, depth + 1) }
+            } else { .None }
+            span_join(move after_cons, move after_alt)
+        },
+        _ => { w.failed = true; .None },
+    }
+}
+
+priv fn ni64_iv_run(g: ScalarEmitter, ast: Ast, scan: AotScan, f: u64, params: [u64], param_spans: [Span], cap_spans: Map<u64, Span>, ret_span: Span, allow_calls: bool, track_param: Option<u64>) -> NI64IvWalk {
+    let w = NI64IvWalk {
+        owner: f,
+        params: params.to_vec(),
+        ret_span,
+        allow_calls,
+        obs_args: [Span { lo: 1, hi: 0 } for _ in params],
+        track_param,
+    }
+    let state = cap_spans.clone()
+    for i in 0..params.len() { state.insert(params[i], param_spans[i]) }
+    let .Block { stmts } = ast.stmts[scan.functions[f].body.to_u64()] else { w.failed = true; return w }
+    let _ = ni64_iv_stmts(mut w, g, ast, scan, stmts, state, 0)
+    w
+}
+
+// Find a strictly decreasing guarded parameter to tighten depth bound for
+// non-nested branching recursion (e.g. small-n fib). Never derives a lower
+// bound from equality/inequality != tests alone.
+priv fn ni64_decreasing_depth(g: ScalarEmitter, ast: Ast, scan: AotScan, f: u64, info: NI64BodyWalk, params: [u64], ext_spans: [Span], cap_spans: Map<u64, Span>) -> u64 {
+    let best = NESTED_DEPTH
+    if info.self_calls.is_empty() { return 1 }
+    let wide = NESTED_I64_SAFE_MAX / 2
+    for p_idx in 0..params.len() {
+        let pb = params[p_idx]
+        let min_step: i64 = NESTED_I64_CONST_MAX + 1
+        let all_dec = true
+        for call_id in info.self_calls {
+            if !all_dec { continue }
+            let .Call { args, .. } = ast.exprs[call_id.to_u64()] else { all_dec = false; continue }
+            let .Binary { op: .Sub, left, right } = ast.exprs[args[p_idx].to_u64()] else { all_dec = false; continue }
+            if scan.uses.lookup(left) != .Some(pb) { all_dec = false; continue }
+            let .Some(c) = ni64_const(ast, right, NESTED_I64_CONST_MAX) else { all_dec = false; continue }
+            if c < 1 { all_dec = false; continue }
+            min_step = std.num.min(min_step, c)
+        }
+        if !all_dec || min_step > NESTED_I64_CONST_MAX { continue }
+        let test_spans: Vec<Span> = []
+        for i in 0..params.len() {
+            if i == p_idx { test_spans.push(Span { lo: -wide, hi: ext_spans[p_idx].hi }) }
+            else { test_spans.push(Span { lo: -wide, hi: wide }) }
+        }
+        let w = ni64_iv_run(g, ast, scan, f, params, test_spans, cap_spans, Span { lo: -wide, hi: wide }, true, .Some(pb))
+        if w.failed { continue }
+        if !w.had_call { return 1 }
+        if w.min_call_param_lo > -(wide / 2) {
+            let d: u64 = if ext_spans[p_idx].hi < w.min_call_param_lo { 1 }
+                else {
+                    let steps = (ext_spans[p_idx].hi - w.min_call_param_lo) / min_step + 2
+                    if steps < 1 { 1 } else if steps >= NESTED_DEPTH.to_i64() { NESTED_DEPTH } else { steps.to_u64() }
+                }
+            if d < best { best = d }
+        }
+    }
+    best
+}
+
+// Proof A: Non-nested depth-bounded affine simulation over d = 0..D.
+priv fn ni64_prove_non_nested(g: ScalarEmitter, ast: Ast, scan: AotScan, f: u64, info: NI64BodyWalk, params: [u64], ext_spans: [Span], cap_spans: Map<u64, Span>) -> bool {
+    if info.has_nested_call || !info.has_base_ret { return false }
+    let max_depth = if info.ret_max_r >= 2 {
+        ni64_decreasing_depth(g, ast, scan, f, info, params, ext_spans, cap_spans)
+    } else { NESTED_DEPTH }
+    let p0: i64 = 0
+    for sp in ext_spans { p0 = std.num.max(p0, ni64_span_max_abs(sp)) }
+    let p_levels: Vec<i64> = [p0]
+    let p_max = p0
+    for _ in 0..max_depth {
+        let cur = p_levels[p_levels.len() - 1]
+        let .Some(scaled) = ni64_safe_mul(info.arg_max_p, cur) else { return false }
+        let .Some(next) = ni64_safe_add(scaled, info.arg_max_add) else { return false }
+        p_levels.push(next)
+        p_max = std.num.max(p_max, next)
+    }
+    let .Some(b_last_s) = ni64_safe_mul(info.base_max_p, p_levels[max_depth]) else { return false }
+    let .Some(r_cur) = ni64_safe_add(b_last_s, info.base_max_add) else { return false }
+    let r_max = r_cur
+    let d = max_depth
+    while d > 0 {
+        d -= 1
+        let pd = p_levels[d]
+        let .Some(bs) = ni64_safe_mul(info.base_max_p, pd) else { return false }
+        let .Some(base_val) = ni64_safe_add(bs, info.base_max_add) else { return false }
+        let .Some(rp) = ni64_safe_mul(info.ret_max_p, pd) else { return false }
+        let .Some(rr) = ni64_safe_mul(info.ret_max_r, r_cur) else { return false }
+        let .Some(rpr) = ni64_safe_add(rp, rr) else { return false }
+        let .Some(rec_val) = ni64_safe_add(rpr, info.ret_max_add) else { return false }
+        r_cur = std.num.max(base_val, rec_val)
+        r_max = std.num.max(r_max, r_cur)
+    }
+    // Verify every intermediate expression in the body fits strictly in [-2^53+1, 2^53-1],
+    // and discharge the [-wide, wide] assumption if ni64_decreasing_depth tightened max_depth.
+    if max_depth < NESTED_DEPTH {
+        let wide = NESTED_I64_SAFE_MAX / 2
+        if p_max > wide || r_max > wide { return false }
+    }
+    let .Some(ep) = ni64_safe_mul(info.expr_max_p, p_max) else { return false }
+    let .Some(er) = ni64_safe_mul(info.expr_max_r, r_max) else { return false }
+    let .Some(epr) = ni64_safe_add(ep, er) else { return false }
+    ni64_safe_add(epr, info.expr_max_add).is_some()
+}
+
+// Proof B: Interval fixed-point (B1) and uniform box invariant with 1-step
+// non-recursive boundary base-case verification (B2).
+priv fn ni64_prove_interval(g: ScalarEmitter, ast: Ast, scan: AotScan, f: u64, params: [u64], ext_spans: [Span], cap_spans: Map<u64, Span>) -> bool {
+    // B1: plain per-parameter interval fixed point (e.g. mccarthy91).
+    let p_spans = ext_spans.to_vec()
+    let ret_span = Span { lo: 1, hi: 0 }
+    for _ in 0u64..16 {
+        let w = ni64_iv_run(g, ast, scan, f, params, p_spans, cap_spans, ret_span, true, .None)
+        if w.failed { break }
+        let changed = false
+        for i in 0..p_spans.len() {
+            if span_known(w.obs_args[i]) && !span_within(w.obs_args[i], p_spans[i]) {
+                p_spans[i] = span_hull(p_spans[i], w.obs_args[i])
+                changed = true
+            }
+        }
+        if span_known(w.obs_ret) && !span_within(w.obs_ret, ret_span) {
+            ret_span = span_hull(ret_span, w.obs_ret)
+            changed = true
+        }
+        if !changed {
+            if span_known(ret_span) { return true }
+            break
+        }
+    }
+    // B2: uniform box [L, H] with 1-step base-case boundary check (e.g. tak).
+    if ext_spans.is_empty() { return false }
+    let box_span = ext_spans[0]
+    for i in 1..ext_spans.len() { box_span = span_hull(box_span, ext_spans[i]) }
+    if !span_known(box_span) || ni64_span_max_abs(box_span) > NESTED_I64_SAFE_MAX / 4 { return false }
+    let uni = [box_span for _ in params]
+    let w = ni64_iv_run(g, ast, scan, f, params, uni, cap_spans, box_span, true, .None)
+    if w.failed || !span_known(w.obs_ret) || !span_within(w.obs_ret, box_span) { return false }
+    let checked_boxes: u64 = 0
+    for call_sp in w.call_args {
+        for j in 0..call_sp.len() {
+            if call_sp[j].lo < box_span.lo {
+                checked_boxes += 1
+                if checked_boxes > 32 { return false }
+                let bnd = call_sp.clone()
+                bnd[j] = Span { lo: call_sp[j].lo, hi: box_span.lo - 1 }
+                let bw = ni64_iv_run(g, ast, scan, f, params, bnd, cap_spans, box_span, false, .None)
+                if bw.failed || bw.had_call || !span_known(bw.obs_ret) || !span_within(bw.obs_ret, box_span) {
+                    return false
+                }
+            }
+            if call_sp[j].hi > box_span.hi {
+                checked_boxes += 1
+                if checked_boxes > 32 { return false }
+                let bnd = call_sp.clone()
+                bnd[j] = Span { lo: box_span.hi + 1, hi: call_sp[j].hi }
+                let bw = ni64_iv_run(g, ast, scan, f, params, bnd, cap_spans, box_span, false, .None)
+                if bw.failed || bw.had_call || !span_known(bw.obs_ret) || !span_within(bw.obs_ret, box_span) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum NI64Level { Same, Lower, Other }
+
+priv struct NI64StratWalk {
+    owner: u64
+    level_param: u64
+    level_idx: u64
+    locals: Map<u64, (bool, NI64Level)> = Map.new()
+    lower_calls: i64 = 0
+    failed: bool = false
+}
+
+priv fn ni64_strat_cond(mut w: NI64StratWalk, g: ScalarEmitter, ast: Ast, scan: AotScan, id: u32, depth: u64) {
+    if w.failed || id == NO_NODE || depth >= 48 { w.failed = true; return }
+    match ast.exprs[id.to_u64()] {
+        .Unary { op: .Not, arg } => ni64_strat_cond(mut w, g, ast, scan, arg, depth + 1),
+        .Binary { op, left, right } if op == .And || op == .Or => {
+            ni64_strat_cond(mut w, g, ast, scan, left, depth + 1)
+            ni64_strat_cond(mut w, g, ast, scan, right, depth + 1)
+        },
+        .Binary { op, left, right } if op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe => {
+            let _ = ni64_strat_expr(mut w, g, ast, scan, left, depth + 1)
+            let _ = ni64_strat_expr(mut w, g, ast, scan, right, depth + 1)
+        },
+        _ => { let _ = ni64_strat_expr(mut w, g, ast, scan, id, depth + 1) },
+    }
+}
+
+priv fn ni64_strat_expr(mut w: NI64StratWalk, g: ScalarEmitter, ast: Ast, scan: AotScan, id: u32, depth: u64) -> (bool, NI64Level) {
+    if w.failed || id == NO_NODE || depth >= 48 { w.failed = true; return (false, .Other) }
+    if ni64_const(ast, id, NESTED_I64_CONST_MAX).is_some() { return (false, .Other) }
+    match ast.exprs[id.to_u64()] {
+        .Ident { .. } => {
+            let .Some(b) = scan.uses.lookup(id) else { w.failed = true; return (false, .Other) }
+            if b == w.level_param { return (false, .Same) }
+            if w.locals.lookup(b) is .Some(pair) { return pair }
+            (false, .Other)
+        },
+        .Unary { op: .Pos, arg } => ni64_strat_expr(mut w, g, ast, scan, arg, depth + 1),
+        .Unary { op: .BitNot, arg } => {
+            let (dep, _) = ni64_strat_expr(mut w, g, ast, scan, arg, depth + 1)
+            (dep, .Other)
+        },
+        .Binary { op: .Sub, left, right } => {
+            let (ld, ll) = ni64_strat_expr(mut w, g, ast, scan, left, depth + 1)
+            let (rd, _) = ni64_strat_expr(mut w, g, ast, scan, right, depth + 1)
+            let tag: NI64Level = if !ld && ll == .Same && ni64_const(ast, right, NESTED_I64_CONST_MAX) == .Some(1) { .Lower } else { .Other }
+            (ld || rd, tag)
+        },
+        .Binary { left, right, .. } => {
+            let (ld, _) = ni64_strat_expr(mut w, g, ast, scan, left, depth + 1)
+            let (rd, _) = ni64_strat_expr(mut w, g, ast, scan, right, depth + 1)
+            (ld || rd, .Other)
+        },
+        .Cond { cond, cons, alt } => {
+            ni64_strat_cond(mut w, g, ast, scan, cond, depth + 1)
+            let (cd, _) = ni64_strat_expr(mut w, g, ast, scan, cons, depth + 1)
+            let (ad, _) = ni64_strat_expr(mut w, g, ast, scan, alt, depth + 1)
+            (cd || ad, .Other)
+        },
+        .Call { args, .. } => {
+            if g.calls.lookup(id) != .Some(w.owner) { w.failed = true; return (false, .Other) }
+            let any_dep = false
+            let level_tag: NI64Level = .Other
+            for i in 0..args.len() {
+                let (dep, tag) = ni64_strat_expr(mut w, g, ast, scan, args[i], depth + 1)
+                if dep { any_dep = true }
+                if i == w.level_idx { level_tag = tag }
+            }
+            match level_tag {
+                .Lower => {
+                    w.lower_calls += 1
+                    if w.lower_calls > 8 { w.failed = true }
+                },
+                .Same => {
+                    if any_dep { w.failed = true }
+                },
+                .Other => { w.failed = true },
+            }
+            (true, .Other)
+        },
+        _ => { w.failed = true; (false, .Other) },
+    }
+}
+
+priv fn ni64_strat_stmts(mut w: NI64StratWalk, g: ScalarEmitter, ast: Ast, scan: AotScan, stmts: [u32], depth: u64) {
+    if w.failed || depth > FLOW_MAX_DEPTH { w.failed = true; return }
+    for sid in stmts {
+        if w.failed { return }
+        ni64_strat_stmt(mut w, g, ast, scan, sid, depth)
+    }
+}
+
+priv fn ni64_strat_stmt(mut w: NI64StratWalk, g: ScalarEmitter, ast: Ast, scan: AotScan, sid: u32, depth: u64) {
+    if w.failed || depth > FLOW_MAX_DEPTH { w.failed = true; return }
+    match ast.stmts[sid.to_u64()] {
+        .Empty | .FuncDecl { .. } => {},
+        .Block { stmts } => ni64_strat_stmts(mut w, g, ast, scan, stmts, depth + 1),
+        .VarDecl { items, .. } => {
+            let .Some(ids) = scan.declarations.get_view(sid) else { w.failed = true; return }
+            for i in 0..items.len() {
+                let pair = ni64_strat_expr(mut w, g, ast, scan, items[i].init, 0)
+                w.locals.insert(ids[i], pair)
+            }
+        },
+        .Return { arg } => { let _ = ni64_strat_expr(mut w, g, ast, scan, arg, 0) },
+        .If { cond, cons, alt } => {
+            ni64_strat_cond(mut w, g, ast, scan, cond, 0)
+            ni64_strat_stmt(mut w, g, ast, scan, cons, depth + 1)
+            if alt != NO_NODE { ni64_strat_stmt(mut w, g, ast, scan, alt, depth + 1) }
+        },
+        _ => { w.failed = true },
+    }
+}
+
+// Proof C: Stratified lexicographic level bound (e.g. Ackermann).
+priv fn ni64_prove_stratified(g: ScalarEmitter, ast: Ast, scan: AotScan, f: u64, info: NI64BodyWalk, params: [u64], ext_spans: [Span], cap_spans: Map<u64, Span>) -> bool {
+    if info.max_sum_pr > 1 || !info.has_base_ret { return false }
+    let max_entry: i64 = 0
+    for sp in ext_spans { max_entry = std.num.max(max_entry, ni64_span_max_abs(sp)) }
+    let .Block { stmts } = ast.stmts[scan.functions[f].body.to_u64()] else { return false }
+    for lv_idx in 0..params.len() {
+        let lv_sp = ext_spans[lv_idx]
+        if lv_sp.lo < 0 || lv_sp.hi > 6 { continue }
+        // Verify all recursive calls pass level or level - 1, and same-level args are call-free.
+        let sw = NI64StratWalk { owner: f, level_param: params[lv_idx], level_idx: lv_idx }
+        ni64_strat_stmts(mut sw, g, ast, scan, stmts, 0)
+        if sw.failed || sw.lower_calls < 1 { continue }
+        let g_cur = info.base_max_add
+        let ok = true
+        for _ in 0u64..lv_sp.hi.to_u64() {
+            if !ok { continue }
+            let .Some(step_sum) = ni64_safe_add(g_cur, info.arg_max_add) else { ok = false; continue }
+            let .Some(low_part) = ni64_safe_mul(sw.lower_calls, step_sum) else { ok = false; continue }
+            let .Some(ret_part) = ni64_safe_add(low_part, info.ret_max_add) else { ok = false; continue }
+            let .Some(frame_add) = ni64_safe_add(ret_part, info.arg_max_add) else { ok = false; continue }
+            let .Some(depth_part) = ni64_safe_mul(NESTED_DEPTH.to_i64(), frame_add) else { ok = false; continue }
+            let .Some(with_arg) = ni64_safe_add(depth_part, info.arg_max_add) else { ok = false; continue }
+            let .Some(next_g) = ni64_safe_add(with_arg, info.base_max_add) else { ok = false; continue }
+            g_cur = std.num.max(g_cur, next_g)
+        }
+        if !ok { continue }
+        let .Some(total) = ni64_safe_add(max_entry, g_cur) else { continue }
+        if ni64_safe_add(total, info.expr_max_add).is_none() { continue }
+        // Verify level == 0 executes zero recursive calls across the full reachable range [-total, total].
+        let base_spans: Vec<Span> = []
+        for i in 0..params.len() {
+            if i == lv_idx { base_spans.push(Span { lo: 0, hi: 0 }) }
+            else { base_spans.push(Span { lo: -total, hi: total }) }
+        }
+        let bw = ni64_iv_run(g, ast, scan, f, params, base_spans, cap_spans, Span { lo: 1, hi: 0 }, false, .None)
+        if !bw.failed && !bw.had_call { return true }
+    }
+    false
+}
+
+// Plan which direct self-recursive nested helpers qualify for the pure i64 sentinel ABI.
+priv fn nested_i64_plan(mut g: ScalarEmitter, ast: Ast, scan: AotScan, entry: u64, reachable: Set<u64>, calls: Vec<Vec<AotDirectCall>>) {
+    if !g.host_effects.clocks.is_empty() || !g.host_effects.stderr.is_empty() { return }
+    let inits = ni64_collect_inits(ast, scan)
+    for f in reachable.items_view() {
+        if f == entry || !scan.functions[f].recursive { continue }
+        let params: Vec<u64> = []
+        let valid_bindings = true
+        for id in 0..scan.bindings.len() {
+            if !valid_bindings { continue }
+            let b = scan.bindings[id]
+            if b.owner != f { continue }
+            if g.dense.lengths.contains(id) || g.dense.params.contains(id) { valid_bindings = false; continue }
+            if b.kind == .Parameter {
+                if b.writes != 0 { valid_bindings = false; continue }
+                params.push(id)
+            } else if b.kind is .Var | .Let | .Const {
+                if b.writes > (if b.kind == .Var { 1 } else { 0 }) { valid_bindings = false; continue }
+            }
+        }
+        if !valid_bindings { continue }
+        let cap_count: u64 = if f < g.extra.len() { g.extra[f].len() } else { 0 }
+        if params.len() + cap_count >= 16 { continue }
+        // Only direct self-calls inside f.
+        let self_only = true
+        for edge in calls[f] {
+            if edge.target != f { self_only = false }
+        }
+        if !self_only || calls[f].is_empty() { continue }
+        // Prove all captures are exact non-negative-zero integers within entry bounds.
+        let cap_spans: Map<u64, Span> = Map.new()
+        let cap_bounds: Map<u64, i64> = Map.new()
+        let caps_ok = true
+        if f < g.extra.len() {
+            for b in g.extra[f] {
+                let .Some(init) = inits.lookup(b) else { caps_ok = false; break }
+                let .Some(sp) = ni64_ext_span(g, ast, scan, inits, init, 0) else { caps_ok = false; break }
+                cap_spans.insert(b, sp)
+                cap_bounds.insert(b, ni64_span_max_abs(sp))
+            }
+        }
+        if !caps_ok { continue }
+        // Prove all external call sites pass exact non-negative-zero integers within entry bounds.
+        let ext_spans = [Span { lo: 1, hi: 0 } for _ in params]
+        let ext_sites: u64 = 0
+        let ext_ok = true
+        for caller in reachable.items_view() {
+            if caller == f { continue }
+            for edge in calls[caller] {
+                if edge.target != f { continue }
+                ext_sites += 1
+                let .Call { args, .. } = ast.exprs[edge.expr.to_u64()] else { ext_ok = false; break }
+                if args.len() != params.len() { ext_ok = false; break }
+                for i in 0..args.len() {
+                    let .Some(sp) = ni64_ext_span(g, ast, scan, inits, args[i], 0) else { ext_ok = false; break }
+                    ext_spans[i] = span_hull(ext_spans[i], sp)
+                }
+                if !ext_ok { break }
+            }
+            if !ext_ok { break }
+        }
+        if !ext_ok || ext_sites == 0 { continue }
+        // Validate body purity and collect affine growth metrics.
+        let .Block { stmts } = ast.stmts[scan.functions[f].body.to_u64()] else { continue }
+        let walk = NI64BodyWalk { owner: f, params: params.clone(), captures: move cap_bounds }
+        let falls = ni64_body_stmts(mut walk, g, ast, scan, stmts, 0)
+        if walk.failed || falls { continue }
+        let proven = ni64_prove_non_nested(g, ast, scan, f, walk, params, ext_spans, cap_spans)
+            || ni64_prove_interval(g, ast, scan, f, params, ext_spans, cap_spans)
+            || ni64_prove_stratified(g, ast, scan, f, walk, params, ext_spans, cap_spans)
+        if proven { let _ = g.nested_i64.insert(f) }
+    }
+}
+
+// Emit a qualified direct self-recursive helper with i64 parameters/return and
+// sentinel-based depth propagation (no ScriptError ABI inside recursion).
+priv fn nested_i64_emit_fn(mut g: ScalarEmitter, ast: Ast, scan: AotScan, f: u64) fails { JsError } {
+    let .Block { stmts } = ast.stmts[scan.functions[f].body.to_u64()] else { fail aot_err("missing nested body") }
+    let args: Vec<str> = []
+    let hoisted: str = ""
+    for id in 0..scan.bindings.len() {
+        let b = scan.bindings[id]
+        if b.owner != f { continue }
+        if b.kind == .Parameter { args.push("v$id: i64") }
+        if b.kind == .Var { hoisted.push("    let v$id: i64 = 0i64\n") }
+    }
+    if f < g.extra.len() {
+        for id in g.extra[f] { args.push("v$id: i64") }
+    }
+    args.push("remaining: u64")
+    g.source.push("\npriv fn nested_${f}_i64(${std.text.join(args, ", ")}) -> i64 {\n")
+    g.source.push("    if remaining == 0u64 { return $NESTED_I64_SENTINEL_STR }\n")
+    g.source.push(hoisted)
+    ni64_emit_stmts(mut g, ast, scan, f, stmts, 0)?
+    g.source.push("}\n")
+}
+
+priv fn ni64_emit_stmts(mut g: ScalarEmitter, ast: Ast, scan: AotScan, f: u64, stmts: [u32], depth: u64) fails { JsError } {
+    if depth > FLOW_MAX_DEPTH { fail aot_err("deep nested statements") }
+    for sid in stmts { ni64_emit_stmt(mut g, ast, scan, f, sid, depth)? }
+}
+
+priv fn ni64_emit_stmt(mut g: ScalarEmitter, ast: Ast, scan: AotScan, f: u64, sid: u32, depth: u64) fails { JsError } {
+    if depth > FLOW_MAX_DEPTH { fail aot_err("deep nested statements") }
+    match ast.stmts[sid.to_u64()] {
+        .Empty | .FuncDecl { .. } => {},
+        .Block { stmts } => ni64_emit_stmts(mut g, ast, scan, f, stmts, depth + 1)?,
+        .VarDecl { kind, items, .. } => {
+            let .Some(ids) = scan.declarations.get_view(sid) else { fail aot_err("missing nested declaration") }
+            for i in 0..items.len() {
+                let val = ni64_emit_expr(mut g, ast, scan, f, items[i].init, 0)?
+                if kind == .Var { g.source.push("    v${ids[i]} = $val\n") }
+                else { g.source.push("    let v${ids[i]}: i64 = $val\n") }
+            }
+        },
+        .Return { arg } => ni64_emit_return(mut g, ast, scan, f, arg, 0)?,
+        .If { cond, cons, alt } => {
+            let holds = ni64_emit_cond(mut g, ast, scan, f, cond, 0)?
+            g.source.push("    if $holds {\n")
+            ni64_emit_stmt(mut g, ast, scan, f, cons, depth + 1)?
+            if alt != NO_NODE {
+                g.source.push("    } else {\n")
+                ni64_emit_stmt(mut g, ast, scan, f, alt, depth + 1)?
+            }
+            g.source.push("    }\n")
+        },
+        _ => fail aot_err("unsupported nested i64 statement"),
+    }
+}
+
+priv fn ni64_emit_call_args(mut g: ScalarEmitter, ast: Ast, scan: AotScan, f: u64, args: [u32], depth: u64) -> Vec<str> fails { JsError } {
+    let values: Vec<str> = []
+    for arg in args { values.push(ni64_emit_expr(mut g, ast, scan, f, arg, depth + 1)?) }
+    if f < g.extra.len() {
+        for id in g.extra[f] { values.push("v$id") }
+    }
+    values.push("remaining - 1u64")
+    values
+}
+
+// Push return through ternary choices and emit terminal self-calls directly so
+// LLVM can lower tail recursion to a loop without an extra sentinel branch.
+priv fn ni64_emit_return(mut g: ScalarEmitter, ast: Ast, scan: AotScan, f: u64, id: u32, depth: u64) fails { JsError } {
+    if id == NO_NODE || depth >= 48 { fail aot_err("missing or deep nested i64 return") }
+    match ast.exprs[id.to_u64()] {
+        .Cond { cond, cons, alt } => {
+            let holds = ni64_emit_cond(mut g, ast, scan, f, cond, depth + 1)?
+            g.source.push("    if $holds {\n")
+            ni64_emit_return(mut g, ast, scan, f, cons, depth + 1)?
+            g.source.push("    } else {\n")
+            ni64_emit_return(mut g, ast, scan, f, alt, depth + 1)?
+            g.source.push("    }\n")
+        },
+        .Call { args, .. } if g.calls.lookup(id) == .Some(f) => {
+            let call_args = ni64_emit_call_args(mut g, ast, scan, f, args, depth + 1)?
+            g.source.push("    return nested_${f}_i64(${std.text.join(call_args, ", ")})\n")
+        },
+        _ => {
+            let val = ni64_emit_expr(mut g, ast, scan, f, id, depth + 1)?
+            g.source.push("    return $val\n")
+        },
+    }
+}
+
+priv fn ni64_emit_cond(mut g: ScalarEmitter, ast: Ast, scan: AotScan, f: u64, id: u32, depth: u64) -> str fails { JsError } {
+    if id == NO_NODE || depth >= 48 { fail aot_err("missing or deep nested i64 condition") }
+    match ast.exprs[id.to_u64()] {
+        .Unary { op: .Not, arg } => {
+            let a = ni64_emit_cond(mut g, ast, scan, f, arg, depth + 1)?
+            g.source.push("    let t$id: bool = !$a\n")
+            "t$id"
+        },
+        .Binary { op: .And, left, right } => {
+            let a = ni64_emit_cond(mut g, ast, scan, f, left, depth + 1)?
+            g.source.push("    let t$id: bool = false\n    if $a {\n")
+            let b = ni64_emit_cond(mut g, ast, scan, f, right, depth + 1)?
+            g.source.push("    t$id = $b\n    }\n")
+            "t$id"
+        },
+        .Binary { op: .Or, left, right } => {
+            let a = ni64_emit_cond(mut g, ast, scan, f, left, depth + 1)?
+            g.source.push("    let t$id: bool = true\n    if !$a {\n")
+            let b = ni64_emit_cond(mut g, ast, scan, f, right, depth + 1)?
+            g.source.push("    t$id = $b\n    }\n")
+            "t$id"
+        },
+        .Binary { op, left, right } if op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe => {
+            let a = ni64_emit_expr(mut g, ast, scan, f, left, depth + 1)?
+            let b = ni64_emit_expr(mut g, ast, scan, f, right, depth + 1)?
+            let sym = flow_symbol(op)?
+            g.source.push("    let t$id: bool = $a $sym $b\n")
+            "t$id"
+        },
+        _ => {
+            let x = ni64_emit_expr(mut g, ast, scan, f, id, depth + 1)?
+            g.source.push("    let t$id: bool = $x != 0i64\n")
+            "t$id"
+        },
+    }
+}
+
+priv fn ni64_emit_expr(mut g: ScalarEmitter, ast: Ast, scan: AotScan, f: u64, id: u32, depth: u64) -> str fails { JsError } {
+    if id == NO_NODE || depth >= 48 { fail aot_err("missing or deep nested i64 expression") }
+    if ni64_const(ast, id, NESTED_I64_SAFE_MAX) is .Some(v) { return ni64_lit(v) }
+    let rhs: str = match ast.exprs[id.to_u64()] {
+        .Ident { .. } => {
+            let .Some(b) = scan.uses.lookup(id) else { fail aot_err("unknown nested i64 binding") }
+            return "v$b"
+        },
+        .Unary { op: .Pos, arg } => return ni64_emit_expr(mut g, ast, scan, f, arg, depth + 1)?,
+        .Unary { op: .BitNot, arg } => {
+            let a = ni64_emit_expr(mut g, ast, scan, f, arg, depth + 1)?
+            "(~(${a}.to_i32())).to_i64()"
+        },
+        .Binary { op, left, right } if flow_bitwise(op) => {
+            let a = ni64_emit_expr(mut g, ast, scan, f, left, depth + 1)?
+            let b = ni64_emit_expr(mut g, ast, scan, f, right, depth + 1)?
+            let bits = flow_bit_op(op, "${a}.to_i32()", "${b}.to_i32()")?
+            "(${bits}).to_i64()"
+        },
+        .Binary { op, left, right } if op is .Add | .Sub | .Mul => {
+            let a = ni64_emit_expr(mut g, ast, scan, f, left, depth + 1)?
+            let b = ni64_emit_expr(mut g, ast, scan, f, right, depth + 1)?
+            whole_math(op, a, b)?
+        },
+        .Cond { cond, cons, alt } => {
+            let holds = ni64_emit_cond(mut g, ast, scan, f, cond, depth + 1)?
+            g.source.push("    let w$id: i64 = 0i64\n    if $holds {\n")
+            let a = ni64_emit_expr(mut g, ast, scan, f, cons, depth + 1)?
+            g.source.push("    w$id = $a\n    } else {\n")
+            let b = ni64_emit_expr(mut g, ast, scan, f, alt, depth + 1)?
+            g.source.push("    w$id = $b\n    }\n")
+            return "w$id"
+        },
+        .Call { args, .. } if g.calls.lookup(id) == .Some(f) => {
+            let call_args = ni64_emit_call_args(mut g, ast, scan, f, args, depth + 1)?
+            g.source.push("    let r$id: i64 = nested_${f}_i64(${std.text.join(call_args, ", ")})\n")
+            g.source.push("    if r$id == $NESTED_I64_SENTINEL_STR { return $NESTED_I64_SENTINEL_STR }\n")
+            return "r$id"
+        },
+        _ => fail aot_err("unsupported nested i64 expression"),
+    }
+    g.source.push("    let w$id: i64 = $rhs\n")
+    "w$id"
+}
+
+// External call site adapter from scalar callers (such as nested_1) into a
+// sentinel-ABI i64 helper. Checks the sentinel and converts back to f64.
+priv fn nested_i64_external_call(mut g: ScalarEmitter, ast: Ast, facts: AotScan, id: u32, target: u64, depth: u64) -> str fails { JsError } {
+    let .Call { args, .. } = ast.exprs[id.to_u64()] else { fail aot_err("expected scalar call") }
+    let values: Vec<str> = []
+    for arg in args {
+        if ni64_const(ast, arg, NESTED_I64_SAFE_MAX) is .Some(v) {
+            values.push(ni64_lit(v))
+        } else if g.dense.whole.exprs.contains(arg) {
+            values.push(whole_expr(mut g, ast, facts, arg, depth + 1)?)
+        } else {
+            let v = scalar_expr(mut g, ast, facts, arg, depth + 1)?
+            values.push("(${v}).to_i64()")
+        }
+    }
+    if !g.extra.is_empty() {
+        for b in g.extra[target] {
+            if !g.ready.contains(b) { fail aot_err("uninitialized capture") }
+            if g.dense.whole.vars.contains(b) { values.push("v$b") }
+            else { values.push("v$b.to_i64()") }
+        }
+    }
+    values.push("remaining - 1u64")
+    g.source.push("    let r$id: i64 = nested_${target}_i64(${std.text.join(values, ", ")})\n")
+    g.source.push("    if r$id == $NESTED_I64_SENTINEL_STR { fail ScriptError { message: \"nested call depth exceeded\" } }\n")
+    "r$id.to_f64()"
 }

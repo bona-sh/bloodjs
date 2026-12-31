@@ -33,33 +33,18 @@ priv fn aot_helpers(ast: Ast, body: u32) -> AotHelpers fails { JsError } {
     unit.sloppy = false
     let composed = compose_project(mut unit, body)?
     if !composed { grid_specialize(mut unit, body)? }
-    // After splitting closure arrays, all arguments (including the
-    // initial accumulator) must be Numbers. Don't infer array parameters.
-    let scan = scan_unit(unit, !composed)?
-    let .Some(ids) = scan.declarations.get_view(decl) else { fail aot_err("missing entry") }
-    let .Some(entry) = scan.bindings[ids[0]].target else { fail aot_err("missing entry target") }
-    let n = scan.functions.len()
-    if n > 33 || scan.calls.len() > 1024 { fail aot_err("large helper graph") }
-    for f in scan.functions { if f.escapes { fail aot_err("escaping helper") } }
-    helper_stable(unit, scan)?
-    let arity: Vec<u64> = [0 for _ in 0..n]
-    for b in scan.bindings { if b.kind == .Parameter { arity[b.owner] += 1 } }
-    let (reachable, extra) = nested_captures(scan, arity, entry)?
-    let plan = AotHelpers { ast: unit, scan, entry, extra }
-    // Take a function once all of its callers are there
-    let waiting: Vec<u64> = [0 for _ in 0..n]
-    for edge in plan.scan.calls { if reachable.contains(edge.caller) { waiting[edge.target] += 1 } }
-    let free: Vec<u64> = [entry]
-    if waiting[entry] != 0 { fail aot_err("recursive helper") }
-    while free.try_pop() is .Some(f) {
-        plan.order.push(f)
-        for edge in plan.scan.calls {
-            if edge.caller != f { continue }
-            waiting[edge.target] -= 1
-            if waiting[edge.target] == 0 { free.push(edge.target) }
-        }
+    let graph = helper_graph(unit, decl, composed)?
+    if helper_inline(mut unit, graph.scan, graph.entry, graph.order, body) {
+        let old_bodies: Set<u32> = Set.new()
+        for f in graph.reachable.items_view() { let _ = old_bodies.insert(graph.scan.functions[f].body) }
+        let mid = scan_unit(unit, !composed)?
+        let .Some(mid_ids) = mid.declarations.get_view(decl) else { fail aot_err("missing entry") }
+        let .Some(mid_entry) = mid.bindings[mid_ids[0]].target else { fail aot_err("missing entry target") }
+        let live_bodies = helper_reachable_bodies(mid, mid_entry)
+        helper_prune_dead(mut unit, mid, old_bodies, live_bodies)
+        graph = helper_graph(unit, decl, composed)?
     }
-    if plan.order.len() != reachable.len() { fail aot_err("recursive helper") }
+    let plan = AotHelpers { ast: unit, scan: move graph.scan, entry: graph.entry, order: move graph.order, extra: move graph.extra }
     // Only a call that is a whole statement has a value that nobody reads
     let dropped: Set<u32> = Set.new()
     let todo: Vec<Part> = [own_stmt(body)]
@@ -75,6 +60,612 @@ priv fn aot_helpers(ast: Ast, body: u32) -> AotHelpers fails { JsError } {
         if !dropped.contains(edge.expr) { let _ = plan.results.insert(plan.scan.functions[edge.target].body) }
     }
     plan
+}
+
+priv struct HelperGraph {
+    scan: AotScan
+    entry: u64
+    reachable: Set<u64>
+    extra: Vec<Vec<u64>>
+    order: Vec<u64>
+}
+
+priv fn helper_graph(unit: Ast, decl: u32, composed: bool) -> HelperGraph fails { JsError } {
+    // After splitting closure arrays, all arguments (including the
+    // initial accumulator) must be Numbers. Don't infer array parameters.
+    let scan = scan_unit(unit, !composed)?
+    let .Some(ids) = scan.declarations.get_view(decl) else { fail aot_err("missing entry") }
+    let .Some(entry) = scan.bindings[ids[0]].target else { fail aot_err("missing entry target") }
+    let n = scan.functions.len()
+    if n > 33 || scan.calls.len() > 1024 { fail aot_err("large helper graph") }
+    for f in scan.functions { if f.escapes { fail aot_err("escaping helper") } }
+    helper_stable(unit, scan)?
+    let arity: Vec<u64> = [0 for _ in 0..n]
+    for b in scan.bindings { if b.kind == .Parameter { arity[b.owner] += 1 } }
+    let (reachable, extra) = nested_captures(scan, arity, entry)?
+    let order: Vec<u64> = []
+    // Take a function once all of its callers are there
+    let waiting: Vec<u64> = [0 for _ in 0..n]
+    for edge in scan.calls { if reachable.contains(edge.caller) { waiting[edge.target] += 1 } }
+    let free: Vec<u64> = [entry]
+    if waiting[entry] != 0 { fail aot_err("recursive helper") }
+    while free.try_pop() is .Some(f) {
+        order.push(f)
+        for edge in scan.calls {
+            if edge.caller != f { continue }
+            waiting[edge.target] -= 1
+            if waiting[edge.target] == 0 { free.push(edge.target) }
+        }
+    }
+    if order.len() != reachable.len() { fail aot_err("recursive helper") }
+    HelperGraph { scan, entry, reachable, extra, order }
+}
+
+priv const INLINE_MAX_NODES: u64 = 128
+priv const INLINE_MAX_ARG_NODES: u64 = 256
+priv const INLINE_MAX_ADDED: u64 = 512
+priv const INLINE_MAX_CALLS: u64 = 64
+priv const INLINE_MAX_BODY_NODES: u64 = 960
+priv const INLINE_MAX_DEPTH: u64 = 36
+
+priv struct InlineCallee {
+    ret_expr: u32
+    params: Vec<u64>
+    param_uses: Vec<u64>
+    free: Vec<u64>
+    uses_math: bool
+    nodes: u64
+    depth: u64
+}
+
+priv struct InlineState {
+    uses: Map<u32, u64>
+    call_targets: Map<u32, u64>
+    arrays: Set<u64>
+    callees: Vec<Option<InlineCallee>>
+    body_nodes: u64
+    added_nodes: u64 = 0
+    inlined_calls: u64 = 0
+}
+
+priv fn helper_reachable_bodies(scan: AotScan, entry: u64) -> Set<u32> {
+    let seen: Set<u64> = Set.new()
+    let todo: Vec<u64> = [entry]
+    let _ = seen.insert(entry)
+    while todo.try_pop() is .Some(f) {
+        for edge in scan.calls {
+            if edge.caller == f && seen.insert(edge.target) { todo.push(edge.target) }
+        }
+    }
+    let bodies: Set<u32> = Set.new()
+    for f in seen.items_view() { let _ = bodies.insert(scan.functions[f].body) }
+    bodies
+}
+
+// Clear bodies of helpers that became unreachable after inlining, keeping their
+// names in scope while releasing captured outer bindings for range analysis.
+priv fn helper_prune_dead(mut unit: Ast, scan: AotScan, old_bodies: Set<u32>, live_bodies: Set<u32>) {
+    for sid in scan.declarations.keys_view() {
+        let .FuncDecl { name, body, exported, is_async, is_gen, has_rest, .. } = unit.stmts[sid.to_u64()].clone() else { continue }
+        if !old_bodies.contains(body) || live_bodies.contains(body) { continue }
+        let empty = unit.add_stmt(.Block { stmts: [] })
+        unit.stmts[sid.to_u64()] = .FuncDecl {
+            name, params: [], body: empty, exported, is_async, is_gen, has_rest,
+        }
+    }
+}
+
+priv fn helper_array_bindings(unit: Ast, scan: AotScan, body: u32, formals: Vec<Vec<u64>>) -> Set<u64> {
+    let arrays: Set<u64> = Set.new()
+    for sid in scan.declarations.keys_view() {
+        let .VarDecl { items, .. } = unit.stmts[sid.to_u64()] else { continue }
+        let .Some(ids) = scan.declarations.get_view(sid) else { continue }
+        for i in 0..items.len() {
+            let init = items[i].init
+            if init != NO_NODE && unit.exprs[init.to_u64()] is .ArrayLit { .. } {
+                let _ = arrays.insert(ids[i])
+            }
+        }
+    }
+    let todo: Vec<Part> = [own_stmt(body)]
+    while todo.try_pop() is .Some(at) {
+        if !at.is_stmt {
+            match unit.exprs[at.id.to_u64()] {
+                .Index { obj, .. } | .Member { obj, .. } => {
+                    if scan.uses.lookup(obj) is .Some(b) { let _ = arrays.insert(b) }
+                },
+                _ => {},
+            }
+        }
+        push_below(unit, at, mut todo)
+    }
+    for _ in 0..scan.functions.len() {
+        let before = arrays.len()
+        for edge in scan.calls {
+            let .Call { args, .. } = unit.exprs[edge.expr.to_u64()] else { continue }
+            if args.len() != formals[edge.target].len() { continue }
+            for i in 0..args.len() {
+                if scan.uses.lookup(args[i]) is .Some(b) && arrays.contains(b) {
+                    let _ = arrays.insert(formals[edge.target][i])
+                }
+            }
+        }
+        for sid in scan.declarations.keys_view() {
+            let .VarDecl { items, .. } = unit.stmts[sid.to_u64()] else { continue }
+            let .Some(ids) = scan.declarations.get_view(sid) else { continue }
+            for i in 0..items.len() {
+                let init = items[i].init
+                if init == NO_NODE || arrays.contains(ids[i]) { continue }
+                for edge in scan.calls {
+                    if edge.expr != init { continue }
+                    let .Block { stmts } = unit.stmts[scan.functions[edge.target].body.to_u64()] else { continue }
+                    if !stmts.is_empty() && unit.stmts[stmts[stmts.len() - 1].to_u64()] is .Return { arg }
+                        && arg != NO_NODE && scan.uses.lookup(arg) is .Some(rb) && arrays.contains(rb) {
+                        let _ = arrays.insert(ids[i])
+                    }
+                }
+            }
+        }
+        if arrays.len() == before { break }
+    }
+    arrays
+}
+
+priv fn helper_check_callee_expr(
+    unit: Ast,
+    scan: AotScan,
+    uses: Map<u32, u64>,
+    arrays: Set<u64>,
+    id: u32,
+    test_pos: bool,
+    depth: u64,
+    param_index: Map<u64, u64>,
+    mut param_uses: Vec<u64>,
+    mut free: Vec<u64>,
+    mut free_seen: Set<u64>,
+    mut uses_math: bool,
+    mut nodes: u64,
+) -> Option<u64> {
+    if id == NO_NODE || depth > INLINE_MAX_DEPTH { return .None }
+    nodes += 1
+    if nodes > INLINE_MAX_NODES { return .None }
+    match unit.exprs[id.to_u64()] {
+        .Num { .. } | .Int { .. } => .Some(0),
+        .Ident { .. } => {
+            let .Some(b) = uses.lookup(id) else { return .None }
+            if arrays.contains(b) { return .None }
+            if param_index.lookup(b) is .Some(idx) {
+                param_uses[idx] += 1
+                return .Some(0)
+            }
+            if scan.bindings[b].kind == .Function { return .None }
+            if free_seen.insert(b) { free.push(b) }
+            .Some(0)
+        },
+        .Unary { op, arg } => {
+            let ok = (op is .Pos | .Neg | .BitNot) || (test_pos && op == .Not)
+            if !ok { return .None }
+            let .Some(d) = helper_check_callee_expr(
+                unit, scan, uses, arrays, arg, op == .Not, depth + 1,
+                param_index, mut param_uses, mut free, mut free_seen, mut uses_math, mut nodes,
+            ) else { return .None }
+            .Some(d + 1)
+        },
+        .Binary { op, left, right } => {
+            let logical = op == .And || op == .Or
+            let comparison = op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe
+            let numeric = (op is .Add | .Sub | .Mul | .Div | .Mod) || flow_bitwise(op)
+            if !numeric && !(test_pos && (comparison || logical)) { return .None }
+            let child_test = test_pos && logical
+            let .Some(dl) = helper_check_callee_expr(
+                unit, scan, uses, arrays, left, child_test, depth + 1,
+                param_index, mut param_uses, mut free, mut free_seen, mut uses_math, mut nodes,
+            ) else { return .None }
+            let .Some(dr) = helper_check_callee_expr(
+                unit, scan, uses, arrays, right, child_test, depth + 1,
+                param_index, mut param_uses, mut free, mut free_seen, mut uses_math, mut nodes,
+            ) else { return .None }
+            .Some(std.num.max(dl, dr) + 1)
+        },
+        .Cond { cond, cons, alt } => {
+            let .Some(dc) = helper_check_callee_expr(
+                unit, scan, uses, arrays, cond, true, depth + 1,
+                param_index, mut param_uses, mut free, mut free_seen, mut uses_math, mut nodes,
+            ) else { return .None }
+            let .Some(da) = helper_check_callee_expr(
+                unit, scan, uses, arrays, cons, false, depth + 1,
+                param_index, mut param_uses, mut free, mut free_seen, mut uses_math, mut nodes,
+            ) else { return .None }
+            let .Some(db) = helper_check_callee_expr(
+                unit, scan, uses, arrays, alt, false, depth + 1,
+                param_index, mut param_uses, mut free, mut free_seen, mut uses_math, mut nodes,
+            ) else { return .None }
+            .Some(std.num.max(dc, std.num.max(da, db)) + 1)
+        },
+        .Call { callee, .. } => {
+            let .Some(m) = helper_math(unit, id) else { return .None }
+            let .Member { obj, .. } = unit.exprs[callee.to_u64()] else { return .None }
+            if uses.lookup(obj).is_some() { return .None }
+            uses_math = true
+            nodes += 2
+            if nodes > INLINE_MAX_NODES { return .None }
+            match m {
+                .Sqrt { arg } | .Round { arg } | .Floor { arg } => {
+                    let .Some(d) = helper_check_callee_expr(
+                        unit, scan, uses, arrays, arg, false, depth + 1,
+                        param_index, mut param_uses, mut free, mut free_seen, mut uses_math, mut nodes,
+                    ) else { return .None }
+                    .Some(d + 1)
+                },
+                .Imul { left, right } => {
+                    let .Some(dl) = helper_check_callee_expr(
+                        unit, scan, uses, arrays, left, false, depth + 1,
+                        param_index, mut param_uses, mut free, mut free_seen, mut uses_math, mut nodes,
+                    ) else { return .None }
+                    let .Some(dr) = helper_check_callee_expr(
+                        unit, scan, uses, arrays, right, false, depth + 1,
+                        param_index, mut param_uses, mut free, mut free_seen, mut uses_math, mut nodes,
+                    ) else { return .None }
+                    .Some(std.num.max(dl, dr) + 1)
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn helper_check_arg_expr(
+    unit: Ast,
+    scan: AotScan,
+    uses: Map<u32, u64>,
+    arrays: Set<u64>,
+    id: u32,
+    test_pos: bool,
+    depth: u64,
+    mut nodes: u64,
+) -> Option<u64> {
+    if id == NO_NODE || depth > INLINE_MAX_DEPTH { return .None }
+    nodes += 1
+    if nodes > INLINE_MAX_ARG_NODES { return .None }
+    match unit.exprs[id.to_u64()] {
+        .Num { .. } | .Int { .. } => .Some(0),
+        .Ident { .. } => {
+            let .Some(b) = uses.lookup(id) else { return .None }
+            if scan.bindings[b].kind == .Function || arrays.contains(b) { return .None }
+            .Some(0)
+        },
+        .Unary { op, arg } => {
+            let ok = (op is .Pos | .Neg | .BitNot) || (test_pos && op == .Not)
+            if !ok { return .None }
+            let .Some(d) = helper_check_arg_expr(unit, scan, uses, arrays, arg, op == .Not, depth + 1, mut nodes) else { return .None }
+            .Some(d + 1)
+        },
+        .Binary { op, left, right } => {
+            let logical = op == .And || op == .Or
+            let comparison = op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe
+            let numeric = (op is .Add | .Sub | .Mul | .Div | .Mod) || flow_bitwise(op)
+            if !numeric && !(test_pos && (comparison || logical)) { return .None }
+            let child_test = test_pos && logical
+            let .Some(dl) = helper_check_arg_expr(unit, scan, uses, arrays, left, child_test, depth + 1, mut nodes) else { return .None }
+            let .Some(dr) = helper_check_arg_expr(unit, scan, uses, arrays, right, child_test, depth + 1, mut nodes) else { return .None }
+            .Some(std.num.max(dl, dr) + 1)
+        },
+        .Cond { cond, cons, alt } => {
+            let .Some(dc) = helper_check_arg_expr(unit, scan, uses, arrays, cond, true, depth + 1, mut nodes) else { return .None }
+            let .Some(da) = helper_check_arg_expr(unit, scan, uses, arrays, cons, false, depth + 1, mut nodes) else { return .None }
+            let .Some(db) = helper_check_arg_expr(unit, scan, uses, arrays, alt, false, depth + 1, mut nodes) else { return .None }
+            .Some(std.num.max(dc, std.num.max(da, db)) + 1)
+        },
+        .Call { callee, .. } => {
+            let .Some(m) = helper_math(unit, id) else { return .None }
+            let .Member { obj, .. } = unit.exprs[callee.to_u64()] else { return .None }
+            if uses.lookup(obj).is_some() { return .None }
+            nodes += 2
+            if nodes > INLINE_MAX_ARG_NODES { return .None }
+            match m {
+                .Sqrt { arg } | .Round { arg } | .Floor { arg } => {
+                    let .Some(d) = helper_check_arg_expr(unit, scan, uses, arrays, arg, false, depth + 1, mut nodes) else { return .None }
+                    .Some(d + 1)
+                },
+                .Imul { left, right } => {
+                    let .Some(dl) = helper_check_arg_expr(unit, scan, uses, arrays, left, false, depth + 1, mut nodes) else { return .None }
+                    let .Some(dr) = helper_check_arg_expr(unit, scan, uses, arrays, right, false, depth + 1, mut nodes) else { return .None }
+                    .Some(std.num.max(dl, dr) + 1)
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn helper_inspect_callee(
+    unit: Ast,
+    scan: AotScan,
+    uses: Map<u32, u64>,
+    arrays: Set<u64>,
+    formals: Vec<Vec<u64>>,
+    f: u64,
+    entry: u64,
+) -> Option<InlineCallee> {
+    if f == entry { return .None }
+    let .Block { stmts } = unit.stmts[scan.functions[f].body.to_u64()] else { return .None }
+    if stmts.len() != 1 { return .None }
+    let .Return { arg } = unit.stmts[stmts[0].to_u64()] else { return .None }
+    if arg == NO_NODE { return .None }
+    for id in 0..scan.bindings.len() {
+        let b = scan.bindings[id]
+        if b.owner != f { continue }
+        if b.kind != .Parameter || b.writes != 0 { return .None }
+    }
+    let params = formals[f].clone()
+    let param_index: Map<u64, u64> = Map.new()
+    for i in 0..params.len() { param_index.insert(params[i], i) }
+    let param_uses: Vec<u64> = [0 for _ in 0..params.len()]
+    let free: Vec<u64> = []
+    let free_seen: Set<u64> = Set.new()
+    let uses_math = false
+    let nodes: u64 = 0
+    let .Some(depth) = helper_check_callee_expr(
+        unit, scan, uses, arrays, arg, false, 0,
+        param_index, mut param_uses, mut free, mut free_seen, mut uses_math, mut nodes,
+    ) else { return .None }
+    .Some(InlineCallee { ret_expr: arg, params, param_uses, free, uses_math, nodes, depth })
+}
+
+// Every free binding (and global Math) read by the callee must resolve to the
+// exact same binding after re-scanning at the caller, without shadowing by any
+// parameter, local, or block binding along the scope chain.
+priv fn helper_scope_safe(scan: AotScan, caller: u64, callee: InlineCallee) -> bool {
+    if callee.uses_math {
+        let cur = caller
+        loop {
+            for b in scan.bindings {
+                if b.owner == cur && b.name == "Math" { return false }
+            }
+            if cur == 0 { break }
+            cur = scan.functions[cur].parent
+        }
+    }
+    for free_id in callee.free {
+        let target_owner = scan.bindings[free_id].owner
+        let cur = caller
+        loop {
+            for id in 0..scan.bindings.len() {
+                if id != free_id && scan.bindings[id].owner == cur
+                    && scan.bindings[id].name == scan.bindings[free_id].name {
+                    return false
+                }
+            }
+            if cur == target_owner { break }
+            if cur == 0 { return false }
+            cur = scan.functions[cur].parent
+        }
+    }
+    true
+}
+
+priv fn helper_clone_node(
+    mut unit: Ast,
+    mut uses: Map<u32, u64>,
+    src_id: u32,
+    param_map: Map<u64, u64>,
+    args: [u32],
+    mut arg_used: Vec<bool>,
+) -> u32 {
+    match unit.exprs[src_id.to_u64()].clone() {
+        .Num { val } => unit.add_expr(.Num { val }),
+        .Int { val } => unit.add_expr(.Int { val }),
+        .Ident { name } => {
+            if uses.lookup(src_id) is .Some(b) {
+                if param_map.lookup(b) is .Some(idx) {
+                    if !arg_used[idx] {
+                        arg_used[idx] = true
+                        return args[idx]
+                    }
+                    let copy = unit.add_expr(unit.exprs[args[idx].to_u64()].clone())
+                    if uses.lookup(args[idx]) is .Some(ab) { uses.insert(copy, ab) }
+                    return copy
+                }
+                let copy = unit.add_expr(.Ident { name })
+                uses.insert(copy, b)
+                return copy
+            }
+            unit.add_expr(.Ident { name })
+        },
+        .Unary { op, arg } => {
+            let next = helper_clone_node(mut unit, mut uses, arg, param_map, args, mut arg_used)
+            unit.add_expr(.Unary { op, arg: next })
+        },
+        .Binary { op, left, right } => {
+            let l = helper_clone_node(mut unit, mut uses, left, param_map, args, mut arg_used)
+            let r = helper_clone_node(mut unit, mut uses, right, param_map, args, mut arg_used)
+            unit.add_expr(.Binary { op, left: l, right: r })
+        },
+        .Cond { cond, cons, alt } => {
+            let c = helper_clone_node(mut unit, mut uses, cond, param_map, args, mut arg_used)
+            let a = helper_clone_node(mut unit, mut uses, cons, param_map, args, mut arg_used)
+            let b = helper_clone_node(mut unit, mut uses, alt, param_map, args, mut arg_used)
+            unit.add_expr(.Cond { cond: c, cons: a, alt: b })
+        },
+        .Call { callee, args: call_args } => {
+            let prop: str = if unit.exprs[callee.to_u64()] is .Member { prop: method, .. } { method.clone() } else { "" }
+            let math_obj = unit.add_expr(.Ident { name: "Math" })
+            let member = unit.add_expr(.Member { prop, obj: math_obj, optional: false })
+            let next_args: Vec<u32> = []
+            for a in call_args {
+                next_args.push(helper_clone_node(mut unit, mut uses, a, param_map, args, mut arg_used))
+            }
+            unit.add_expr(.Call { callee: member, args: next_args })
+        },
+        _ => unit.add_expr(.Int { val: 0 }),
+    }
+}
+
+priv fn helper_try_inline_call(mut unit: Ast, scan: AotScan, mut state: InlineState, caller: u64, call_id: u32, call_depth: u64) {
+    if state.inlined_calls >= INLINE_MAX_CALLS || state.added_nodes >= INLINE_MAX_ADDED { return }
+    if unit.exprs.len() + unit.stmts.len() >= AOT_MAX_REGISTRY_NODES + 2048 { return }
+    let .Some(target) = state.call_targets.lookup(call_id) else { return }
+    let .Some(callee) = state.callees[target].clone() else { return }
+    let .Call { callee: callee_expr, args } = unit.exprs[call_id.to_u64()].clone() else { return }
+    if args.len() != callee.params.len() { return }
+    if !helper_scope_safe(scan, caller, callee) { return }
+    let max_arg_depth: u64 = 0
+    for i in 0..args.len() {
+        let arg_nodes: u64 = 0
+        let .Some(arg_depth) = helper_check_arg_expr(unit, scan, state.uses, state.arrays, args[i], false, 0, mut arg_nodes) else { return }
+        let count = callee.param_uses[i]
+        if count == 0 {
+            if !(unit.exprs[args[i].to_u64()] is .Int { .. } | .Num { .. }) { return }
+        } else if count >= 2 {
+            if count > 8 || !(unit.exprs[args[i].to_u64()] is .Int { .. } | .Num { .. } | .Ident { .. }) { return }
+            max_arg_depth = std.num.max(max_arg_depth, arg_depth)
+        } else {
+            max_arg_depth = std.num.max(max_arg_depth, arg_depth)
+        }
+    }
+    if call_depth + callee.depth + max_arg_depth > INLINE_MAX_DEPTH { return }
+    if state.added_nodes + callee.nodes > INLINE_MAX_ADDED { return }
+    if state.body_nodes + callee.nodes > INLINE_MAX_BODY_NODES { return }
+    let param_map: Map<u64, u64> = Map.new()
+    for i in 0..callee.params.len() { param_map.insert(callee.params[i], i) }
+    let arg_used: Vec<bool> = [false for _ in 0..args.len()]
+    unit.exprs[callee_expr.to_u64()] = .Int { val: 0 }
+    let _ = state.uses.remove(callee_expr)
+    for i in 0..args.len() {
+        if callee.param_uses[i] == 0 { unit.exprs[args[i].to_u64()] = .Int { val: 0 } }
+    }
+    let root = helper_clone_node(mut unit, mut state.uses, callee.ret_expr, param_map, args, mut arg_used)
+    unit.exprs[call_id.to_u64()] = unit.exprs[root.to_u64()].clone()
+    if state.uses.remove(root) is .Some(b) { state.uses.insert(call_id, b) }
+    unit.exprs[root.to_u64()] = .Int { val: 0 }
+    let _ = state.call_targets.remove(call_id)
+    state.inlined_calls += 1
+    state.added_nodes += callee.nodes
+    state.body_nodes += callee.nodes
+}
+
+priv fn helper_walk_expr(mut unit: Ast, scan: AotScan, mut state: InlineState, caller: u64, id: u32, expr_depth: u64) {
+    if id == NO_NODE || expr_depth > INLINE_MAX_DEPTH { return }
+    match unit.exprs[id.to_u64()].clone() {
+        .Unary { arg, .. } | .Update { arg, .. } => {
+            helper_walk_expr(mut unit, scan, mut state, caller, arg, expr_depth + 1)
+        },
+        .Binary { left, right, .. } | .Assign { left, right, .. } | .Comma { left, right } => {
+            helper_walk_expr(mut unit, scan, mut state, caller, left, expr_depth + 1)
+            helper_walk_expr(mut unit, scan, mut state, caller, right, expr_depth + 1)
+        },
+        .Cond { cond, cons, alt } => {
+            helper_walk_expr(mut unit, scan, mut state, caller, cond, expr_depth + 1)
+            helper_walk_expr(mut unit, scan, mut state, caller, cons, expr_depth + 1)
+            helper_walk_expr(mut unit, scan, mut state, caller, alt, expr_depth + 1)
+        },
+        .Member { obj, .. } => {
+            helper_walk_expr(mut unit, scan, mut state, caller, obj, expr_depth + 1)
+        },
+        .Index { obj, idx, .. } => {
+            helper_walk_expr(mut unit, scan, mut state, caller, obj, expr_depth + 1)
+            helper_walk_expr(mut unit, scan, mut state, caller, idx, expr_depth + 1)
+        },
+        .ArrayLit { elems } => {
+            for e in elems {
+                if e != NO_NODE { helper_walk_expr(mut unit, scan, mut state, caller, e, expr_depth + 1) }
+            }
+        },
+        .ObjectLit { props } => {
+            for p in props {
+                helper_walk_expr(mut unit, scan, mut state, caller, p.val, expr_depth + 1)
+            }
+        },
+        .Call { callee, args } => {
+            helper_walk_expr(mut unit, scan, mut state, caller, callee, expr_depth + 1)
+            for a in args {
+                helper_walk_expr(mut unit, scan, mut state, caller, a, expr_depth + 1)
+            }
+            helper_try_inline_call(mut unit, scan, mut state, caller, id, expr_depth)
+        },
+        _ => {},
+    }
+}
+
+priv fn helper_walk_stmt(mut unit: Ast, scan: AotScan, mut state: InlineState, caller: u64, sid: u32, stmt_depth: u64) {
+    if sid == NO_NODE || stmt_depth > 64 { return }
+    match unit.stmts[sid.to_u64()].clone() {
+        .Block { stmts } => {
+            for s in stmts { helper_walk_stmt(mut unit, scan, mut state, caller, s, stmt_depth + 1) }
+        },
+        .ExprStmt { expr } => helper_walk_expr(mut unit, scan, mut state, caller, expr, 0),
+        .VarDecl { items, .. } => {
+            for item in items {
+                if item.init != NO_NODE { helper_walk_expr(mut unit, scan, mut state, caller, item.init, 0) }
+            }
+        },
+        .Return { arg } => {
+            if arg != NO_NODE { helper_walk_expr(mut unit, scan, mut state, caller, arg, 0) }
+        },
+        .If { cond, cons, alt } => {
+            helper_walk_expr(mut unit, scan, mut state, caller, cond, 0)
+            helper_walk_stmt(mut unit, scan, mut state, caller, cons, stmt_depth + 1)
+            if alt != NO_NODE { helper_walk_stmt(mut unit, scan, mut state, caller, alt, stmt_depth + 1) }
+        },
+        .While { cond, body } => {
+            if cond != NO_NODE { helper_walk_expr(mut unit, scan, mut state, caller, cond, 0) }
+            helper_walk_stmt(mut unit, scan, mut state, caller, body, stmt_depth + 1)
+        },
+        .DoWhile { body, cond } => {
+            helper_walk_stmt(mut unit, scan, mut state, caller, body, stmt_depth + 1)
+            if cond != NO_NODE { helper_walk_expr(mut unit, scan, mut state, caller, cond, 0) }
+        },
+        .For { init_stmt, cond, update, body } => {
+            if init_stmt != NO_NODE { helper_walk_stmt(mut unit, scan, mut state, caller, init_stmt, stmt_depth + 1) }
+            if cond != NO_NODE { helper_walk_expr(mut unit, scan, mut state, caller, cond, 0) }
+            if update != NO_NODE { helper_walk_expr(mut unit, scan, mut state, caller, update, 0) }
+            helper_walk_stmt(mut unit, scan, mut state, caller, body, stmt_depth + 1)
+        },
+        .Switch { disc, cases } => {
+            helper_walk_expr(mut unit, scan, mut state, caller, disc, 0)
+            for c in cases {
+                if c.cond != NO_NODE { helper_walk_expr(mut unit, scan, mut state, caller, c.cond, 0) }
+                for s in c.body { helper_walk_stmt(mut unit, scan, mut state, caller, s, stmt_depth + 1) }
+            }
+        },
+        .Throw { arg } => {
+            if arg != NO_NODE { helper_walk_expr(mut unit, scan, mut state, caller, arg, 0) }
+        },
+        _ => {},
+    }
+}
+
+// Inline pure single-return acyclic helpers bottom-up so range and integer
+// analyses see the full expression across helper boundaries.
+priv fn helper_inline(mut unit: Ast, scan: AotScan, entry: u64, order: [u64], body: u32) -> bool {
+    let n = scan.functions.len()
+    let formals: Vec<Vec<u64>> = []
+    let callees: Vec<Option<InlineCallee>> = []
+    for _ in 0..n {
+        formals.push([])
+        callees.push(.None)
+    }
+    for id in 0..scan.bindings.len() {
+        if scan.bindings[id].kind == .Parameter { formals[scan.bindings[id].owner].push(id) }
+    }
+    let call_targets: Map<u32, u64> = Map.new()
+    for edge in scan.calls { call_targets.insert(edge.expr, edge.target) }
+    let arrays = helper_array_bindings(unit, scan, body, formals)
+    let body_nodes: u64 = 0
+    let count_todo: Vec<Part> = [own_stmt(body)]
+    while count_todo.try_pop() is .Some(at) {
+        body_nodes += 1
+        push_below(unit, at, mut count_todo)
+    }
+    let state = InlineState { uses: scan.uses.clone(), call_targets, arrays, callees, body_nodes }
+    let i = order.len()
+    while i > 0 {
+        i -= 1
+        let f = order[i]
+        helper_walk_stmt(mut unit, scan, mut state, f, scan.functions[f].body, 0)
+        state.callees[f] = helper_inspect_callee(unit, scan, state.uses, state.arrays, formals, f, entry)
+    }
+    state.inlined_calls > 0
 }
 
 // Assignments are counted by binding, wherever they stand. So one write and one declaration with a value are the same.

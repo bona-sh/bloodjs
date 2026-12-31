@@ -33,7 +33,26 @@ namespace bloodjs
 priv const LANE_STEPS: u64 = 64
 priv const LANE_LIMIT: f64 = 4503599627370496.0
 priv const LANE_ROUNDS: f64 = 8.0 // an inner loop with fewer is too short
+priv const LANE_HOIST_MAX: f64 = 2251799813685248.0 // 2^51: c0 + trips * step stays exact in binary64
+priv const LANE_OCCUPANCY_WINDOW: u64 = 64
 priv const LANES: str = "simd<f64, 4>"
+
+priv struct LaneHoistPick {
+    idx: u64 = 0
+    var: u64 = 0
+    inc_step: u64 = 0
+    c0: f64 = 0.0
+    step: f64 = 1.0
+    inclusive: bool = false
+    static_trips: Option<u64> = .None
+    limit_var: u64 = 0
+    body_reads_var: bool = false
+}
+
+priv struct LaneHoist {
+    pick: LaneHoistPick
+    rest_conds: Vec<u32>
+}
 
 @derive(Copy)
 priv struct LaneStep {
@@ -409,6 +428,249 @@ priv fn lane_check(sid: u32, parts: u64) -> str {
 
 priv fn lane_big() -> str { "std.f64.from_bits(${LANE_LIMIT.to_bits()}u64)" }
 
+// Numeric literal with optional leading unary +/- signs, and whether it evaluates to -0.0.
+priv fn lane_const_f64(ast: Ast, id: u32) -> Option<(f64, bool)> {
+    let cur = id
+    let neg = false
+    let depth: u64 = 0
+    while cur != NO_NODE && depth < 8 {
+        match ast.exprs[cur.to_u64()] {
+            .Unary { op: .Neg, arg } => { cur = arg; neg = !neg; depth += 1 },
+            .Unary { op: .Pos, arg } => { cur = arg; depth += 1 },
+            _ => break,
+        }
+    }
+    let .Some(raw) = flow_literal(ast, cur) else { return .None }
+    let raw_neg_zero = raw == 0.0 && raw.to_bits() == 0x8000000000000000u64
+    let neg_zero = raw == 0.0 && (if neg { !raw_neg_zero } else { raw_neg_zero })
+    let val = if neg { -raw } else { raw }
+    .Some((val, neg_zero))
+}
+
+priv fn lane_collect_and(ast: Ast, id: u32, mut out: Vec<u32>, depth: u64) {
+    if depth < 24 && ast.exprs[id.to_u64()] is .Binary { op: .And, left, right } {
+        lane_collect_and(ast, left, mut out, depth + 1)
+        lane_collect_and(ast, right, mut out, depth + 1)
+    } else {
+        out.push(id)
+    }
+}
+
+// Uniform exact-integer initial value of `var` upon entering inner loop `at`, rejecting -0.0.
+priv fn lane_step_init(ast: Ast, steps: Vec<LaneStep>, at: u64, var: u64) -> Option<f64> {
+    let init: Option<f64> = .None
+    let j: u64 = 0
+    while j < at {
+        let s = steps[j]
+        if s.cond != NO_NODE {
+            for k in j + 1..j + s.inner + 1 {
+                if steps[k].var == var { init = .None }
+            }
+            j += s.inner + 1
+            continue
+        }
+        if s.var == var {
+            if !s.sum && s.math.is_none() && lane_const_f64(ast, s.value) is .Some((val, neg_zero))
+                && !neg_zero && val.abs() <= LANE_HOIST_MAX && val.trunc() == val {
+                init = .Some(val)
+            } else {
+                init = .None
+            }
+        }
+        j += 1
+    }
+    init
+}
+
+// Sole unconditional positive integer increment of `var` inside inner loop `at`,
+// plus whether any other step inside the inner loop body reads `var`.
+priv fn lane_step_update(ast: Ast, facts: AotScan, steps: Vec<LaneStep>, at: u64, var: u64) -> Option<(u64, f64, bool)> {
+    let inc_step: Option<u64> = .None
+    let step: f64 = 0.0
+    let body_reads = false
+    for k in at + 1..at + steps[at].inner + 1 {
+        let s = steps[k]
+        if s.var == var {
+            if inc_step.is_some() || s.math != .Some(.Add) { return .None }
+            let by = if s.value == NO_NODE {
+                1.0f64
+            } else {
+                let .Some((val, _)) = lane_const_f64(ast, s.value) else { return .None }
+                val
+            }
+            if !(by >= 1.0 && by <= 65536.0 && by.trunc() == by) { return .None }
+            inc_step = .Some(k)
+            step = by
+        } else {
+            let found: Map<u64, u32> = Map.new()
+            let _ = lane_step_reads(ast, facts, s, mut found)
+            if found.contains(var) { body_reads = true }
+        }
+    }
+    let .Some(idx) = inc_step else { return .None }
+    .Some((idx, step, body_reads))
+}
+
+priv fn lane_static_trips(c0: f64, step: f64, lim: f64, inclusive: bool) -> Option<u64> {
+    if lim != lim || (if inclusive { c0 > lim } else { c0 >= lim }) { return .Some(0u64) }
+    if lim > LANE_HOIST_MAX { return .None }
+    let fl = lim.floor()
+    let last = if inclusive || lim != fl { fl } else { fl - 1.0 }
+    let diff = last.to_i64() - c0.to_i64()
+    .Some((diff / step.to_i64() + 1i64).to_u64())
+}
+
+// Finds a uniform step-counter bound (`k < limit` or `k <= limit`) among top-level `&&` conjuncts of inner loop `at`.
+priv fn lane_hoist(p: LanePlan, ast: Ast, facts: AotScan, at: u64) -> Option<LaneHoist> {
+    let conjuncts: Vec<u32> = []
+    lane_collect_and(ast, p.steps[at].cond, mut conjuncts, 0)
+    let best: Option<LaneHoistPick> = .None
+    for idx in 0..conjuncts.len() {
+        let cid = conjuncts[idx]
+        let .Binary { op, left, right } = ast.exprs[cid.to_u64()] else { continue }
+        if !(op is .Lt | .Le | .Gt | .Ge) { continue }
+        let (own, limit_node, inclusive) = if op == .Lt { (left, right, false) }
+            else if op == .Le { (left, right, true) }
+            else if op == .Gt { (right, left, false) }
+            else { (right, left, true) }
+        let .Some(var) = facts.uses.lookup(own) else { continue }
+        let .Some(c0) = lane_step_init(ast, p.steps, at, var) else { continue }
+        let .Some((inc_step, step, body_reads_var)) = lane_step_update(ast, facts, p.steps, at, var) else { continue }
+        let static_trips: Option<u64> = .None
+        let limit_var: u64 = 0
+        if lane_const_f64(ast, limit_node) is .Some((lim, _)) {
+            let .Some(trips) = lane_static_trips(c0, step, lim, inclusive) else { continue }
+            static_trips = .Some(trips)
+        } else if facts.uses.lookup(limit_node) is .Some(lb) && p.outer.contains(lb) {
+            limit_var = lb
+        } else {
+            continue
+        }
+        let better = if best is .Some(prev) {
+            if static_trips is .Some(a) {
+                if prev.static_trips is .Some(b) { a < b } else { true }
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+        if better {
+            best = .Some(LaneHoistPick { idx, var, inc_step, c0, step, inclusive, static_trips, limit_var, body_reads_var })
+        }
+    }
+    let .Some(pick) = best else { return .None }
+    let rest_conds: Vec<u32> = []
+    for idx in 0..conjuncts.len() {
+        if idx != pick.idx { rest_conds.push(conjuncts[idx]) }
+    }
+    .Some(LaneHoist { pick, rest_conds: move rest_conds })
+}
+
+priv fn lane_hoist_busy_delta(p: LanePlan, h: LaneHoistPick, parts: u64) -> str {
+    let items: Vec<str> = []
+    for part in 0..parts {
+        let name = "x${p.id}_${h.var}_$part"
+        if h.c0 == 0.0 {
+            items.push(name)
+        } else {
+            items.push("($name - ${lane_number(h.c0)})")
+        }
+    }
+    let sum = if items.len() == 1 { items[0].clone() } else { "(${std.text.join(items, " + ")})" }
+    if h.step == 1.0 { sum } else { "($sum / ${lane_number(h.step)})" }
+}
+
+priv fn lane_test_conjuncts(p: LanePlan, ast: Ast, facts: AotScan, conds: Vec<u32>, part: u64) -> str fails { JsError } {
+    let parts: Vec<str> = []
+    for cid in conds { parts.push(lane_test(p, ast, facts, cid, part)?) }
+    if parts.len() == 1 { parts[0].clone() } else { "(${std.text.join(parts, " & ")})" }
+}
+
+priv fn lane_emit_hoisted(mut g: ScalarEmitter, ast: Ast, facts: AotScan, p: LanePlan, parts: u64, i: u64, later: Map<u64, u32>, h: LaneHoist) fails { JsError } {
+    let pick = h.pick
+    let count = "${p.id}_$parts"
+    let trips_expr: str = if pick.static_trips is .Some(n) {
+        "${n}u64"
+    } else {
+        let c0_lit = "std.f64.from_bits(${pick.c0.to_bits()}u64)"
+        let op_sym = if pick.inclusive { "<=" } else { "<" }
+        let c0_int = whole_literal(pick.c0)
+        let step_int = whole_literal(pick.step)
+        let last_expr = if pick.inclusive { "lh_fl$i" } else { "if lh_lim$i != lh_fl$i { lh_fl$i } else { lh_fl$i - 1.0 }" }
+        g.source.push("    let lh_lim$i: f64 = k${p.id}_${pick.limit_var}\n")
+        g.source.push("    let lh_trips$i: u64 = if !($c0_lit $op_sym lh_lim$i) {\n        0u64\n    } else if lh_lim$i > std.f64.from_bits(${LANE_HOIST_MAX.to_bits()}u64) {\n        go${p.id} = false\n        0u64\n    } else {\n        let lh_fl$i: f64 = lh_lim$i.floor()\n        let lh_last$i: f64 = $last_expr\n        (((lh_last$i.to_i64() - $c0_int) / $step_int) + 1i64).to_u64()\n    }\n")
+        g.source.push("    if !go${p.id} { break }\n")
+        "lh_trips$i"
+    }
+    if h.rest_conds.is_empty() {
+        let update_in_loop = pick.body_reads_var
+        g.source.push("    let lh_iter$i: u64 = 0u64\n    while lh_iter$i < $trips_expr {\n")
+        for part in 0..parts {
+            for k in i + 1..i + p.steps[i].inner + 1 {
+                if k == pick.inc_step && !update_in_loop { continue }
+                let name = "x${p.id}_${p.steps[k].var}_$part"
+                let value = lane_value(p, ast, facts, p.steps[k], part)?
+                g.source.push("    $name = $value\n")
+            }
+        }
+        g.source.push("    lh_iter$i = lh_iter$i.wrapping_add(1u64)\n    }\n")
+        if !update_in_loop && later.contains(pick.var) {
+            let final_k = if pick.static_trips is .Some(n) {
+                lane_number(pick.c0 + n.to_f64() * pick.step)
+            } else if pick.c0 == 0.0 && pick.step == 1.0 {
+                "std.simd.f64x4.splat(${trips_expr}.to_f64())"
+            } else {
+                "std.simd.f64x4.splat(std.f64.from_bits(${pick.c0.to_bits()}u64) + ${trips_expr}.to_f64() * std.f64.from_bits(${pick.step.to_bits()}u64))"
+            }
+            for part in 0..parts { g.source.push("    x${p.id}_${pick.var}_$part = $final_k\n") }
+        }
+        let busy_all = if pick.static_trips is .Some(n) {
+            lane_number(n.to_f64() * parts.to_f64())
+        } else {
+            "std.simd.f64x4.splat(${trips_expr}.to_f64() * ${parts}.0)"
+        }
+        g.source.push("    rounds$count = rounds$count.wrapping_add($trips_expr)\n")
+        g.source.push("    busy$count = busy$count + $busy_all\n")
+        return
+    }
+    let needs_mid_check = if pick.static_trips is .Some(n) { n > LANE_OCCUPANCY_WINDOW } else { true }
+    let on_init = if pick.step == 1.0 { "std.simd.f64x4.splat(1.0)" } else { lane_number(pick.step) }
+    for part in 0..parts { g.source.push("    let on${i}_$part: $LANES = $on_init\n") }
+    g.source.push("    let lh_iter$i: u64 = 0u64\n    while lh_iter$i < $trips_expr {\n")
+    g.source.push("    lh_iter$i = lh_iter$i.wrapping_add(1u64)\n")
+    let running: Vec<str> = []
+    for part in 0..parts {
+        let rest_test = lane_test_conjuncts(p, ast, facts, h.rest_conds, part)?
+        g.source.push("    let run$part: simd<bool, 4> = (on${i}_$part > std.simd.f64x4.splat(0.0)) & $rest_test\n")
+        g.source.push("    on${i}_$part = std.simd.f64x4.select(run$part, on${i}_$part, std.simd.f64x4.splat(0.0))\n")
+        for k in i + 1..i + p.steps[i].inner + 1 {
+            let name = "x${p.id}_${p.steps[k].var}_$part"
+            if k == pick.inc_step {
+                g.source.push("    $name = $name + on${i}_$part\n")
+            } else {
+                let value = lane_value(p, ast, facts, p.steps[k], part)?
+                if later.contains(p.steps[k].var) { g.source.push("    $name = std.simd.f64x4.select(run$part, $value, $name)\n") }
+                else { g.source.push("    $name = $value\n") }
+            }
+        }
+        running.push("run$part")
+    }
+    g.source.push("    if !std.simd.boolx4.any(${std.text.join(running, " | ")}) { break }\n")
+    let delta = lane_hoist_busy_delta(p, pick, parts)
+    if needs_mid_check {
+        let check_name = "${p.id}_${parts}_$i"
+        g.source.push("    if (lh_iter$i & 63u64) == 0u64 {\n")
+        g.source.push("    let lh_of$check_name: [f64; 4] = std.simd.f64x4.to_array(busy$count + $delta)\n")
+        g.source.push("    if lh_of$check_name[0] + lh_of$check_name[1] + lh_of$check_name[2] + lh_of$check_name[3] + 64.0 < rounds$count.wrapping_add(lh_iter$i).to_f64() * ${parts + 1}.0 { go${p.id} = false; break }\n")
+        g.source.push("    }\n")
+    }
+    g.source.push("    }\n")
+    if needs_mid_check { g.source.push("    if !go${p.id} { break }\n") }
+    g.source.push("    rounds$count = rounds$count.wrapping_add(lh_iter$i)\n")
+    g.source.push("    busy$count = busy$count + $delta\n")
+}
+
 priv fn lane_chunk(mut g: ScalarEmitter, ast: Ast, facts: AotScan, p: LanePlan, parts: u64) fails { JsError } {
     let i: u64 = 0
     while i < p.steps.len() {
@@ -429,26 +691,33 @@ priv fn lane_chunk(mut g: ScalarEmitter, ast: Ast, facts: AotScan, p: LanePlan, 
                 let _ = lane_step_reads(ast, facts, p.steps[k], mut later)
                 if p.steps[k].math.is_some() { later.insert(p.steps[k].var, NO_NODE) }
             }
-            for part in 0..parts { g.source.push("    let on${i}_$part: $LANES = std.simd.f64x4.splat(1.0)\n") }
-            // One block without a branch in it, so that LLVM keeps the masks as they are. The round in which the last
-            // lane finds its condition false changes nothing that is read later.
-            let count = "${p.id}_$parts"
-            g.source.push("    while true {\n    rounds$count = rounds$count.wrapping_add(1)\n")
-            g.source.push("    if rounds$count & 63 == 0 {\n${lane_check(p.id, parts)}    if !go${p.id} { break }\n    }\n")
-            let running: Vec<str> = []
-            for part in 0..parts {
-                g.source.push("    let run$part: simd<bool, 4> = (on${i}_$part > std.simd.f64x4.splat(0.0)) & ${lane_test(p, ast, facts, s.cond, part)?}\n")
-                g.source.push("    on${i}_$part = std.simd.f64x4.select(run$part, on${i}_$part, std.simd.f64x4.splat(0.0))\n")
-                g.source.push("    busy$count = busy$count + on${i}_$part\n")
-                for k in i + 1..i + s.inner + 1 {
-                    let name = "x${p.id}_${p.steps[k].var}_$part"
-                    let value = lane_value(p, ast, facts, p.steps[k], part)?
-                    if later.contains(p.steps[k].var) { g.source.push("    $name = std.simd.f64x4.select(run$part, $value, $name)\n") }
-                    else { g.source.push("    $name = $value\n") }
+            if lane_hoist(p, ast, facts, i) is .Some(h) {
+                lane_emit_hoisted(mut g, ast, facts, p, parts, i, later, h)?
+            } else {
+                for part in 0..parts { g.source.push("    let on${i}_$part: $LANES = std.simd.f64x4.splat(1.0)\n") }
+                // One block without a branch in it, so that LLVM keeps the masks as they are. The round in which the last
+                // lane finds its condition false changes nothing that is read later.
+                let count = "${p.id}_$parts"
+                g.source.push("    while true {\n    rounds$count = rounds$count.wrapping_add(1)\n")
+                g.source.push("    if rounds$count & 63 == 0 {\n${lane_check(p.id, parts)}    if !go${p.id} { break }\n    }\n")
+                let running: Vec<str> = []
+                let active_ons: Vec<str> = []
+                for part in 0..parts {
+                    g.source.push("    let run$part: simd<bool, 4> = (on${i}_$part > std.simd.f64x4.splat(0.0)) & ${lane_test(p, ast, facts, s.cond, part)?}\n")
+                    g.source.push("    on${i}_$part = std.simd.f64x4.select(run$part, on${i}_$part, std.simd.f64x4.splat(0.0))\n")
+                    for k in i + 1..i + s.inner + 1 {
+                        let name = "x${p.id}_${p.steps[k].var}_$part"
+                        let value = lane_value(p, ast, facts, p.steps[k], part)?
+                        if later.contains(p.steps[k].var) { g.source.push("    $name = std.simd.f64x4.select(run$part, $value, $name)\n") }
+                        else { g.source.push("    $name = $value\n") }
+                    }
+                    running.push("run$part")
+                    active_ons.push("on${i}_$part")
                 }
-                running.push("run$part")
+                g.source.push("    if !std.simd.boolx4.any(${std.text.join(running, " | ")}) { break }\n")
+                let ons_sum = if active_ons.len() == 1 { active_ons[0].clone() } else { "(${std.text.join(active_ons, " + ")})" }
+                g.source.push("    busy$count = busy$count + $ons_sum\n    }\n    if !go${p.id} { break }\n")
             }
-            g.source.push("    if !std.simd.boolx4.any(${std.text.join(running, " | ")}) { break }\n    }\n    if !go${p.id} { break }\n")
             i += s.inner
         }
         i += 1

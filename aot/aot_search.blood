@@ -1,14 +1,41 @@
 namespace bloodjs
 
 priv const NESTED_DEPTH: u64 = 64
+priv const SEARCH_BITSET_MAX: u64 = 64
 
 // One private boolean buffer per fresh [] argument. The only observable
 // read is ToBoolean, under FreshNode's pristine prototype contract.
+// Fixed-length buffers with required slots <= 64 lower to u64 bitsets;
+// buffers proven unchanged on every normal return pass by value in registers.
 priv struct SearchArrays {
     lengths: Map<u64, u64> = Map.new() // parameter binding -> required slots
+    bitsets: Set<u64> = Set.new() // parameters with 1 <= len <= 64 lowered to u64
+    restored: Set<u64> = Set.new() // bitset parameters proven restored on every normal return
     arguments: Map<u32, u64> = Map.new() // [] or unchanged self argument -> parameter
     accesses: Map<u32, u64> = Map.new() // proven index expression -> parameter
     steps: Map<u32, u64> = Map.new() // continue statement -> counter to increment
+    for_bounds: Map<u32, (i64, i64)> = Map.new() // for statement -> (start_lo, end_hi)
+    helper: u64 = 0 // the single recursive search helper function ID
+    first_call: u32 = NO_NODE // the single initial call expression in entry
+    params: Vec<u64> = [] // helper parameter binding IDs in declaration order
+    max_depth: u64 = NESTED_DEPTH // proven upper bound on recursion depth
+    i64_mode: bool = false // helper proven safe for pure i64 sentinel ABI
+}
+
+priv fn search_bool_lit(ast: Ast, id: u32) -> Option<bool> {
+    if id == NO_NODE { return .None }
+    match ast.exprs[id.to_u64()] {
+        .Bool { val } => .Some(val),
+        .Int { val } => {
+            if val == 0 { .Some(false) } else if val == 1 { .Some(true) } else { .None }
+        },
+        .Num { val } => {
+            if val == 0.0 && val.to_bits() == 0u64 { .Some(false) }
+            else if val == 1.0 { .Some(true) }
+            else { .None }
+        },
+        _ => .None,
+    }
 }
 
 // Endpoints and every intermediate integer are exactly representable in f64.
@@ -19,47 +46,174 @@ priv fn search_range(ast: Ast, scan: AotScan, ranges: Map<u64, (i64, i64)>, id: 
     if ast.exprs[id.to_u64()] is .Binary { op, left, right } && op is .Add | .Sub {
         let a = search_range(ast, scan, ranges, left, depth + 1)?
         let b = search_range(ast, scan, ranges, right, depth + 1)?
-        let r = if op == .Add { (a.0+b.0, a.1+b.1) } else { (a.0-b.1, a.1-b.0) }
+        let r = if op == .Add { (a.0 + b.0, a.1 + b.1) } else { (a.0 - b.1, a.1 - b.0) }
         if r.0 >= -65536 && r.1 <= 65536 { return r }
     }
     fail aot_err("unproven search index")
 }
 
-// A counter's range holds only inside its loop. Exactly two writes means
-// the initializer and the step, including on paths skipped by continue.
-priv fn search_walk(mut p: SearchArrays, ast: Ast, scan: AotScan, ranges: Map<u64, (i64, i64)>, body: u32, counter: Option<u64>, mut allowed: Set<u32>) fails { JsError } {
-    let stack: Vec<Part> = [own_stmt(body)]
-    while stack.try_pop() is .Some(at) {
-        if at.is_stmt {
-            match ast.stmts[at.id.to_u64()] {
-                .Block { .. } | .Empty | .If { .. } | .Return { .. } | .ExprStmt { .. } | .VarDecl { kind: .Var, .. } => {},
-                .Continue => {
-                    let .Some(b) = counter else { fail aot_err("continue outside search loop") }
-                    p.steps.insert(at.id, b)
-                },
-                .For { init_stmt, cond, update, body: inner } if counter.is_none() && init_stmt != NO_NODE && cond != NO_NODE && update != NO_NODE => {
-                    let .VarDecl { kind: .Var, items, .. } = ast.stmts[init_stmt.to_u64()] else { fail aot_err("expected search counter") }
-                    let .Some(ids) = scan.declarations.get_view(init_stmt) else { fail aot_err("missing search counter") }
-                    if items.len() != 1 || scan.bindings[ids[0]].writes != 2 { fail aot_err("mutable search counter") }
-                    let .Some(start) = dense_literal(ast, items[0].init) else { fail aot_err("unknown search start") }
-                    let .Binary { op: .Lt, left, right } = ast.exprs[cond.to_u64()] else { fail aot_err("unknown search condition") }
-                    let .Update { is_inc: true, arg, .. } = ast.exprs[update.to_u64()] else { fail aot_err("unknown search step") }
-                    if scan.uses.lookup(left) != .Some(ids[0]) || scan.uses.lookup(arg) != .Some(ids[0]) { fail aot_err("wrong search counter") }
-                    let end = search_range(ast, scan, ranges, right, 0)?.1
-                    if end <= start.to_i64() { fail aot_err("empty search range") }
-                    let local = ranges.clone()
-                    local.insert(ids[0], (start.to_i64(), end - 1))
-                    search_walk(mut p, ast, scan, local, inner, .Some(ids[0]), mut allowed)?
-                    continue
-                },
-                _ => fail aot_err("unsupported search statement"),
+priv fn search_stmt_exits(ast: Ast, sid: u32, depth: u64) -> bool {
+    if sid == NO_NODE || depth > FLOW_MAX_DEPTH { return false }
+    match ast.stmts[sid.to_u64()] {
+        .Return { .. } | .Continue => true,
+        .Block { stmts } => {
+            for s in stmts {
+                if search_stmt_exits(ast, s, depth + 1) { return true }
             }
-        } else if ast.exprs[at.id.to_u64()] is .Index { obj, idx, optional: false } {
+            false
+        },
+        .If { cons, alt, .. } => {
+            alt != NO_NODE && search_stmt_exits(ast, cons, depth + 1) && search_stmt_exits(ast, alt, depth + 1)
+        },
+        _ => false,
+    }
+}
+
+priv fn search_part_has_call(ast: Ast, root: Part) -> bool {
+    let stack: Vec<Part> = [root]
+    while stack.try_pop() is .Some(at) {
+        if !at.is_stmt && ast.exprs[at.id.to_u64()] is .Call { .. } { return true }
+        push_below(ast, at, mut stack)
+    }
+    false
+}
+
+priv fn search_flip_cmp(op: BinOp) -> BinOp {
+    match op {
+        .Lt => .Gt,
+        .Le => .Ge,
+        .Gt => .Lt,
+        .Ge => .Le,
+        _ => op,
+    }
+}
+
+priv fn search_cmp_parts(ast: Ast, scan: AotScan, ranges: Map<u64, (i64, i64)>, cond: u32) -> Option<(u64, BinOp, (i64, i64))> {
+    if cond == NO_NODE { return .None }
+    let .Binary { op, left, right } = ast.exprs[cond.to_u64()] else { return .None }
+    if !(op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe) { return .None }
+    if scan.uses.lookup(left) is .Some(p) && ranges.contains(p) {
+        if (try search_range(ast, scan, ranges, right, 0)).ok() is .Some(er) {
+            return .Some((p, op, er))
+        }
+    }
+    if scan.uses.lookup(right) is .Some(p) && ranges.contains(p) {
+        if (try search_range(ast, scan, ranges, left, 0)).ok() is .Some(er) {
+            return .Some((p, search_flip_cmp(op), er))
+        }
+    }
+    .None
+}
+
+// Narrow parameter range for (then_branch, else_branch) of a pure integer comparison.
+priv fn search_narrow_cond(ast: Ast, scan: AotScan, ranges: Map<u64, (i64, i64)>, cond: u32) -> (Option<Map<u64, (i64, i64)>>, Option<Map<u64, (i64, i64)>>) {
+    let .Some((p, op, er)) = search_cmp_parts(ast, scan, ranges, cond) else {
+        return (.Some(ranges.clone()), .Some(ranges.clone()))
+    }
+    let .Some((lo, hi)) = ranges.lookup(p) else {
+        return (.Some(ranges.clone()), .Some(ranges.clone()))
+    }
+    let (tr, fr): ((i64, i64), (i64, i64)) = match op {
+        .Lt => ((lo, std.num.min(hi, er.1 - 1)), (std.num.max(lo, er.0), hi)),
+        .Le => ((lo, std.num.min(hi, er.1)), (std.num.max(lo, er.0 + 1), hi)),
+        .Gt => ((std.num.max(lo, er.0 + 1), hi), (lo, std.num.min(hi, er.1))),
+        .Ge => ((std.num.max(lo, er.0), hi), (lo, std.num.min(hi, er.1 - 1))),
+        .Eq | .StrictEq => {
+            let eq_r = (std.num.max(lo, er.0), std.num.min(hi, er.1))
+            let ne_r = if er.0 == er.1 {
+                (if lo == er.0 { lo + 1 } else { lo }, if hi == er.0 { hi - 1 } else { hi })
+            } else { (lo, hi) }
+            (eq_r, ne_r)
+        },
+        .Ne | .StrictNe => {
+            let eq_r = (std.num.max(lo, er.0), std.num.min(hi, er.1))
+            let ne_r = if er.0 == er.1 {
+                (if lo == er.0 { lo + 1 } else { lo }, if hi == er.0 { hi - 1 } else { hi })
+            } else { (lo, hi) }
+            (ne_r, eq_r)
+        },
+        _ => ((lo, hi), (lo, hi)),
+    }
+    let yes: Option<Map<u64, (i64, i64)>> = if tr.0 <= tr.1 {
+        let m = ranges.clone()
+        m.insert(p, tr)
+        .Some(move m)
+    } else { .None }
+    let no: Option<Map<u64, (i64, i64)>> = if fr.0 <= fr.1 {
+        let m = ranges.clone()
+        m.insert(p, fr)
+        .Some(move m)
+    } else { .None }
+    (move yes, move no)
+}
+
+// Prove tighter parameter entry bounds and recursion depth from unconditional
+// base-case exit guards preceding every recursive call in the helper body.
+priv fn search_entry_narrow(
+    ast: Ast,
+    scan: AotScan,
+    body: u32,
+    init_vals: Map<u64, i64>,
+    max_steps: Map<u64, i64>,
+    min_steps: Map<u64, i64>,
+    has_rec: bool,
+    mut ranges: Map<u64, (i64, i64)>,
+) -> u64 {
+    let max_depth = if has_rec { NESTED_DEPTH } else { 0u64 }
+    let .Block { stmts } = ast.stmts[body.to_u64()] else { return max_depth }
+    for sid in stmts {
+        if ast.stmts[sid.to_u64()] is .If { cond, cons, alt } {
+            if search_part_has_call(ast, own_expr(cond)) { break }
+            if alt == NO_NODE && search_stmt_exits(ast, cons, 0) && !search_part_has_call(ast, own_stmt(cons)) {
+                if search_cmp_parts(ast, scan, ranges, cond) is .Some((p, op, er)) {
+                    let .Some(r0) = init_vals.lookup(p) else { continue }
+                    let .Some((cur_lo, cur_hi)) = ranges.lookup(p) else { continue }
+                    let max_s = max_steps.lookup(p) ?? 0
+                    let min_s = min_steps.lookup(p) ?? 0
+                    if (op == .Eq || op == .StrictEq) && er.0 == er.1 {
+                        let bound = er.0
+                        if r0 <= bound && max_s <= 1 {
+                            ranges.insert(p, (cur_lo, std.num.min(cur_hi, bound)))
+                            if has_rec && min_s >= 1 {
+                                let d = (bound - r0).to_u64()
+                                if d < max_depth { max_depth = d }
+                            }
+                        }
+                    } else if op == .Ge {
+                        let hi_entry = std.num.max(r0, (er.1 - 1) + max_s)
+                        ranges.insert(p, (cur_lo, std.num.min(cur_hi, hi_entry)))
+                        if has_rec && min_s >= 1 {
+                            let d: u64 = if r0 >= er.1 { 0u64 } else { ((er.1 - 1 - r0) / min_s + 1).to_u64() }
+                            if d < max_depth { max_depth = d }
+                        }
+                    } else if op == .Gt {
+                        let hi_entry = std.num.max(r0, er.1 + max_s)
+                        ranges.insert(p, (cur_lo, std.num.min(cur_hi, hi_entry)))
+                        if has_rec && min_s >= 1 {
+                            let d: u64 = if r0 > er.1 { 0u64 } else { ((er.1 - r0) / min_s + 1).to_u64() }
+                            if d < max_depth { max_depth = d }
+                        }
+                    }
+                }
+                continue
+            }
+        }
+        if search_part_has_call(ast, own_stmt(sid)) { break }
+    }
+    max_depth
+}
+
+priv fn search_walk_expr(mut p: SearchArrays, ast: Ast, scan: AotScan, ranges: Map<u64, (i64, i64)>, root: u32, mut allowed: Set<u32>) fails { JsError } {
+    if root == NO_NODE { return }
+    let stack: Vec<Part> = [own_expr(root)]
+    while stack.try_pop() is .Some(at) {
+        if at.is_stmt { fail aot_err("unsupported search statement") }
+        if ast.exprs[at.id.to_u64()] is .Index { obj, idx, optional: false } {
             let .Some(b) = scan.uses.lookup(obj) else { fail aot_err("dynamic search receiver") }
             let .Some(len) = p.lengths.lookup(b) else { fail aot_err("unknown search receiver") }
             let r = search_range(ast, scan, ranges, idx, 0)?
             if r.0 < 0 || r.1 >= DENSE_LIMIT.to_i64() { fail aot_err("search key out of range") }
-            p.lengths.insert(b, std.num.max(len, r.1.to_u64()+1))
+            p.lengths.insert(b, std.num.max(len, r.1.to_u64() + 1))
             p.accesses.insert(at.id, b)
             let _ = allowed.insert(obj)
         }
@@ -67,9 +221,871 @@ priv fn search_walk(mut p: SearchArrays, ast: Ast, scan: AotScan, ranges: Map<u6
     }
 }
 
+// A counter's range holds only inside its loop. Exactly two writes means
+// the initializer and the step, including on paths skipped by continue.
+// Ranges narrow flow-sensitively past exit guards, but dead branches are still
+// walked with unnarrowed ranges so every emitted index is verified.
+priv fn search_walk_stmt(mut p: SearchArrays, ast: Ast, scan: AotScan, mut ranges: Map<u64, (i64, i64)>, sid: u32, counter: Option<u64>, mut allowed: Set<u32>, depth: u64) fails { JsError } {
+    if depth > FLOW_MAX_DEPTH { fail aot_err("deep search statement") }
+    if sid == NO_NODE { return }
+    match ast.stmts[sid.to_u64()] {
+        .Empty => {},
+        .Block { stmts } => {
+            for s in stmts {
+                search_walk_stmt(mut p, ast, scan, mut ranges, s, counter, mut allowed, depth + 1)?
+            }
+        },
+        .Return { arg } => search_walk_expr(mut p, ast, scan, ranges, arg, mut allowed)?,
+        .ExprStmt { expr } => search_walk_expr(mut p, ast, scan, ranges, expr, mut allowed)?,
+        .VarDecl { kind: .Var, items, .. } => {
+            for item in items {
+                search_walk_expr(mut p, ast, scan, ranges, item.init, mut allowed)?
+            }
+        },
+        .Continue => {
+            let .Some(b) = counter else { fail aot_err("continue outside search loop") }
+            p.steps.insert(sid, b)
+        },
+        .If { cond, cons, alt } => {
+            search_walk_expr(mut p, ast, scan, ranges, cond, mut allowed)?
+            let (yes_opt, no_opt) = search_narrow_cond(ast, scan, ranges, cond)
+            let (yes_valid, yes_r) = match yes_opt {
+                .Some(m) => (true, move m),
+                .None => (false, ranges.clone()),
+            }
+            let (no_valid, no_r) = match no_opt {
+                .Some(m) => (true, move m),
+                .None => (false, ranges.clone()),
+            }
+            let cons_r = yes_r.clone()
+            search_walk_stmt(mut p, ast, scan, mut cons_r, cons, counter, mut allowed, depth + 1)?
+            if alt != NO_NODE {
+                let alt_r = no_r.clone()
+                search_walk_stmt(mut p, ast, scan, mut alt_r, alt, counter, mut allowed, depth + 1)?
+            }
+            let cons_exits = search_stmt_exits(ast, cons, 0)
+            let alt_exits = alt != NO_NODE && search_stmt_exits(ast, alt, 0)
+            if alt == NO_NODE && cons_exits && no_valid {
+                ranges = move no_r
+            } else if alt != NO_NODE && alt_exits && !cons_exits && yes_valid {
+                ranges = move yes_r
+            }
+        },
+        .For { init_stmt, cond, update, body: inner } => {
+            if !counter.is_none() || init_stmt == NO_NODE || cond == NO_NODE || update == NO_NODE {
+                fail aot_err("unsupported search statement")
+            }
+            let .VarDecl { kind: .Var, items, .. } = ast.stmts[init_stmt.to_u64()] else { fail aot_err("expected search counter") }
+            let .Some(ids) = scan.declarations.get_view(init_stmt) else { fail aot_err("missing search counter") }
+            if items.len() != 1 || scan.bindings[ids[0]].writes != 2 { fail aot_err("mutable search counter") }
+            let start_lo = search_range(ast, scan, ranges, items[0].init, 0)?.0
+            let .Binary { op, left, right } = ast.exprs[cond.to_u64()] else { fail aot_err("unknown search condition") }
+            if op != .Lt && op != .Le { fail aot_err("unknown search condition") }
+            let .Update { is_inc: true, arg, .. } = ast.exprs[update.to_u64()] else { fail aot_err("unknown search step") }
+            if scan.uses.lookup(left) != .Some(ids[0]) || scan.uses.lookup(arg) != .Some(ids[0]) { fail aot_err("wrong search counter") }
+            let right_hi = search_range(ast, scan, ranges, right, 0)?.1
+            let end = if op == .Le { right_hi + 1 } else { right_hi }
+            if end <= start_lo { fail aot_err("empty search range") }
+            p.for_bounds.insert(sid, (start_lo, end))
+            let local = ranges.clone()
+            local.insert(ids[0], (start_lo, end - 1))
+            search_walk_stmt(mut p, ast, scan, mut local, inner, .Some(ids[0]), mut allowed, depth + 1)?
+        },
+        _ => fail aot_err("unsupported search statement"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bitset restoration proof (pass-by-value safety)
+// ---------------------------------------------------------------------------
+
+priv fn search_pure_invariant(ast: Ast, scan: AotScan, id: u32, counter: Option<u64>, depth: u64) -> bool {
+    if id == NO_NODE || depth >= 32 { return false }
+    if dense_literal(ast, id).is_some() { return true }
+    if scan.uses.lookup(id) is .Some(b) {
+        let info = scan.bindings[b]
+        if info.kind == .Parameter && info.writes == 0 { return true }
+        if counter == .Some(b) && info.writes == 2 { return true }
+        return false
+    }
+    if ast.exprs[id.to_u64()] is .Binary { op, left, right } && op is .Add | .Sub {
+        return search_pure_invariant(ast, scan, left, counter, depth + 1)
+            && search_pure_invariant(ast, scan, right, counter, depth + 1)
+    }
+    false
+}
+
+priv fn search_same_expr(ast: Ast, scan: AotScan, a: u32, b: u32, depth: u64) -> bool {
+    if a == NO_NODE || b == NO_NODE || depth >= 32 { return false }
+    if dense_literal(ast, a) is .Some(x) && dense_literal(ast, b) is .Some(y) { return x == y }
+    if scan.uses.lookup(a) is .Some(x) && scan.uses.lookup(b) is .Some(y) { return x == y }
+    if ast.exprs[a.to_u64()] is .Binary { op: op1, left: l1, right: r1 }
+        && ast.exprs[b.to_u64()] is .Binary { op: op2, left: l2, right: r2 } {
+        return op1 == op2 && search_same_expr(ast, scan, l1, l2, depth + 1)
+            && search_same_expr(ast, scan, r1, r2, depth + 1)
+    }
+    false
+}
+
+priv fn search_slots_has(ast: Ast, scan: AotScan, list: [(u64, u32)], b: u64, idx: u32) -> bool {
+    for item in list {
+        if item.0 == b && search_same_expr(ast, scan, item.1, idx, 0) { return true }
+    }
+    false
+}
+
+priv fn search_slots_add(ast: Ast, scan: AotScan, mut list: Vec<(u64, u32)>, b: u64, idx: u32) {
+    if !search_slots_has(ast, scan, list, b, idx) { list.push((b, idx)) }
+}
+
+priv fn search_slots_remove(ast: Ast, scan: AotScan, list: [(u64, u32)], b: u64, idx: u32) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    for item in list {
+        if item.0 != b || !search_same_expr(ast, scan, item.1, idx, 0) { out.push(item) }
+    }
+    out
+}
+
+priv fn search_slots_same_for(ast: Ast, scan: AotScan, a: [(u64, u32)], b_list: [(u64, u32)], arr: u64) -> bool {
+    for item in a {
+        if item.0 == arr && !search_slots_has(ast, scan, b_list, arr, item.1) { return false }
+    }
+    for item in b_list {
+        if item.0 == arr && !search_slots_has(ast, scan, a, arr, item.1) { return false }
+    }
+    true
+}
+
+priv fn search_slots_intersect(ast: Ast, scan: AotScan, a: [(u64, u32)], b_list: [(u64, u32)]) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    for item in a {
+        if search_slots_has(ast, scan, b_list, item.0, item.1) { out.push(item) }
+    }
+    out
+}
+
+// Disqualify any search bitset assigned anywhere inside an arbitrary expression.
+priv fn search_disqualify_expr_writes(ast: Ast, search: SearchArrays, root: u32, mut cand: Set<u64>) {
+    if root == NO_NODE { return }
+    let stack: Vec<Part> = [own_expr(root)]
+    while stack.try_pop() is .Some(at) {
+        if !at.is_stmt {
+            match ast.exprs[at.id.to_u64()] {
+                .Assign { left, .. } | .Update { arg: left, .. } => {
+                    if search.accesses.lookup(left) is .Some(b) { let _ = cand.remove(b) }
+                },
+                _ => {},
+            }
+        }
+        push_below(ast, at, mut stack)
+    }
+}
+
+// Collect (bitset, idx) slots guaranteed false when `cond` evaluates to false.
+priv fn search_collect_false_on_false(ast: Ast, scan: AotScan, search: SearchArrays, cond: u32, counter: Option<u64>, mut out: Vec<(u64, u32)>, depth: u64) {
+    if cond == NO_NODE || depth >= 32 { return }
+    if search.accesses.lookup(cond) is .Some(b) && ast.exprs[cond.to_u64()] is .Index { idx, .. } {
+        if search_pure_invariant(ast, scan, idx, counter, 0) {
+            search_slots_add(ast, scan, mut out, b, idx)
+        }
+        return
+    }
+    if ast.exprs[cond.to_u64()] is .Binary { op: .Or, left, right } {
+        search_collect_false_on_false(ast, scan, search, left, counter, mut out, depth + 1)
+        search_collect_false_on_false(ast, scan, search, right, counter, mut out, depth + 1)
+    }
+}
+
+// Collect (bitset, idx) slots guaranteed false when `cond` evaluates to true.
+priv fn search_collect_false_on_true(ast: Ast, scan: AotScan, search: SearchArrays, cond: u32, counter: Option<u64>, mut out: Vec<(u64, u32)>, depth: u64) {
+    if cond == NO_NODE || depth >= 32 { return }
+    match ast.exprs[cond.to_u64()] {
+        .Unary { op: .Not, arg } => search_collect_false_on_false(ast, scan, search, arg, counter, mut out, depth + 1),
+        .Binary { op: .And, left, right } => {
+            search_collect_false_on_true(ast, scan, search, left, counter, mut out, depth + 1)
+            search_collect_false_on_true(ast, scan, search, right, counter, mut out, depth + 1)
+        },
+        _ => {},
+    }
+}
+
+priv fn search_restore_effect(
+    ast: Ast,
+    scan: AotScan,
+    search: SearchArrays,
+    expr: u32,
+    counter: Option<u64>,
+    mut cand: Set<u64>,
+    mut known_zero: Vec<(u64, u32)>,
+    mut dirty: Vec<(u64, u32)>,
+    depth: u64,
+) {
+    if expr == NO_NODE || depth >= 32 { return }
+    if ast.exprs[expr.to_u64()] is .Comma { left, right } {
+        search_restore_effect(ast, scan, search, left, counter, mut cand, mut known_zero, mut dirty, depth + 1)
+        search_restore_effect(ast, scan, search, right, counter, mut cand, mut known_zero, mut dirty, depth + 1)
+        return
+    }
+    if ast.exprs[expr.to_u64()] is .Assign { op: .Assign, left, .. } && search.accesses.contains(left) {
+        let targets: Vec<(u64, u32)> = []
+        let cur = expr
+        let ok = true
+        while ast.exprs[cur.to_u64()] is .Assign { op: .Assign, left: lhs, right } {
+            if targets.len() >= 48 { ok = false; break }
+            let .Some(b) = search.accesses.lookup(lhs) else { ok = false; break }
+            let .Index { idx, .. } = ast.exprs[lhs.to_u64()] else { ok = false; break }
+            search_disqualify_expr_writes(ast, search, idx, mut cand)
+            targets.push((b, idx))
+            cur = right
+        }
+        let val_opt: Option<bool> = if ok { search_bool_lit(ast, cur) } else { .None }
+        let .Some(val) = val_opt else {
+            for t in targets { let _ = cand.remove(t.0) }
+            search_disqualify_expr_writes(ast, search, cur, mut cand)
+            return
+        }
+        if val {
+            // Check every target against known_zero BEFORE marking dirty, so
+            // aliased chains like a[i] = a[j] = true are sound whenever both
+            // slots were proven 0 beforehand.
+            for t in targets {
+                if !cand.contains(t.0) { continue }
+                if !search_pure_invariant(ast, scan, t.1, counter, 0)
+                    || !search_slots_has(ast, scan, known_zero, t.0, t.1) {
+                    let _ = cand.remove(t.0)
+                }
+            }
+            for t in targets {
+                if !cand.contains(t.0) { continue }
+                known_zero = search_slots_remove(ast, scan, known_zero, t.0, t.1)
+                search_slots_add(ast, scan, mut dirty, t.0, t.1)
+            }
+        } else {
+            for t in targets {
+                if !cand.contains(t.0) { continue }
+                if !search_pure_invariant(ast, scan, t.1, counter, 0) {
+                    let _ = cand.remove(t.0)
+                } else if search_slots_has(ast, scan, dirty, t.0, t.1) {
+                    dirty = search_slots_remove(ast, scan, dirty, t.0, t.1)
+                    search_slots_add(ast, scan, mut known_zero, t.0, t.1)
+                } else if !search_slots_has(ast, scan, known_zero, t.0, t.1) {
+                    // Clearing a bit not known to be 0 before can mutate 1 -> 0.
+                    let _ = cand.remove(t.0)
+                }
+            }
+        }
+        return
+    }
+    search_disqualify_expr_writes(ast, search, expr, mut cand)
+}
+
+priv fn search_restore_stmt(
+    ast: Ast,
+    scan: AotScan,
+    search: SearchArrays,
+    sid: u32,
+    counter: Option<u64>,
+    outer_dirty: [(u64, u32)],
+    mut cand: Set<u64>,
+    mut known_zero: Vec<(u64, u32)>,
+    mut dirty: Vec<(u64, u32)>,
+    depth: u64,
+) {
+    if sid == NO_NODE || depth > FLOW_MAX_DEPTH {
+        cand.clear()
+        return
+    }
+    match ast.stmts[sid.to_u64()] {
+        .Empty => {},
+        .Block { stmts } => {
+            for s in stmts {
+                search_restore_stmt(ast, scan, search, s, counter, outer_dirty, mut cand, mut known_zero, mut dirty, depth + 1)
+            }
+        },
+        .VarDecl { items, .. } => {
+            for item in items { search_disqualify_expr_writes(ast, search, item.init, mut cand) }
+        },
+        .Return { arg } => {
+            search_disqualify_expr_writes(ast, search, arg, mut cand)
+            for item in outer_dirty { let _ = cand.remove(item.0) }
+            for item in dirty { let _ = cand.remove(item.0) }
+            dirty.clear()
+            known_zero.clear()
+        },
+        .Continue => {
+            for item in dirty { let _ = cand.remove(item.0) }
+            dirty.clear()
+            known_zero.clear()
+        },
+        .ExprStmt { expr } => {
+            search_restore_effect(ast, scan, search, expr, counter, mut cand, mut known_zero, mut dirty, 0)
+        },
+        .If { cond, cons, alt } => {
+            search_disqualify_expr_writes(ast, search, cond, mut cand)
+            let then_zero = known_zero.clone()
+            search_collect_false_on_true(ast, scan, search, cond, counter, mut then_zero, 0)
+            let else_zero = known_zero.clone()
+            search_collect_false_on_false(ast, scan, search, cond, counter, mut else_zero, 0)
+            let then_dirty = dirty.clone()
+            let else_dirty = dirty.clone()
+            search_restore_stmt(ast, scan, search, cons, counter, outer_dirty, mut cand, mut then_zero, mut then_dirty, depth + 1)
+            if alt != NO_NODE {
+                search_restore_stmt(ast, scan, search, alt, counter, outer_dirty, mut cand, mut else_zero, mut else_dirty, depth + 1)
+            }
+            let cons_exits = search_stmt_exits(ast, cons, 0)
+            let alt_exits = alt != NO_NODE && search_stmt_exits(ast, alt, 0)
+            if cons_exits && !alt_exits {
+                known_zero = move else_zero
+                dirty = move else_dirty
+            } else if alt_exits && !cons_exits {
+                known_zero = move then_zero
+                dirty = move then_dirty
+            } else if !cons_exits && !alt_exits {
+                for b in cand.items_view().to_vec() {
+                    if !search_slots_same_for(ast, scan, then_dirty, else_dirty, b) {
+                        let _ = cand.remove(b)
+                    }
+                }
+                known_zero = search_slots_intersect(ast, scan, then_zero, else_zero)
+                dirty = move then_dirty
+            } else {
+                known_zero.clear()
+                dirty.clear()
+            }
+        },
+        .For { init_stmt, cond, update, body } => {
+            if init_stmt != NO_NODE {
+                let .VarDecl { items, .. } = ast.stmts[init_stmt.to_u64()] else { cand.clear(); return }
+                for item in items { search_disqualify_expr_writes(ast, search, item.init, mut cand) }
+            }
+            search_disqualify_expr_writes(ast, search, cond, mut cand)
+            search_disqualify_expr_writes(ast, search, update, mut cand)
+            let .Some(ids) = scan.declarations.get_view(init_stmt) else { cand.clear(); return }
+            let next_outer: Vec<(u64, u32)> = outer_dirty.to_vec()
+            for item in dirty { next_outer.push(item) }
+            let body_zero = known_zero.clone()
+            let body_dirty: Vec<(u64, u32)> = []
+            search_restore_stmt(ast, scan, search, body, .Some(ids[0]), next_outer.view_of(), mut cand, mut body_zero, mut body_dirty, depth + 1)
+            for item in body_dirty { let _ = cand.remove(item.0) }
+        },
+        _ => cand.clear(),
+    }
+}
+
+priv fn search_prove_restored(ast: Ast, scan: AotScan, search: SearchArrays, f: u64) -> Set<u64> {
+    let cand = search.bitsets.clone()
+    if cand.is_empty() { return cand }
+    let known_zero: Vec<(u64, u32)> = []
+    let dirty: Vec<(u64, u32)> = []
+    let empty_outer: Vec<(u64, u32)> = []
+    search_restore_stmt(ast, scan, search, scan.functions[f].body, .None, empty_outer.view_of(), mut cand, mut known_zero, mut dirty, 0)
+    for item in dirty { let _ = cand.remove(item.0) }
+    cand
+}
+
+// ---------------------------------------------------------------------------
+// Pure i64 sentinel ABI verification (no -0.0, exact below 2^53)
+// ---------------------------------------------------------------------------
+
+priv struct SearchI64Check {
+    self_calls: Set<u32>
+    ready: Set<u64> = Set.new()
+    loop_written: Set<u64> = Set.new()
+    failed: bool = false
+}
+
+priv fn si64_expr_reads_any(ast: Ast, scan: AotScan, root: u32, set: Set<u64>) -> bool {
+    if root == NO_NODE || set.is_empty() { return false }
+    let stack: Vec<Part> = [own_expr(root)]
+    while stack.try_pop() is .Some(at) {
+        if !at.is_stmt && scan.uses.lookup(at.id) is .Some(b) && set.contains(b) { return true }
+        push_below(ast, at, mut stack)
+    }
+    false
+}
+
+priv fn si64_validate_cond(mut w: SearchI64Check, ast: Ast, scan: AotScan, search: SearchArrays, id: u32, depth: u64) {
+    if w.failed || id == NO_NODE || depth >= 48 { w.failed = true; return }
+    if search.accesses.contains(id) {
+        let .Index { idx, .. } = ast.exprs[id.to_u64()] else { w.failed = true; return }
+        si64_validate_expr(mut w, ast, scan, search, idx, depth + 1)
+        return
+    }
+    match ast.exprs[id.to_u64()] {
+        .Bool { .. } => {},
+        .Unary { op: .Not, arg } => si64_validate_cond(mut w, ast, scan, search, arg, depth + 1),
+        .Binary { op, left, right } if op == .And || op == .Or => {
+            si64_validate_cond(mut w, ast, scan, search, left, depth + 1)
+            si64_validate_cond(mut w, ast, scan, search, right, depth + 1)
+        },
+        .Binary { op, left, right } if op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe => {
+            si64_validate_expr(mut w, ast, scan, search, left, depth + 1)
+            si64_validate_expr(mut w, ast, scan, search, right, depth + 1)
+        },
+        _ => si64_validate_expr(mut w, ast, scan, search, id, depth + 1),
+    }
+}
+
+priv fn si64_validate_expr(mut w: SearchI64Check, ast: Ast, scan: AotScan, search: SearchArrays, id: u32, depth: u64) {
+    if w.failed || id == NO_NODE || depth >= 48 { w.failed = true; return }
+    if ni64_const(ast, id, NESTED_I64_CONST_MAX).is_some() { return }
+    match ast.exprs[id.to_u64()] {
+        .Ident { .. } => {
+            let .Some(b) = scan.uses.lookup(id) else { w.failed = true; return }
+            if search.lengths.contains(b) || !w.ready.contains(b) { w.failed = true }
+        },
+        .Unary { op: .Pos, arg } => si64_validate_expr(mut w, ast, scan, search, arg, depth + 1),
+        .Binary { op, left, right } if op is .Add | .Sub => {
+            si64_validate_expr(mut w, ast, scan, search, left, depth + 1)
+            si64_validate_expr(mut w, ast, scan, search, right, depth + 1)
+        },
+        .Cond { cond, cons, alt } => {
+            si64_validate_cond(mut w, ast, scan, search, cond, depth + 1)
+            si64_validate_expr(mut w, ast, scan, search, cons, depth + 1)
+            si64_validate_expr(mut w, ast, scan, search, alt, depth + 1)
+        },
+        .Call { .. } => {
+            if !w.self_calls.contains(id) { w.failed = true }
+        },
+        _ => { w.failed = true },
+    }
+}
+
+priv fn si64_validate_effect(mut w: SearchI64Check, ast: Ast, scan: AotScan, search: SearchArrays, expr: u32, in_loop: bool, counter: Option<u64>, depth: u64) {
+    if w.failed || expr == NO_NODE || depth >= 48 { w.failed = true; return }
+    match ast.exprs[expr.to_u64()] {
+        .Comma { left, right } => {
+            si64_validate_effect(mut w, ast, scan, search, left, in_loop, counter, depth + 1)
+            si64_validate_effect(mut w, ast, scan, search, right, in_loop, counter, depth + 1)
+        },
+        .Assign { op: .Assign, left, .. } if search.accesses.contains(left) => {
+            let cur = expr
+            let steps: u64 = 0
+            while ast.exprs[cur.to_u64()] is .Assign { op: .Assign, left: lhs, right } {
+                if steps >= 48 || !search.accesses.contains(lhs) { w.failed = true; return }
+                let .Index { idx, .. } = ast.exprs[lhs.to_u64()] else { w.failed = true; return }
+                si64_validate_expr(mut w, ast, scan, search, idx, depth + 1)
+                cur = right
+                steps += 1
+            }
+            if search_bool_lit(ast, cur).is_none() { w.failed = true }
+        },
+        .Assign { op, left, right } if op is .Assign | .AddAssign | .SubAssign => {
+            let .Some(b) = scan.uses.lookup(left) else { w.failed = true; return }
+            if scan.bindings[b].kind != .Var || counter == .Some(b) { w.failed = true; return }
+            if op != .Assign && !w.ready.contains(b) { w.failed = true; return }
+            si64_validate_expr(mut w, ast, scan, search, right, depth + 1)
+            if in_loop { let _ = w.loop_written.insert(b) }
+            let _ = w.ready.insert(b)
+        },
+        .Update { arg, .. } => {
+            let .Some(b) = scan.uses.lookup(arg) else { w.failed = true; return }
+            if scan.bindings[b].kind != .Var || counter == .Some(b) || !w.ready.contains(b) { w.failed = true; return }
+            if in_loop { let _ = w.loop_written.insert(b) }
+        },
+        .Call { .. } => {
+            if !w.self_calls.contains(expr) { w.failed = true }
+        },
+        _ => { w.failed = true },
+    }
+}
+
+priv fn si64_validate_stmt(mut w: SearchI64Check, ast: Ast, scan: AotScan, search: SearchArrays, sid: u32, in_loop: bool, counter: Option<u64>, depth: u64) -> bool {
+    if w.failed || sid == NO_NODE || depth > FLOW_MAX_DEPTH { w.failed = true; return false }
+    match ast.stmts[sid.to_u64()] {
+        .Empty => true,
+        .Block { stmts } => {
+            let falls = true
+            for s in stmts {
+                if !falls { w.failed = true; return false }
+                falls = si64_validate_stmt(mut w, ast, scan, search, s, in_loop, counter, depth + 1)
+            }
+            falls
+        },
+        .VarDecl { kind: .Var, items, .. } => {
+            let .Some(ids) = scan.declarations.get_view(sid) else { w.failed = true; return false }
+            for i in 0..items.len() {
+                if items[i].init == NO_NODE { w.failed = true; return false }
+                si64_validate_expr(mut w, ast, scan, search, items[i].init, 0)
+                if in_loop { let _ = w.loop_written.insert(ids[i]) }
+                let _ = w.ready.insert(ids[i])
+            }
+            true
+        },
+        .Return { arg } => {
+            if arg == NO_NODE { w.failed = true; return false }
+            si64_validate_expr(mut w, ast, scan, search, arg, 0)
+            false
+        },
+        .Continue => {
+            if !in_loop || !search.steps.contains(sid) { w.failed = true }
+            false
+        },
+        .ExprStmt { expr } => {
+            si64_validate_effect(mut w, ast, scan, search, expr, in_loop, counter, 0)
+            true
+        },
+        .If { cond, cons, alt } => {
+            si64_validate_cond(mut w, ast, scan, search, cond, 0)
+            let before = w.ready.clone()
+            let cf = si64_validate_stmt(mut w, ast, scan, search, cons, in_loop, counter, depth + 1)
+            let after = std.mem.replace(mut w.ready, move before)
+            let af = if alt == NO_NODE { true } else { si64_validate_stmt(mut w, ast, scan, search, alt, in_loop, counter, depth + 1) }
+            if cf {
+                if af { w.ready = Set.intersection(move after, w.ready.clone()) }
+                else { w.ready = move after }
+            }
+            cf || af
+        },
+        .For { init_stmt, cond, body, .. } => {
+            if in_loop || !search.for_bounds.contains(sid) { w.failed = true; return false }
+            let .VarDecl { kind: .Var, items, .. } = ast.stmts[init_stmt.to_u64()] else { w.failed = true; return false }
+            let .Some(ids) = scan.declarations.get_view(init_stmt) else { w.failed = true; return false }
+            let .Binary { right, .. } = ast.exprs[cond.to_u64()] else { w.failed = true; return false }
+            si64_validate_expr(mut w, ast, scan, search, items[0].init, 0)
+            si64_validate_expr(mut w, ast, scan, search, right, 0)
+            let before = w.ready.clone()
+            let _ = before.insert(ids[0])
+            let _ = w.ready.insert(ids[0])
+            let bf = si64_validate_stmt(mut w, ast, scan, search, body, true, .Some(ids[0]), depth + 1)
+            if !bf { w.failed = true; return false }
+            w.ready = move before
+            true
+        },
+        _ => { w.failed = true; false },
+    }
+}
+
+// Verify no write to a loop-modified variable inside a loop depends on any
+// loop-modified variable (rules out exponential per-trip growth inside loops).
+priv fn si64_check_loop_deps(ast: Ast, scan: AotScan, search: SearchArrays, sid: u32, loop_written: Set<u64>, in_loop: bool, depth: u64) -> bool {
+    if sid == NO_NODE || depth > FLOW_MAX_DEPTH { return false }
+    match ast.stmts[sid.to_u64()] {
+        .Empty | .Continue | .Return { .. } => true,
+        .Block { stmts } => {
+            for s in stmts {
+                if !si64_check_loop_deps(ast, scan, search, s, loop_written, in_loop, depth + 1) { return false }
+            }
+            true
+        },
+        .VarDecl { items, .. } => {
+            if !in_loop { return true }
+            for item in items {
+                if si64_expr_reads_any(ast, scan, item.init, loop_written) { return false }
+            }
+            true
+        },
+        .ExprStmt { expr } => {
+            if !in_loop { return true }
+            si64_check_loop_effect_deps(ast, scan, search, expr, loop_written, 0)
+        },
+        .If { cons, alt, .. } => {
+            si64_check_loop_deps(ast, scan, search, cons, loop_written, in_loop, depth + 1)
+                && (alt == NO_NODE || si64_check_loop_deps(ast, scan, search, alt, loop_written, in_loop, depth + 1))
+        },
+        .For { body, .. } => si64_check_loop_deps(ast, scan, search, body, loop_written, true, depth + 1),
+        _ => false,
+    }
+}
+
+priv fn si64_check_loop_effect_deps(ast: Ast, scan: AotScan, search: SearchArrays, expr: u32, loop_written: Set<u64>, depth: u64) -> bool {
+    if expr == NO_NODE || depth >= 48 { return false }
+    match ast.exprs[expr.to_u64()] {
+        .Comma { left, right } => {
+            si64_check_loop_effect_deps(ast, scan, search, left, loop_written, depth + 1)
+                && si64_check_loop_effect_deps(ast, scan, search, right, loop_written, depth + 1)
+        },
+        .Assign { op: .Assign, left, .. } if search.accesses.contains(left) => true,
+        .Assign { right, .. } => !si64_expr_reads_any(ast, scan, right, loop_written),
+        .Update { .. } | .Call { .. } => true,
+        _ => false,
+    }
+}
+
+priv struct SearchI64Bound {
+    self_calls: Set<u32>
+    r_call: i64
+    max_ret: i64 = 0
+    failed: bool = false
+}
+
+priv fn si64_eval_expr(mut bnd: SearchI64Bound, ast: Ast, scan: AotScan, vars: Map<u64, i64>, id: u32, depth: u64) -> i64 {
+    if bnd.failed || id == NO_NODE || depth >= 48 { bnd.failed = true; return 0 }
+    if ni64_const(ast, id, NESTED_I64_CONST_MAX) is .Some(v) { return ni64_abs(v) }
+    match ast.exprs[id.to_u64()] {
+        .Ident { .. } => {
+            let .Some(b) = scan.uses.lookup(id) else { bnd.failed = true; return 0 }
+            let .Some(v) = vars.lookup(b) else { bnd.failed = true; return 0 }
+            v
+        },
+        .Unary { op: .Pos, arg } => si64_eval_expr(mut bnd, ast, scan, vars, arg, depth + 1),
+        .Binary { op, left, right } if op is .Add | .Sub => {
+            let a = si64_eval_expr(mut bnd, ast, scan, vars, left, depth + 1)
+            let b = si64_eval_expr(mut bnd, ast, scan, vars, right, depth + 1)
+            let .Some(s) = ni64_safe_add(a, b) else { bnd.failed = true; return 0 }
+            s
+        },
+        .Cond { cond, cons, alt } => {
+            si64_eval_cond(mut bnd, ast, scan, vars, cond, depth + 1)
+            let a = si64_eval_expr(mut bnd, ast, scan, vars, cons, depth + 1)
+            let b = si64_eval_expr(mut bnd, ast, scan, vars, alt, depth + 1)
+            std.num.max(a, b)
+        },
+        .Call { .. } => {
+            if !bnd.self_calls.contains(id) { bnd.failed = true; return 0 }
+            bnd.r_call
+        },
+        _ => { bnd.failed = true; 0 },
+    }
+}
+
+priv fn si64_eval_cond(mut bnd: SearchI64Bound, ast: Ast, scan: AotScan, vars: Map<u64, i64>, id: u32, depth: u64) {
+    if bnd.failed || id == NO_NODE || depth >= 48 { bnd.failed = true; return }
+    match ast.exprs[id.to_u64()] {
+        .Bool { .. } => {},
+        .Index { idx, .. } => { let _ = si64_eval_expr(mut bnd, ast, scan, vars, idx, depth + 1) },
+        .Unary { op: .Not, arg } => si64_eval_cond(mut bnd, ast, scan, vars, arg, depth + 1),
+        .Binary { op, left, right } if op == .And || op == .Or => {
+            si64_eval_cond(mut bnd, ast, scan, vars, left, depth + 1)
+            si64_eval_cond(mut bnd, ast, scan, vars, right, depth + 1)
+        },
+        .Binary { op, left, right } if op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe => {
+            let _ = si64_eval_expr(mut bnd, ast, scan, vars, left, depth + 1)
+            let _ = si64_eval_expr(mut bnd, ast, scan, vars, right, depth + 1)
+        },
+        _ => { let _ = si64_eval_expr(mut bnd, ast, scan, vars, id, depth + 1) },
+    }
+}
+
+// Pass 1 inside a loop: collect per-iteration deltas and direct-assignment maxima
+// for loop-modified variables (ignoring conditions/returns which are checked in Pass 2).
+priv fn si64_loop_collect_effect(
+    mut bnd: SearchI64Bound,
+    ast: Ast,
+    scan: AotScan,
+    search: SearchArrays,
+    vars: Map<u64, i64>,
+    expr: u32,
+    mut deltas: Map<u64, i64>,
+    mut assigns: Map<u64, i64>,
+    depth: u64,
+) {
+    if bnd.failed || expr == NO_NODE || depth >= 48 { bnd.failed = true; return }
+    match ast.exprs[expr.to_u64()] {
+        .Comma { left, right } => {
+            si64_loop_collect_effect(mut bnd, ast, scan, search, vars, left, mut deltas, mut assigns, depth + 1)
+            si64_loop_collect_effect(mut bnd, ast, scan, search, vars, right, mut deltas, mut assigns, depth + 1)
+        },
+        .Assign { op: .Assign, left, .. } if search.accesses.contains(left) => {},
+        .Assign { op, left, right } if op is .Assign | .AddAssign | .SubAssign => {
+            let .Some(b) = scan.uses.lookup(left) else { bnd.failed = true; return }
+            let rv = si64_eval_expr(mut bnd, ast, scan, vars, right, depth + 1)
+            if op == .Assign {
+                assigns.insert(b, std.num.max(assigns.lookup(b) ?? 0, rv))
+            } else {
+                let .Some(d) = ni64_safe_add(deltas.lookup(b) ?? 0, rv) else { bnd.failed = true; return }
+                deltas.insert(b, d)
+            }
+        },
+        .Update { arg, .. } => {
+            let .Some(b) = scan.uses.lookup(arg) else { bnd.failed = true; return }
+            let .Some(d) = ni64_safe_add(deltas.lookup(b) ?? 0, 1) else { bnd.failed = true; return }
+            deltas.insert(b, d)
+        },
+        .Call { .. } => {},
+        _ => { bnd.failed = true },
+    }
+}
+
+priv fn si64_loop_collect_stmt(
+    mut bnd: SearchI64Bound,
+    ast: Ast,
+    scan: AotScan,
+    search: SearchArrays,
+    vars: Map<u64, i64>,
+    sid: u32,
+    mut deltas: Map<u64, i64>,
+    mut assigns: Map<u64, i64>,
+    depth: u64,
+) {
+    if bnd.failed || sid == NO_NODE || depth > FLOW_MAX_DEPTH { bnd.failed = true; return }
+    match ast.stmts[sid.to_u64()] {
+        .Empty | .Continue | .Return { .. } => {},
+        .Block { stmts } => {
+            for s in stmts {
+                si64_loop_collect_stmt(mut bnd, ast, scan, search, vars, s, mut deltas, mut assigns, depth + 1)
+            }
+        },
+        .VarDecl { items, .. } => {
+            let .Some(ids) = scan.declarations.get_view(sid) else { bnd.failed = true; return }
+            for i in 0..items.len() {
+                let rv = si64_eval_expr(mut bnd, ast, scan, vars, items[i].init, 0)
+                assigns.insert(ids[i], std.num.max(assigns.lookup(ids[i]) ?? 0, rv))
+            }
+        },
+        .ExprStmt { expr } => si64_loop_collect_effect(mut bnd, ast, scan, search, vars, expr, mut deltas, mut assigns, 0),
+        .If { cons, alt, .. } => {
+            si64_loop_collect_stmt(mut bnd, ast, scan, search, vars, cons, mut deltas, mut assigns, depth + 1)
+            if alt != NO_NODE {
+                si64_loop_collect_stmt(mut bnd, ast, scan, search, vars, alt, mut deltas, mut assigns, depth + 1)
+            }
+        },
+        _ => { bnd.failed = true },
+    }
+}
+
+priv fn si64_eval_effect(mut bnd: SearchI64Bound, ast: Ast, scan: AotScan, search: SearchArrays, mut vars: Map<u64, i64>, expr: u32, in_loop: bool, depth: u64) {
+    if bnd.failed || expr == NO_NODE || depth >= 48 { bnd.failed = true; return }
+    match ast.exprs[expr.to_u64()] {
+        .Comma { left, right } => {
+            si64_eval_effect(mut bnd, ast, scan, search, mut vars, left, in_loop, depth + 1)
+            si64_eval_effect(mut bnd, ast, scan, search, mut vars, right, in_loop, depth + 1)
+        },
+        .Assign { op: .Assign, left, .. } if search.accesses.contains(left) => {
+            let cur = expr
+            while ast.exprs[cur.to_u64()] is .Assign { op: .Assign, left: lhs, right } {
+                let .Index { idx, .. } = ast.exprs[lhs.to_u64()] else { bnd.failed = true; return }
+                let _ = si64_eval_expr(mut bnd, ast, scan, vars, idx, depth + 1)
+                cur = right
+            }
+        },
+        .Assign { op, left, right } if op is .Assign | .AddAssign | .SubAssign => {
+            let .Some(b) = scan.uses.lookup(left) else { bnd.failed = true; return }
+            let rv = si64_eval_expr(mut bnd, ast, scan, vars, right, depth + 1)
+            if !in_loop {
+                if op == .Assign {
+                    vars.insert(b, rv)
+                } else {
+                    let prev = vars.lookup(b) ?? 0
+                    let .Some(next) = ni64_safe_add(prev, rv) else { bnd.failed = true; return }
+                    vars.insert(b, next)
+                }
+            }
+        },
+        .Update { arg, .. } => {
+            let .Some(b) = scan.uses.lookup(arg) else { bnd.failed = true; return }
+            if !in_loop {
+                let prev = vars.lookup(b) ?? 0
+                let .Some(next) = ni64_safe_add(prev, 1) else { bnd.failed = true; return }
+                vars.insert(b, next)
+            }
+        },
+        .Call { .. } => {},
+        _ => { bnd.failed = true },
+    }
+}
+
+priv fn si64_eval_stmt(mut bnd: SearchI64Bound, ast: Ast, scan: AotScan, search: SearchArrays, mut vars: Map<u64, i64>, sid: u32, in_loop: bool, depth: u64) {
+    if bnd.failed || sid == NO_NODE || depth > FLOW_MAX_DEPTH { bnd.failed = true; return }
+    match ast.stmts[sid.to_u64()] {
+        .Empty | .Continue => {},
+        .Block { stmts } => {
+            for s in stmts {
+                si64_eval_stmt(mut bnd, ast, scan, search, mut vars, s, in_loop, depth + 1)
+            }
+        },
+        .VarDecl { items, .. } => {
+            let .Some(ids) = scan.declarations.get_view(sid) else { bnd.failed = true; return }
+            for i in 0..items.len() {
+                let rv = si64_eval_expr(mut bnd, ast, scan, vars, items[i].init, 0)
+                if !in_loop { vars.insert(ids[i], rv) }
+            }
+        },
+        .Return { arg } => {
+            let rv = si64_eval_expr(mut bnd, ast, scan, vars, arg, 0)
+            bnd.max_ret = std.num.max(bnd.max_ret, rv)
+        },
+        .ExprStmt { expr } => si64_eval_effect(mut bnd, ast, scan, search, mut vars, expr, in_loop, 0),
+        .If { cond, cons, alt } => {
+            si64_eval_cond(mut bnd, ast, scan, vars, cond, 0)
+            let v_cons = vars.clone()
+            let v_alt = vars.clone()
+            si64_eval_stmt(mut bnd, ast, scan, search, mut v_cons, cons, in_loop, depth + 1)
+            if alt != NO_NODE {
+                si64_eval_stmt(mut bnd, ast, scan, search, mut v_alt, alt, in_loop, depth + 1)
+            }
+            for k in v_cons.keys_view() {
+                if v_cons.lookup(k) is .Some(a) {
+                    let b_val = v_alt.lookup(k) ?? a
+                    vars.insert(k, std.num.max(a, b_val))
+                }
+            }
+            for k in v_alt.keys_view() {
+                if !vars.contains(k) && v_alt.lookup(k) is .Some(b_val) { vars.insert(k, b_val) }
+            }
+        },
+        .For { init_stmt, cond, body, .. } => {
+            let .Some((s_lo, e_hi)) = search.for_bounds.lookup(sid) else { bnd.failed = true; return }
+            let .VarDecl { items, .. } = ast.stmts[init_stmt.to_u64()] else { bnd.failed = true; return }
+            let .Some(ids) = scan.declarations.get_view(init_stmt) else { bnd.failed = true; return }
+            let .Binary { right, .. } = ast.exprs[cond.to_u64()] else { bnd.failed = true; return }
+            let init_max = si64_eval_expr(mut bnd, ast, scan, vars, items[0].init, 0)
+            let right_max = si64_eval_expr(mut bnd, ast, scan, vars, right, 0)
+            let trips = std.num.max(1, e_hi - s_lo)
+            let counter_max = std.num.max(ni64_abs(s_lo), ni64_abs(e_hi - 1))
+            vars.insert(ids[0], counter_max)
+            let deltas: Map<u64, i64> = Map.new()
+            let assigns: Map<u64, i64> = Map.new()
+            si64_loop_collect_stmt(mut bnd, ast, scan, search, vars, body, mut deltas, mut assigns, depth + 1)
+            if bnd.failed { return }
+            for k in assigns.keys_view() {
+                if assigns.lookup(k) is .Some(av) {
+                    let prev = vars.lookup(k) ?? 0
+                    vars.insert(k, std.num.max(prev, av))
+                }
+            }
+            for k in deltas.keys_view() {
+                if deltas.lookup(k) is .Some(dv) {
+                    let .Some(total_d) = ni64_safe_mul(trips, dv) else { bnd.failed = true; return }
+                    let prev = vars.lookup(k) ?? 0
+                    let .Some(after) = ni64_safe_add(prev, total_d) else { bnd.failed = true; return }
+                    vars.insert(k, after)
+                }
+            }
+            // Pass 2: verify every expression, condition, and return inside body
+            // under the post-loop upper bounds for all loop-modified variables.
+            si64_eval_stmt(mut bnd, ast, scan, search, mut vars, body, true, depth + 1)
+            // After loop exit, the counter can hold `init` (0 trips) or `end` (up to `right + 1` for `<=`).
+            let .Some(end_max) = ni64_safe_add(right_max, 1) else { bnd.failed = true; return }
+            vars.insert(ids[0], std.num.max(init_max, end_max))
+        },
+        _ => { bnd.failed = true },
+    }
+}
+
+priv fn search_plan_i64(ast: Ast, scan: AotScan, search: SearchArrays, f: u64, ranges: Map<u64, (i64, i64)>, self_calls: Set<u32>) -> bool {
+    let check = SearchI64Check { self_calls: self_calls.clone() }
+    let param_bounds: Map<u64, i64> = Map.new()
+    for b in search.params {
+        if search.lengths.contains(b) { continue }
+        let .Some(r) = ranges.lookup(b) else { return false }
+        let bound = std.num.max(ni64_abs(r.0), ni64_abs(r.1))
+        if bound > NESTED_I64_SAFE_MAX { return false }
+        param_bounds.insert(b, bound)
+        let _ = check.ready.insert(b)
+    }
+    let body = scan.functions[f].body
+    let falls = si64_validate_stmt(mut check, ast, scan, search, body, false, .None, 0)
+    if check.failed || falls { return false }
+    if !si64_check_loop_deps(ast, scan, search, body, check.loop_written, false, 0) { return false }
+    let r_cur: i64 = 0
+    for _ in 0u64..(search.max_depth + 1u64) {
+        let bnd = SearchI64Bound { self_calls: self_calls.clone(), r_call: r_cur }
+        let vars = param_bounds.clone()
+        si64_eval_stmt(mut bnd, ast, scan, search, mut vars, body, false, 0)
+        if bnd.failed { return false }
+        r_cur = std.num.max(r_cur, bnd.max_ret)
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Search planner entry point
+// ---------------------------------------------------------------------------
+
 // One initial call with literals, then direct self calls only. Numeric
 // parameters stay fixed or advance by a small constant. Bound their union
-// over every possible active depth, independently of branch feasibility.
+// over every possible active depth, tightened by base-case exit guards.
 priv fn search_plan(ast: Ast, move plan: AotNested, first: AotDirectCall) -> AotNested fails { JsError } {
     let f = first.target
     if plan.scan.functions.len() != 3 || !plan.scan.functions[f].recursive || plan.scan.functions[f].escapes {
@@ -95,21 +1111,30 @@ priv fn search_plan(ast: Ast, move plan: AotNested, first: AotDirectCall) -> Aot
     let .Call { args: initial, .. } = ast.exprs[first.expr.to_u64()] else { fail aot_err("missing initial search call") }
     if initial.len() != params.len() || params.len() >= 16 { fail aot_err("wrong search arity") }
     let ranges: Map<u64, (i64, i64)> = Map.new()
+    let init_vals: Map<u64, i64> = Map.new()
+    let max_steps: Map<u64, i64> = Map.new()
+    let min_steps: Map<u64, i64> = Map.new()
     for i in 0..params.len() {
         if ast.exprs[initial[i].to_u64()] is .ArrayLit { elems } && elems.is_empty() {
             plan.search.lengths.insert(params[i], 1)
             plan.search.arguments.insert(initial[i], params[i])
         } else {
             let .Some(n) = dense_literal(ast, initial[i]) else { fail aot_err("expected small integer or fresh array") }
-            ranges.insert(params[i], (n.to_i64(), n.to_i64()))
+            let v = n.to_i64()
+            ranges.insert(params[i], (v, v))
+            init_vals.insert(params[i], v)
+            max_steps.insert(params[i], 0)
+            min_steps.insert(params[i], DENSE_LIMIT.to_i64() + 1)
         }
     }
     let allowed: Set<u32> = Set.new()
+    let self_calls: Set<u32> = Set.new()
     for _ in plan.scan.functions { plan.extra.push([]); plan.calls.push([]) }
     for edge in plan.scan.calls {
         plan.calls[edge.caller].push(edge)
         if edge.expr == first.expr { continue }
         if edge.caller != f || edge.target != f { fail aot_err("indirect search call") }
+        let _ = self_calls.insert(edge.expr)
         let .Call { args, .. } = ast.exprs[edge.expr.to_u64()] else { fail aot_err("missing search call") }
         if args.len() != params.len() { fail aot_err("wrong recursive arity") }
         for i in 0..args.len() {
@@ -118,16 +1143,26 @@ priv fn search_plan(ast: Ast, move plan: AotNested, first: AotDirectCall) -> Aot
                 if plan.scan.uses.lookup(args[i]) != .Some(b) { fail aot_err("aliased search argument") }
                 let _ = allowed.insert(args[i])
                 plan.search.arguments.insert(args[i], b)
-            } else if plan.scan.uses.lookup(args[i]) != .Some(b) {
+            } else if plan.scan.uses.lookup(args[i]) == .Some(b) {
+                min_steps.insert(b, 0)
+            } else {
                 let .Binary { op: .Add, left, right } = ast.exprs[args[i].to_u64()] else { fail aot_err("unknown search recurrence") }
                 let .Some(step) = dense_literal(ast, right) else { fail aot_err("unknown search increment") }
                 let .Some(r) = ranges.lookup(b) else { fail aot_err("missing search range") }
                 if plan.scan.uses.lookup(left) != .Some(b) { fail aot_err("changed search parameter") }
-                ranges.insert(b, (r.0, std.num.max(r.1, r.0 + step.to_i64()*NESTED_DEPTH.to_i64())))
+                let s = step.to_i64()
+                max_steps.insert(b, std.num.max(max_steps.lookup(b) ?? 0, s))
+                min_steps.insert(b, std.num.min(min_steps.lookup(b) ?? s, s))
+                ranges.insert(b, (r.0, std.num.max(r.1, r.0 + s * NESTED_DEPTH.to_i64())))
             }
         }
     }
-    search_walk(mut plan.search, ast, plan.scan, ranges, plan.scan.functions[f].body, .None, mut allowed)?
+    let max_depth = search_entry_narrow(
+        ast, plan.scan, plan.scan.functions[f].body,
+        init_vals, max_steps, min_steps, !self_calls.is_empty(), mut ranges,
+    )
+    let entry_ranges = ranges.clone()
+    search_walk_stmt(mut plan.search, ast, plan.scan, mut ranges, plan.scan.functions[f].body, .None, mut allowed, 0)?
     for id in plan.scan.uses.keys_view() {
         if plan.scan.uses.lookup(id) is .Some(b) && plan.search.lengths.contains(b) && !allowed.contains(id) {
             fail aot_err("escaping search array")
@@ -136,30 +1171,19 @@ priv fn search_plan(ast: Ast, move plan: AotNested, first: AotDirectCall) -> Aot
     let total: u64 = 0
     for len in plan.search.lengths.values_view() { total += len }
     if total > DENSE_LIMIT { fail aot_err("large search arrays") }
+    plan.search.helper = f
+    plan.search.first_call = first.expr
+    plan.search.params = move params
+    plan.search.max_depth = max_depth
+    for b in plan.search.lengths.keys_view() {
+        if plan.search.lengths.lookup(b) is .Some(len) && len >= 1 && len <= SEARCH_BITSET_MAX {
+            let _ = plan.search.bitsets.insert(b)
+        }
+    }
+    plan.search.restored = search_prove_restored(ast, plan.scan, plan.search, f)
+    plan.search.i64_mode = search_plan_i64(ast, plan.scan, plan.search, f, entry_ranges, self_calls)
     let _ = plan.reachable.insert(plan.entry)
     let _ = plan.reachable.insert(f)
     let _ = plan.recursive_components.insert(plan.scan.functions[f].component)
     plan
-}
-
-priv fn search_key(mut g: ScalarEmitter, ast: Ast, scan: AotScan, id: u32, depth: u64) -> str fails { JsError } {
-    let .Some(b) = g.search.accesses.lookup(id) else { fail aot_err("unknown search slot") }
-    let .Index { idx, .. } = ast.exprs[id.to_u64()] else { fail aot_err("missing search key") }
-    let key = scalar_expr(mut g, ast, scan, idx, depth + 1)?
-    g.source.push("    let key$id: u64 = $key.to_u64()\n")
-    "a$b[key$id]"
-}
-
-// Evaluate references left to right, then store right to left. A Boolean
-// assignment chain must be a discarded expression, never a Number.
-priv fn search_store(mut g: ScalarEmitter, ast: Ast, scan: AotScan, expr: u32) fails { JsError } {
-    let slots: Vec<str> = []
-    let id = expr
-    while ast.exprs[id.to_u64()] is .Assign { op: .Assign, left, right } {
-        if slots.len() >= 48 { fail aot_err("deep search writes") }
-        slots.push(search_key(mut g, ast, scan, left, 0)?)
-        id = right
-    }
-    let .Bool { val } = ast.exprs[id.to_u64()] else { fail aot_err("expected boolean search write") }
-    while slots.try_pop() is .Some(slot) { g.source.push("    $slot = $val\n") }
 }
