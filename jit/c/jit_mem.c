@@ -1462,6 +1462,33 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
     return has ? BJS_VAL_TRUE : slots[slot];
 }
 
+// The list of names that `for (k in obj_val)` visits, from Vm.loop_names. An
+// entry holds for ordinary objects of its shape without an explicit prototype
+// while Object.prototype has the shape it had. The words after the address of
+// the table are the objects that answer to more names than their shape has.
+#define BJS_ST_NAMES 4604
+static uint64_t bjs_jit_loop_names(uint64_t st_ptr, uint64_t obj_val) {
+    const uint64_t *st = (const uint64_t *)(uintptr_t)st_ptr;
+    const uint64_t *table = (const uint64_t *)(uintptr_t)st[BJS_ST_NAMES];
+    if (!table || (obj_val >> 32) != (BJS_TAG_OBJ >> 32)) return BJS_VAL_TDZ;
+    uint64_t oid = obj_val & 0xFFFFFFFFULL;
+    if (oid >= st[BJS_ST_OBJS_N]) return BJS_VAL_TDZ;
+    uintptr_t obj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)(oid * st[BJS_ST_LAY_OBJ_SIZE]);
+    if (*(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_KIND]) != 0 ||
+        *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_PROTO]) != UINT32_MAX) return BJS_VAL_TDZ;
+    uint32_t sid = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
+    const uint64_t *e = table + 4 * (sid & 63);
+    const char *top = (const char *)(uintptr_t)st[BJS_ST_ROOT];
+    uint64_t root = *(const uint32_t *)top;
+    // Object.prototype can have a prototype itself
+    if (root != UINT32_MAX && *(const uint32_t *)(top - (intptr_t)st[BJS_ST_LAY_O_SHAPE] + (intptr_t)st[BJS_ST_LAY_O_PROTO]) != UINT32_MAX) return BJS_VAL_TDZ;
+    if (e[0] != ((root << 32) | sid) || e[3] != sid ||
+        e[2] != *(const uint64_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_LEN])) return BJS_VAL_TDZ;
+    for (int i = 1; i < 8; i++) if (st[BJS_ST_NAMES + i] == obj_val) return BJS_VAL_TDZ;
+    return e[1];
+}
+uint64_t bjs_jit_loop_names_at(void) { return (uint64_t)(uintptr_t)bjs_jit_loop_names; }
+
 uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, uint64_t val) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     if ((obj_val >> 32) != (BJS_TAG_OBJ >> 32) || (key_val >> 32) != (BJS_TAG_STR >> 32)) return BJS_VAL_TDZ;
