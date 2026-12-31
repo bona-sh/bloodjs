@@ -96,10 +96,15 @@ pub const PROP_PROXY: u8 = 5u8      // ES Proxy encountered directly or on the p
 pub const GET_VAL: u8 = 0u8         // plain property value
 pub const GET_CALL: u8 = 1u8        // getter function to call with `this = receiver`
 pub const GET_PROXY: u8 = 2u8       // proxy object whose `[[Get]]` must run with `receiver`
+priv const GET_MIXED: u8 = 3u8      // internal OBJ_PROTO_HOLDER dispatch: `(oid << 32) | links`
 
 pub const SET_DONE: u8 = 0u8        // write completed
 pub const SET_CALL: u8 = 1u8        // setter function to call with `(this = receiver, val)`
 pub const SET_PROXY: u8 = 2u8       // proxy object whose `[[Set]]` must run with `(val, receiver)`
+priv const SET_MIXED: u8 = 3u8      // internal OBJ_PROTO_HOLDER dispatch: `(oid << 32) | links`
+
+priv const MIXED_SET_THROW: u8 = 0u8
+priv const MIXED_SET_QUIET: u8 = 1u8
 
 /// Result of a prototype-chain lookup: the nearest object holding the property.
 @derive(Copy, Eq)
@@ -1261,6 +1266,258 @@ priv fn charge_links(mut vm: Vm, n: u64) fails { JsError } {
     if n > FREE_LINKS { charge_steps(mut vm, n / 8u64)? }
 }
 
+/// Charge only the incremental link steps beyond `already_charged` links.
+@inline(always)
+priv fn charge_links_delta(mut vm: Vm, already_charged: u64, total_links: u64) fails { JsError } {
+    let prev_cost: u64 = if already_charged > FREE_LINKS { already_charged / 8u64 } else { 0u64 }
+    let next_cost: u64 = if total_links > FREE_LINKS { total_links / 8u64 } else { 0u64 }
+    if next_cost > prev_cost { charge_steps(mut vm, next_cost - prev_cost)? }
+}
+
+/// Pack `(oid, links)` for internal `GET_MIXED` / `SET_MIXED` handoff. Never escapes to JS.
+@inline(always)
+priv fn pack_mixed(oid: u32, links: u32) -> u64 {
+    (oid.to_u64() << 32u64) | links.to_u64()
+}
+
+@inline(always)
+priv fn unpack_mixed(packed: u64) -> (u32, u64) {
+    ((packed >> 32u64).to_u32(), packed & 0xFFFF_FFFFu64)
+}
+
+/// True if any object in the first `count` links starting at `start_oid` may own virtual
+/// (non-slot) properties such as built-in prototype methods/getters, ctor properties, or Error `stack`.
+priv fn has_virtual_before_holder(vm: Vm, start_oid: u32, count: u32) -> bool {
+    let cur: u32 = start_oid
+    for _ in 0u32..count {
+        if cur == NO_PID { return false }
+        let oi: u64 = cur.to_u64()
+        if oi >= vm.objects.len() || !vm.objects[oi].alive { return false }
+        let k: u8 = vm.objects[oi].kind
+        if k == OBJ_PROTO_HOLDER { return false }
+        if !has_only_slots(vm, cur) || k == OBJ_ERROR { return true }
+        cur = vm.objects[oi].proto
+    }
+    false
+}
+
+/// Resolve an own virtual (non-slot) property on `TAG_OBJ` `obj_v` (`oid`) at link 0 before
+/// delegating across an `OBJ_PROTO_HOLDER`. Prevents recursion when `own_property` reads `own_value`.
+priv fn own_obj_virtual_get(mut vm: Vm, obj_v: u64, oid: u32, key_id: u32, kname: str) -> Option<(u64, u8)> fails { JsError } {
+    let oi: u64 = oid.to_u64()
+    if oi >= vm.objects.len() || !vm.objects[oi].alive { return .None }
+    let kind: u8 = vm.objects[oi].kind
+    if kind == OBJ_ERROR && kname == "stack" && !is_gone(vm, obj_v, kname) {
+        let (n, m) = vm_error_parts(vm, obj_v)
+        return .Some((val_str(vm.alloc_dyn_str(if m.is_empty() { n } else { "${n}: ${m}" })?), GET_VAL))
+    }
+    if has_only_slots(vm, oid) { return .None }
+    if is_gone(vm, obj_v, kname) { return .None }
+    if is_ctor_obj(vm, obj_v) {
+        if kname == KEY_SPECIES && has_species_getter(vm, obj_v) { return .Some((val_native(NAT_SPECIES_SELF), GET_CALL)) }
+        if key_id == vm.wk.prototype && obj_v != vm.fn_objs.fn_proto { return .Some((proto_of_ctor(mut vm, obj_v)?, GET_VAL)) }
+        if key_id == vm.wk.name { return .Some((val_str(vm.intern(ctor_name(vm, obj_v))), GET_VAL)) }
+        if key_id == vm.wk.length { return .Some((val_int(native_arity(vm, obj_v)), GET_VAL)) }
+    }
+    let owner: str = proto_owner(vm, oid)
+    if !owner.is_empty() {
+        if has_getter(vm, owner, kname) { return .Some((getter_fn(mut vm, owner, kname, false)?, GET_CALL)) }
+        if kname.starts_with(KEY_SYMBOL) && has_proto_symbol(owner, kname) {
+            return .Some((built_in_symbol(mut vm, obj_v, key_id)?, GET_VAL))
+        }
+        if has_method(owner, kname) { return .Some((owner_method(mut vm, owner, key_id, kname)?, GET_VAL)) }
+    }
+    .None
+}
+
+/// Unpack a `GET_MIXED` handoff and run receiver-aware `[[Get]]` across the mixed chain.
+/// Expects `vm.protos` to be in place.
+priv fn mixed_get_packed(mut vm: Vm, packed: u64, key_id: u32, receiver: u64) -> u64 fails { JsError } {
+    let (oid, links): (u32, u64) = unpack_mixed(packed)
+    if is_proto_holder_oid(vm, oid) {
+        mixed_get_from(mut vm, proto_link_val(vm, oid), key_id, receiver, links, links)?
+    } else {
+        mixed_get_from(mut vm, val_obj(oid), key_id, receiver, 0u64, links)?
+    }
+}
+
+/// Receiver-aware `[[Get]](key_id, receiver)` across a mixed prototype chain starting at `start`.
+/// Preserves exact `receiver` for inherited getters, Proxy traps, and host exotic traps without
+/// flattening or copying owner properties. Expects `vm.protos` to be in place.
+priv fn mixed_get_from(mut vm: Vm, start: u64, key_id: u32, receiver: u64, start_links: u64, already_charged: u64) -> u64 fails { JsError } {
+    vm.enter_native(MID_STACK)?
+    defer vm.native_used -= MID_STACK
+    let kname: str = if key_id.to_u64() < vm.strings.len() { vm.strings[key_id.to_u64()].clone() } else { "?" }
+    let mark: u64 = vm.temp_roots.len()
+    let cur_slot: u64 = mark
+    vm.temp_roots.push(start)
+    vm.temp_roots.push(receiver)
+    vm.temp_roots.push(if kname.starts_with(KEY_SYMBOL) { val_symbol(key_id) } else { val_str(key_id) })
+    defer vm.temp_roots.truncate(mark)
+    let cur: u64 = start
+    for i in start_links..(MAX_PROTO_DEPTH + 4u64) {
+        if cur == VAL_NULL || !is_object_value(cur) {
+            charge_links_delta(mut vm, already_charged, i)?
+            return VAL_UNDEFINED
+        }
+        if is_proxy_val(vm, cur) {
+            charge_links_delta(mut vm, already_charged, i)?
+            return proxy_get(mut vm, cur, key_id, receiver) { _, v, at => try v.exec_plainly(at) }?
+        }
+        if is_host_exotic_obj(vm, cur) {
+            if host_exotic_get(mut vm, as_id(cur), key_id, receiver)? is .Some((hv, hkind)) {
+                charge_links_delta(mut vm, already_charged, i)?
+                if hkind == GET_PROXY {
+                    return proxy_get(mut vm, hv, key_id, receiver) { _, v, at => try v.exec_plainly(at) }?
+                }
+                if hkind == GET_CALL {
+                    vm.temp_roots.push(hv)
+                    let none: [u64; 0] = []
+                    return vm.call_val(hv, receiver, none)?
+                }
+                return hv
+            }
+        }
+        // ECMA-262 10.4.5.4: Integer-Indexed exotic objects stop canonical numeric index lookup here.
+        if is_num_ta(cur) && names_element(kname) {
+            charge_links_delta(mut vm, already_charged, i)?
+            let .Some(idx) = key_index(kname) else { return VAL_UNDEFINED }
+            return if idx < ta_len(vm, cur) { ta_elem(mut vm, cur, idx)? } else { VAL_UNDEFINED }
+        }
+        if own_property(mut vm, cur, key_id)? is .Some(desc) {
+            charge_links_delta(mut vm, already_charged, i)?
+            if !desc.accessor { return desc.value }
+            if desc.get == VAL_UNDEFINED || !is_callable(vm, desc.get) { return VAL_UNDEFINED }
+            vm.temp_roots.push(desc.get)
+            let none: [u64; 0] = []
+            return vm.call_val(desc.get, receiver, none)?
+        }
+        if is_obj(cur) && vm.objects[as_id(cur).to_u64()].kind == OBJ_ERROR && kname == "stack" && !is_gone(vm, cur, kname) {
+            charge_links_delta(mut vm, already_charged, i)?
+            let (n, m) = vm_error_parts(vm, cur)
+            return val_str(vm.alloc_dyn_str(if m.is_empty() { n } else { "${n}: ${m}" })?)
+        }
+        cur = object_get_proto(mut vm, cur)?
+        vm.temp_roots[cur_slot] = cur
+    }
+    charge_links_delta(mut vm, already_charged, MAX_PROTO_DEPTH)?
+    fail vm_throw_range_err(mut vm, "Prototype chain too deep")
+}
+
+/// Unpack a `SET_MIXED` handoff and run receiver-aware `[[Set]]` across the mixed chain.
+/// Expects `vm.protos` to be in place.
+priv fn mixed_set_packed(mut vm: Vm, packed: u64, key_id: u32, val: u64, receiver: u64, mode: u8) -> bool fails { JsError } {
+    let (oid, links): (u32, u64) = unpack_mixed(packed)
+    if is_proto_holder_oid(vm, oid) {
+        mixed_set_from(mut vm, proto_link_val(vm, oid), key_id, val, receiver, links, links, mode)?
+    } else {
+        mixed_set_from(mut vm, val_obj(oid), key_id, val, receiver, 0u64, links, mode)?
+    }
+}
+
+/// Receiver-aware `[[Set]](key_id, val, receiver)` across a mixed prototype chain starting at `start`.
+/// Follows ECMA-262 10.1.9.2 (`OrdinarySetWithOwnDescriptor`) and 10.4.5.5 (`TypedArray.[[Set]]`).
+/// `mode == MIXED_SET_QUIET` returns `false` on refusal (for `Reflect.set`); `MIXED_SET_THROW` throws `refuse(...)`.
+/// Expects `vm.protos` to be in place.
+priv fn mixed_set_from(mut vm: Vm, start: u64, key_id: u32, val: u64, receiver: u64, start_links: u64, already_charged: u64, mode: u8) -> bool fails { JsError } {
+    vm.enter_native(MID_STACK)?
+    defer vm.native_used -= MID_STACK
+    let quiet: bool = mode == MIXED_SET_QUIET
+    let kname: str = if key_id.to_u64() < vm.strings.len() { vm.strings[key_id.to_u64()].clone() } else { "?" }
+    let mark: u64 = vm.temp_roots.len()
+    let cur_slot: u64 = mark
+    vm.temp_roots.push(start)
+    vm.temp_roots.push(val)
+    vm.temp_roots.push(receiver)
+    vm.temp_roots.push(if kname.starts_with(KEY_SYMBOL) { val_symbol(key_id) } else { val_str(key_id) })
+    defer vm.temp_roots.truncate(mark)
+    let cur: u64 = start
+    let exhausted: bool = for i in start_links..(MAX_PROTO_DEPTH + 4u64) {
+        if cur == VAL_NULL || !is_object_value(cur) {
+            charge_links_delta(mut vm, already_charged, i)?
+            break false
+        }
+        if is_proxy_val(vm, cur) {
+            charge_links_delta(mut vm, already_charged, i)?
+            let ok: bool = proxy_set(mut vm, cur, key_id, val, receiver) { _, v, at => try v.exec_plainly(at) }?
+            if !ok && !quiet {
+                fail refuse(mut vm, "'set' on proxy: trap returned falsish for property '${shown_key(kname)}'")
+            }
+            return ok
+        }
+        if is_host_exotic_obj(vm, cur) {
+            if host_exotic_set(mut vm, as_id(cur), key_id, val, receiver)? is .Some(ok) {
+                charge_links_delta(mut vm, already_charged, i)?
+                if !ok && !quiet { fail readonly_err(mut vm, receiver, key_id) }
+                return ok
+            }
+        }
+        if vm.is_module_namespace(cur) {
+            charge_links_delta(mut vm, already_charged, i)?
+            if !quiet { fail readonly_err(mut vm, receiver, key_id) }
+            return false
+        }
+        // ECMA-262 10.4.5.5: Integer-Indexed exotic [[Set]] for canonical numeric index strings.
+        if is_num_ta(cur) && names_element(kname) {
+            charge_links_delta(mut vm, already_charged, i)?
+            if ta_is_immutable(vm, cur) {
+                if !quiet { fail refuse(mut vm, "Cannot assign to element of an immutable TypedArray") }
+                return false
+            }
+            if receiver == cur {
+                let _ = put_value(mut vm, cur, val_str(key_id), val)?
+                return true
+            }
+            let .Some(idx) = key_index(kname) else { return true }
+            if idx >= ta_len(vm, cur) { return true }
+            break false
+        }
+        if own_property(mut vm, cur, key_id)? is .Some(desc) {
+            charge_links_delta(mut vm, already_charged, i)?
+            if desc.accessor {
+                if desc.set == VAL_UNDEFINED || !is_callable(vm, desc.set) {
+                    if !quiet {
+                        fail refuse(mut vm, "Cannot set property ${shown_key(kname)} of ${receiver_label(mut vm, receiver)} which has only a getter")
+                    }
+                    return false
+                }
+                vm.temp_roots.push(desc.set)
+                let args: [u64; 1] = [val]
+                let _ = vm.call_val(desc.set, receiver, args)?
+                return true
+            }
+            if !desc.writable {
+                if !quiet { fail readonly_err(mut vm, receiver, key_id) }
+                return false
+            }
+            break false
+        }
+        cur = object_get_proto(mut vm, cur)?
+        vm.temp_roots[cur_slot] = cur
+    } else {
+        true
+    }
+    if exhausted {
+        charge_links_delta(mut vm, already_charged, MAX_PROTO_DEPTH)?
+        fail vm_throw_range_err(mut vm, "Prototype chain too deep")
+    }
+    if !is_object_value(receiver) {
+        if !quiet { fail refuse(mut vm, "Cannot create property '${shown_key(kname)}' on ${vm.brief(receiver)}") }
+        return false
+    }
+    if set_on_receiver(mut vm, receiver, key_id, val)? { return true }
+    if !quiet {
+        if own_property(mut vm, receiver, key_id)? is .Some(r) {
+            if r.accessor {
+                fail refuse(mut vm, "Cannot set property ${shown_key(kname)} of ${receiver_label(mut vm, receiver)} which has only a getter")
+            }
+            fail readonly_err(mut vm, receiver, key_id)
+        }
+        fail refuse(mut vm, "Cannot add property ${shown_key(kname)}, object is not extensible")
+    }
+    false
+}
+
 /// Does object `oid` inherit from `Object.prototype`? Not when its chain ends in a null-prototype object.
 priv fn inherits_builtins(mut vm: Vm, oid: u32) -> bool fails { JsError } {
     let cur: u32 = oid
@@ -1337,6 +1594,14 @@ priv fn prop_get_raw(mut vm: Vm, protos: [RuntimeProto], obj_v: u64, key_id: u32
                 return (read_module_ns_cell(mut vm, h.val, key_id)?, GET_VAL)
             }
             return (h.val, if h.kind == PROP_ACCESSOR && h.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL })
+        }
+        if h.kind == PROP_NONE && h.links > 0u32 && is_proto_holder_oid(vm, h.oid) {
+            if own_obj_virtual_get(mut vm, obj_v, oid, key_id, kname)? is .Some(hit) { return hit }
+            let next_oid: u32 = vm.objects[oid.to_u64()].proto
+            if h.links > 1u32 && has_virtual_before_holder(vm, next_oid, h.links - 1u32) {
+                return (pack_mixed(oid, h.links), GET_MIXED)
+            }
+            return (pack_mixed(h.oid, h.links), GET_MIXED)
         }
         let oi: u64 = oid.to_u64()
         if oi >= vm.objects.len() || !vm.objects[oi].alive { return (VAL_UNDEFINED, GET_VAL) }
@@ -1441,6 +1706,21 @@ priv fn prop_get_raw(mut vm: Vm, protos: [RuntimeProto], obj_v: u64, key_id: u32
             if h.kind != PROP_NONE && !(always_own && h.oid != vm.closures[ci].props_oid) {
                 return (h.val, if h.kind == PROP_ACCESSOR && h.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL })
             }
+            if h.kind == PROP_NONE && h.links > 0u32 && is_proto_holder_oid(vm, h.oid) {
+                if !always_own || is_gone(vm, obj_v, kname) {
+                    return (pack_mixed(h.oid, h.links), GET_MIXED)
+                }
+                if key_id == vm.wk.name && hidden_prop(vm, obj_v, KEY_NAME) is .Some(v) { return (v, GET_VAL) }
+                if key_id == vm.wk.length && hidden_prop(vm, obj_v, KEY_LENGTH) is .Some(v) { return (v, GET_VAL) }
+                let pid: u64 = vm.closures[ci].proto_id.to_u64()
+                if key_id == vm.wk.prototype {
+                    if !has_prototype(vm, protos, obj_v) { return (pack_mixed(h.oid, h.links), GET_MIXED) }
+                    return (closure_prototype(mut vm, as_id(obj_v), gen_of(vm, protos, obj_v))?, GET_VAL)
+                }
+                if key_id == vm.wk.name && pid < protos.len() { return (val_str(vm.alloc_dyn_str(protos[pid].name.clone())?), GET_VAL) }
+                if key_id == vm.wk.length && pid < protos.len() { return (val_f64(protos[pid].js_length.to_f64()), GET_VAL) }
+                return (pack_mixed(h.oid, h.links), GET_MIXED)
+            }
             if always_own && is_gone(vm, obj_v, kname) { return inherited_fn_text(mut vm, protos, obj_v, key_id)? }
             if key_id == vm.wk.name && hidden_prop(vm, obj_v, KEY_NAME) is .Some(v) { return (v, GET_VAL) }
             if key_id == vm.wk.length && hidden_prop(vm, obj_v, KEY_LENGTH) is .Some(v) { return (v, GET_VAL) }
@@ -1506,6 +1786,32 @@ priv fn prop_get_raw(mut vm: Vm, protos: [RuntimeProto], obj_v: u64, key_id: u32
         return (if own.kind == PROP_NONE { VAL_UNDEFINED } else { read_module_ns_cell(mut vm, own.val, key_id)? }, GET_VAL)
     }
     if own.kind != PROP_NONE { return (own.val, if own.kind == PROP_ACCESSOR && own.val != VAL_UNDEFINED { GET_CALL } else { GET_VAL }) }
+    if own.links > 0u32 && is_proto_holder_oid(vm, own.oid) {
+        if is_arr(obj_v) && key_index(kname) is .Some(index) && arr_has_own_elem(vm, as_id(obj_v).to_u64(), index) {
+            return (vm.arrays[as_id(obj_v).to_u64()].elems[index], GET_VAL)
+        }
+        if is_regex(obj_v) && key_id == vm.wk.last_index { return (get_prop_slow(mut vm, obj_v, key_id), GET_VAL) }
+        if is_native_fn(obj_v) && !is_gone(vm, obj_v, kname) {
+            if kname == KEY_SPECIES && has_species_getter(vm, obj_v) { return (val_native(NAT_SPECIES_SELF), GET_CALL) }
+            if key_id == vm.wk.prototype {
+                if err_index_of_ctor(as_id(obj_v)) is .Some(ei) { return (val_obj(vm.err_protos[ei]), GET_VAL) }
+                if as_id(obj_v) == NAT_CTOR_ITERATOR { return (val_obj(iter_proto(mut vm, IP_ITERATOR)?), GET_VAL) }
+                if has_own_key(vm, obj_v, key_id, kname) { return (proto_of_ctor(mut vm, obj_v)?, GET_VAL) }
+            }
+            if key_id == vm.wk.name { return (val_str(vm.intern(ctor_name(vm, obj_v))), GET_VAL) }
+            if key_id == vm.wk.length { return (val_int(native_arity(vm, obj_v)), GET_VAL) }
+            let get: u64 = regexp_getter(vm, obj_v, kname)
+            if get != VAL_UNDEFINED { return (get, GET_CALL) }
+            let ns: u64 = native_static(vm, as_id(obj_v), kname)
+            if ns != VAL_UNDEFINED { return (ns, GET_VAL) }
+        }
+        charge_links(mut vm, own.links.to_u64())?
+        let p_oid: u32 = own_props(vm, obj_v)
+        if own.links > 1u32 && p_oid != NO_PID && has_virtual_before_holder(vm, vm.objects[p_oid.to_u64()].proto, own.links - 1u32) {
+            return (pack_mixed(vm.objects[p_oid.to_u64()].proto, own.links), GET_MIXED)
+        }
+        return (pack_mixed(own.oid, own.links), GET_MIXED)
+    }
     if detached_storage(mut vm, obj_v)? {
         if is_num_ta(obj_v) && key_index(kname).is_some() { return (get_prop_slow(mut vm, obj_v, key_id), GET_VAL) }
         if is_arr(obj_v) && key_index(kname).is_some() { return (get_prop_slow(mut vm, obj_v, key_id), GET_VAL) }
@@ -1628,6 +1934,7 @@ pub fn Vm.get_prop(mut vm: Vm, obj_v: u64, key_id: u32) -> u64 fails { JsError }
         r?
     }
     if kind == GET_PROXY { return proxy_get(mut vm, v, key_id, obj_v) { _, v, at => try v.exec_plainly(at) }? }
+    if kind == GET_MIXED { return mixed_get_packed(mut vm, v, key_id, obj_v)? }
     if kind != GET_CALL { return v }
     let none: [u64; 0] = []
     vm.call_val(v, obj_v, none)?
@@ -1910,6 +2217,11 @@ priv fn find_unscopables_write(mut vm: Vm, oid: u32, key_id: u32) -> (u8, PropHi
             charge_scan(mut vm, oid)?
             return (UNSCOPABLES_HIT, PropHit { kind: PROP_PROXY, val: val_obj(cur), oid: cur, slot: 0u32, links })
         }
+        if vm.objects[oi].kind == OBJ_PROTO_HOLDER {
+            charge_links(mut vm, links.to_u64())?
+            charge_scan(mut vm, oid)?
+            return (UNSCOPABLES_HIT, PropHit { oid: cur, links, ..NO_PROP })
+        }
         if slot_of(vm, oi, key_id) is .Some(sl) {
             charge_links(mut vm, links.to_u64())?
             charge_scan(mut vm, oid)?
@@ -2075,57 +2387,9 @@ priv fn prop_set_proto(mut vm: Vm, obj_v: u64, root: u32, ri: u64, rkind: u8, ke
                 cur = up
             }
             if hit_holder {
-                let cur_v: u64 = proto_link_val(vm, cur)
-                let reach_root: bool = false
-                for i in links..(MAX_PROTO_DEPTH + 4u64) {
-                    if !is_object_value(cur_v) {
-                        charge_links(mut vm, i)?
-                        break
-                    }
-                    if is_proxy_val(vm, cur_v) {
-                        charge_links(mut vm, i)?
-                        return .Some((SET_PROXY, cur_v))
-                    }
-                    let own_id: u32 = own_props(vm, cur_v)
-                    if own_id != NO_PID && slot_of(vm, own_id.to_u64(), key_id).is_some() {
-                        charge_links(mut vm, i)?
-                        if is_readonly(vm, vm.objects[own_id.to_u64()].shape_id, key_id) {
-                            fail readonly_err(mut vm, obj_v, key_id)
-                        }
-                        return .None
-                    }
-                    let step: ProtoStep = proto_step_static(vm, cur_v)
-                    if step.kind == PROTO_STEP_EXPLICIT {
-                        cur_v = step.val
-                    } else if step.kind == PROTO_STEP_NULL {
-                        charge_links(mut vm, i)?
-                        reach_root = is_object_proto_val(vm, cur_v)
-                        break
-                    } else if step.kind == PROTO_STEP_DEFAULT {
-                        if vm.fn_objs.proto_dirty {
-                            let def_v: u64 = default_proto_existing(vm, cur_v)
-                            if def_v != VAL_UNDEFINED && def_v != VAL_NULL && !is_object_proto_val(vm, def_v) {
-                                cur_v = def_v
-                                continue
-                            }
-                        }
-                        charge_links(mut vm, i)?
-                        reach_root = true
-                        break
-                    } else {
-                        charge_links(mut vm, i)?
-                        return .Some((SET_PROXY, cur_v))
-                    }
-                }
-                if reach_root {
-                    if !proto_accessor_changed(vm, key_id) {
-                        if val == VAL_NULL || is_object_value(val) { change_proto(mut vm, obj_v, val)? }
-                        return .Some((SET_DONE, 0u64))
-                    }
-                    let (sk, sv) = inherited_setter(mut vm, vm.lib_protos[LIB_OBJECT], key_id, root)?
-                    if sk != SET_DONE { return .Some((sk, sv)) }
-                }
-                return .None
+                charge_links(mut vm, links)?
+                let pack_oid: u32 = if links > 1u64 && has_virtual_before_holder(vm, vm.objects[ri].proto, (links - 1u64).to_u32()) { root } else { cur }
+                return .Some((SET_MIXED, pack_mixed(pack_oid, links.to_u32())))
             }
             charge_links(mut vm, links)?
             if hit != NO_PID {
@@ -2210,7 +2474,16 @@ priv fn prop_set_raw(mut vm: Vm, obj_v: u64, key_id: u32, val: u64) -> (u8, u64)
     }
     let intrinsic = (is_num_ta(obj_v) && names_element(kname)) || (vm.defer_import_eval && is_regex(obj_v) && key_id == vm.wk.last_index)
     let linked_unscopables: bool = is_arr(obj_v) && kname == KEY_UNSCOPABLES && native_props_link(vm, obj_v) != NO_PID
-    if !is_obj(obj_v) && !(is_fn(obj_v) && !is_native_fn(obj_v)) && !linked_unscopables && (intrinsic || side_prop(vm, obj_v, key_id).kind == PROP_NONE) {
+    let sp_hit: PropHit = if !is_obj(obj_v) && !(is_fn(obj_v) && !is_native_fn(obj_v)) && !intrinsic { side_prop(vm, obj_v, key_id) } else { NO_PROP }
+    if !is_obj(obj_v) && !(is_fn(obj_v) && !is_native_fn(obj_v)) && !intrinsic && sp_hit.kind == PROP_NONE && sp_hit.links > 0u32 && is_proto_holder_oid(vm, sp_hit.oid) {
+        if is_native_fn(obj_v) {
+            let own: u64 = native_static(vm, as_id(obj_v), kname)
+            if (own != VAL_UNDEFINED && !is_fn(own) && !(as_id(obj_v) == NAT_CTOR_ERROR && kname == "stackTraceLimit")) || key_id == vm.wk.name || key_id == vm.wk.length || (key_id == vm.wk.prototype && has_own(vm, obj_v, kname)) { fail readonly_err(mut vm, obj_v, key_id) }
+        }
+        charge_links(mut vm, sp_hit.links.to_u64())?
+        return (SET_MIXED, pack_mixed(sp_hit.oid, sp_hit.links))
+    }
+    if !is_obj(obj_v) && !(is_fn(obj_v) && !is_native_fn(obj_v)) && !linked_unscopables && (intrinsic || sp_hit.kind == PROP_NONE) {
         if is_regex(obj_v) && key_id == vm.wk.last_index {
             let f: f64 = whole_num(mut vm, val)?
             set_last_index(mut vm, as_id(obj_v), if f <= 0.0 { 0u32 } else if f >= 4_294_967_295.0 { std.u32.MAX } else { f.to_u32() })?
@@ -2262,7 +2535,7 @@ priv fn prop_set_raw(mut vm: Vm, obj_v: u64, key_id: u32, val: u64) -> (u8, u64)
             let ci: u64 = cur_p.to_u64()
             if ci >= vm.objects.len() || !vm.objects[ci].alive { break }
             let ck: u8 = vm.objects[ci].kind
-            if ck == OBJ_PROXY || ck == OBJ_MODULE_NS { break }
+            if ck == OBJ_PROXY || ck == OBJ_MODULE_NS || ck == OBJ_PROTO_HOLDER { break }
             if ck == OBJ_HOST_EXOTIC {
                 if host_exotic_set(mut vm, cur_p, key_id, val, obj_v)? is .Some(ok) {
                     if !ok { fail readonly_err(mut vm, obj_v, key_id) }
@@ -2341,8 +2614,13 @@ priv fn inherited_setter(mut vm: Vm, from: u32, key: u32, oid: u32) -> (u8, u64)
     (kind, f)
 }
 
-priv fn resolve_setter_hit(mut vm: Vm, h: PropHit, key: u32, oid: u32) -> (u8, u64, bool) fails { JsError } {
+priv fn resolve_setter_hit(mut vm: Vm, h: PropHit, key: u32, oid: u32, from: u32 = NO_PID) -> (u8, u64, bool) fails { JsError } {
     if h.kind == PROP_PROXY { return (SET_PROXY, h.val, false) }
+    if h.kind == PROP_NONE && h.links > 0u32 && is_proto_holder_oid(vm, h.oid) {
+        let start_from: u32 = if from != NO_PID { from } else { oid }
+        let pack_oid: u32 = if start_from != NO_PID && has_virtual_before_holder(vm, start_from, h.links) { start_from } else { h.oid }
+        return (SET_MIXED, pack_mixed(pack_oid, h.links), false)
+    }
     if h.links > 0u32 && vm.deferred_modules.contains(h.oid) { fail readonly_err(mut vm, val_obj(oid), key) }
     if h.kind == PROP_CHAR || inherits_readonly(vm, h, key, oid) { fail readonly_err(mut vm, val_obj(oid), key) }
     // An accessor made by a descriptor can have `undefined` as its setter
@@ -2356,7 +2634,7 @@ priv fn resolve_setter_hit(mut vm: Vm, h: PropHit, key: u32, oid: u32) -> (u8, u
 
 /// The same, and with SET_DONE whether there is a property that takes the value, so that nothing behind it counts.
 priv fn found_setter(mut vm: Vm, from: u32, key: u32, oid: u32) -> (u8, u64, bool) fails { JsError } {
-    resolve_setter_hit(mut vm, find_prop(mut vm, from, key, true)?, key, oid)?
+    resolve_setter_hit(mut vm, find_prop(mut vm, from, key, true)?, key, oid, from)?
 }
 
 /// Is closure `f` a class?
@@ -2402,6 +2680,8 @@ pub fn Vm.set_prop(mut vm: Vm, obj_v: u64, key_id: u32, val: u64) fails { JsErro
     let (sk, sv) = prop_set_raw(mut vm, obj_v, key_id, val)?
     if sk == SET_PROXY {
         proxy_set_or_throw(mut vm, sv, key_id, val, obj_v) { _, v, at => try v.exec_plainly(at) }?
+    } else if sk == SET_MIXED {
+        let _ = mixed_set_packed(mut vm, sv, key_id, val, obj_v, MIXED_SET_THROW)?
     } else if sk == SET_CALL {
         let args: [u64; 1] = [val]
         let _ = vm.call_val(sv, obj_v, args)?
