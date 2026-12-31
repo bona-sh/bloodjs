@@ -44,6 +44,7 @@ pub struct X64Gen {
     saves: Vec<u32>
     slot_off: Vec<i64>
     use_cnt: Vec<u32>
+    fits_i32_ok: Vec<bool>   // SSA values guaranteed to hold sign-extended 32-bit integers
     cold_save_mask: Vec<u64> // per-instruction live caller-saved reg mask for cold Call/Ask
     fp_width: [u32; 14]      // max byte width (8, 16, 32) allocated to xmm0..xmm13
     cold_off: i64            // offset from `base` for cold-call caller-save spill area
@@ -287,6 +288,162 @@ priv fn X64Gen.test(mut e: X64Gen, f: Ir, int: bool, cc: u32, a: u32, b: u32) ->
     let swap: bool = c.swap || (sym && !in_reg(a) && in_reg(b))
     e.compare(f, false, if swap { b } else { a }, if swap { a } else { b })
     c
+}
+
+/// Compute which SSA values are guaranteed to hold a sign-extended 32-bit integer (`[-2^31, 2^31 - 1]`).
+priv fn compute_fits_i32(f: Ir) -> Vec<bool> {
+    let n: u64 = f.ins.len()
+    let ok: Vec<bool> = std.Vec.filled(n, false)
+    for i in 0u64..n {
+        let x: Ins = f.ins[i]
+        if x.ty != .I { continue }
+        ok[i] = match x.op {
+            .ConstI => fits_i32(x.imm),
+            .Sxtw | .ToI32 | .SelToI32 | .SetI | .SetF | .Clz32 => true,
+            .Load => x.cc == MK_I32 || x.cc == MK_U16 || x.cc == MK_U8,
+            .And => (x.b != NONE && f.is_const_i(x.b) && f.at(x.b).imm >= 0i64 && f.at(x.b).imm <= 0x7FFF_FFFFi64)
+                || (x.a != NONE && f.is_const_i(x.a) && f.at(x.a).imm >= 0i64 && f.at(x.a).imm <= 0x7FFF_FFFFi64),
+            .Asr => x.b != NONE && f.is_const_i(x.b) && (f.at(x.b).imm & 63i64) >= 32i64,
+            .Lsr => x.b != NONE && f.is_const_i(x.b) && (f.at(x.b).imm & 63i64) >= 33i64,
+            _ => false,
+        }
+    }
+    // Any value guarded by `BrI(CC_EQ, Sxtw(v), v)` whose failure edge is a cold Ret is guaranteed i32 on its pass path.
+    for bi in 0u64..f.blks.len() {
+        let b: view Blk = f.blks[bi]
+        if b.t != .BrI || !(b.cc == CC_EQ || b.cc == CC_NE) || b.a == NONE || b.b == NONE { continue }
+        let fail_b: u32 = if b.cc == CC_EQ { b.s2 } else { b.s1 }
+        if fail_b == NONE || !f.blks[fail_b.to_u64()].cold || f.blks[fail_b.to_u64()].t != .Ret { continue }
+        let v_op: u32 = if f.at(b.a).op == .Sxtw && f.at(b.a).a == b.b { b.b }
+            else if f.at(b.b).op == .Sxtw && f.at(b.b).a == b.a { b.a }
+            else { NONE }
+        if v_op != NONE && f.at(v_op).blk.to_u64() == bi {
+            // Confirm `fail_b` does not read `v_op`, so every surviving use is dominated by the guard.
+            let fb: view Blk = f.blks[fail_b.to_u64()]
+            let used_in_fail: bool = fb.a == v_op || fb.b == v_op
+            if !used_in_fail {
+                for iv in fb.ins {
+                    let ix: Ins = f.at(iv)
+                    if ix.op == .Call || ix.op == .Ask {
+                        for a in f.args[ix.c.to_u64()] { if a == v_op { used_in_fail = true } }
+                    } else if ix.a == v_op || ix.b == v_op || ix.c == v_op || ix.d == v_op {
+                        used_in_fail = true
+                    }
+                }
+            }
+            if !used_in_fail { ok[v_op.to_u64()] = true }
+        }
+    }
+    // Fixed-point propagation through integer Phis.
+    let changed: bool = true
+    while changed {
+        changed = false
+        for i in 0u64..n {
+            if ok[i] || f.ins[i].op != .Phi || f.ins[i].ty != .I { continue }
+            let args: view Vec<u32> = f.args[f.ins[i].c.to_u64()]
+            if args.is_empty() { continue }
+            let all: bool = true
+            for a in args { if a.to_u64() != i && !ok[a.to_u64()] { all = false; break } }
+            if all { ok[i] = true; changed = true }
+        }
+    }
+    ok
+}
+
+/// Where block `bi` computes `v_op = Add/Sub/Mul(i32, i32)` immediately followed by `v_sxtw = Sxtw(v_op)`
+/// and `BrI(CC_EQ/CC_NE, v_sxtw, v_op)` with a cold Ret overflow exit that does not use `v_op`.
+/// Returns the index of `v_op` in `f.blks[bi].ins`, or `std.u64.MAX`.
+priv fn X64Gen.fits_jo_at(e: X64Gen, f: Ir, al: Alloc, bi: u64) -> u64 {
+    let b: view Blk = f.blks[bi]
+    if b.t != .BrI || !(b.cc == CC_EQ || b.cc == CC_NE) { return std.u64.MAX }
+    let n: u64 = b.ins.len()
+    while n > 0u64 && is_const(f, b.ins[n - 1u64]) && al.reg[b.ins[n - 1u64].to_u64()] == NONE { n -= 1u64 }
+    if n < 2u64 { return std.u64.MAX }
+    let v_op: u32 = b.ins[n - 2u64]
+    let v_sxtw: u32 = b.ins[n - 1u64]
+    let sx: Ins = f.at(v_sxtw)
+    if sx.op != .Sxtw || sx.a != v_op || e.use_cnt[v_sxtw.to_u64()] != 1u32 { return std.u64.MAX }
+    if !((b.a == v_sxtw && b.b == v_op) || (b.a == v_op && b.b == v_sxtw)) { return std.u64.MAX }
+    let ox: Ins = f.at(v_op)
+    if ox.ty != .I || !(ox.op is .Add | .Sub | .Mul) { return std.u64.MAX }
+    if ox.a == NONE || ox.b == NONE || !e.fits_i32_ok[ox.a.to_u64()] || !e.fits_i32_ok[ox.b.to_u64()] { return std.u64.MAX }
+    if al.reg[v_op.to_u64()] == NONE && al.slot[v_op.to_u64()] == NONE { return std.u64.MAX }
+    // Ensure `v_op` is dead on the overflow edge (cold Ret block).
+    let fail_b: u32 = if b.cc == CC_EQ { b.s2 } else { b.s1 }
+    if fail_b == NONE || !f.blks[fail_b.to_u64()].cold || f.blks[fail_b.to_u64()].t != .Ret { return std.u64.MAX }
+    let fb: view Blk = f.blks[fail_b.to_u64()]
+    if fb.a == v_op || fb.b == v_op || !fb.phis.is_empty() { return std.u64.MAX }
+    for iv in fb.ins {
+        let ix: Ins = f.at(iv)
+        if ix.op == .Call || ix.op == .Ask {
+            for a in f.args[ix.c.to_u64()] { if a == v_op { return std.u64.MAX } }
+        } else if ix.a == v_op || ix.b == v_op || ix.c == v_op || ix.d == v_op {
+            return std.u64.MAX
+        }
+    }
+    if ox.op == .Sub {
+        let to: u32 = if al.reg[v_op.to_u64()] != NONE { al.reg[v_op.to_u64()] } else { R11 }
+        if !contained(f, ox, 1u32) && al.reg[ox.b.to_u64()] == to { return std.u64.MAX }
+    }
+    n - 2u64
+}
+
+/// Emit fused 32-bit `add`/`sub`/`imul` + `movsxd` and return `jo`/`jno` condition for `fits_jo_at`.
+priv fn X64Gen.emit_fits_jo(mut e: X64Gen, f: Ir, al: Alloc, bi: u64, k: u64, flip: bool) -> XCond fails { bloodjs.JsError } {
+    let b: view Blk = f.blks[bi]
+    let v_op: u32 = b.ins[k]
+    let x: Ins = f.at(v_op)
+    let a: u32 = loc_of(f, al, x.a)?
+    let rhs: u32 = if contained(f, x, 1u32) { LOC_CONST + x.b } else { loc_of(f, al, x.b)? }
+    let to: u32 = al.reg[v_op.to_u64()]
+    let spilled: bool = to == NONE
+    if spilled { to = R11 }
+    if x.op == .Add {
+        if a >= LOC_CONST && rhs < LOC_CONST { let tmp: u32 = a; a = rhs; rhs = tmp }
+        if rhs >= LOC_CONST {
+            let imm: i64 = f.at(rhs - LOC_CONST).imm
+            e.move1(f, Move { to, from: a, ty: .I })
+            if imm >= -128i64 && imm < 128i64 { e.a.op_i8(0x83u32, 0u32, rm_reg(to), imm) } else { e.a.op_i32(0x81u32, 0u32, rm_reg(to), imm) }
+        } else {
+            let (first, second): (u32, u32) = if to == rhs || (to != a && !in_reg(a) && in_reg(rhs)) { (rhs, a) } else { (a, rhs) }
+            e.move1(f, Move { to, from: first, ty: .I })
+            let m: Rm = e.rm(f, second)
+            e.a.op(0x03u32, to, m)
+        }
+    } else if x.op == .Sub {
+        e.move1(f, Move { to, from: a, ty: .I })
+        if rhs >= LOC_CONST {
+            let imm: i64 = f.at(rhs - LOC_CONST).imm
+            if imm >= -128i64 && imm < 128i64 { e.a.op_i8(0x83u32, 5u32, rm_reg(to), imm) } else { e.a.op_i32(0x81u32, 5u32, rm_reg(to), imm) }
+        } else {
+            let m: Rm = e.rm(f, rhs)
+            e.a.op(0x2Bu32, to, m)
+        }
+    } else {
+        // .Mul
+        if a >= LOC_CONST && rhs < LOC_CONST { let tmp: u32 = a; a = rhs; rhs = tmp }
+        if rhs >= LOC_CONST {
+            let imm: i64 = f.at(rhs - LOC_CONST).imm
+            let m: Rm = if a >= LOC_CONST { rm_reg(e.reg_i(f, a, 0u32)) } else { e.rm(f, a) }
+            e.a.op_i32(0x69u32, to, m, imm)
+        } else {
+            let (first, second): (u32, u32) = if to == rhs || (to != a && !in_reg(a) && in_reg(rhs)) { (rhs, a) } else { (a, rhs) }
+            e.move1(f, Move { to, from: first, ty: .I })
+            let m: Rm = e.rm(f, second)
+            e.a.op(T1 | 0xAFu32, to, m)
+        }
+    }
+    // `movsxd` and `mov [slot], r11` preserve OF from the 32-bit add/sub/imul!
+    e.a.op(O_MOVSXD, to, rm_reg(to))
+    if spilled {
+        e.a.op(O_PUT, to, e.rm(f, LOC_SLOT + al.slot[v_op.to_u64()]))
+        e.wrote_val(LOC_SLOT + al.slot[v_op.to_u64()], v_op)
+    } else {
+        e.wrote_val(to, v_op)
+    }
+    e.cmp_a = NONE
+    let jcc: u32 = if (b.cc == CC_EQ) == flip { X_O } else { X_O ^ 1u32 }
+    XCond { cc: jcc, swap: false, nan: 0u32 }
 }
 
 /// Where block `bi` reads the word that it compares at its end, if that is the last it does and nothing else wants the
@@ -1990,7 +2147,8 @@ priv fn emit_x64_body(move a: X64Asm, f: Ir, al: Alloc, helpers: Vec<u64>, sub_l
     if asks && total_off > 8000i64 { fail bloodjs.js_compile_err("JIT: the module needs too many registers") }
     let min_frame: u32 = total_off.to_u32()
     let use_cnt: Vec<u32> = count_uses(f)
-    let e: X64Gen = X64Gen { a: move a, helpers: helpers.clone(), sub_labels: sub_labels.clone(), slow: [], labels: [], saves: [], slot_off, use_cnt, cold_save_mask, fp_width, cold_off, ymm_hi: [NONE; 16], gpr_val: [NONE; 16], frame: 0u32, base: if asks { X_OWN } else { RSP }, entry: if sub_entry == std.u64.MAX { 0u64 } else { sub_entry }, used_ymm, cmp_int: false, cmp_a: NONE, cmp_b: NONE, mask_cc: 0u32, mask_a: NONE, mask_b: NONE }
+    let fits_i32_ok: Vec<bool> = compute_fits_i32(f)
+    let e: X64Gen = X64Gen { a: move a, helpers: helpers.clone(), sub_labels: sub_labels.clone(), slow: [], labels: [], saves: [], slot_off, use_cnt, fits_i32_ok, cold_save_mask, fp_width, cold_off, ymm_hi: [NONE; 16], gpr_val: [NONE; 16], frame: 0u32, base: if asks { X_OWN } else { RSP }, entry: if sub_entry == std.u64.MAX { 0u64 } else { sub_entry }, used_ymm, cmp_int: false, cmp_a: NONE, cmp_b: NONE, mask_cc: 0u32, mask_a: NONE, mask_b: NONE }
     for _ in 0u64..f.blks.len() { e.labels.push(e.a.new_label()) }
     for r in 0u32..16u32 { if callee_saved(r, false, true) && (!asks || r != X_OWN) && al.used[r.to_u64()] { e.saves.push(r) } }
     // Calls need a stack pointer that is a multiple of 16; the return address and each register take 8.
@@ -2080,8 +2238,10 @@ priv fn emit_x64_body(move a: X64Asm, f: Ir, al: Alloc, helpers: Vec<u64>, sub_l
             }
         }
         let bins: Vec<u32> = f.blks[bi].ins
+        let jo_k: u64 = e.fits_jo_at(f, al, bi)
         let k: u64 = 0u64
         while k < bins.len() {
+            if k == jo_k { break }
             if k + 1u64 < bins.len() && f.x_pair_call(bins[k]) && f.at(bins[k + 1u64]).op == .ParI && f.at(bins[k + 1u64]).a == bins[k] {
                 e.helper(f, al, bins[k], f.at(bins[k]), bins[k + 1u64])?
                 k += 2u64
@@ -2123,7 +2283,7 @@ priv fn emit_x64_body(move a: X64Asm, f: Ir, al: Alloc, helpers: Vec<u64>, sub_l
                 let y: u32 = if term_contained(f, f.blks[bi]) { LOC_CONST + f.blks[bi].b } else { loc_of(f, al, f.blks[bi].b)? }
                 // Hoist s1-only register moves before the test when their targets are dead on s2
                 // and unused by the branch condition, collapsing a two-branch latch to one `jcc`.
-                if m2.is_empty() && !m1.is_empty() && s2 == next && s1 != next && e.word_in_memory(f, al, bi) == std.u64.MAX {
+                if jo_k == std.u64.MAX && m2.is_empty() && !m1.is_empty() && s2 == next && s1 != next && e.word_in_memory(f, al, bi) == std.u64.MAX {
                     let s2_live: u64 = edge_reg_live(f, al, reg_live, b, f.blks[bi].s2)
                     let hoist_ok: bool = for mv in m1 {
                         if !in_reg(mv.to) || mv.to == x || mv.to == y || (s2_live & loc_mask(mv.to)) != 0u64 {
@@ -2138,7 +2298,8 @@ priv fn emit_x64_body(move a: X64Asm, f: Ir, al: Alloc, helpers: Vec<u64>, sub_l
                 }
                 let cold_m2: bool = m1.is_empty() && !m2.is_empty() && s1 == next && f.blks[f.blks[bi].s2.to_u64()].cold
                 let flip: bool = cold_m2 || (m2.is_empty() && (!m1.is_empty() || s1 == next))
-                let t: XCond = if int && e.compare_word(f, al, bi, x)? { XCond { cc: xc_int(if flip { cc ^ 1u32 } else { cc })?, swap: false, nan: 0u32 } }
+                let t: XCond = if jo_k != std.u64.MAX { e.emit_fits_jo(f, al, bi, jo_k, flip)? }
+                    else if int && e.compare_word(f, al, bi, x)? { XCond { cc: xc_int(if flip { cc ^ 1u32 } else { cc })?, swap: false, nan: 0u32 } }
                     else { e.test(f, int, if flip { cc ^ 1u32 } else { cc }, x, y)? }
                 if cold_m2 {
                     let stub: u64 = e.a.new_label()
