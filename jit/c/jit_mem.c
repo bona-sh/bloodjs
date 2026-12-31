@@ -1049,7 +1049,8 @@ static uint64_t bjs_jit_append(uint64_t st_ptr, uint64_t left, uint64_t right) {
     uint64_t *out = st + BJS_ST_APPEND;
     if (!out[0] || out[0] != left || right == left) return BJS_VAL_TDZ;
     const uint8_t *src;
-    uint8_t digits[12];
+    // Sign plus at most 16 decimal digits in the JS safe-integer range.
+    uint8_t digits[17];
     size_t n;
     if ((right >> 32) == (BJS_TAG_STR >> 32)) {
         uint32_t id = (uint32_t)right;
@@ -1061,26 +1062,39 @@ static uint64_t bjs_jit_append(uint64_t st_ptr, uint64_t left, uint64_t right) {
         src = (const uint8_t *)(uintptr_t)s[0];
         n = (size_t)s[1];
     } else {
-        int32_t i;
+        int64_t i;
         if ((right >> 32) == (BJS_TAG_INT >> 32)) {
             i = (int32_t)right;
         } else {
-            // Reject non-numeric tags and non-finite values before conversion.
-            if (((right >> 52) & 0x7ff) == 0x7ff) return BJS_VAL_TDZ;
+            if (right >= BJS_TAG_BASE) return BJS_VAL_TDZ;
             double d;
             memcpy(&d, &right, sizeof d);
-            if (!(d >= INT32_MIN && d <= INT32_MAX) || (double)(int32_t)d != d)
+            // Outside this interval shortest decimal can differ from the
+            // exact integer. Check before casting (also rejects NaN/Inf).
+            if (!(d >= -9007199254740991.0 && d <= 9007199254740991.0))
                 return BJS_VAL_TDZ;
-            i = (int32_t)d;
+            i = (int64_t)d;
+            if ((double)i != d) return BJS_VAL_TDZ;
         }
-        uint32_t rem = i < 0 ? 0u - (uint32_t)i : (uint32_t)i;
-        n = 0;
-        do {
-            digits[sizeof digits - ++n] = (uint8_t)('0' + rem % 10u);
-            rem /= 10u;
-        } while (rem != 0);
-        if (i < 0) digits[sizeof digits - ++n] = '-';
-        src = digits + sizeof digits - n;
+        if ((uint64_t)i < 10) {
+            digits[0] = (uint8_t)('0' + i);
+            n = 1;
+            src = digits;
+        } else {
+            uint64_t rem = (uint64_t)(i < 0 ? -i : i);
+            n = 0;
+            while (rem > UINT32_MAX) {
+                digits[sizeof digits - ++n] = (uint8_t)('0' + rem % 10u);
+                rem /= 10u;
+            }
+            uint32_t tail = (uint32_t)rem;
+            do {
+                digits[sizeof digits - ++n] = (uint8_t)('0' + tail % 10u);
+                tail /= 10u;
+            } while (tail != 0);
+            if (i < 0) digits[sizeof digits - ++n] = '-';
+            src = digits + sizeof digits - n;
+        }
     }
     if (out[1] + n > out[2]) return BJS_VAL_TDZ;
     memcpy((uint8_t *)(uintptr_t)out[3] + out[1], src, n);
