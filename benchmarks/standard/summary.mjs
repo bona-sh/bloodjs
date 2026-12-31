@@ -14,15 +14,25 @@ console.log(compare ? "| Group | Complete rows | Speed (d8 = 100%) |\n|---|---:|
 const expected = { octane: 17, sunspider: 12, ares6: 4, kraken: 14,
   "jetstream-js": 28, "web-tooling": 18, "react-apps": 6 };
 const positive = x => Number.isFinite(x) && x > 0;
+const agrees = (reported, computed) => positive(reported) && positive(computed) &&
+  Math.abs(reported - computed) <= 1e-10 * computed;
 for (const [name, count] of Object.entries(expected)) {
   const rows = suites[name]?.results ?? [];
   const mean = suites[name]?.geomean;
-  const valid = rows.filter(r => r.name && !r.bloodjsError && positive(r.bloodjs) &&
-    (!compare || (!r.d8Error && positive(r.d8) && positive(r.speedPercent))));
+  const valid = rows.filter(r => typeof r?.name === "string" && r.name.trim() &&
+    !r.bloodjsError && positive(r.bloodjs) && (!compare || (!r.d8Error && positive(r.d8))));
   const complete = new Set(valid.map(r => r.name)).size;
-  const consistent = complete === mean?.count && complete === valid.length;
-  const speed = consistent && positive(mean.speedPercent) ? `${mean.speedPercent.toFixed(1)}%` : "—";
+  let consistent = complete === mean?.count && complete === valid.length &&
+    new Set(rows.map(r => r?.name)).size === rows.length;
+  let speed = "—";
+  if (compare && consistent && complete > 0) {
+    // Octane reports scores. All remaining groups report elapsed time.
+    const ratios = valid.map(r => name === "octane" ? r.bloodjs / r.d8 : r.d8 / r.bloodjs);
+    const percent = 100 * Math.exp(ratios.reduce((sum, x) => sum + Math.log(x), 0) / complete);
+    consistent = agrees(mean.speedPercent, percent) &&
+      valid.every((row, i) => agrees(row.speedPercent, 100 * ratios[i]));
+    if (consistent) speed = `${percent.toFixed(1)}%`;
+  }
   console.log(`| ${name} | ${complete}/${count} |${compare ? ` ${speed} |` : ""}`);
-  if (!consistent || complete !== count || rows.length !== count ||
-      (compare && !positive(mean?.speedPercent))) process.exitCode = 1;
+  if (!consistent || complete !== count || rows.length !== count) process.exitCode = 1;
 }

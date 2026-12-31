@@ -58,7 +58,7 @@ test("CI retains partial coverage and rejects missing, invalid or duplicate meas
   suite.results[0].bloodjs = null;
   const partial = render(t, data);
   assert.equal(partial.status, 1);
-  assert.match(partial.stdout, /octane \| 16\/17/);
+  assert.match(partial.stdout, /octane \| 16\/17 \| 50\.0%/);
   for (const change of [
     d => { delete d.suites.kraken; },
     d => { d.suites.sunspider.results[0].name = "sunspider-1"; },
@@ -70,5 +70,34 @@ test("CI retains partial coverage and rejects missing, invalid or duplicate meas
     const broken = report();
     change(broken);
     assert.equal(render(t, broken).status, 1, String(change));
+  }
+});
+
+test("CI verifies the score and elapsed-time directions and the geometric mean independently", t => {
+  const data = report();
+  // Two 25% and two 100% rows make a 50% geometric mean, 62.5% arithmetic.
+  const ares = data.suites.ares6;
+  for (const [i, row] of ares.results.entries()) {
+    row.bloodjs = i < 2 ? 4 : 1;
+    row.speedPercent = i < 2 ? 25 : 100;
+  }
+  const ok = render(t, data);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /ares6 \| 4\/4 \| 50\.0%/);
+
+  for (const [name, corrupt] of [
+    ["ares6", suite => { suite.geomean.speedPercent = 62.5; }],
+    ["ares6", suite => { suite.results[0].speedPercent = 400; }],
+    ["octane", suite => {
+      for (const row of suite.results) row.speedPercent = 200;
+      suite.geomean.speedPercent = 200;
+    }],
+    ["kraken", suite => { suite.results[1].d8 *= 2; }],
+  ]) {
+    const broken = structuredClone(data);
+    corrupt(broken.suites[name]);
+    const run = render(t, broken);
+    assert.equal(run.status, 1, String(corrupt));
+    assert.match(run.stdout, new RegExp(`\\| ${name} \\| \\d+/\\d+ \\| — \\|`));
   }
 });
