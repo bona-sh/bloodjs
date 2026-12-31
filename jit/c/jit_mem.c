@@ -1828,7 +1828,7 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
         uint8_t *mp = (uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_MARK]);
         if (*mp == (uint8_t)st[BJS_ST_EPOCH]) {
             uint64_t cnt = st[BJS_ST_DIRTY_LEN];
-            if (cnt >= 1024ULL) return BJS_VAL_TDZ;
+            if (cnt >= 4096ULL) return BJS_VAL_TDZ;
             ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = obj_val;
             st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
             *mp = BJS_GC_DIRTY;
