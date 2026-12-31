@@ -73,6 +73,7 @@ const expected = new Set([
   'warning unwired_export bloodjs.Vm.host_is_constructor',
   'warning unwired_export bloodjs.Vm.host_define_own',
   'warning unwired_export bloodjs.Vm.host_own_prop',
+  'warning unwired_export bloodjs.Vm.host_new_proxy',
   'warning unwired_export bloodjs.Vm.host_new_u8_array_buffer',
   'warning unwired_export bloodjs.Vm.host_eval_script',
   'warning unwired_export bloodjs.Vm.host_call_with',
