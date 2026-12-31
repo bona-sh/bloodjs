@@ -9,15 +9,22 @@
 //   jetstream-js  JetStream 3 — Pure-JS (28 workloads: cdjs, RexBench, hash-map, class fields,
 //                 validatorjs, js-tokens, lazy-collections, sync/async-fs, doxbee, inspector JSON,
 //                 proxy-mobx/vue, bigint-noble-ed25519, threejs, code-load, startup apps, typescript-lib, WSL)
-//   all           Run all five suites
+//   web-tooling   V8 Web Tooling Benchmark (v8/web-tooling-benchmark, 18 real-world JS dev tools:
+//                 acorn, babel, babel-minify, babylon, buble, chai, coffeescript, espree, esprima,
+//                 jshint, lebab, postcss, prepack, prettier, source-map, terser, typescript, uglify-js)
+//   react-apps    Real-World React & JS App Framework Suite (6 workloads: react-ssr-dashboard,
+//                 react-todomvc-ssr, preact-ssr, marked-markdown, zod-validation, immer-state)
+//   all           Run all seven suites
 //
 // Usage:
 //   node benchmarks/standard/run.mjs --suite all [--bloodjs ./bloodjs] [--d8 /path/to/d8]
 //                                    [--filter substr] [--passes 3] [--warmups N] [--iterations N]
-//                                    [--jit-stats] [--jit-explain] [--no-d8] [--json out.json]
+//                                    [--smoke] [--jit-stats] [--jit-explain] [--no-d8] [--json out.json]
 
+import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,6 +51,7 @@ function parseArgs(argv) {
     warmups: null,
     iterations: null,
     timeoutMs: 180_000,
+    smoke: false,
     jitStats: false,
     jitExplain: false,
     jsonOut: null,
@@ -59,6 +67,8 @@ function parseArgs(argv) {
       opts.d8 = resolve(argv[++i]);
     } else if (arg === "--no-d8") {
       opts.noD8 = true;
+    } else if (arg === "--smoke") {
+      opts.smoke = true;
     } else if (arg === "--filter" && argv[i + 1]) {
       opts.filter = argv[++i].toLowerCase();
     } else if (arg === "--passes" && argv[i + 1]) {
@@ -81,14 +91,16 @@ function parseArgs(argv) {
           "Usage: node benchmarks/standard/run.mjs [options]",
           "",
           "Options:",
-          "  --suite <list>      octane|sunspider|ares6|kraken|jetstream-js|all (comma-separated, default: all)",
+          "  --suite <list>      octane|sunspider|ares6|kraken|jetstream-js|web-tooling|react-apps|all",
+          "                      (comma-separated, default: all)",
           "  --bloodjs <path>    Path to bloodjs binary (default: ./bloodjs)",
           "  --d8 <path>         Path to standalone d8 binary (default: $D8 or install-d8.sh on Linux x64)",
           "  --no-d8             Skip V8 d8 comparison",
+          "  --smoke             Fast correctness smoke gate: --no-d8, 0 warmups, 1 iteration/pass, non-zero exit on any failure",
           "  --filter <substr>   Run only workloads whose name contains <substr>",
           "  --passes <N>        Fresh-process passes for Kraken (default: 3)",
-          "  --warmups <N>       Override warmup iterations for SunSpider / ARES-6 / JetStream-JS",
-          "  --iterations <N>    Override measured iterations for SunSpider / ARES-6 / JetStream-JS",
+          "  --warmups <N>       Override warmup iterations for SunSpider / ARES-6 / JetStream-JS / Web Tooling / React Apps",
+          "  --iterations <N>    Override measured iterations for SunSpider / ARES-6 / JetStream-JS / Web Tooling / React Apps",
           "  --timeout <ms>      Per-process timeout in milliseconds (default: 180000)",
           "  --jit-stats         Pass --jit-stats to BloodJS",
           "  --jit-explain       Pass --jit-explain to BloodJS",
@@ -101,12 +113,36 @@ function parseArgs(argv) {
     }
   }
 
-  const valid = new Set(["octane", "sunspider", "ares6", "kraken", "jetstream-js", "all"]);
+  if (opts.smoke) {
+    opts.noD8 = true;
+    opts.passes = 1;
+    if (opts.warmups == null) opts.warmups = 0;
+    if (opts.iterations == null) opts.iterations = 1;
+  }
+
+  const valid = new Set([
+    "octane",
+    "sunspider",
+    "ares6",
+    "kraken",
+    "jetstream-js",
+    "web-tooling",
+    "react-apps",
+    "all",
+  ]);
   for (const s of opts.suites) {
     if (!valid.has(s)) throw new Error(`Unknown suite: ${s}`);
   }
   if (opts.suites.includes("all")) {
-    opts.suites = ["octane", "sunspider", "ares6", "kraken", "jetstream-js"];
+    opts.suites = [
+      "octane",
+      "sunspider",
+      "ares6",
+      "kraken",
+      "jetstream-js",
+      "web-tooling",
+      "react-apps",
+    ];
   }
   return opts;
 }
@@ -205,6 +241,14 @@ function ensureSuites(suites) {
       git(["sparse-checkout", "set", "kraken-1.1"], dir);
     }
     revs.kraken = gitHead(dir);
+  }
+
+  if (suites.includes("web-tooling")) {
+    revs["web-tooling"] = ensureWebToolingSuite();
+  }
+
+  if (suites.includes("react-apps")) {
+    revs["react-apps"] = ensureReactAppsSuite();
   }
 
   return revs;
@@ -425,8 +469,24 @@ function runOctane(opts, engines, workDir) {
       baseSrc,
       ...group.files.map((f) => readFileSync(join(dir, f), "utf8")),
       `
-BenchmarkSuite.config.doWarmup = undefined;
-BenchmarkSuite.config.doDeterministic = undefined;
+BenchmarkSuite.config.doWarmup = ${opts.smoke ? "false" : "undefined"};
+BenchmarkSuite.config.doDeterministic = ${opts.smoke ? "false" : "undefined"};
+${
+  opts.smoke
+    ? `
+BenchmarkSuite.prototype.RunSingleBenchmark = function(benchmark, data) {
+  var t0 = Date.now();
+  benchmark.run();
+  var elapsed = Math.max(1, Date.now() - t0);
+  if (data == null) {
+    return { runs: 1, elapsed: elapsed };
+  }
+  this.NotifyStep(new BenchmarkResult(benchmark, elapsed * 1000, 0));
+  return null;
+};
+`
+    : ""
+}
 BenchmarkSuite.RunSuites({
   NotifyResult: function(name, result) { __log("OCTANE_RESULT " + name + " " + result); },
   NotifyError: function(name, error) { __log("OCTANE_ERROR " + name + " " + error); },
@@ -1348,6 +1408,454 @@ function runKraken(opts, engines, workDir) {
 }
 
 // ---------------------------------------------------------------------------
+// Suite 6: V8 Web Tooling Benchmark (18 real-world JS developer tools)
+// ---------------------------------------------------------------------------
+
+const WEB_TOOLING_WORKLOADS = [
+  "acorn",
+  "babel",
+  "babel-minify",
+  "babylon",
+  "buble",
+  "chai",
+  "coffeescript",
+  "espree",
+  "esprima",
+  "jshint",
+  "lebab",
+  "postcss",
+  "prepack",
+  "prettier",
+  "source-map",
+  "terser",
+  "typescript",
+  "uglify-js",
+];
+
+function ensureWebToolingSuite() {
+  const dir = join(cacheDir, "web-tooling");
+  const marker = join(dir, "dist-targets/.targets-built-v1");
+  if (!existsSync(join(dir, "package.json"))) {
+    console.error("[cache] Cloning v8/web-tooling-benchmark...");
+    rmSync(dir, { recursive: true, force: true });
+    git(["clone", "--depth", "1", "https://github.com/v8/web-tooling-benchmark.git", dir], cacheDir);
+  }
+  const allPresent =
+    existsSync(marker) &&
+    WEB_TOOLING_WORKLOADS.every((name) => existsSync(join(dir, `dist-targets/${name}.js`)));
+
+  if (!allPresent) {
+    if (!existsSync(join(dir, "node_modules/webpack/bin/webpack.js"))) {
+      console.error("[cache] Installing v8/web-tooling-benchmark dependencies...");
+      execFileSync("npm", ["install", "--no-audit", "--no-fund", "--ignore-scripts"], {
+        cwd: dir,
+        stdio: ["ignore", "inherit", "inherit"],
+      });
+    }
+    if (!existsSync(join(dir, "build/terser-bundled.js"))) {
+      console.error("[cache] Building web-tooling terser-bundled.js...");
+      execFileSync("npm", ["run", "build:terser-bundled"], {
+        cwd: dir,
+        stdio: ["ignore", "inherit", "inherit"],
+      });
+    }
+    if (!existsSync(join(dir, "build/uglify-js-bundled.js"))) {
+      console.error("[cache] Building web-tooling uglify-js-bundled.js...");
+      execFileSync("npm", ["run", "build:uglify-js-bundled"], {
+        cwd: dir,
+        stdio: ["ignore", "inherit", "inherit"],
+      });
+    }
+
+    const entries = Object.fromEntries(WEB_TOOLING_WORKLOADS.map((t) => [t, `./${t}-benchmark.js`]));
+    const webpackCfg = [
+      'const path = require("path");',
+      'const webpack = require("webpack");',
+      "module.exports = {",
+      '  context: path.resolve("src"),',
+      `  entry: ${JSON.stringify(entries, null, 2)},`,
+      "  output: {",
+      '    filename: "[name].js",',
+      '    path: path.resolve("dist-targets"),',
+      '    library: "__WTB_BENCH__",',
+      '    libraryTarget: "var"',
+      "  },",
+      "  bail: true,",
+      "  resolve: {",
+      "    alias: {",
+      '      fs: require.resolve("./src/vfs"),',
+      '      module: require.resolve("./src/mocks/dummy")',
+      "    }",
+      "  },",
+      "  plugins: [",
+      "    new webpack.BannerPlugin({",
+      '      banner: "var global = this; if (typeof console === \\"undefined\\") { console = { log: print }; }",',
+      "      raw: true",
+      "    })",
+      "  ]",
+      "};",
+      "",
+    ].join("\n");
+    writeFileSync(join(dir, "webpack.targets.config.js"), webpackCfg);
+
+    console.error("[cache] Bundling 18 per-target v8/web-tooling-benchmark bundles...");
+    const nodeMajor = Number(process.versions.node.split(".")[0]);
+    const env = { ...process.env };
+    if (nodeMajor >= 17) {
+      env.NODE_OPTIONS = [env.NODE_OPTIONS, "--openssl-legacy-provider"].filter(Boolean).join(" ");
+    }
+    execFileSync(process.execPath, [join(dir, "node_modules/webpack/bin/webpack.js"), "--config", "webpack.targets.config.js"], {
+      cwd: dir,
+      env,
+      stdio: ["ignore", "inherit", "inherit"],
+    });
+    writeFileSync(marker, `${new Date().toISOString()}\n`);
+  }
+
+  return gitHead(dir);
+}
+
+function runWebTooling(opts, engines, workDir) {
+  const dir = join(cacheDir, "web-tooling/dist-targets");
+  const warmups = opts.warmups ?? 2;
+  const iterations = opts.iterations ?? 5;
+  const selected = WEB_TOOLING_WORKLOADS.filter(
+    (name) => !opts.filter || name.toLowerCase().includes(opts.filter),
+  );
+
+  const results = [];
+  for (const name of selected) {
+    const bundleSrc = readFileSync(join(dir, `${name}.js`), "utf8");
+    const scriptSrc = [
+      NOW_SHIM,
+      bundleSrc,
+      `
+(function() {
+  for (var w = 0; w < ${warmups}; w++) __WTB_BENCH__.fn();
+  var times = [];
+  for (var i = 0; i < ${iterations}; i++) {
+    var t0 = __now();
+    __WTB_BENCH__.fn();
+    var t1 = __now();
+    times.push(t1 - t0);
+  }
+  __log("JS_TIMES " + JSON.stringify(times));
+})();
+`,
+    ].join("\n;\n");
+    const scriptPath = join(workDir, `web-tooling-${name}.js`);
+    writeFileSync(scriptPath, scriptSrc);
+
+    const row = {
+      name,
+      warmups,
+      iterations,
+      bloodjs: null,
+      d8: null,
+      bloodjsRunsPerSec: null,
+      d8RunsPerSec: null,
+      ratio: null,
+      bloodjsError: null,
+      d8Error: null,
+    };
+    for (const eng of engines) {
+      console.error(`[web-tooling] ${name} (${eng.id})...`);
+      const out = runEngine(eng.bin, eng.args, scriptPath, opts.timeoutMs);
+      if (!out.ok) {
+        row[`${eng.id}Error`] = out.error;
+        continue;
+      }
+      const line = out.stdout.split("\n").find((l) => l.startsWith("JS_TIMES "));
+      if (!line) {
+        row[`${eng.id}Error`] = "missing JS_TIMES output";
+        continue;
+      }
+      const samples = JSON.parse(line.slice("JS_TIMES ".length));
+      const med = median(samples);
+      row[eng.id] = med;
+      row[`${eng.id}RunsPerSec`] = med > 0 ? 1000 / med : null;
+      if ((opts.jitStats || opts.jitExplain) && eng.id === "bloodjs" && out.stderr.trim()) {
+        if (opts.jitStats) row.jitStats = out.stderr.trim();
+        if (opts.jitExplain) row.jitExplain = out.stderr.trim();
+      }
+    }
+    if (row.bloodjs != null && row.d8 != null && row.d8 > 0) {
+      row.ratio = row.bloodjs / row.d8;
+    }
+    results.push(row);
+  }
+
+  const bGeo = geomean(results.map((r) => r.bloodjs));
+  const dGeo = geomean(results.map((r) => r.d8));
+  const rGeo = geomean(results.map((r) => r.ratio));
+  const hasD8 = engines.some((e) => e.id === "d8");
+
+  const tableRows = results.map((r) => [
+    r.name,
+    r.bloodjs != null ? fmtNum(r.bloodjs, 2) : "ERR",
+    ...(hasD8 ? [r.d8 != null ? fmtNum(r.d8, 2) : "ERR", fmtRatio(r.ratio)] : []),
+  ]);
+  tableRows.push([
+    "**Geomean**",
+    `**${fmtNum(bGeo, 2)}**`,
+    ...(hasD8 ? [`**${fmtNum(dGeo, 2)}**`, `**${fmtRatio(rGeo)}**`] : []),
+  ]);
+
+  const headers = hasD8
+    ? ["Workload", "BloodJS (ms)", "d8 (ms)", "BloodJS / d8 (lower=faster)"]
+    : ["Workload", "BloodJS (ms)"];
+  printMarkdownTable(
+    `V8 Web Tooling Benchmark (median ms/iter, ${warmups}w + ${iterations}i, lower is better)`,
+    headers,
+    tableRows,
+    new Set([1, 2, 3]),
+  );
+
+  for (const r of results) {
+    if (r.bloodjsError) console.error(`[web-tooling] BloodJS error on ${r.name}: ${r.bloodjsError}`);
+    if (r.d8Error) console.error(`[web-tooling] d8 error on ${r.name}: ${r.d8Error}`);
+  }
+
+  return {
+    metric: "ms",
+    higherIsBetter: false,
+    warmups,
+    iterations,
+    results,
+    geomean: { bloodjs: bGeo, d8: dGeo, ratio: rGeo },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Suite 7: Real-World React & JS App Framework Suite (6 workloads)
+// ---------------------------------------------------------------------------
+
+const REACT_APPS_DEPS = {
+  esbuild: "0.25.4",
+  immer: "10.1.1",
+  marked: "15.0.12",
+  preact: "10.26.6",
+  "preact-render-to-string": "6.5.13",
+  react: "19.1.0",
+  "react-dom": "19.1.0",
+  zod: "3.24.4",
+};
+
+const REACT_APPS_WORKLOADS = [
+  { name: "react-ssr-dashboard", entry: "react-ssr-dashboard.jsx", jsxImportSource: "react" },
+  { name: "react-todomvc-ssr", entry: "react-todomvc-ssr.jsx", jsxImportSource: "react" },
+  { name: "preact-ssr", entry: "preact-ssr.jsx", jsxImportSource: "preact" },
+  { name: "marked-markdown", entry: "marked-markdown.js" },
+  { name: "zod-validation", entry: "zod-validation.js" },
+  { name: "immer-state", entry: "immer-state.js" },
+];
+
+const REACT_APP_ENV_SHIM = `
+if (typeof MessageChannel === "undefined") {
+  globalThis.MessageChannel = function MessageChannel() {
+    this.port1 = { onmessage: null };
+    this.port2 = { postMessage: function() {} };
+  };
+}
+if (typeof TextEncoder === "undefined") {
+  globalThis.TextEncoder = function TextEncoder() {};
+  globalThis.TextEncoder.prototype.encode = function(str) {
+    var bytes = [];
+    for (var i = 0; i < str.length; i++) {
+      var c = str.charCodeAt(i);
+      if (c < 0x80) bytes.push(c);
+      else if (c < 0x800) bytes.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+        var c2 = str.charCodeAt(++i);
+        var cp = 0x10000 + (((c - 0xd800) << 10) | (c2 - 0xdc00));
+        bytes.push(
+          0xf0 | (cp >> 18),
+          0x80 | ((cp >> 12) & 0x3f),
+          0x80 | ((cp >> 6) & 0x3f),
+          0x80 | (cp & 0x3f)
+        );
+      } else bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+    return new Uint8Array(bytes);
+  };
+}
+`;
+
+function ensureReactAppsSuite() {
+  const srcDir = join(here, "react-apps");
+  const dir = join(cacheDir, "react-apps");
+  const distDir = join(dir, "dist");
+  mkdirSync(distDir, { recursive: true });
+
+  const pkgJsonStr = JSON.stringify(
+    { name: "bloodjs-react-apps-bench", private: true, dependencies: REACT_APPS_DEPS },
+    null,
+    2,
+  );
+  const depsHash = createHash("sha256").update(pkgJsonStr).digest("hex").slice(0, 12);
+  const installMarker = join(dir, ".deps-hash");
+
+  if (!existsSync(installMarker) || readFileSync(installMarker, "utf8").trim() !== depsHash || !existsSync(join(dir, "node_modules/esbuild"))) {
+    console.error("[cache] Installing react-apps dependencies (React 19, Preact, Marked, Zod, Immer, esbuild)...");
+    writeFileSync(join(dir, "package.json"), pkgJsonStr + "\n");
+    execFileSync("npm", ["install", "--no-audit", "--no-fund"], {
+      cwd: dir,
+      stdio: ["ignore", "inherit", "inherit"],
+    });
+    writeFileSync(installMarker, depsHash + "\n");
+  }
+
+  // Hash source files + deps so edits to workloads rebuild bundles automatically.
+  const srcHasher = createHash("sha256").update(depsHash);
+  for (const file of ["dashboard-data.js", ...REACT_APPS_WORKLOADS.map((w) => w.entry)]) {
+    srcHasher.update(file);
+    srcHasher.update(readFileSync(join(srcDir, file)));
+  }
+  const bundleHash = srcHasher.digest("hex").slice(0, 12);
+  const bundleMarker = join(distDir, ".bundle-hash");
+
+  const bundlesReady =
+    existsSync(bundleMarker) &&
+    readFileSync(bundleMarker, "utf8").trim() === bundleHash &&
+    REACT_APPS_WORKLOADS.every((w) => existsSync(join(distDir, `${w.name}.js`)));
+
+  if (!bundlesReady) {
+    console.error("[cache] Bundling 6 react-apps workloads with esbuild...");
+    const localRequire = createRequire(join(dir, "package.json"));
+    const esbuild = localRequire("esbuild");
+    for (const w of REACT_APPS_WORKLOADS) {
+      esbuild.buildSync({
+        entryPoints: [join(srcDir, w.entry)],
+        outfile: join(distDir, `${w.name}.js`),
+        bundle: true,
+        format: "iife",
+        globalName: "__REACT_APP_BENCH__",
+        platform: "browser",
+        target: "es2020",
+        nodePaths: [join(dir, "node_modules")],
+        define: { "process.env.NODE_ENV": '"production"' },
+        ...(w.jsxImportSource ? { jsx: "automatic", jsxImportSource: w.jsxImportSource } : {}),
+      });
+    }
+    writeFileSync(bundleMarker, bundleHash + "\n");
+  }
+
+  return `react@${REACT_APPS_DEPS.react}-${bundleHash}`;
+}
+
+function runReactApps(opts, engines, workDir) {
+  const distDir = join(cacheDir, "react-apps/dist");
+  const warmups = opts.warmups ?? 3;
+  const iterations = opts.iterations ?? 10;
+  const selected = REACT_APPS_WORKLOADS.filter(
+    (w) => !opts.filter || w.name.toLowerCase().includes(opts.filter),
+  );
+
+  const results = [];
+  for (const w of selected) {
+    const bundleSrc = readFileSync(join(distDir, `${w.name}.js`), "utf8");
+    const scriptSrc = [
+      NOW_SHIM,
+      REACT_APP_ENV_SHIM,
+      bundleSrc,
+      `
+(function() {
+  var lastResult;
+  for (var w = 0; w < ${warmups}; w++) lastResult = __REACT_APP_BENCH__.runIteration();
+  var times = [];
+  for (var i = 0; i < ${iterations}; i++) {
+    var t0 = __now();
+    lastResult = __REACT_APP_BENCH__.runIteration();
+    var t1 = __now();
+    times.push(t1 - t0);
+  }
+  if (typeof __REACT_APP_BENCH__.validate === "function") {
+    __REACT_APP_BENCH__.validate(lastResult);
+  }
+  __log("JS_TIMES " + JSON.stringify(times));
+})();
+`,
+    ].join("\n;\n");
+    const scriptPath = join(workDir, `react-apps-${w.name}.js`);
+    writeFileSync(scriptPath, scriptSrc);
+
+    const row = {
+      name: w.name,
+      warmups,
+      iterations,
+      bloodjs: null,
+      d8: null,
+      ratio: null,
+      bloodjsError: null,
+      d8Error: null,
+    };
+    for (const eng of engines) {
+      console.error(`[react-apps] ${w.name} (${eng.id})...`);
+      const out = runEngine(eng.bin, eng.args, scriptPath, opts.timeoutMs);
+      if (!out.ok) {
+        row[`${eng.id}Error`] = out.error;
+        continue;
+      }
+      const line = out.stdout.split("\n").find((l) => l.startsWith("JS_TIMES "));
+      if (!line) {
+        row[`${eng.id}Error`] = "missing JS_TIMES output";
+        continue;
+      }
+      const samples = JSON.parse(line.slice("JS_TIMES ".length));
+      row[eng.id] = median(samples);
+      if ((opts.jitStats || opts.jitExplain) && eng.id === "bloodjs" && out.stderr.trim()) {
+        if (opts.jitStats) row.jitStats = out.stderr.trim();
+        if (opts.jitExplain) row.jitExplain = out.stderr.trim();
+      }
+    }
+    if (row.bloodjs != null && row.d8 != null && row.d8 > 0) {
+      row.ratio = row.bloodjs / row.d8;
+    }
+    results.push(row);
+  }
+
+  const bGeo = geomean(results.map((r) => r.bloodjs));
+  const dGeo = geomean(results.map((r) => r.d8));
+  const rGeo = geomean(results.map((r) => r.ratio));
+  const hasD8 = engines.some((e) => e.id === "d8");
+
+  const tableRows = results.map((r) => [
+    r.name,
+    r.bloodjs != null ? fmtNum(r.bloodjs, 2) : "ERR",
+    ...(hasD8 ? [r.d8 != null ? fmtNum(r.d8, 2) : "ERR", fmtRatio(r.ratio)] : []),
+  ]);
+  tableRows.push([
+    "**Geomean**",
+    `**${fmtNum(bGeo, 2)}**`,
+    ...(hasD8 ? [`**${fmtNum(dGeo, 2)}**`, `**${fmtRatio(rGeo)}**`] : []),
+  ]);
+
+  const headers = hasD8
+    ? ["Workload", "BloodJS (ms)", "d8 (ms)", "BloodJS / d8 (lower=faster)"]
+    : ["Workload", "BloodJS (ms)"];
+  printMarkdownTable(
+    `React & JS App Frameworks (median ms/iter, ${warmups}w + ${iterations}i, lower is better)`,
+    headers,
+    tableRows,
+    new Set([1, 2, 3]),
+  );
+
+  for (const r of results) {
+    if (r.bloodjsError) console.error(`[react-apps] BloodJS error on ${r.name}: ${r.bloodjsError}`);
+    if (r.d8Error) console.error(`[react-apps] d8 error on ${r.name}: ${r.d8Error}`);
+  }
+
+  return {
+    metric: "ms",
+    higherIsBetter: false,
+    warmups,
+    iterations,
+    results,
+    geomean: { bloodjs: bGeo, d8: dGeo, ratio: rGeo },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 
@@ -1431,6 +1939,12 @@ try {
       workDir,
     );
   }
+  if (opts.suites.includes("web-tooling")) {
+    summary.suites["web-tooling"] = runWebTooling(opts, engines, workDir);
+  }
+  if (opts.suites.includes("react-apps")) {
+    summary.suites["react-apps"] = runReactApps(opts, engines, workDir);
+  }
 } finally {
   rmSync(workDir, { recursive: true, force: true });
 }
@@ -1439,4 +1953,21 @@ if (opts.jsonOut) {
   mkdirSync(dirname(opts.jsonOut), { recursive: true });
   writeFileSync(opts.jsonOut, JSON.stringify(summary, null, 2) + "\n");
   console.error(`[json] Wrote ${opts.jsonOut}`);
+}
+
+if (opts.smoke) {
+  let total = 0;
+  let failed = 0;
+  for (const suiteData of Object.values(summary.suites)) {
+    for (const r of suiteData.results) {
+      total++;
+      if (r.bloodjsError || r.bloodjs == null) failed++;
+    }
+  }
+  if (failed > 0) {
+    console.error(`\n[smoke] FAIL: ${failed}/${total} workloads failed`);
+    process.exitCode = 1;
+  } else {
+    console.log(`\n[smoke] PASS: ${total}/${total} workloads passed`);
+  }
 }
