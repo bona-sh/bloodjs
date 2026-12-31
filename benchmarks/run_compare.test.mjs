@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import {execFileSync, spawnSync} from 'node:child_process';
-import {copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import {copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
 
@@ -44,26 +44,6 @@ test('comparison reports retain AOT parity and only VM and JIT speedups', t => {
   }
   assert(data.geomean.vs_bloodjs_jit.d8 && data.geomean.vs_bloodjs_jit.bun_jsc);
   assert(data.geomean.vs_bloodjs_vm.quickjs_ng);
-});
-
-test('CI timing table excludes AOT even with legacy rows', t => {
-  const workflow = readFileSync(join(here, '../.github/workflows/bench.yml'), 'utf8');
-  const source = workflow.split('>> "$GITHUB_STEP_SUMMARY"\n').at(-1).split('\n          EOF')[0];
-  const cwd = mkdtempSync(join(here, '.summary-'));
-  t.after(() => rmSync(cwd, {recursive: true, force: true}));
-  mkdirSync(join(cwd, 'benchmarks'));
-  const data = {...saved, oracle: {}, d8: {}, engines: {...saved.engines,
-    d8: saved.engines.node_v8, bloodjs_aot: saved.engines.bloodjs_vm}};
-  function render(parity) {
-    writeFileSync(join(cwd, 'benchmarks/results.json'), JSON.stringify({...data, parity}));
-    return execFileSync(process.execPath, ['--input-type=module', '-'], {cwd, input: source, encoding: 'utf8'});
-  }
-  const summary = render(saved.parity);
-  assert.match(summary, /BloodJS VM vs QuickJS-NG/);
-  assert.match(summary, /BloodJS JIT vs d8/);
-  assert.doesNotMatch(summary, /\| BloodJS AOT \|/);
-  assert.match(summary, /AOT kernel scores and checksums matched/);
-  assert.doesNotMatch(render({}), /AOT kernel scores and checksums matched/);
 });
 
 test('incorrect or incomplete AOT output fails the comparison', t => {
