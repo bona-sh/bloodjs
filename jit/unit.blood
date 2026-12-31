@@ -6,6 +6,7 @@ const WORTH: u64 = 44u64     // instructions that entering a unit costs as much 
 const X_WORTH: u64 = 88u64   // the same on x86-64, measured with a loop that leaves for each call of its own function
 const COLD: u64 = 500u64    // the same for one that runs so seldom that nothing of it is in the processor's caches
 const NAP: u64 = 64u64      // calls from the host that a place which was not worth it is left alone for; twice as many each time
+const NAP_ENTERS: u64 = 16_384u64 // unit entries that a place is left alone for within a single host call; twice as many each time
 const NAPS: u32 = 7u32
 const MISSES: u32 = 32u32
 const USED_MUCH: u64 = 400u64   // runs after which a unit is made again with more calls in it
@@ -320,9 +321,12 @@ pub struct Driver {
     missed: u64        // the unit that guessed wrong last, and the steps by then
     missed_at: u64
     calls: u64         // from the host
-    naps: Vec<(u64, u64)>   // sites that are off for a while, and the call from which on they are not
-    wake: u64          // the first of those calls
+    naps: Vec<(u64, u64, u64)> // sites that are off for a while, and the host call / unit entry count from which on they are not
+    wake: u64          // the first of those host calls
+    wake_enters: u64 = std.u64.MAX // the first of those unit entry counts
     saved: u64 = 0u64  // about how many instructions machine code did beyond what the way there and back costs
+    baselines: Map<u64, BaselineCode> = Map.new() // 1-pass baseline fallback for functions refused by the optimizing compiler
+    pub baseline_enters: u64 = 0u64
     pub run_ns: u64
 }
 
@@ -357,6 +361,13 @@ pub fn Driver.release(mut d: Driver, mut vm: bloodjs.Vm) needs { JitMem } {
     if d.words[ST_CANON] != 0u64 { JitMem.buf_free(d.words[ST_CANON]) }
     JitMem.ask_free(d.st + ST_ASK * 8u64)
     for t in mut d.trees { t.code.release() }
+    for k in d.baselines.keys_view() {
+        if d.baselines.get_cloned(k) is .Some(bc) {
+            let b: BaselineCode = bc
+            b.release()
+        }
+    }
+    d.baselines = Map.new()
     d.code.release()
     vm.jit_forget()
     let (show, threaded) = (d.show, d.threaded)
@@ -454,6 +465,7 @@ priv fn Driver.compile(mut d: Driver, mut vm: bloodjs.Vm, lay: Lay, si: u64, pid
                     d.self_pids.remove(pid)
                     vm.jit_prefer_self_unit(pid, false)
                 }
+                if pc == 0u64 { d.try_baseline(mut vm, pid) }
                 return
             },
         }
@@ -466,8 +478,12 @@ priv fn Driver.compile(mut d: Driver, mut vm: bloodjs.Vm, lay: Lay, si: u64, pid
             vm.jit_prefer_self_unit(pid, true)
             if d.units[u].job == 0u64 { d.adopt_self(mut vm, pid, ring) }
             if newly_straight && !d.naps.is_empty() {
-                for i in 0u64..d.naps.len() { d.naps[i].1 = d.calls }
+                for i in 0u64..d.naps.len() {
+                    d.naps[i].1 = d.calls
+                    d.naps[i].2 = d.enters
+                }
                 d.wake = d.calls
+                d.wake_enters = d.enters
             }
         } else if pc == 0u64 && d.self_pids.contains(pid) {
             d.self_pids.remove(pid)
@@ -489,6 +505,18 @@ priv fn Driver.compile(mut d: Driver, mut vm: bloodjs.Vm, lay: Lay, si: u64, pid
     if pc == 0u64 && d.self_pids.contains(pid) {
         d.self_pids.remove(pid)
         vm.jit_prefer_self_unit(pid, false)
+    }
+    if pc == 0u64 { d.try_baseline(mut vm, pid) }
+}
+
+/// Compile a 1-pass baseline fallback when the optimizing compiler refuses `pid@0`.
+@cold
+priv fn Driver.try_baseline(mut d: Driver, mut vm: bloodjs.Vm, pid: u64) needs { JitMem } {
+    if d.fail.at != NONE || d.baselines.contains(pid) || pid >= vm.protos.len() { return }
+    if !baseline_can_run(vm.protos[pid]) { return }
+    if compile_baseline(vm.protos[pid]) is .Some(bc) {
+        d.baselines.insert(pid, bc)
+        vm.jit_mark_ready(pid, 0u64, true)
     }
 }
 
@@ -2501,6 +2529,7 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
         }
         if vm.jit_gone.len() > 0u64 { d.forget(mut vm) }
         d.poll_pending(mut vm)
+        if d.calls >= d.wake || d.enters >= d.wake_enters { d.wake_up(mut vm) }
         let key: u64 = (pid << 24u64) | pc
         let known: u64 = d.list.len()
         let near_h: u64 = near_at(key)
@@ -2510,7 +2539,31 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
         let this: u64 = bloodjs.VAL_UNDEFINED
         // The second time round the unit was made for these values
         for _ in 0u64..2u64 {
-            if d.list[si].off { break }
+            if d.list[si].off {
+                if pc == 0u64 && vm.step_budget == 0u64 && vm.deadline_ns == 0u64 && vm.interrupt_fn.is_none() && !vm.prof.cpu_on {
+                    if d.baselines.get_cloned(pid) is .Some(bc) {
+                        let regs_addr: u64 = JitMem.addr_of(mut vm.regs.items.slice_mut(base, base + 1u64))
+                        let consts_addr: u64 = if vm.protos[pid].consts.is_empty() { 0u64 } else { JitMem.addr_const_u64(vm.protos[pid].consts.view_of()) }
+                        let bres: BaselineResult = exec_baseline_direct(bc, regs_addr, consts_addr, vm.steps_used.to_i64(), 0i64, d.st)
+                        d.baseline_enters += 1u64
+                        if bres.exit_code == BASELINE_EXIT_RET {
+                            let r: Option<u64> = vm.finish_jit_ret(depth, bres.value)?
+                            if r.is_some() { return r }
+                            stay = false
+                            again = d.after_call(vm)
+                            behind = again.is_some()
+                        } else if bres.pc == 0u64 {
+                            if d.baselines.remove(pid) is .Some(old_bc) {
+                                let ob: BaselineCode = old_bc
+                                ob.release()
+                            }
+                        } else {
+                            vm.frames[vm.frames.len() - 1u64].pc = bres.pc
+                        }
+                    }
+                }
+                break
+            }
             if d.list[si].unit == std.u64.MAX {
                 if pc > 0u64 && !d.self_pids.is_empty() && d.in_self_ring(pid) && !d.entry_off(pid) {
                     if d.is_return_site(key) || loop_has_call(vm.protos[pid].code, pc) {
@@ -2638,7 +2691,7 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
             }
             break
         }
-        if d.list[si].off { d.leave_to_vm(mut vm, pid, pc) }
+        if d.list[si].off && !(pc == 0u64 && d.baselines.contains(pid)) { d.leave_to_vm(mut vm, pid, pc) }
         if d.show { d.left_ns = vm.watch_now(); vm.watch.last = d.left_ns }
     }
 }
@@ -2708,19 +2761,28 @@ fn Driver.rest(mut d: Driver, mut vm: bloodjs.Vm, si: u64) {
     let key: u64 = d.list[si].key
     d.leave_to_vm(mut vm, key >> 24u64, key & 0xFF_FFFFu64)
     d.list[si].off = true
-    let until: u64 = d.calls + (NAP << std.num.min(d.list[si].naps, NAPS).to_u64())
+    let shift: u64 = std.num.min(d.list[si].naps, NAPS).to_u64()
+    let until_calls: u64 = d.calls + (NAP << shift)
+    let until_enters: u64 = if d.list[si].naps < 2u32 { d.enters + (NAP_ENTERS << (shift * 2u64)) } else { std.u64.MAX }
     d.list[si].naps += 1u32
-    d.naps.push((si, until))
-    d.wake = std.num.min(d.wake, until)
+    d.naps.push((si, until_calls, until_enters))
+    d.wake = std.num.min(d.wake, until_calls)
+    d.wake_enters = std.num.min(d.wake_enters, until_enters)
 }
 
 /// Give places that were not worth it another chance.
 @cold
 priv fn Driver.wake_up(mut d: Driver, mut vm: bloodjs.Vm) {
     d.wake = std.u64.MAX
+    d.wake_enters = std.u64.MAX
     for n in std.mem.take(mut d.naps) {
-        let (si, until) = n
-        if until > d.calls { d.naps.push(n); d.wake = std.num.min(d.wake, until); continue }
+        let (si, until_calls, until_enters) = n
+        if until_calls > d.calls && until_enters > d.enters {
+            d.naps.push(n)
+            d.wake = std.num.min(d.wake, until_calls)
+            d.wake_enters = std.num.min(d.wake_enters, until_enters)
+            continue
+        }
         // Its function may be gone
         let key: u64 = d.list[si].key
         if d.sites.lookup(key) != .Some(si) { continue }
@@ -2838,7 +2900,14 @@ priv fn Driver.forget(mut d: Driver, mut vm: bloodjs.Vm) needs { JitMem } {
     for k in d.seen.keys_view() { if gone.contains(k >> 24u64) { old.push(k) } }
     for k in d.returns.keys_view() { if gone.contains(k >> 24u64) { old.push(k) } }
     for k in old { d.wrong.remove(k); d.wrong_at.remove(k); d.learned_at.remove(k); d.seen.remove(k); d.returns.remove(k); d.callees.remove(k); d.kinds.remove(k) }
-    for p in gone.items_view() { d.passing.remove(p.to_u32()); d.self_pids.remove(p) }
+    for p in gone.items_view() {
+        d.passing.remove(p.to_u32())
+        d.self_pids.remove(p)
+        if d.baselines.remove(p) is .Some(old_bc) {
+            let ob: BaselineCode = old_bc
+            ob.release()
+        }
+    }
     let over: Vec<u64> = []
     for k in d.loops.keys_view() { if gone.contains(k >> 24u64) || gone.contains((d.loops.get(k) ?? (0u32, 0u32)).1.to_u64()) { over.push(k) } }
     for k in over { if d.loops.remove(k) is .Some(x) && !gone.contains(x.1.to_u64()) { vm.jit_unpin(x.0) } }
