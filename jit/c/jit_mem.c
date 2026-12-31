@@ -865,6 +865,7 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_OBJ_BITS_COUNT    7ULL
 #define BJS_OBJ_BITS_PROTO    8u
 #define BJS_ST_DIRTY_BUF      3890
+#define BJS_ST_TINY_STRS      3891
 #define BJS_ST_STR_TAB        3892
 #define BJS_ST_STR_TAB_N      3893
 #define BJS_ST_STR_U16        3894
@@ -897,6 +898,8 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_ST_LAY_A_PROPS    6986
 #define BJS_ST_LAY_C_PROTO    6987
 #define BJS_ST_BIND_PID       6988
+#define BJS_ST_CHAR_CACHE     6990  // weak 256-entry (code_unit, val_str) cache for 1-char BMP strings
+#define BJS_ST_UTF16          4568  // 8-entry weak (str_val, u16_ptr, u16_len, spare) cache
 #define BJS_ST_LAY_S_OWNER    4567
 #define BJS_ST_TRANSITIONS    4562
 #define BJS_ST_SLICES         4624
@@ -2499,6 +2502,149 @@ static uint64_t bjs_jit_obj_assign_plain(uint64_t st_ptr, uint64_t dst_val, uint
     return dst_val;
 }
 uint64_t bjs_jit_obj_assign_plain_at(void) { return (uint64_t)(uintptr_t)bjs_jit_obj_assign_plain; }
+
+// Exact ES ToUint16 for primitive numbers, booleans, null, undefined.
+// Returns 1 on success, 0 when VM/interpreter ToNumber is required.
+static inline int bjs_to_u16_fast(uint64_t v, uint32_t *out) {
+    if ((v >> 32) == (BJS_TAG_INT >> 32)) {
+        *out = (uint32_t)v & 0xFFFFu;
+        return 1;
+    }
+    if (v < BJS_TAG_BASE) {
+        double d;
+        memcpy(&d, &v, sizeof d);
+        if (!isfinite(d) || d == 0.0) {
+            *out = 0u;
+            return 1;
+        }
+        double t = trunc(d);
+        if (t >= -2147483648.0 && t <= 2147483647.0) {
+            *out = (uint32_t)(int32_t)t & 0xFFFFu;
+            return 1;
+        }
+        double m = fmod(t, 65536.0);
+        if (m < 0.0) m += 65536.0;
+        *out = (uint32_t)m & 0xFFFFu;
+        return 1;
+    }
+    if (v == BJS_VAL_UNDEFINED || v == BJS_VAL_NULL || v == BJS_VAL_FALSE) {
+        *out = 0u;
+        return 1;
+    }
+    if (v == BJS_VAL_TRUE) {
+        *out = 1u;
+        return 1;
+    }
+    return 0;
+}
+
+// Exact ES ToIntegerOrInfinity clamped to [-1, INT32_MAX] for charCodeAt/charAt indexing.
+// Returns 1 on success (out == -1 means out of bounds), 0 when VM ToNumber is needed.
+static inline int bjs_to_char_idx(uint64_t v, int64_t *out) {
+    if ((v >> 32) == (BJS_TAG_INT >> 32)) {
+        int32_t i = (int32_t)(uint32_t)v;
+        *out = i < 0 ? -1 : (int64_t)i;
+        return 1;
+    }
+    if (v < BJS_TAG_BASE) {
+        double d;
+        memcpy(&d, &v, sizeof d);
+        if (isnan(d) || d == 0.0) {
+            *out = 0;
+            return 1;
+        }
+        if (!isfinite(d)) {
+            *out = -1;
+            return 1;
+        }
+        double t = trunc(d);
+        if (t < 0.0 || t >= 2147483648.0) {
+            *out = -1;
+            return 1;
+        }
+        *out = (int64_t)t;
+        return 1;
+    }
+    if (v == BJS_VAL_UNDEFINED || v == BJS_VAL_NULL || v == BJS_VAL_FALSE) {
+        *out = 0;
+        return 1;
+    }
+    if (v == BJS_VAL_TRUE) {
+        *out = 1;
+        return 1;
+    }
+    return 0;
+}
+
+// Zero-.Ask helper for String char operations:
+//   mode 0: String.prototype.charCodeAt(a = str, b = idx)
+//   mode 1: String.prototype.charAt(a = str, b = idx)
+//   mode 2: String.fromCharCode(a = code)
+static uint64_t bjs_jit_str_char_op(uint64_t st_ptr, uint64_t a, uint64_t b, uint64_t mode) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    if (mode == 2ULL) {
+        uint32_t cu = 0u;
+        if (!bjs_to_u16_fast(a, &cu)) return BJS_VAL_TDZ;
+        if (cu < 128u) {
+            const uint64_t *tiny = (const uint64_t *)(uintptr_t)st[BJS_ST_TINY_STRS];
+            return tiny ? tiny[cu] : BJS_VAL_TDZ;
+        }
+        const uint64_t *cc = (const uint64_t *)(uintptr_t)st[BJS_ST_CHAR_CACHE];
+        if (cc != NULL) {
+            const uint64_t *e = cc + (cu & 255u) * 2u;
+            if (e[0] == (uint64_t)cu) return e[1];
+        }
+        return BJS_VAL_TDZ;
+    }
+    if ((a >> 32) != (BJS_TAG_STR >> 32)) return BJS_VAL_TDZ;
+    int64_t idx = 0;
+    if (!bjs_to_char_idx(b, &idx)) return BJS_VAL_TDZ;
+    const uint64_t *tiny = NULL;
+    if (mode == 1ULL) {
+        tiny = (const uint64_t *)(uintptr_t)st[BJS_ST_TINY_STRS];
+        if (tiny == NULL) return BJS_VAL_TDZ;
+    }
+    if (idx < 0) {
+        return mode == 1ULL ? tiny[128] : BJS_CANON_NAN;
+    }
+    uint64_t sid = a & 0xFFFFFFFFULL;
+    uint64_t tab_n = st[BJS_ST_STR_TAB_N];
+    const uint64_t *tab = (const uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB];
+    if (sid >= tab_n || tab[2 * sid] == 0) {
+        st[BJS_ST_TAV] = a;
+        return BJS_VAL_TDZ;
+    }
+    uint64_t sp = tab[2 * sid];
+    uint32_t cu;
+    if (sp >= 2ULL) {
+        uint64_t slen = tab[2 * sid + 1];
+        if ((uint64_t)idx >= slen) {
+            return mode == 1ULL ? tiny[128] : BJS_CANON_NAN;
+        }
+        cu = ((const uint8_t *)(uintptr_t)sp)[idx];
+        return mode == 1ULL ? tiny[cu] : (BJS_TAG_INT | cu);
+    }
+    // sp == 1: non-ASCII string -> consult ST_UTF16 cache
+    const uint64_t *u16e = st + BJS_ST_UTF16 + (a & 7ULL) * 4ULL;
+    if (u16e[0] != a || u16e[1] == 0) {
+        st[BJS_ST_TAV] = a;
+        return BJS_VAL_TDZ;
+    }
+    uint64_t ulen = u16e[2];
+    if ((uint64_t)idx >= ulen) {
+        return mode == 1ULL ? tiny[128] : BJS_CANON_NAN;
+    }
+    cu = ((const uint16_t *)(uintptr_t)u16e[1])[idx];
+    if (mode == 0ULL) return BJS_TAG_INT | cu;
+    if (cu < 128u) return tiny[cu];
+    const uint64_t *cc = (const uint64_t *)(uintptr_t)st[BJS_ST_CHAR_CACHE];
+    if (cc != NULL) {
+        const uint64_t *e = cc + (cu & 255u) * 2u;
+        if (e[0] == (uint64_t)cu) return e[1];
+    }
+    return BJS_VAL_TDZ;
+}
+uint64_t bjs_jit_str_char_op_at(void) { return (uint64_t)(uintptr_t)bjs_jit_str_char_op; }
 
 uint64_t bjs_jit_add_lookup_at(void) { return (uint64_t)(uintptr_t)bjs_jit_add_lookup; }
 uint64_t bjs_jit_table_has_at(void)  { return (uint64_t)(uintptr_t)bjs_jit_table_has; }
