@@ -470,6 +470,12 @@ int64_t bjs_jit_call_i64_6(uint64_t fn_addr, int64_t a0, int64_t a1, int64_t a2,
     return ((jit_fn_i64_6)(uintptr_t)fn_addr)(a0, a1, a2, a3, a4, a5);
 }
 
+int64_t bjs_jit_call_regex(uint64_t fn_addr, const uint8_t *text, size_t text_len, uint64_t start, int64_t *caps, size_t caps_len, uint64_t bt_buf, uint64_t max_steps) {
+    (void)caps_len;
+    if (fn_addr == 0) return -2;
+    return ((jit_fn_i64_6)(uintptr_t)fn_addr)((int64_t)(uintptr_t)text, (int64_t)text_len, (int64_t)start, (int64_t)(uintptr_t)caps, (int64_t)bt_buf, (int64_t)max_steps);
+}
+
 // No pointer into a guest heap crosses this boundary. Both the entry
 // point and the live mapping belong to the calling compiler worker.
 typedef int64_t (*jit_loop_fn)(int64_t seed, int64_t start, int64_t stop);

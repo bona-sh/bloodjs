@@ -15,9 +15,57 @@ pub struct ReMatch {
     pub has_indices: bool                           // flag `d`: the result tells where the groups are
 }
 
+/// Return status from a native regex JIT backend:
+/// - `>= 0`: matched; `caps[0..2*(num_groups+1)]` holds `(start, end)` pairs (`-1` for unmatched).
+/// - `RE_JIT_NO_MATCH` (-1): definitively no match.
+/// - `RE_JIT_BAIL` (-2): fall back to interpreter (cold, unsupported, budget/stack overflow).
+pub const RE_JIT_NO_MATCH: i64 = -1i64
+pub const RE_JIT_BAIL: i64 = -2i64
+pub const RE_JIT_MAX_GROUPS: u32 = 31u32
+pub const REGEX_RUN: u64 = std.u64.MAX - 1u64
+
+pub struct RegexJitReq {
+    pub rid: u64 = 0u64
+    pub cache_slot: u64 = 128u64
+    pub sid: u64 = 0u64
+    pub start: u64 = 0u64
+    pub max_steps: u64 = 0u64
+    pub rc: i64 = RE_JIT_BAIL
+    pub caps: [i64; 64] = [-1i64; 64]
+}
+
+pub enum ReJitNode {
+    Empty
+    /// Coalesced ASCII literal bytes: `(input[i] | mask[i]) == bytes[i]`.
+    Lit { bytes: Vec<u8>, mask: Vec<u8> }
+    Any { dot_all: bool }
+    /// 128-bit ASCII membership bitmap (`lo`: 0..63, `hi`: 64..127).
+    Class { lo: u64, hi: u64 }
+    AnchorStart { multiline: bool }
+    AnchorEnd { multiline: bool }
+    WordBound { neg: bool }
+    Seq { items: Vec<u32> }
+    Alt { branches: Vec<u32> }
+    Group { idx: u32, inner: u32 }
+    Quant { inner: u32, min: u32, max: u32, lazy: bool, g_lo: u32, g_hi: u32 }
+}
+
+pub struct ReJitProg {
+    pub nodes: Vec<ReJitNode>
+    pub root: u32
+    pub num_groups: u32
+    pub anchored: bool
+    pub sticky: bool
+    pub min_len: u64
+    pub has_lead: bool
+    pub lead_lo: u64
+    pub lead_hi: u64
+}
+
 pub struct Regex {
     pub pattern: str
     pub flags: str
+    pub jit_key: u64 = 0u64
     pub num_groups: u32
     pub group_names: Vec<(str, u32)> // unique (name, first 1-based capture group index) in declaration order
     priv name_groups: Vec<u32> = []  // 1-based group indices for each unique name (only when duplicates exist)
@@ -2074,6 +2122,7 @@ priv fn compiled_regex_limited(pat: str, flags: str, js: bool, mut lim: ReLimits
     let fast_alt: Option<ReFastAlt> = if p.num_groups == 0u32 && !sticky { re_fast_alt(p.nodes.view_of(), root, full_unicode) } else { .None }
     let min_len: u64 = re_min_len(p.nodes.view_of(), p.string_classes.view_of(), root, 0u32)
     let anchored: bool = re_anchored(p.nodes.view_of(), root, 0u32)
+    let jit_key: u64 = re_jit_hash(pat, flags)
     Regex {
         unit_atoms: p.unit_atoms,
         stack_bytes: regex_stack(pat),
@@ -2087,6 +2136,7 @@ priv fn compiled_regex_limited(pat: str, flags: str, js: bool, mut lim: ReLimits
         fast_alt,
         pattern: pat.clone(),
         flags: flags.clone(),
+        jit_key,
         num_groups: p.num_groups,
         group_names: move group_names_out,
         name_groups: move name_groups,
@@ -2577,6 +2627,166 @@ pub struct ReLimits {
 }
 
 pub fn ReLimits.of(steps: u64, max_bytes: u64) -> ReLimits { ReLimits { steps, deadline_ns: 0u64, clock: no_clock, max_bytes, granted: 0u64 } }
+
+@overflow(wrap)
+priv fn re_jit_hash(pat: str, flags: str) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64 ^ flags.len()
+    let fb: [u8] = flags
+    for b in fb { h = (h ^ b.to_u64()) * 0x100_0000_01B3u64 }
+    h = (h ^ 0xFFu64) * 0x100_0000_01B3u64
+    let pb: [u8] = pat
+    for b in pb { h = (h ^ b.to_u64()) * 0x100_0000_01B3u64 }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn re_lit_byte(node: ReNode) -> Option<(u8, u8)> {
+    match node {
+        .Lit { b, ignore_case } if b < 128u8 => {
+            let ic: bool = ignore_case && is_ascii_letter(b)
+            .Some((if ic { ascii_lower(b) } else { b }, if ic { 0x20u8 } else { 0u8 }))
+        },
+        .LitCp { cp, ignore_case } if cp < 128u32 => {
+            let b: u8 = cp.to_u8()
+            let ic: bool = ignore_case && is_ascii_letter(b)
+            .Some((if ic { ascii_lower(b) } else { b }, if ic { 0x20u8 } else { 0u8 }))
+        },
+        _ => .None,
+    }
+}
+
+priv fn re_lower_jit_node(nodes: [ReNode], nid: u32, mut out: Vec<ReJitNode>, depth: u32) -> Option<u32> {
+    if depth > 64u32 || out.len() >= 512u64 { return .None }
+    match nodes[nid.to_u64()] {
+        .Empty => {
+            let id: u32 = out.len().to_u32()
+            out.push(.Empty)
+            .Some(id)
+        },
+        .Lit { .. } | .LitCp { .. } => {
+            let .Some((b, m)) = re_lit_byte(nodes[nid.to_u64()]) else { return .None }
+            let id: u32 = out.len().to_u32()
+            out.push(.Lit { bytes: [b], mask: [m] })
+            .Some(id)
+        },
+        .Any { dot_all } => {
+            let id: u32 = out.len().to_u32()
+            out.push(.Any { dot_all })
+            .Some(id)
+        },
+        .Class { lo, hi, .. } => {
+            let id: u32 = out.len().to_u32()
+            out.push(.Class { lo, hi })
+            .Some(id)
+        },
+        .AnchorStart { multiline } => {
+            let id: u32 = out.len().to_u32()
+            out.push(.AnchorStart { multiline })
+            .Some(id)
+        },
+        .AnchorEnd { multiline } => {
+            let id: u32 = out.len().to_u32()
+            out.push(.AnchorEnd { multiline })
+            .Some(id)
+        },
+        .WordBound { neg, .. } => {
+            let id: u32 = out.len().to_u32()
+            out.push(.WordBound { neg })
+            .Some(id)
+        },
+        .Seq { items } => {
+            let lowered: Vec<u32> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                if re_lit_byte(nodes[items[i].to_u64()]) is .Some((b0, m0)) {
+                    let bs: Vec<u8> = [b0]
+                    let ms: Vec<u8> = [m0]
+                    i += 1u64
+                    while i < items.len() {
+                        let .Some((bi, mi)) = re_lit_byte(nodes[items[i].to_u64()]) else { break }
+                        bs.push(bi)
+                        ms.push(mi)
+                        i += 1u64
+                    }
+                    let id: u32 = out.len().to_u32()
+                    out.push(.Lit { bytes: move bs, mask: move ms })
+                    lowered.push(id)
+                } else {
+                    let .Some(sub) = re_lower_jit_node(nodes, items[i], mut out, depth + 1u32) else { return .None }
+                    lowered.push(sub)
+                    i += 1u64
+                }
+            }
+            if lowered.len() == 1u64 { return .Some(lowered[0]) }
+            let id: u32 = out.len().to_u32()
+            out.push(.Seq { items: move lowered })
+            .Some(id)
+        },
+        .Alt { branches } => {
+            let lowered: Vec<u32> = Vec.with_capacity(branches.len())
+            for br in branches {
+                let .Some(sub) = re_lower_jit_node(nodes, br, mut out, depth + 1u32) else { return .None }
+                lowered.push(sub)
+            }
+            let id: u32 = out.len().to_u32()
+            out.push(.Alt { branches: move lowered })
+            .Some(id)
+        },
+        .Group { idx, inner } => {
+            let .Some(sub) = re_lower_jit_node(nodes, inner, mut out, depth + 1u32) else { return .None }
+            let id: u32 = out.len().to_u32()
+            out.push(.Group { idx, inner: sub })
+            .Some(id)
+        },
+        .Quant { inner, min, max, lazy, g_lo, g_hi } => {
+            let .Some(sub) = re_lower_jit_node(nodes, inner, mut out, depth + 1u32) else { return .None }
+            let id: u32 = out.len().to_u32()
+            out.push(.Quant { inner: sub, min, max, lazy, g_lo, g_hi })
+            .Some(id)
+        },
+        .Look { .. } | .Backref { .. } | .NamedBackref { .. } | .StringClass { .. } => .None,
+    }
+}
+
+/// Lower a compiled `Regex` into the portable `ReJitProg` IR for native x86-64 Mini-Irregexp compilation.
+/// Returns `.None` if the pattern uses unsupported constructs (lookaround, backrefs, `/v` string classes, non-ASCII literals).
+pub fn Regex.to_jit_prog(prog: Regex) -> Option<ReJitProg> {
+    if prog.num_groups > RE_JIT_MAX_GROUPS || prog.nodes.is_empty() || prog.nodes.len() > 256u64 || prog.unicode_sets {
+        return .None
+    }
+    let out: Vec<ReJitNode> = Vec.with_capacity(prog.nodes.len())
+    let .Some(root) = re_lower_jit_node(prog.nodes.view_of(), prog.root, mut out, 0u32) else { return .None }
+    let has_lead: bool = !prog.lead.is_empty()
+    let lead_lo: u64 = if has_lead { prog.lead[0].lo } else { 0u64 }
+    let lead_hi: u64 = if has_lead { prog.lead[0].hi } else { 0u64 }
+    .Some(ReJitProg {
+        nodes: move out,
+        root,
+        num_groups: prog.num_groups,
+        anchored: prog.anchored,
+        sticky: prog.sticky,
+        min_len: prog.min_len,
+        has_lead,
+        lead_lo,
+        lead_hi,
+    })
+}
+
+priv fn re_bytes_ascii(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    let hi_bit: simd<u8, 16> = std.simd.u8x16.splat(0x80u8)
+    let zero: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+    while i + 16u64 <= n {
+        let m: u32 = std.simd.boolx16.bitmask((std.simd.u8x16.load_slice(bytes, i) & hi_bit) != zero)
+        if m != 0u32 { return false }
+        i += 16u64
+    }
+    while i < n {
+        if bytes[i] >= 0x80u8 { return false }
+        i += 1u64
+    }
+    true
+}
 
 priv fn no_clock() -> u64 { 0u64 }
 
@@ -4046,6 +4256,18 @@ priv fn re_prefilter_lit(prog: Regex, bytes: [u8], pos: u64, mut lim: ReLimits) 
 
 /// First match at or after byte `start_pos`.
 priv fn regex_exec_metered(prog: Regex, text: str, start_pos: u64, mut lim: ReLimits, exact_steps: bool = true) -> Option<ReMatch> fails { JsError } {
+    regex_exec_metered_with(prog, text, start_pos, mut lim, exact_steps, false) { _, _, _, _, _ => RE_JIT_BAIL }?
+}
+
+priv fn regex_exec_metered_with(
+    prog: Regex,
+    text: str,
+    start_pos: u64,
+    mut lim: ReLimits,
+    exact_steps: bool,
+    ascii_subject: bool,
+    run_jit: (Regex, [u8], u64, mut [i64], u64) -> i64 from {},
+) -> Option<ReMatch> fails { JsError } {
     let bytes: [u8] = text
     let n: u64 = bytes.len()
     if start_pos > n { return .None }
@@ -4098,6 +4320,24 @@ priv fn regex_exec_metered(prog: Regex, text: str, start_pos: u64, mut lim: ReLi
         }
         for i in 1u64..slots { groups[i] = .None }
     }
+    if !exact_steps && ample && prog.num_groups <= RE_JIT_MAX_GROUPS
+        && (ascii_subject || re_bytes_ascii(bytes)) {
+        let caps: [i64; 64] = [-1i64; 64]
+        let max_steps: u64 = std.num.min(lim.left(), 2_000_000u64)
+        let rc: i64 = run_jit(prog, bytes, pos, mut caps[0u64..slots * 2u64], max_steps)
+        if rc == RE_JIT_NO_MATCH { return .None }
+        if rc >= 0i64 {
+            let s0: u64 = caps[0].to_u64()
+            let e0: u64 = caps[1].to_u64()
+            for i in 0u64..slots {
+                let a: i64 = caps[i * 2u64]
+                let b: i64 = caps[i * 2u64 + 1u64]
+                groups[i] = if a >= 0i64 && b >= 0i64 { .Some((a.to_u64(), b.to_u64())) } else { .None }
+            }
+            let named_groups: Vec<(str, u32)> = resolve_named_groups(prog, groups.view_of())
+            return .Some(ReMatch { start: s0, end: e0, groups: move groups, named_groups, has_indices: prog.has_indices })
+        }
+    }
     let st: ReState = ReState { text: bytes, groups, conts: Vec.with_capacity(8u64), choices: Vec.with_capacity(4u64), trail: Vec.with_capacity(4u64), node: NO_NODE, cont: 0u32, pos, rev: false }
 
     loop {
@@ -4130,8 +4370,34 @@ priv fn regex_test_ascii(prog: Regex, text: str, start_pos: u64, mut lim: ReLimi
     regex_test_ascii_scratch(prog, text, start_pos, mut lim, mut groups, mut scratch, exact_steps)?
 }
 
+priv fn regex_test_ascii_with(
+    prog: Regex,
+    text: str,
+    start_pos: u64,
+    mut lim: ReLimits,
+    mut groups: [Option<(u64, u64)>],
+    exact_steps: bool,
+    run_jit: (Regex, [u8], u64, mut [i64], u64) -> i64 from {},
+) -> Option<(u64, u64)> fails { JsError } {
+    let scratch: ReScratch = ReScratch {}
+    regex_test_ascii_scratch_with(prog, text, start_pos, mut lim, mut groups, mut scratch, exact_steps, run_jit)?
+}
+
 /// Like `regex_test_ascii`, reusing `scratch` buffers across calls to avoid per-call heap allocations on NFA fallback.
 priv fn regex_test_ascii_scratch(prog: Regex, text: str, start_pos: u64, mut lim: ReLimits, mut groups: [Option<(u64, u64)>], mut scratch: ReScratch, exact_steps: bool = false) -> Option<(u64, u64)> fails { JsError } {
+    regex_test_ascii_scratch_with(prog, text, start_pos, mut lim, mut groups, mut scratch, exact_steps) { _, _, _, _, _ => RE_JIT_BAIL }?
+}
+
+priv fn regex_test_ascii_scratch_with(
+    prog: Regex,
+    text: str,
+    start_pos: u64,
+    mut lim: ReLimits,
+    mut groups: [Option<(u64, u64)>],
+    mut scratch: ReScratch,
+    exact_steps: bool,
+    run_jit: (Regex, [u8], u64, mut [i64], u64) -> i64 from {},
+) -> Option<(u64, u64)> fails { JsError } {
     let bytes: [u8] = text
     let n: u64 = bytes.len()
     if start_pos > n { return .None }
@@ -4205,6 +4471,22 @@ priv fn regex_test_ascii_scratch(prog: Regex, text: str, start_pos: u64, mut lim
             for i in 1u64..slots { groups[i] = .None }
         }
     }
+    if !exact_steps && ample && prog.num_groups <= RE_JIT_MAX_GROUPS {
+        let caps: [i64; 64] = [-1i64; 64]
+        let max_steps: u64 = std.num.min(lim.left(), 2_000_000u64)
+        let rc: i64 = run_jit(prog, bytes, pos, mut caps[0u64..slots * 2u64], max_steps)
+        if rc == RE_JIT_NO_MATCH { return .None }
+        if rc >= 0i64 {
+            let s0: u64 = caps[0].to_u64()
+            let e0: u64 = caps[1].to_u64()
+            for i in 0u64..slots {
+                let a: i64 = caps[i * 2u64]
+                let b: i64 = caps[i * 2u64 + 1u64]
+                groups[i] = if a >= 0i64 && b >= 0i64 { .Some((a.to_u64(), b.to_u64())) } else { .None }
+            }
+            return .Some((s0, e0))
+        }
+    }
     let st_groups: Vec<Option<(u64, u64)>> = std.mem.take(mut scratch.groups)
     st_groups.clear()
     for _ in 0u64..slots { st_groups.push(.None) }
@@ -4252,8 +4534,18 @@ pub struct RegexScan {
 }
 
 pub fn RegexScan.next(mut sc: RegexScan, text: str, mut lim: ReLimits, exact_steps: bool = true) -> Option<ReMatch> fails { JsError } {
+    sc.next_with(text, mut lim, exact_steps) { _, _, _, _, _ => RE_JIT_BAIL }?
+}
+
+pub fn RegexScan.next_with(
+    mut sc: RegexScan,
+    text: str,
+    mut lim: ReLimits,
+    exact_steps: bool,
+    run_jit: (Regex, [u8], u64, mut [i64], u64) -> i64 from {},
+) -> Option<ReMatch> fails { JsError } {
     if sc.done { return .None }
-    let .Some(m) = regex_exec_metered(sc.prog, text, sc.pos, mut lim, exact_steps)? else {
+    let .Some(m) = regex_exec_metered_with(sc.prog, text, sc.pos, mut lim, exact_steps, false, run_jit)? else {
         sc.done = true
         return .None
     }
@@ -4267,6 +4559,19 @@ pub fn RegexScan.next(mut sc: RegexScan, text: str, mut lim: ReLimits, exact_ste
 /// Reuses a single `ReState` across all matches, uses `fast_alt` and deterministic `re_try_runs` when available,
 /// and allocates zero `ReMatch` objects. Writes the last match's captures into `last_groups[0..prog.num_groups + 1]`.
 priv fn regex_replace_all_ascii_plain(prog: Regex, text: str, repl: str, max_bytes: u64, mut lim: ReLimits, mut last_groups: [Option<(u64, u64)>], exact_steps: bool = false) -> (bool, std.bytes.Bytes) fails { JsError } {
+    regex_replace_all_ascii_plain_with(prog, text, repl, max_bytes, mut lim, mut last_groups, exact_steps) { _, _, _, _, _ => RE_JIT_BAIL }?
+}
+
+priv fn regex_replace_all_ascii_plain_with(
+    prog: Regex,
+    text: str,
+    repl: str,
+    max_bytes: u64,
+    mut lim: ReLimits,
+    mut last_groups: [Option<(u64, u64)>],
+    exact_steps: bool,
+    run_jit: (Regex, [u8], u64, mut [i64], u64) -> i64 from {},
+) -> (bool, std.bytes.Bytes) fails { JsError } {
     let bytes: [u8] = text
     let n: u64 = bytes.len()
     let rbytes: [u8] = repl
@@ -4284,12 +4589,16 @@ priv fn regex_replace_all_ascii_plain(prog: Regex, text: str, repl: str, max_byt
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let use_runs: bool = !exact_steps && prog.run_steps != 0u64 && prog.run_det && !prog.run_has_opt
         && lim.deadline_ns == 0u64 && lim.left() >= 5120u64 && lim.max_bytes >= 384u64 * RE_ENTRY_BYTES
+    let use_jit: bool = !exact_steps && !use_runs && prog.num_groups <= RE_JIT_MAX_GROUPS
+        && lim.deadline_ns == 0u64 && lim.left() >= 5120u64 && lim.max_bytes >= 384u64 * RE_ENTRY_BYTES
+    let jit_caps: [i64; 64] = [-1i64; 64]
 
     while pos <= n {
         if n - pos < prog.min_len || (prog.anchored && pos > 0u64) { break }
         let m_start: u64 = n + 1u64
         let m_end: u64 = 0u64
         let from_runs: bool = false
+        let from_jit: bool = false
         if !exact_steps && !prog.anchored && prog.fast_alt is .Some(fa) {
             let .Some((s0, e0)) = re_fast_alt_find(fa, bytes, pos, mut lim)? else { break }
             m_start = s0; m_end = e0
@@ -4302,35 +4611,48 @@ priv fn regex_replace_all_ascii_plain(prog: Regex, text: str, repl: str, max_byt
             }
             let .Some(first) = re_next_start(prog, bytes, p, mut lim)? else { break }
             p = first
-            loop {
-                if use_runs {
-                    for g in 1u64..slots { run_groups[g] = .None }
-                    let (status, end_p, work) = re_try_runs(prog, bytes, p, mut run_groups)
-                    if status == RUN_HIT {
-                        lim.spend(work)?
+            if use_jit {
+                let rc: i64 = run_jit(prog, bytes, p, mut jit_caps[0u64..slots * 2u64], std.num.min(lim.left(), 2_000_000u64))
+                if rc == RE_JIT_NO_MATCH { break }
+                if rc >= 0i64 {
+                    m_start = jit_caps[0].to_u64()
+                    m_end = jit_caps[1].to_u64()
+                    from_jit = true
+                } else {
+                    use_jit = false
+                }
+            }
+            if !from_jit {
+                loop {
+                    if use_runs {
+                        for g in 1u64..slots { run_groups[g] = .None }
+                        let (status, end_p, work) = re_try_runs(prog, bytes, p, mut run_groups)
+                        if status == RUN_HIT {
+                            lim.spend(work)?
+                            m_start = p; m_end = end_p
+                            from_runs = true
+                            break
+                        }
+                        if status == RUN_MISS {
+                            lim.spend(work)?
+                        } else if re_match_at(prog, mut st, mut lim, p)? is .Some(end_p2) {
+                            m_start = p; m_end = end_p2
+                            break
+                        }
+                    } else if re_match_at(prog, mut st, mut lim, p)? is .Some(end_p) {
                         m_start = p; m_end = end_p
-                        from_runs = true
                         break
                     }
-                    if status == RUN_MISS {
-                        lim.spend(work)?
-                    } else if re_match_at(prog, mut st, mut lim, p)? is .Some(end_p2) {
-                        m_start = p; m_end = end_p2
-                        break
+                    if prog.anchored || p >= n { break }
+                    p += 1u64
+                    if has_req && p + prog.req_min_pre > req_at {
+                        let (np, ra, ok) = re_prefilter_lit(prog, bytes, p, mut lim)?
+                        if !ok { break }
+                        p = np; req_at = ra
                     }
-                } else if re_match_at(prog, mut st, mut lim, p)? is .Some(end_p) {
-                    m_start = p; m_end = end_p
-                    break
+                    let .Some(nxt) = re_next_start(prog, bytes, p, mut lim)? else { break }
+                    p = nxt
                 }
-                if prog.anchored || p >= n { break }
-                p += 1u64
-                if has_req && p + prog.req_min_pre > req_at {
-                    let (np, ra, ok) = re_prefilter_lit(prog, bytes, p, mut lim)?
-                    if !ok { break }
-                    p = np; req_at = ra
-                }
-                let .Some(nxt) = re_next_start(prog, bytes, p, mut lim)? else { break }
-                p = nxt
             }
         }
         if m_start > n { break }
@@ -4346,7 +4668,13 @@ priv fn regex_replace_all_ascii_plain(prog: Regex, text: str, repl: str, max_byt
         if seg > 0u64 { out.push_bytes(bytes[cursor..m_start]) }
         if rlen > 0u64 { out.push_bytes(rbytes) }
         last_groups[0] = .Some((m_start, m_end))
-        if from_runs {
+        if from_jit {
+            for g in 1u64..slots {
+                let a: i64 = jit_caps[g * 2u64]
+                let b: i64 = jit_caps[g * 2u64 + 1u64]
+                last_groups[g] = if a >= 0i64 && b >= 0i64 { .Some((a.to_u64(), b.to_u64())) } else { .None }
+            }
+        } else if from_runs {
             for g in 1u64..slots { last_groups[g] = run_groups[g] }
         } else {
             for g in 1u64..slots { last_groups[g] = st.groups[g] }

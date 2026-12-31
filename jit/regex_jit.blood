@@ -1,0 +1,977 @@
+namespace bloodjs_jit
+
+// Native x86-64 Mini-Irregexp JIT compiler for hot pure-ASCII ECMAScript RegExps.
+//
+// Compiles `bloodjs.ReJitProg` directly to native x86-64 machine code with:
+// - Fixed register layout:
+//     R12 = str_ptr, R13 = str_end, R14 = caps_ptr, R15 = step_budget,
+//     RBP = bt_sp, RBX = bt_end, RDI = try_ptr, RSI = cur_ptr
+// - Bounded backtrack stack with continuation-address dispatch and step-budget checks
+// - Unaligned 4/8-byte literal comparisons (case-sensitive and case-insensitive)
+// - 128-bit ASCII character class bitmaps (range fast paths + 1-uop `bt r64, r64`)
+// - Exact ECMA-262 capture undo on backtrack, capture clearing & empty-iteration guard on quantifiers
+// - Clean fallback (`RE_JIT_BAIL`) on unsupported constructs, backtrack stack overflow, or budget exhaustion
+
+const RE_RBX: u32 = 3u32
+const RE_RBP: u32 = 5u32
+const RE_R12: u32 = 12u32
+const RE_R13: u32 = 13u32
+const RE_R14: u32 = 14u32
+const RE_R15: u32 = 15u32
+
+const O_BT64: u32 = OW | T1 | 0xA3u32
+const O_ADD64: u32 = OW | 0x03u32
+const O_SUB64: u32 = OW | 0x2Bu32
+const O_CMP64: u32 = OW | 0x3Bu32
+const O_OR64: u32 = OW | 0x0Bu32
+const O_CMP32: u32 = 0x3Bu32
+
+/// ASCII `\w` (`[0-9A-Za-z_]`) 128-bit membership bitmap.
+const RE_WORD_LO: u64 = 0x03FF_0000_0000_0000u64
+const RE_WORD_HI: u64 = 0x07FF_FFFE_87FF_FFFEu64
+
+/// Backtrack stack size per cache (64 KiB, with 128-byte guard margin).
+const RE_BT_CAP: u64 = 65536u64
+const RE_BT_LIMIT: i64 = 65408i64
+
+/// Number of open-addressed cache slots (4-probe linear probing) and compile hotness threshold.
+const RE_JIT_SLOTS: u64 = 1024u64
+const RE_JIT_PROBES: u64 = 4u64
+const RE_JIT_HOT: u32 = 4u32
+const RE_MAX_QSLOTS: u32 = 32u32
+
+const RE_STATE_EMPTY: u8 = 0u8
+const RE_STATE_WARMING: u8 = 1u8
+const RE_STATE_COMPILED: u8 = 2u8
+const RE_STATE_REJECTED: u8 = 3u8
+
+struct RegexJitSlot {
+    key: u64 = 0u64
+    pattern: str = ""
+    flags: str = ""
+    hits: u32 = 0u32
+    state: u8 = RE_STATE_EMPTY
+    code: JitCode = JitCode { addr: 0u64, alloc_size: 0u64, code_bytes: 0u64 }
+}
+
+struct RegexJitCache {
+    slots: Vec<RegexJitSlot>
+    bt_buf: u64
+    compiled_count: u64 = 0u64
+    cpu_checked: bool = false
+    is_x64: bool = false
+}
+
+priv fn X64Asm.re_add_imm(mut a: X64Asm, r: u32, k: i64) {
+    if k == 0i64 { return }
+    if k >= -128i64 && k < 128i64 { a.op_i8(OW | 0x83u32, 0u32, rm_reg(r), k) }
+    else { a.op_i32(OW | 0x81u32, 0u32, rm_reg(r), k) }
+}
+
+priv fn X64Asm.re_sub_imm(mut a: X64Asm, r: u32, k: i64) {
+    if k == 0i64 { return }
+    if k >= -128i64 && k < 128i64 { a.op_i8(OW | 0x83u32, 5u32, rm_reg(r), k) }
+    else { a.op_i32(OW | 0x81u32, 5u32, rm_reg(r), k) }
+}
+
+priv fn X64Asm.re_cmp_imm(mut a: X64Asm, r: u32, k: i64) {
+    if k >= -128i64 && k < 128i64 { a.op_i8(OW | 0x83u32, 7u32, rm_reg(r), k) }
+    else { a.op_i32(OW | 0x81u32, 7u32, rm_reg(r), k) }
+}
+
+priv fn X64Asm.re_cmp32_imm(mut a: X64Asm, r: u32, k: i64) {
+    if k >= -128i64 && k < 128i64 { a.op_i8(0x83u32, 7u32, rm_reg(r), k) }
+    else { a.op_i32(0x81u32, 7u32, rm_reg(r), k) }
+}
+
+priv fn X64Asm.re_or32_imm(mut a: X64Asm, r: u32, k: i64) {
+    if k >= -128i64 && k < 128i64 { a.op_i8(0x83u32, 1u32, rm_reg(r), k) }
+    else { a.op_i32(0x81u32, 1u32, rm_reg(r), k) }
+}
+
+priv fn X64Asm.re_sub32_imm(mut a: X64Asm, r: u32, k: i64) {
+    if k == 0i64 { return }
+    if k >= -128i64 && k < 128i64 { a.op_i8(0x83u32, 5u32, rm_reg(r), k) }
+    else { a.op_i32(0x81u32, 5u32, rm_reg(r), k) }
+}
+
+priv fn is_single_byte_node(nodes: [bloodjs.ReJitNode], nid: u32) -> bool {
+    match nodes[nid.to_u64()] {
+        .Lit { bytes, .. } => bytes.len() == 1u64,
+        .Any { .. } | .Class { .. } => true,
+        _ => false,
+    }
+}
+
+/// Count how many general (non-single-byte) quantifier slots are needed.
+priv fn count_qslots(nodes: [bloodjs.ReJitNode]) -> u32 {
+    let n: u32 = 0u32
+    for nd in nodes {
+        if nd is .Quant { inner, .. } && !is_single_byte_node(nodes, inner) {
+            n += 1u32
+        }
+    }
+    n
+}
+
+/// Check if a 128-bit ASCII bitmap is a single contiguous range `[lo_b..=hi_b]`.
+priv fn bitmap_single_range(lo: u64, hi: u64) -> Option<(u8, u8)> {
+    let pop: u64 = lo.popcount() + hi.popcount()
+    if pop == 0u64 { return .None }
+    let first: u64 = if lo != 0u64 { lo.trailing_zeros() } else { 64u64 + hi.trailing_zeros() }
+    let last: u64 = if hi != 0u64 { 127u64 - hi.leading_zeros() } else { 63u64 - lo.leading_zeros() }
+    if last - first + 1u64 == pop { .Some((first.to_u8(), last.to_u8())) } else { .None }
+}
+
+struct ReCompiler {
+    a: X64Asm
+    prog: bloodjs.ReJitProg
+    fail_lbl: u64
+    bail_lbl: u64
+    no_match_lbl: u64
+    attempt_fail_lbl: u64
+    undo_cap_lbl: u64
+    restore_qslot_lbl: u64
+    next_qslot: u32
+    has_caps: bool
+    has_qslots: bool
+}
+
+/// Emit test of byte in `RAX` (0..127, zero-extended) against 128-bit bitmap `(lo, hi)`.
+/// Branches to `on_miss` if the byte is NOT in the set. Clobbers `RCX`, `RDX` (and `RAX` on range subtract).
+priv fn ReCompiler.emit_bitmap_test(mut c: ReCompiler, lo: u64, hi: u64, on_miss: u64) {
+    if lo == 0u64 && hi == 0u64 {
+        c.a.jmp(on_miss)
+        return
+    }
+    if lo == 0xFFFF_FFFF_FFFF_FFFFu64 && hi == 0xFFFF_FFFF_FFFF_FFFFu64 {
+        return
+    }
+    // Single-character or single-range fast path
+    if bitmap_single_range(lo, hi) is .Some((first, last)) {
+        if first == last {
+            c.a.re_cmp32_imm(RAX, first.to_i64())
+            c.a.jcc(X_NE, on_miss)
+            return
+        }
+        c.a.re_sub32_imm(RAX, first.to_i64())
+        c.a.re_cmp32_imm(RAX, (last - first).to_i64())
+        c.a.jcc(X_A, on_miss)
+        return
+    }
+    // Pure low half (0..63)
+    if hi == 0u64 {
+        c.a.re_cmp32_imm(RAX, 64i64)
+        c.a.jcc(X_AE, on_miss)
+        c.a.mov_imm(RDX, lo.to_i64())
+        c.a.op(O_BT64, RAX, rm_reg(RDX))
+        c.a.jcc(X_AE, on_miss) // JNC (CF == 0)
+        return
+    }
+    // Pure high half (64..127)
+    if lo == 0u64 {
+        c.a.re_cmp32_imm(RAX, 64i64)
+        c.a.jcc(X_B, on_miss)
+        c.a.mov_imm(RDX, hi.to_i64())
+        c.a.op(O_BT64, RAX, rm_reg(RDX))
+        c.a.jcc(X_AE, on_miss)
+        return
+    }
+    // General 128-bit bitmap: zero memory loads via cmovae + bt r64, r64
+    c.a.mov_imm(RDX, lo.to_i64())
+    c.a.mov_imm(RCX, hi.to_i64())
+    c.a.re_cmp32_imm(RAX, 64i64)
+    c.a.op(O_CMOV + X_AE, RDX, rm_reg(RCX))
+    c.a.op(O_BT64, RAX, rm_reg(RDX))
+    c.a.jcc(X_AE, on_miss) // JNC (CF == 0)
+}
+
+/// Emit test of single byte at `[RSI]` against a single-byte node (`Lit(1)`, `Any`, or `Class`).
+/// Assumes `RSI < R13` has already been checked! Does NOT advance `RSI`. Branches to `on_miss` on mismatch.
+priv fn ReCompiler.emit_single_byte_test(mut c: ReCompiler, nid: u32, on_miss: u64) {
+    match c.prog.nodes[nid.to_u64()] {
+        .Lit { bytes, mask } => {
+            c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
+            if mask[0] != 0u8 {
+                c.a.re_or32_imm(RAX, mask[0].to_i64())
+            }
+            c.a.re_cmp32_imm(RAX, bytes[0].to_i64())
+            c.a.jcc(X_NE, on_miss)
+        },
+        .Any { dot_all } => {
+            if !dot_all {
+                c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
+                c.a.re_cmp32_imm(RAX, 10i64)
+                c.a.jcc(X_E, on_miss)
+                c.a.re_cmp32_imm(RAX, 13i64)
+                c.a.jcc(X_E, on_miss)
+            }
+        },
+        .Class { lo, hi } => {
+            c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
+            c.emit_bitmap_test(lo, hi, on_miss)
+        },
+        _ => {},
+    }
+}
+
+/// Emit code to test whether byte in `RAX` (0..127) is an ASCII word char (`\w`), setting `dst` to 0 or 1.
+priv fn ReCompiler.emit_is_word(mut c: ReCompiler, dst: u32) {
+    c.a.mov_imm(RDX, RE_WORD_LO.to_i64())
+    c.a.mov_imm(RCX, RE_WORD_HI.to_i64())
+    c.a.re_cmp32_imm(RAX, 64i64)
+    c.a.op(O_CMOV + X_AE, RDX, rm_reg(RCX))
+    c.a.op(O_BT64, RAX, rm_reg(RDX))
+    c.a.mov_imm(dst, 0i64) // preserves CF
+    c.a.op(O_SET + X_B, 0u32, rm_reg(dst)) // SETC dst_low8
+}
+
+/// Push capture undo frame for 1-based group `g` and clear it if currently set.
+priv fn ReCompiler.emit_clear_group(mut c: ReCompiler, g: u32) {
+    let g_off: i64 = g.to_i64() * 16i64
+    let skip: u64 = c.a.new_label()
+    c.a.op_i8(OW | 0x83u32, 7u32, rm_mem(RE_R14, g_off), -1i64) // cmp qword [r14 + g_off], -1
+    c.a.jcc(X_E, skip)
+    c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
+    c.a.jcc(X_AE, c.bail_lbl)
+    c.a.op(O_MOV, RAX, rm_mem(RE_R14, g_off))
+    c.a.op(O_PUT, RAX, rm_mem(RE_RBP, 0i64))
+    c.a.op(O_MOV, RDX, rm_mem(RE_R14, g_off + 8i64))
+    c.a.op(O_PUT, RDX, rm_mem(RE_RBP, 8i64))
+    c.a.op_i32(O_PUT_IMM, 0u32, rm_mem(RE_RBP, 16i64), g_off)
+    c.a.lea_label(RCX, c.undo_cap_lbl)
+    c.a.op(O_PUT, RCX, rm_mem(RE_RBP, 24i64))
+    c.a.re_add_imm(RE_RBP, 32i64)
+    c.a.op_i32(O_PUT_IMM, 0u32, rm_mem(RE_R14, g_off), -1i64)
+    c.a.op_i32(O_PUT_IMM, 0u32, rm_mem(RE_R14, g_off + 8i64), -1i64)
+    c.a.bind(skip)
+}
+
+/// Emit coalesced ASCII literal matching using 8/4/2/1-byte unaligned loads.
+priv fn ReCompiler.emit_lit(mut c: ReCompiler, bytes: [u8], mask: [u8]) {
+    let n: u64 = bytes.len()
+    if n == 0u64 { return }
+    // Bounds check: RSI + n <= R13
+    c.a.op(O_LEA, RAX, rm_mem(RSI, n.to_i64()))
+    c.a.op(O_CMP64, RAX, rm_reg(RE_R13))
+    c.a.jcc(X_A, c.fail_lbl)
+    let off: u64 = 0u64
+    while off + 8u64 <= n {
+        let want: u64 = 0u64
+        let m64: u64 = 0u64
+        for k in 0u64..8u64 {
+            want = want | (bytes[off + k].to_u64() << (k * 8u64))
+            m64 = m64 | (mask[off + k].to_u64() << (k * 8u64))
+        }
+        c.a.op(O_MOV, RAX, rm_mem(RSI, off.to_i64()))
+        if m64 != 0u64 {
+            c.a.mov_imm(RCX, m64.to_i64())
+            c.a.op(O_OR64, RAX, rm_reg(RCX))
+        }
+        c.a.mov_imm(RDX, want.to_i64())
+        c.a.op(O_CMP64, RAX, rm_reg(RDX))
+        c.a.jcc(X_NE, c.fail_lbl)
+        off += 8u64
+    }
+    while off + 4u64 <= n {
+        let want: u64 = 0u64
+        let m32: u64 = 0u64
+        for k in 0u64..4u64 {
+            want = want | (bytes[off + k].to_u64() << (k * 8u64))
+            m32 = m32 | (mask[off + k].to_u64() << (k * 8u64))
+        }
+        c.a.op(O_MOV32, RAX, rm_mem(RSI, off.to_i64()))
+        if m32 != 0u64 {
+            c.a.re_or32_imm(RAX, m32.to_i64())
+        }
+        c.a.re_cmp32_imm(RAX, want.to_i64())
+        c.a.jcc(X_NE, c.fail_lbl)
+        off += 4u64
+    }
+    while off + 2u64 <= n {
+        let want: u64 = bytes[off].to_u64() | (bytes[off + 1u64].to_u64() << 8u64)
+        let m16: u64 = mask[off].to_u64() | (mask[off + 1u64].to_u64() << 8u64)
+        c.a.op(O_MOVZX16, RAX, rm_mem(RSI, off.to_i64()))
+        if m16 != 0u64 {
+            c.a.re_or32_imm(RAX, m16.to_i64())
+        }
+        c.a.re_cmp32_imm(RAX, want.to_i64())
+        c.a.jcc(X_NE, c.fail_lbl)
+        off += 2u64
+    }
+    if off < n {
+        c.a.op(O_MOVZX8, RAX, rm_mem(RSI, off.to_i64()))
+        if mask[off] != 0u8 {
+            c.a.re_or32_imm(RAX, mask[off].to_i64())
+        }
+        c.a.re_cmp32_imm(RAX, bytes[off].to_i64())
+        c.a.jcc(X_NE, c.fail_lbl)
+    }
+    c.a.re_add_imm(RSI, n.to_i64())
+}
+
+/// Emit single-byte atom quantifier (`*`, `+`, `?`, `{m,n}`, greedy or lazy).
+priv fn ReCompiler.emit_single_quant(mut c: ReCompiler, inner: u32, min: u32, max: u32, lazy: bool) {
+    // 1. Match `min` mandatory copies
+    if min > 0u32 {
+        if min <= 4u32 {
+            for _ in 0u32..min {
+                c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
+                c.a.jcc(X_AE, c.fail_lbl)
+                c.emit_single_byte_test(inner, c.fail_lbl)
+                c.a.re_add_imm(RSI, 1i64)
+            }
+        } else {
+            // Bounds check upfront: RSI + min <= R13
+            c.a.op(O_LEA, R8, rm_mem(RSI, min.to_i64()))
+            c.a.op(O_CMP64, R8, rm_reg(RE_R13))
+            c.a.jcc(X_A, c.fail_lbl)
+            let min_loop: u64 = c.a.new_label()
+            c.a.bind(min_loop)
+            c.emit_single_byte_test(inner, c.fail_lbl)
+            c.a.re_add_imm(RSI, 1i64)
+            c.a.op(O_CMP64, RSI, rm_reg(R8))
+            c.a.jcc(X_B, min_loop)
+        }
+    }
+    if max <= min { return }
+    let extra: u32 = max - min
+    let unbounded: bool = max == 0xFFFF_FFFFu32
+    let after_lbl: u64 = c.a.new_label()
+
+    if !lazy {
+        // Greedy: scan as far as possible, then push one O(1) GiveBack frame if cur > low
+        c.a.op(O_MOV, R8, rm_reg(RSI)) // R8 = low_ptr
+        let limit_reg: u32 = RE_R13
+        if !unbounded {
+            c.a.op(O_LEA, R9, rm_mem(RSI, extra.to_i64()))
+            c.a.op(O_CMP64, R9, rm_reg(RE_R13))
+            c.a.op(O_CMOV + X_A, R9, rm_reg(RE_R13))
+            limit_reg = R9
+        }
+        let scan_loop: u64 = c.a.new_label()
+        let scan_done: u64 = c.a.new_label()
+        c.a.bind(scan_loop)
+        c.a.op(O_CMP64, RSI, rm_reg(limit_reg))
+        c.a.jcc(X_AE, scan_done)
+        c.emit_single_byte_test(inner, scan_done)
+        c.a.re_add_imm(RSI, 1i64)
+        c.a.jmp(scan_loop)
+        c.a.bind(scan_done)
+
+        c.a.op(O_CMP64, RSI, rm_reg(R8))
+        c.a.jcc(X_E, after_lbl)
+        // Push GiveBack frame: [rbp+0]=low, [rbp+8]=cur-1, [rbp+16]=&giveback_lbl
+        let giveback_lbl: u64 = c.a.new_label()
+        c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
+        c.a.jcc(X_AE, c.bail_lbl)
+        c.a.op(O_PUT, R8, rm_mem(RE_RBP, 0i64))
+        c.a.op(O_LEA, RAX, rm_mem(RSI, -1i64))
+        c.a.op(O_PUT, RAX, rm_mem(RE_RBP, 8i64))
+        c.a.lea_label(RCX, giveback_lbl)
+        c.a.op(O_PUT, RCX, rm_mem(RE_RBP, 16i64))
+        c.a.re_add_imm(RE_RBP, 24i64)
+        c.a.jmp(after_lbl)
+
+        // GiveBack handler (RBP points right after [cur-1] because fail_label popped &giveback_lbl)
+        c.a.bind(giveback_lbl)
+        c.a.op(O_MOV, RSI, rm_mem(RE_RBP, -8i64))
+        c.a.op(O_MOV, RAX, rm_mem(RE_RBP, -16i64))
+        let gb_last: u64 = c.a.new_label()
+        c.a.op(O_CMP64, RSI, rm_reg(RAX))
+        c.a.jcc(X_E, gb_last)
+        c.a.op(O_LEA, RCX, rm_mem(RSI, -1i64))
+        c.a.op(O_PUT, RCX, rm_mem(RE_RBP, -8i64))
+        c.a.re_add_imm(RE_RBP, 8i64) // re-arm handler on top of stack
+        c.a.jmp(after_lbl)
+        c.a.bind(gb_last)
+        c.a.re_sub_imm(RE_RBP, 16i64)
+        c.a.bind(after_lbl)
+    } else {
+        // Lazy: push TakeMore frame ([rbp+0]=cur_ptr, [rbp+8]=left, [rbp+16]=&takemore_lbl) and try after_lbl first
+        let takemore_lbl: u64 = c.a.new_label()
+        c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
+        c.a.jcc(X_AE, c.bail_lbl)
+        c.a.op(O_PUT, RSI, rm_mem(RE_RBP, 0i64))
+        c.a.mov_imm(RAX, extra.to_i64())
+        c.a.op(O_PUT, RAX, rm_mem(RE_RBP, 8i64))
+        c.a.lea_label(RCX, takemore_lbl)
+        c.a.op(O_PUT, RCX, rm_mem(RE_RBP, 16i64))
+        c.a.re_add_imm(RE_RBP, 24i64)
+        c.a.jmp(after_lbl)
+
+        let tm_fail: u64 = c.a.new_label()
+        c.a.bind(takemore_lbl)
+        c.a.op(O_MOV, RSI, rm_mem(RE_RBP, -16i64))
+        c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
+        c.a.jcc(X_AE, tm_fail)
+        c.emit_single_byte_test(inner, tm_fail)
+        c.a.re_add_imm(RSI, 1i64)
+        if !unbounded {
+            c.a.op(O_MOV, R8, rm_mem(RE_RBP, -8i64))
+            c.a.re_sub_imm(R8, 1i64)
+            let tm_last: u64 = c.a.new_label()
+            c.a.re_cmp_imm(R8, 0i64)
+            c.a.jcc(X_E, tm_last)
+            c.a.op(O_PUT, RSI, rm_mem(RE_RBP, -16i64))
+            c.a.op(O_PUT, R8, rm_mem(RE_RBP, -8i64))
+            c.a.re_add_imm(RE_RBP, 8i64)
+            c.a.jmp(after_lbl)
+            c.a.bind(tm_last)
+            c.a.re_sub_imm(RE_RBP, 16i64)
+            c.a.jmp(after_lbl)
+        } else {
+            c.a.op(O_PUT, RSI, rm_mem(RE_RBP, -16i64))
+            c.a.re_add_imm(RE_RBP, 8i64)
+            c.a.jmp(after_lbl)
+        }
+        c.a.bind(tm_fail)
+        c.a.re_sub_imm(RE_RBP, 16i64)
+        c.a.jmp(c.fail_lbl)
+        c.a.bind(after_lbl)
+    }
+}
+
+/// Emit general quantifier (`Quant` over groups, sequences, alternations, nested quantifiers).
+/// Preserves exact ECMA-262 empty-iteration termination, capture clearing, and backtrack slot restoration.
+priv fn ReCompiler.emit_general_quant(mut c: ReCompiler, inner: u32, min: u32, max: u32, lazy: bool, g_lo: u32, g_hi: u32) {
+    if max == 0u32 { return }
+    let q_off: i64 = 32i64 + c.next_qslot.to_i64() * 16i64
+    c.next_qslot += 1u32
+
+    let step_lbl: u64 = c.a.new_label()
+    let do_iter_lbl: u64 = c.a.new_label()
+    let done_lbl: u64 = c.a.new_label()
+
+    // Initialize qslot.count = 0
+    c.a.op_i32(O_PUT_IMM, 0u32, rm_mem(RSP, q_off), 0i64)
+
+    c.a.bind(step_lbl)
+    c.a.op(O_MOV, RAX, rm_mem(RSP, q_off))
+    if max != 0xFFFF_FFFFu32 {
+        c.a.mov_imm(RCX, max.to_i64())
+        c.a.op(O_CMP64, RAX, rm_reg(RCX))
+        c.a.jcc(X_AE, done_lbl)
+    }
+    if min > 0u32 {
+        c.a.mov_imm(RCX, min.to_i64())
+        c.a.op(O_CMP64, RAX, rm_reg(RCX))
+        c.a.jcc(X_B, do_iter_lbl)
+    }
+
+    if !lazy {
+        // Greedy: push choice to exit quantifier at current cur_ptr, then try another iteration
+        let exit_choice: u64 = c.a.new_label()
+        c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
+        c.a.jcc(X_AE, c.bail_lbl)
+        c.a.op(O_PUT, RSI, rm_mem(RE_RBP, 0i64))
+        c.a.lea_label(RCX, exit_choice)
+        c.a.op(O_PUT, RCX, rm_mem(RE_RBP, 8i64))
+        c.a.re_add_imm(RE_RBP, 16i64)
+        c.a.jmp(do_iter_lbl)
+
+        c.a.bind(exit_choice)
+        c.a.re_sub_imm(RE_RBP, 8i64)
+        c.a.op(O_MOV, RSI, rm_mem(RE_RBP, 0i64))
+        c.a.jmp(done_lbl)
+    } else {
+        // Lazy: push choice to run another iteration (saving cur_ptr and count), then exit quantifier
+        let lazy_repeat: u64 = c.a.new_label()
+        c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
+        c.a.jcc(X_AE, c.bail_lbl)
+        c.a.op(O_PUT, RSI, rm_mem(RE_RBP, 0i64))
+        c.a.op(O_PUT, RAX, rm_mem(RE_RBP, 8i64))
+        c.a.lea_label(RCX, lazy_repeat)
+        c.a.op(O_PUT, RCX, rm_mem(RE_RBP, 16i64))
+        c.a.re_add_imm(RE_RBP, 24i64)
+        c.a.jmp(done_lbl)
+
+        c.a.bind(lazy_repeat)
+        c.a.re_sub_imm(RE_RBP, 16i64)
+        c.a.op(O_MOV, RSI, rm_mem(RE_RBP, 0i64))
+        c.a.op(O_MOV, RAX, rm_mem(RE_RBP, 8i64))
+        c.a.op(O_PUT, RAX, rm_mem(RSP, q_off))
+    }
+
+    c.a.bind(do_iter_lbl)
+    // Save old (count, prev_pos) on backtrack stack so inner backtracking restores them accurately
+    c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
+    c.a.jcc(X_AE, c.bail_lbl)
+    c.a.op(O_MOV, RAX, rm_mem(RSP, q_off))
+    c.a.op(O_PUT, RAX, rm_mem(RE_RBP, 0i64))
+    c.a.op(O_MOV, RDX, rm_mem(RSP, q_off + 8i64))
+    c.a.op(O_PUT, RDX, rm_mem(RE_RBP, 8i64))
+    c.a.op_i32(O_PUT_IMM, 0u32, rm_mem(RE_RBP, 16i64), q_off)
+    c.a.lea_label(RCX, c.restore_qslot_lbl)
+    c.a.op(O_PUT, RCX, rm_mem(RE_RBP, 24i64))
+    c.a.re_add_imm(RE_RBP, 32i64)
+
+    // Advance count = old_count + 1, prev_pos = cur_ptr
+    c.a.re_add_imm(RAX, 1i64)
+    c.a.op(O_PUT, RAX, rm_mem(RSP, q_off))
+    c.a.op(O_PUT, RSI, rm_mem(RSP, q_off + 8i64))
+
+    // Clear capture groups g_lo..=g_hi (1-based) before running body
+    if g_lo <= g_hi {
+        for g in g_lo..=g_hi {
+            c.emit_clear_group(g)
+        }
+    }
+
+    // Emit body
+    c.emit_node(inner)
+
+    // Empty-iteration guard: if count > min && cur_ptr == prev_pos -> fail (backtrack)
+    c.a.op(O_MOV, RAX, rm_mem(RSP, q_off))
+    c.a.mov_imm(RCX, min.to_i64())
+    c.a.op(O_CMP64, RAX, rm_reg(RCX))
+    c.a.jcc(X_BE, step_lbl)
+    c.a.op(O_CMP64, RSI, rm_mem(RSP, q_off + 8i64))
+    c.a.jcc(X_E, c.fail_lbl)
+    c.a.jmp(step_lbl)
+
+    c.a.bind(done_lbl)
+}
+
+/// Emit x86-64 machine code for `ReJitNode` `nid`, falling through on match or jumping to `fail_lbl` on mismatch.
+priv fn ReCompiler.emit_node(mut c: ReCompiler, nid: u32) {
+    match c.prog.nodes[nid.to_u64()] {
+        .Empty => {},
+        .Lit { bytes, mask } => {
+            c.emit_lit(bytes.view_of(), mask.view_of())
+        },
+        .Any { dot_all } => {
+            c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
+            c.a.jcc(X_AE, c.fail_lbl)
+            if !dot_all {
+                c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
+                c.a.re_cmp32_imm(RAX, 10i64)
+                c.a.jcc(X_E, c.fail_lbl)
+                c.a.re_cmp32_imm(RAX, 13i64)
+                c.a.jcc(X_E, c.fail_lbl)
+            }
+            c.a.re_add_imm(RSI, 1i64)
+        },
+        .Class { lo, hi } => {
+            c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
+            c.a.jcc(X_AE, c.fail_lbl)
+            c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
+            c.emit_bitmap_test(lo, hi, c.fail_lbl)
+            c.a.re_add_imm(RSI, 1i64)
+        },
+        .AnchorStart { multiline } => {
+            if !multiline {
+                c.a.op(O_CMP64, RSI, rm_reg(RE_R12))
+                c.a.jcc(X_NE, c.fail_lbl)
+            } else {
+                let ok: u64 = c.a.new_label()
+                c.a.op(O_CMP64, RSI, rm_reg(RE_R12))
+                c.a.jcc(X_E, ok)
+                c.a.op(O_MOVZX8, RAX, rm_mem(RSI, -1i64))
+                c.a.re_cmp32_imm(RAX, 10i64)
+                c.a.jcc(X_E, ok)
+                c.a.re_cmp32_imm(RAX, 13i64)
+                c.a.jcc(X_NE, c.fail_lbl)
+                c.a.bind(ok)
+            }
+        },
+        .AnchorEnd { multiline } => {
+            if !multiline {
+                c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
+                c.a.jcc(X_NE, c.fail_lbl)
+            } else {
+                let ok: u64 = c.a.new_label()
+                c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
+                c.a.jcc(X_E, ok)
+                c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
+                c.a.re_cmp32_imm(RAX, 10i64)
+                c.a.jcc(X_E, ok)
+                c.a.re_cmp32_imm(RAX, 13i64)
+                c.a.jcc(X_NE, c.fail_lbl)
+                c.a.bind(ok)
+            }
+        },
+        .WordBound { neg } => {
+            // left_w -> R8 (0 or 1)
+            let left_done: u64 = c.a.new_label()
+            c.a.mov_imm(R8, 0i64)
+            c.a.op(O_CMP64, RSI, rm_reg(RE_R12))
+            c.a.jcc(X_E, left_done)
+            c.a.op(O_MOVZX8, RAX, rm_mem(RSI, -1i64))
+            c.emit_is_word(R8)
+            c.a.bind(left_done)
+            // right_w -> R9 (0 or 1)
+            let right_done: u64 = c.a.new_label()
+            c.a.mov_imm(R9, 0i64)
+            c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
+            c.a.jcc(X_AE, right_done)
+            c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
+            c.emit_is_word(R9)
+            c.a.bind(right_done)
+            c.a.op(O_CMP32, R8, rm_reg(R9))
+            c.a.jcc(if neg { X_NE } else { X_E }, c.fail_lbl)
+        },
+        .Seq { items } => {
+            let n: u64 = items.len()
+            for i in 0u64..n {
+                c.emit_node(items[i])
+            }
+        },
+        .Alt { branches } => {
+            let nb: u64 = branches.len()
+            if nb == 0u64 { return }
+            if nb == 1u64 {
+                c.emit_node(branches[0])
+                return
+            }
+            let done_lbl: u64 = c.a.new_label()
+            for i in 0u64..nb {
+                let is_last: bool = i + 1u64 == nb
+                let next_lbl: u64 = if is_last { 0u64 } else { c.a.new_label() }
+                if !is_last {
+                    c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
+                    c.a.jcc(X_AE, c.bail_lbl)
+                    c.a.op(O_PUT, RSI, rm_mem(RE_RBP, 0i64))
+                    c.a.lea_label(RCX, next_lbl)
+                    c.a.op(O_PUT, RCX, rm_mem(RE_RBP, 8i64))
+                    c.a.re_add_imm(RE_RBP, 16i64)
+                }
+                c.emit_node(branches[i])
+                if !is_last {
+                    c.a.jmp(done_lbl)
+                    c.a.bind(next_lbl)
+                    c.a.re_sub_imm(RE_RBP, 8i64)
+                    c.a.op(O_MOV, RSI, rm_mem(RE_RBP, 0i64))
+                }
+            }
+            c.a.bind(done_lbl)
+        },
+        .Group { idx, inner } => {
+            let g_off: i64 = idx.to_i64() * 16i64
+            // Save previous (start, end) on backtrack stack
+            c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
+            c.a.jcc(X_AE, c.bail_lbl)
+            c.a.op(O_MOV, RAX, rm_mem(RE_R14, g_off))
+            c.a.op(O_PUT, RAX, rm_mem(RE_RBP, 0i64))
+            c.a.op(O_MOV, RDX, rm_mem(RE_R14, g_off + 8i64))
+            c.a.op(O_PUT, RDX, rm_mem(RE_RBP, 8i64))
+            c.a.op_i32(O_PUT_IMM, 0u32, rm_mem(RE_RBP, 16i64), g_off)
+            c.a.lea_label(RCX, c.undo_cap_lbl)
+            c.a.op(O_PUT, RCX, rm_mem(RE_RBP, 24i64))
+            c.a.re_add_imm(RE_RBP, 32i64)
+            // Write start offset and clear end
+            c.a.op(O_MOV, RAX, rm_reg(RSI))
+            c.a.op(O_SUB64, RAX, rm_reg(RE_R12))
+            c.a.op(O_PUT, RAX, rm_mem(RE_R14, g_off))
+            c.a.op_i32(O_PUT_IMM, 0u32, rm_mem(RE_R14, g_off + 8i64), -1i64)
+            // Emit inner
+            c.emit_node(inner)
+            // Write end offset
+            c.a.op(O_MOV, RAX, rm_reg(RSI))
+            c.a.op(O_SUB64, RAX, rm_reg(RE_R12))
+            c.a.op(O_PUT, RAX, rm_mem(RE_R14, g_off + 8i64))
+        },
+        .Quant { inner, min, max, lazy, g_lo, g_hi } => {
+            if is_single_byte_node(c.prog.nodes.view_of(), inner) {
+                c.emit_single_quant(inner, min, max, lazy)
+            } else {
+                c.emit_general_quant(inner, min, max, lazy, g_lo, g_hi)
+            }
+        },
+    }
+}
+
+/// Compile a `bloodjs.ReJitProg` into x86-64 machine code bytes.
+pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodjs.JsError } {
+    for nd in prog.nodes {
+        if nd is .Quant { min, max, .. } {
+            if min > 1_000_000u32 || (max != 0xFFFF_FFFFu32 && max > 1_000_000u32) {
+                fail bloodjs.js_compile_err("regex JIT: quantifier bound too large")
+            }
+        }
+    }
+    let n_qslots: u32 = count_qslots(prog.nodes.view_of())
+    if n_qslots > RE_MAX_QSLOTS {
+        fail bloodjs.js_compile_err("regex JIT: too many general quantifiers")
+    }
+    let a: X64Asm = X64Asm.new()
+    let fail_lbl: u64 = a.new_label()
+    let bail_lbl: u64 = a.new_label()
+    let no_match_lbl: u64 = a.new_label()
+    let attempt_fail_lbl: u64 = a.new_label()
+    let undo_cap_lbl: u64 = a.new_label()
+    let restore_qslot_lbl: u64 = a.new_label()
+    let epilogue_lbl: u64 = a.new_label()
+    let search_loop_lbl: u64 = a.new_label()
+    let try_at_rdi_lbl: u64 = a.new_label()
+
+    let c: ReCompiler = ReCompiler {
+        a: move a,
+        prog,
+        fail_lbl,
+        bail_lbl,
+        no_match_lbl,
+        attempt_fail_lbl,
+        undo_cap_lbl,
+        restore_qslot_lbl,
+        next_qslot: 0u32,
+        has_caps: prog.num_groups > 0u32,
+        has_qslots: n_qslots > 0u32,
+    }
+
+    let frame_bytes: i64 = 32i64 + n_qslots.to_i64() * 16i64
+
+    // Prologue: push 6 callee-saved regs (RBX, RBP, R12..R15) + allocate frame
+    c.a.push(RE_RBX)
+    c.a.push(RE_RBP)
+    c.a.push(RE_R12)
+    c.a.push(RE_R13)
+    c.a.push(RE_R14)
+    c.a.push(RE_R15)
+    c.a.re_sub_imm(RSP, frame_bytes)
+
+    // Load SysV args into dedicated registers:
+    // RDI=str_ptr, RSI=str_len, RDX=start_pos, RCX=caps_ptr, R8=bt_buf, R9=max_steps
+    c.a.op(O_MOV, RE_R12, rm_reg(RDI))
+    c.a.op(O_LEA, RE_R13, rm_index(RDI, RSI, 0u32))
+    c.a.op(O_MOV, RE_R14, rm_reg(RCX))
+    c.a.op(O_MOV, RE_RBP, rm_reg(R8))
+    c.a.op(O_PUT, R8, rm_mem(RSP, 0i64))
+    c.a.op(O_LEA, RE_RBX, rm_mem(R8, RE_BT_LIMIT))
+    c.a.op(O_MOV, RE_R15, rm_reg(R9))
+    c.a.op(O_PUT, R9, rm_mem(RSP, 24i64))
+    // try_ptr = str_ptr + start_pos
+    c.a.op(O_LEA, RDI, rm_index(RE_R12, RDX, 0u32))
+
+    // Quick length / anchor checks
+    if c.prog.anchored {
+        c.a.re_cmp_imm(RDX, 0i64)
+        c.a.jcc(X_NE, no_match_lbl)
+    }
+    if c.prog.min_len > 0u64 {
+        c.a.mov_imm(RAX, c.prog.min_len.to_i64())
+        c.a.op(O_CMP64, RSI, rm_reg(RAX))
+        c.a.jcc(X_B, no_match_lbl)
+        c.a.op(O_MOV, RAX, rm_reg(RE_R13))
+        c.a.re_sub_imm(RAX, c.prog.min_len.to_i64())
+    } else {
+        c.a.op(O_MOV, RAX, rm_reg(RE_R13))
+    }
+    c.a.op(O_CMP64, RDI, rm_reg(RAX))
+    c.a.jcc(X_A, no_match_lbl)
+    c.a.op(O_PUT, RAX, rm_mem(RSP, 8i64)) // [rsp+8] = last_try
+
+    // Initialize capture slots 1..=num_groups to -1
+    if c.prog.num_groups > 0u32 {
+        for g in 1u32..=c.prog.num_groups {
+            let g_off: i64 = g.to_i64() * 16i64
+            c.a.op_i32(O_PUT_IMM, 0u32, rm_mem(RE_R14, g_off), -1i64)
+            c.a.op_i32(O_PUT_IMM, 0u32, rm_mem(RE_R14, g_off + 8i64), -1i64)
+        }
+    }
+
+    // Outer search loop
+    c.a.bind(search_loop_lbl)
+    if !c.prog.anchored && !c.prog.sticky && c.prog.has_lead && c.prog.min_len > 0u64 {
+        let lead_next: u64 = c.a.new_label()
+        c.a.op(O_MOV, R10, rm_mem(RSP, 8i64)) // R10 = last_try
+        let scan_lbl: u64 = c.a.new_label()
+        c.a.bind(scan_lbl)
+        c.a.op(O_CMP64, RDI, rm_reg(R10))
+        c.a.jcc(X_A, no_match_lbl)
+        c.a.op(O_MOVZX8, RAX, rm_mem(RDI, 0i64))
+        c.emit_bitmap_test(c.prog.lead_lo, c.prog.lead_hi, lead_next)
+        c.a.jmp(try_at_rdi_lbl)
+        c.a.bind(lead_next)
+        c.a.re_add_imm(RDI, 1i64)
+        c.a.jmp(scan_lbl)
+    }
+
+    c.a.bind(try_at_rdi_lbl)
+    c.a.op(O_MOV, RSI, rm_reg(RDI))
+
+    // Compiled regex body
+    c.emit_node(c.prog.root)
+
+    // Match success: write caps[0..2] and return steps_used (>= 0)
+    c.a.op(O_MOV, RAX, rm_reg(RDI))
+    c.a.op(O_SUB64, RAX, rm_reg(RE_R12))
+    c.a.op(O_PUT, RAX, rm_mem(RE_R14, 0i64))
+    c.a.op(O_MOV, RAX, rm_reg(RSI))
+    c.a.op(O_SUB64, RAX, rm_reg(RE_R12))
+    c.a.op(O_PUT, RAX, rm_mem(RE_R14, 8i64))
+    c.a.op(O_MOV, RAX, rm_mem(RSP, 24i64))
+    c.a.op(O_SUB64, RAX, rm_reg(RE_R15))
+    c.a.jmp(epilogue_lbl)
+
+    // Attempt failed at current try_ptr
+    c.a.bind(attempt_fail_lbl)
+    if !c.prog.anchored && !c.prog.sticky {
+        c.a.re_sub_imm(RE_R15, 1i64)
+        c.a.jcc(X_LE, bail_lbl)
+        c.a.re_add_imm(RDI, 1i64)
+        c.a.op(O_CMP64, RDI, rm_mem(RSP, 8i64))
+        c.a.jcc(X_BE, search_loop_lbl)
+    }
+
+    // No match
+    c.a.bind(no_match_lbl)
+    c.a.mov_imm(RAX, bloodjs.RE_JIT_NO_MATCH)
+    c.a.jmp(epilogue_lbl)
+
+    // Bail to interpreter
+    c.a.bind(bail_lbl)
+    c.a.mov_imm(RAX, bloodjs.RE_JIT_BAIL)
+
+    // Epilogue
+    c.a.bind(epilogue_lbl)
+    c.a.re_add_imm(RSP, frame_bytes)
+    c.a.pop(RE_R15)
+    c.a.pop(RE_R14)
+    c.a.pop(RE_R13)
+    c.a.pop(RE_R12)
+    c.a.pop(RE_RBP)
+    c.a.pop(RE_RBX)
+    c.a.ret()
+
+    // Backtrack dispatcher
+    c.a.bind(fail_lbl)
+    c.a.op(O_CMP64, RE_RBP, rm_mem(RSP, 0i64))
+    c.a.jcc(X_E, attempt_fail_lbl)
+    c.a.re_sub_imm(RE_R15, 1i64)
+    c.a.jcc(X_LE, bail_lbl)
+    c.a.re_sub_imm(RE_RBP, 8i64)
+    c.a.op(O_MOV, RAX, rm_mem(RE_RBP, 0i64))
+    c.a.jmp_rm(rm_reg(RAX))
+
+    // Shared capture-undo stub
+    if c.has_caps {
+        c.a.bind(undo_cap_lbl)
+        c.a.re_sub_imm(RE_RBP, 24i64)
+        c.a.op(O_MOV, RCX, rm_mem(RE_RBP, 16i64))
+        c.a.op(O_MOV, RAX, rm_mem(RE_RBP, 0i64))
+        c.a.op(O_MOV, RDX, rm_mem(RE_RBP, 8i64))
+        c.a.op(O_PUT, RAX, rm_index(RE_R14, RCX, 0u32))
+        c.a.op(O_PUT, RDX, rm_index_disp(RE_R14, RCX, 0u32, 8i64))
+        c.a.jmp(fail_lbl)
+    }
+
+    // Shared quantifier-slot restore stub
+    if c.has_qslots {
+        c.a.bind(restore_qslot_lbl)
+        c.a.re_sub_imm(RE_RBP, 24i64)
+        c.a.op(O_MOV, RCX, rm_mem(RE_RBP, 16i64))
+        c.a.op(O_MOV, RAX, rm_mem(RE_RBP, 0i64))
+        c.a.op(O_MOV, RDX, rm_mem(RE_RBP, 8i64))
+        c.a.op(O_PUT, RAX, rm_index(RSP, RCX, 0u32))
+        c.a.op(O_PUT, RDX, rm_index_disp(RSP, RCX, 0u32, 8i64))
+        c.a.jmp(fail_lbl)
+    }
+
+    c.a.finish()?
+    move c.a.code
+}
+
+pub fn RegexJitCache.empty() -> RegexJitCache {
+    RegexJitCache { slots: [], bt_buf: 0u64, compiled_count: 0u64, cpu_checked: false, is_x64: false }
+}
+
+pub fn RegexJitCache.release(mut cache: RegexJitCache) needs { JitMem } {
+    for s in mut cache.slots {
+        if s.state == RE_STATE_COMPILED { s.code.release() }
+    }
+    cache.slots.clear()
+    if cache.bt_buf != 0u64 {
+        JitMem.buf_free(cache.bt_buf)
+        cache.bt_buf = 0u64
+    }
+    cache.compiled_count = 0u64
+}
+
+/// Execute `prog` via native x86-64 Mini-Irregexp once hot (>= RE_JIT_HOT calls),
+/// returning `>= 0` on match, `RE_JIT_NO_MATCH` (-1) on miss, or `RE_JIT_BAIL` (-2) to fall back.
+pub fn RegexJitCache.exec(
+    mut cache: RegexJitCache,
+    prog: bloodjs.Regex,
+    text: [u8],
+    start: u64,
+    mut caps: [i64],
+    max_steps: u64,
+) -> i64 needs { JitMem } {
+    if !cache.cpu_checked {
+        cache.cpu_checked = true
+        cache.is_x64 = JitMem.cpu() == CPU_X64
+    }
+    if !cache.is_x64 || prog.jit_key == 0u64 || max_steps == 0u64 { return bloodjs.RE_JIT_BAIL }
+    if cache.slots.is_empty() {
+        cache.bt_buf = JitMem.buf_alloc_uninit(RE_BT_CAP)
+        if cache.bt_buf == 0u64 { return bloodjs.RE_JIT_BAIL }
+        cache.slots.reserve(RE_JIT_SLOTS)
+        for _ in 0u64..RE_JIT_SLOTS { cache.slots.push(RegexJitSlot {}) }
+    }
+    let mask: u64 = RE_JIT_SLOTS - 1u64
+    let base: u64 = prog.jit_key & mask
+    let idx: u64 = base
+    let slot_hit: bool = false
+    let empty_idx: u64 = RE_JIT_SLOTS
+    for p in 0u64..RE_JIT_PROBES {
+        let j: u64 = (base + p) & mask
+        let st: u8 = cache.slots[j].state
+        if st == RE_STATE_EMPTY {
+            if empty_idx == RE_JIT_SLOTS { empty_idx = j }
+            break
+        }
+        if cache.slots[j].key == prog.jit_key
+            && cache.slots[j].flags == prog.flags
+            && cache.slots[j].pattern == prog.pattern {
+            idx = j
+            slot_hit = true
+            break
+        }
+    }
+    if !slot_hit {
+        idx = if empty_idx < RE_JIT_SLOTS { empty_idx } else { base }
+        if cache.slots[idx].state == RE_STATE_COMPILED {
+            cache.slots[idx].code.release()
+        }
+        cache.slots[idx] = RegexJitSlot {
+            key: prog.jit_key,
+            pattern: prog.pattern.clone(),
+            flags: prog.flags.clone(),
+            hits: 1u32,
+            state: RE_STATE_WARMING,
+            code: JitCode { addr: 0u64, alloc_size: 0u64, code_bytes: 0u64 },
+        }
+        return bloodjs.RE_JIT_BAIL
+    }
+
+    let fn_addr: u64 = 0u64
+    if cache.slots[idx].state == RE_STATE_COMPILED {
+        fn_addr = cache.slots[idx].code.addr
+    } else if cache.slots[idx].state == RE_STATE_WARMING {
+        cache.slots[idx].hits += 1u32
+        if cache.slots[idx].hits >= RE_JIT_HOT {
+            if prog.to_jit_prog() is .Some(ir) {
+                match try compile_regex_x64(move ir) {
+                    .Ok(bytes) => {
+                        match try publish_code(bytes.view_of()) {
+                            .Ok(jc) => {
+                                fn_addr = jc.addr
+                                cache.slots[idx].code = jc
+                                cache.slots[idx].state = RE_STATE_COMPILED
+                                cache.compiled_count += 1u64
+                            },
+                            .Err(_) => { cache.slots[idx].state = RE_STATE_REJECTED },
+                        }
+                    },
+                    .Err(_) => { cache.slots[idx].state = RE_STATE_REJECTED },
+                }
+            } else {
+                cache.slots[idx].state = RE_STATE_REJECTED
+            }
+        }
+    }
+    if fn_addr == 0u64 { return bloodjs.RE_JIT_BAIL }
+
+    JitMem.call_regex(fn_addr, text, start, mut caps, cache.bt_buf, max_steps)
+}
