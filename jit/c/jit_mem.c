@@ -900,6 +900,7 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_ST_BIND_PID       6988
 #define BJS_ST_CHAR_CACHE     6990  // weak 256-entry (code_unit, val_str) cache for 1-char BMP strings
 #define BJS_ST_ARR_LAY        6991  // arr_size, a_elems, a_len, a_cap, a_props, a_level, a_kind, a_mark, arrays_n
+#define BJS_ST_LAY_S_HAS_ACC  7001
 #define BJS_ST_UTF16          4568  // 8-entry weak (str_val, u16_ptr, u16_len, spare) cache
 #define BJS_ST_LAY_S_OWNER    4567
 #define BJS_ST_TRANSITIONS    4562
@@ -1681,17 +1682,24 @@ static inline uint64_t bjs_cached_slot(uint64_t *st, uintptr_t sh, uint32_t sid,
 
 uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, uint64_t has) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
-    if ((obj_val >> 32) != (BJS_TAG_OBJ >> 32) || (key_val >> 32) != (BJS_TAG_STR >> 32)) return BJS_VAL_TDZ;
+    if ((obj_val >> 32) != (BJS_TAG_OBJ >> 32)) return BJS_VAL_TDZ;
+    int is_sym = (key_val >> 32) == 0xFFFE000EULL; // TAG_TA | TA_SYMBOL (14)
+    if (!is_sym && (key_val >> 32) != (BJS_TAG_STR >> 32)) return BJS_VAL_TDZ;
     uint64_t oid = obj_val & 0xFFFFFFFFULL;
     if (oid >= st[BJS_ST_OBJS_N] || oid == st[BJS_ST_GLOBAL_OID]) return BJS_VAL_TDZ;
-    uint64_t ck = bjs_canon_key(st, key_val);
-    if (ck == BJS_VAL_TDZ) return BJS_VAL_TDZ;
-    uint64_t kid = ck & 0xFFFFFFFFULL;
+    uint64_t kid;
+    if (is_sym) {
+        kid = key_val & 0xFFFFFFFFULL;
+    } else {
+        uint64_t ck = bjs_canon_key(st, key_val);
+        if (ck == BJS_VAL_TDZ) return BJS_VAL_TDZ;
+        kid = ck & 0xFFFFFFFFULL;
+    }
     uintptr_t obj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)(oid * st[BJS_ST_LAY_OBJ_SIZE]);
     uint8_t kind = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_KIND]);
-    if (kind != 0 && kind != 2) return BJS_VAL_TDZ;
+    if (kind != 0 && kind != 2 && kind != 6) return BJS_VAL_TDZ; // OBJ_PLAIN (0), OBJ_DATE (2), or OBJ_NULL_PROTO (6)
     if (kind == 2) {
-        if (kid == (uint32_t)st[BJS_ST_DATE] || kid >= st[BJS_ST_STR_TAB_N]) return BJS_VAL_TDZ;
+        if (is_sym || kid == (uint32_t)st[BJS_ST_DATE] || kid >= st[BJS_ST_STR_TAB_N]) return BJS_VAL_TDZ;
         const uint64_t *stab = (const uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB];
         uint64_t sptr = stab[2ULL * kid];
         if (sptr <= 1ULL || (sptr > 2ULL && *(const uint8_t *)(uintptr_t)sptr == 0x01u)) return BJS_VAL_TDZ;
@@ -1725,9 +1733,16 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
         const uint64_t *buf = *(const uint64_t *const *)(sp + (intptr_t)st[BJS_ST_LAY_SP_PTR]);
         return buf[slot - BJS_OBJ_INLINE];
     }
-    // Definite own miss: check one prototype hop for ordinary / prototype objects
-    // (e.g. `this[methodName]` on a Date or class instance).
+    // Definite own miss: bail if this shape has any own accessor slot (configurable/enumerable accessors keep S_MARKED == 0).
+    if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0) return BJS_VAL_TDZ;
+    // Definite own miss: null-prototype objects have no prototype chain to walk.
     uint32_t proto = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_PROTO]);
+    if (kind == 6) {
+        if (is_sym || proto != UINT32_MAX) return BJS_VAL_TDZ;
+        uint64_t proof = st[BJS_ST_MISSING + ((kid + 1) & 1023)];
+        if ((uint32_t)proof != kid + 1) return BJS_VAL_TDZ;
+        return has ? BJS_VAL_FALSE : BJS_VAL_UNDEFINED;
+    }
     if (kind == 2 && proto == UINT32_MAX) {
         if (*(const uint64_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEN]) != 1ULL) return BJS_VAL_TDZ;
         uint64_t dp = st[BJS_ST_DATE + 7];
@@ -1760,6 +1775,8 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
         const uint64_t *pbuf = *(const uint64_t *const *)(psp + (intptr_t)st[BJS_ST_LAY_SP_PTR]);
         return pbuf[pslot - BJS_OBJ_INLINE];
     }
+    // Check one prototype hop for ordinary / prototype objects
+    // (e.g. `this[methodName]` on a Date or class instance).
     if (proto != UINT32_MAX && proto < st[BJS_ST_OBJS_N]) {
         uintptr_t pobj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)((uint64_t)proto * st[BJS_ST_LAY_OBJ_SIZE]);
         uint8_t pkind = *(const uint8_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_KIND]);
@@ -1796,7 +1813,7 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
         }
         return BJS_VAL_TDZ;
     }
-    if (kind != 0) return BJS_VAL_TDZ;
+    if (kind != 0 || is_sym) return BJS_VAL_TDZ;
     uint64_t proof = st[BJS_ST_MISSING + ((kid + 1) & 1023)];
     if ((uint32_t)proof != kid + 1 ||
         proto != UINT32_MAX ||
@@ -2038,6 +2055,7 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
     if (slot == UINT64_MAX) return BJS_VAL_TDZ;
     uint32_t next = 0;
     if (slot >= len) {
+        if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0) return BJS_VAL_TDZ;
         // Grow only into existing capacity. A hit describes a transition
         // that the VM actually performed from this immutable shared shape.
         if (st[BJS_ST_TRANSITIONS + 1] == 0) return BJS_VAL_TDZ;
@@ -2909,6 +2927,7 @@ uint64_t bjs_jit_method_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val)
         slot = bjs_cached_slot(st, sh, sid, kid);
         if (slot == UINT64_MAX) return BJS_VAL_TDZ;
         if (slot == UINT64_MAX - 1) {
+            if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0) return BJS_VAL_TDZ;
             // Not an own property; walk up to 2 prototype hops (class & ES5 prototypes).
             uintptr_t cur_obj = obj;
             for (int hop = 0; hop < 2; ++hop) {
@@ -2928,6 +2947,7 @@ uint64_t bjs_jit_method_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val)
                     target_obj = pobj;
                     break;
                 }
+                if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0) return BJS_VAL_TDZ;
                 cur_obj = pobj;
             }
             if (slot >= UINT64_MAX - 1) return BJS_VAL_TDZ;
