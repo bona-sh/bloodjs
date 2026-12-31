@@ -781,6 +781,7 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_VAL_FALSE     0xFFF9000000000002ULL
 #define BJS_VAL_TRUE      0xFFF9000000000003ULL
 #define BJS_VAL_TDZ       0xFFF9000000000004ULL
+#define BJS_CANON_NAN     0x7FF8000000000000ULL
 #define BJS_TAG_BASE      0xFFF8000000000000ULL
 #define BJS_TAG_PRIM      0xFFF9000000000000ULL
 #define BJS_TAG_INT       0xFFFA000000000000ULL
@@ -823,6 +824,7 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_ST_LAY_SP_CAP     4602
 #define BJS_ST_MISSING        4880
 #define BJS_ST_FIELDS         5904
+#define BJS_ST_DATE           6928
 #define BJS_ST_LAY_S_OWNER    4567
 #define BJS_ST_TRANSITIONS    4562
 #define BJS_ST_SLICES         4624
@@ -1514,6 +1516,171 @@ static uint64_t bjs_jit_loop_names(uint64_t st_ptr, uint64_t obj_val) {
     return e[1];
 }
 uint64_t bjs_jit_loop_names_at(void) { return (uint64_t)(uintptr_t)bjs_jit_loop_names; }
+
+// Fast path for zero-arg Date getters (`getFullYear`, `getMonth`, `getDate`,
+// `getHours`, `getMinutes`, `getSeconds`, `getMilliseconds`, `getDay`,
+// `getYear`, `getTimezoneOffset`, `getUTC*`, `getTime`, `valueOf`).
+// `key_and_kind` packs `(kind << 32) | key_id`. Returns BJS_VAL_TDZ on any
+// non-Date, custom prototype, own property override, or uncached zone range.
+static uint64_t bjs_jit_date_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_and_kind) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    if ((obj_val >> 32) != (BJS_TAG_OBJ >> 32)) return BJS_VAL_TDZ;
+    uint64_t oid = obj_val & 0xFFFFFFFFULL;
+    if (oid >= st[BJS_ST_OBJS_N]) return BJS_VAL_TDZ;
+    uintptr_t obj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)(oid * st[BJS_ST_LAY_OBJ_SIZE]);
+    if (*(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_KIND]) != 2u ||
+        *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_PROTO]) != UINT32_MAX) return BJS_VAL_TDZ;
+    uint32_t sid = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
+    if (sid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
+    uintptr_t sh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)sid * st[BJS_ST_LAY_SH_SIZE]);
+    uint32_t key_id = (uint32_t)key_and_kind;
+    uint32_t kind = (uint32_t)(key_and_kind >> 32);
+    uint32_t wk_date = (uint32_t)st[BJS_ST_DATE];
+    uint64_t s_len = *(const uint64_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEN]);
+    const uint32_t *s_keys = *(const uint32_t *const *)(sh + (intptr_t)st[BJS_ST_LAY_S_KEYS]);
+    uint64_t ms_val;
+    if (s_len == 1ULL && s_keys != NULL && s_keys[0] == wk_date) {
+        uint64_t icnt = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & 3ULL;
+        if (icnt < 1ULL) return BJS_VAL_TDZ;
+        ms_val = ((const uint64_t *)(uintptr_t)st[BJS_ST_SLOT0])[oid];
+    } else {
+        if (bjs_find_shape_slot(st, sh, key_id) != UINT64_MAX - 1) return BJS_VAL_TDZ;
+        uint64_t dslot = bjs_find_shape_slot(st, sh, wk_date);
+        if (dslot >= UINT64_MAX - 1) return BJS_VAL_TDZ;
+        if (dslot < 2ULL) {
+            uint64_t icnt = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & 3ULL;
+            if (dslot >= icnt) return BJS_VAL_TDZ;
+            const uint64_t *col = (const uint64_t *)(uintptr_t)st[dslot == 0ULL ? BJS_ST_SLOT0 : BJS_ST_SLOT1];
+            ms_val = col[oid];
+        } else {
+            uint32_t spill = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SPILL]);
+            if (spill == UINT32_MAX || st[BJS_ST_SPILLS] == 0) return BJS_VAL_TDZ;
+            uintptr_t sp = (uintptr_t)st[BJS_ST_SPILLS] + (uintptr_t)((uint64_t)spill * st[BJS_ST_LAY_SPILL_SIZE]);
+            if (dslot - 2ULL >= *(const uint64_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_LEN])) return BJS_VAL_TDZ;
+            const uint64_t *buf = *(const uint64_t *const *)(sp + (intptr_t)st[BJS_ST_LAY_SP_PTR]);
+            ms_val = buf[dslot - 2ULL];
+        }
+    }
+    double t;
+    if (ms_val < BJS_TAG_BASE) {
+        memcpy(&t, &ms_val, sizeof t);
+    } else if ((ms_val >> 32) == (BJS_TAG_INT >> 32)) {
+        t = (double)(int32_t)(uint32_t)ms_val;
+    } else {
+        return BJS_VAL_TDZ;
+    }
+    if (!isfinite(t) || fabs(t) > 8.64e15) {
+        return BJS_CANON_NAN;
+    }
+    t = trunc(t) + 0.0;
+    if (kind == 18u) {
+        uint64_t bits;
+        memcpy(&bits, &t, sizeof bits);
+        return bits >= BJS_TAG_BASE ? BJS_CANON_NAN : bits;
+    }
+    int64_t tz_sec = 0;
+    if (kind <= 9u && st[BJS_ST_DATE + 1] != 0) {
+        int64_t ms_i = (int64_t)t;
+        int64_t z_start = (int64_t)st[BJS_ST_DATE + 2];
+        int64_t z_end   = (int64_t)st[BJS_ST_DATE + 3];
+        if (ms_i < z_start || ms_i >= z_end) return BJS_VAL_TDZ;
+        tz_sec = (int64_t)st[BJS_ST_DATE + 4];
+    }
+    if (kind == 9u) {
+        return BJS_TAG_INT | (uint32_t)(int32_t)(-(tz_sec / 60));
+    }
+    int64_t wall_i = (int64_t)t + tz_sec * 1000LL;
+    uint64_t packed;
+    if (wall_i == (int64_t)st[BJS_ST_DATE + 5]) {
+        packed = st[BJS_ST_DATE + 6];
+    } else {
+        int64_t days = wall_i >= 0 ? (wall_i / 86400000LL) : ((wall_i - 86399999LL) / 86400000LL);
+        int64_t rem = wall_i - days * 86400000LL;
+        int64_t z = days + 719468LL;
+        int64_t era = (z >= 0 ? z : z - 146096LL) / 146097LL;
+        int64_t doe = z - era * 146097LL;
+        int64_t yoe = (doe - doe / 1460LL + doe / 36524LL - doe / 146096LL) / 365LL;
+        int64_t doy = doe - (365LL * yoe + yoe / 4LL - yoe / 100LL);
+        int64_t mp = (5LL * doy + 2LL) / 153LL;
+        int64_t m = mp < 10LL ? mp + 3LL : mp - 9LL;
+        int64_t y = yoe + era * 400LL + (m <= 2LL ? 1LL : 0LL);
+        int64_t mo = m - 1LL;
+        int64_t d = doy - (153LL * mp + 2LL) / 5LL + 1LL;
+        int64_t h = rem / 3600000LL;
+        int64_t mi = (rem / 60000LL) % 60LL;
+        int64_t s = (rem / 1000LL) % 60LL;
+        int64_t ms = rem % 1000LL;
+        int64_t wd = (days + 4LL) % 7LL;
+        if (wd < 0LL) wd += 7LL;
+        packed = ((uint64_t)y & 0xFFFFFFULL)
+               | ((uint64_t)mo << 24)
+               | ((uint64_t)d  << 28)
+               | ((uint64_t)h  << 33)
+               | ((uint64_t)mi << 38)
+               | ((uint64_t)s  << 44)
+               | ((uint64_t)ms << 50)
+               | ((uint64_t)wd << 60);
+        st[BJS_ST_DATE + 5] = (uint64_t)wall_i;
+        st[BJS_ST_DATE + 6] = packed;
+    }
+    uint32_t f = kind >= 10u ? (kind - 10u) : kind;
+    int32_t out;
+    switch (f) {
+        case 0: out = (int32_t)((int64_t)(packed << 40) >> 40); break;
+        case 1: out = (int32_t)((packed >> 24) & 0xFULL); break;
+        case 2: out = (int32_t)((packed >> 28) & 0x1FULL); break;
+        case 3: out = (int32_t)((packed >> 33) & 0x1FULL); break;
+        case 4: out = (int32_t)((packed >> 38) & 0x3FULL); break;
+        case 5: out = (int32_t)((packed >> 44) & 0x3FULL); break;
+        case 6: out = (int32_t)((packed >> 50) & 0x3FFULL); break;
+        case 7: out = (int32_t)((packed >> 60) & 0x7ULL); break;
+        case 8: out = (int32_t)((int64_t)(packed << 40) >> 40) - 1900; break;
+        default: return BJS_VAL_TDZ;
+    }
+    return BJS_TAG_INT | (uint32_t)out;
+}
+uint64_t bjs_jit_date_get_at(void) { return (uint64_t)(uintptr_t)bjs_jit_date_get; }
+
+// Fast path for `Date.prototype.setTime(ms)` on a default-shape Date object.
+// Writes the clipped timestamp directly into slot0 and returns the boxed f64,
+// or BJS_VAL_TDZ without mutating anything on any slow case.
+static uint64_t bjs_jit_date_set_time(uint64_t st_ptr, uint64_t obj_val, uint64_t val) {
+    const uint64_t *st = (const uint64_t *)(uintptr_t)st_ptr;
+    if ((obj_val >> 32) != (BJS_TAG_OBJ >> 32)) return BJS_VAL_TDZ;
+    uint64_t oid = obj_val & 0xFFFFFFFFULL;
+    if (oid >= st[BJS_ST_OBJS_N]) return BJS_VAL_TDZ;
+    uintptr_t obj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)(oid * st[BJS_ST_LAY_OBJ_SIZE]);
+    if (*(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_KIND]) != 2u ||
+        *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_PROTO]) != UINT32_MAX) return BJS_VAL_TDZ;
+    uint32_t sid = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
+    if (sid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
+    uintptr_t sh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)sid * st[BJS_ST_LAY_SH_SIZE]);
+    uint32_t wk_date = (uint32_t)st[BJS_ST_DATE];
+    uint64_t s_len = *(const uint64_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEN]);
+    const uint32_t *s_keys = *(const uint32_t *const *)(sh + (intptr_t)st[BJS_ST_LAY_S_KEYS]);
+    if (s_len != 1ULL || s_keys == NULL || s_keys[0] != wk_date) return BJS_VAL_TDZ;
+    uint64_t icnt = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & 3ULL;
+    if (icnt < 1ULL) return BJS_VAL_TDZ;
+    double t;
+    if (val < BJS_TAG_BASE) {
+        memcpy(&t, &val, sizeof t);
+    } else if ((val >> 32) == (BJS_TAG_INT >> 32)) {
+        t = (double)(int32_t)(uint32_t)val;
+    } else {
+        return BJS_VAL_TDZ;
+    }
+    uint64_t bits;
+    if (!isfinite(t) || fabs(t) > 8.64e15) {
+        bits = BJS_CANON_NAN;
+    } else {
+        t = trunc(t) + 0.0;
+        memcpy(&bits, &t, sizeof bits);
+        if (bits >= BJS_TAG_BASE) bits = BJS_CANON_NAN;
+    }
+    ((uint64_t *)(uintptr_t)st[BJS_ST_SLOT0])[oid] = bits;
+    return bits;
+}
+uint64_t bjs_jit_date_set_time_at(void) { return (uint64_t)(uintptr_t)bjs_jit_date_set_time; }
 
 uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, uint64_t val) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
