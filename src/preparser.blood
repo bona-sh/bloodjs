@@ -1,0 +1,1546 @@
+namespace bloodjs
+
+// Single-pass zero-AST PreParser for deferred JavaScript function bodies.
+// Validates syntax and JS early errors (duplicate lexical/var/param bindings,
+// strict-mode reserved words, invalid assignment/update targets, break/continue/labels,
+// await/yield outside async/generator) and computes exact free-variable / assignment /
+// this / new.target / arguments facts in one pass over the token stream without
+// allocating AST nodes or cloning identifier strings.
+//
+// Any rare or complex construct (class, super, direct eval, tagged template, with,
+// using, import/export, async/generator nested functions, >MAX_LATER_CAPTURES free vars)
+// bails out cleanly by restoring `p.pos` so the normal AST parser handles it.
+
+
+@inline(always)
+priv fn pp_cur(p: Parser) -> Tok { p.tokens[p.pos] }
+
+@inline(always)
+priv fn pp_peek_kind(p: Parser) -> TokKind { p.tokens[p.pos].kind }
+
+@inline(always)
+priv fn pp_peek_at(p: Parser, off: u64) -> TokKind {
+    let i: u64 = p.pos + off
+    if i < p.tokens.len() { p.tokens[i].kind } else { .Eof }
+}
+
+@inline(always)
+priv fn pp_advance(mut p: Parser) -> Tok {
+    let t: Tok = p.tokens[p.pos]
+    if t.kind != .Eof { p.pos += 1u64 }
+    t
+}
+
+@inline(always)
+priv fn pp_tok_str(p: Parser, t: Tok) -> str {
+    if t.escaped { return p.strings[t.data.to_u64()].clone() }
+    let st: u64 = t.start.to_u64()
+    let v: view str = p.src[st..st + t.len.to_u64()]
+    v.to_owned()
+}
+
+@cold
+priv fn pp_unexpected(p: Parser, t: Tok) -> JsError {
+    let text: str = if t.kind == .Eof { "" } else { pp_tok_str(p, t) }
+    let msg: str = match t.kind {
+        .Eof => "Unexpected end of input",
+        .Ident => if is_reserved_word(text, false) { "Unexpected token '${text}'" } else if is_reserved_word(text, p.strict_mode) { "Unexpected strict mode reserved word" } else { "Unexpected identifier '${text}'" },
+        .Num | .Int | .BigInt => "Unexpected number",
+        .Str => "Unexpected string",
+        .TplNoSub | .TplHead => "Unexpected template string",
+        _ => "Unexpected token '${text}'",
+    }
+    js_syntax_err(t.line.to_u64(), t.col.to_u64(), msg)
+}
+
+priv fn pp_expect(mut p: Parser, kind: TokKind, _what: str) -> Tok fails { JsError } {
+    let t: Tok = pp_cur(p)
+    if t.kind != kind { fail pp_unexpected(p, t) }
+    pp_advance(mut p)
+}
+
+@inline(always)
+priv fn pp_enter(mut p: Parser, bytes: u64) -> u64 fails { JsError } {
+    p.limits.check_clock()?
+    let below: u64 = p.stack_used
+    if below + bytes > MAX_SOURCE_STACK {
+        let t: Tok = pp_cur(p)
+        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "maximum nesting depth exceeded")
+    }
+    p.stack_used += bytes
+    below
+}
+
+@inline(always)
+priv fn pp_is_word(p: Parser, t: Tok, word: str) -> bool {
+    t.kind == .Ident && !t.escaped && t.len.to_u64() == word.len() && tok_text(p.src, t) == word
+}
+
+priv fn pp_is_arrow_params_at(p: Parser, at: u64) -> bool {
+    if at >= p.tokens.len() || p.tokens[at].kind != .LParen { return false }
+    let close: u64 = p.tokens[at].data.to_u64()
+    close > at && close + 1u64 < p.tokens.len() && p.tokens[close + 1u64].kind == .Arrow && !p.tokens[close + 1u64].has_newline_before
+}
+
+priv const PP_LHS_NONE: u8 = 0u8
+priv const PP_LHS_IDENT: u8 = 1u8
+priv const PP_LHS_MEMBER: u8 = 2u8
+priv const PP_LHS_PAREN_IDENT: u8 = 3u8
+priv const PP_LHS_PAREN_MEMBER: u8 = 4u8
+
+@derive(Copy)
+priv struct PpLabel {
+    tok: u32
+    is_loop: bool
+}
+
+@derive(Copy)
+priv struct PpScope {
+    is_fn: bool
+    lex_from: u32
+    var_from: u32
+}
+
+@derive(Copy)
+priv struct PpRef {
+    tok: u32
+    assigned: bool
+}
+
+priv struct PpState {
+    strict: bool
+    in_loop: u32 = 0u32
+    in_switch: u32 = 0u32
+    flags: u8 = 0u8
+    bailed: bool = false
+    labels: Vec<PpLabel> = []
+    scopes: Vec<PpScope> = []
+    lex_names: Vec<u32> = []
+    var_names: Vec<u32> = []
+    refs: Vec<PpRef> = []
+    outer_params: Vec<str> = []
+    last_ident_tok: u32 = NO_NODE
+    nest_depth: u32 = 0u32
+}
+
+@inline(always)
+priv fn pp_tok_eq(p: Parser, a: u32, b: u32) -> bool {
+    let ta: Tok = p.tokens[a.to_u64()]
+    let tb: Tok = p.tokens[b.to_u64()]
+    if !ta.escaped && !tb.escaped {
+        if ta.len != tb.len { return false }
+        return tok_text(p.src, ta) == tok_text(p.src, tb)
+    }
+    pp_tok_str(p, ta) == pp_tok_str(p, tb)
+}
+
+@inline(always)
+priv fn pp_tok_is_str(p: Parser, idx: u32, s: str) -> bool {
+    let t: Tok = p.tokens[idx.to_u64()]
+    if !t.escaped {
+        return t.len.to_u64() == s.len() && tok_text(p.src, t) == s
+    }
+    p.strings[t.data.to_u64()] == s
+}
+
+@inline(always)
+priv fn pp_is_ident_tok(p: Parser, strict: bool, k: TokKind) -> bool {
+    is_ident_like(k)
+        || (k == .KwLet && !strict)
+        || (k == .KwAwait && !p.is_es_module)
+}
+
+priv fn pp_check_ident_strict(p: Parser, strict: bool, t: Tok) fails { JsError } {
+    if t.kind == .KwStatic && strict {
+        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Unexpected strict mode reserved word")
+    }
+    if t.kind == .Ident {
+        if !t.escaped {
+            let v: view str = tok_text(p.src, t)
+            if v.len() >= 3u64 {
+                if v == "enum" || v == "with" || v == "debugger" || v == "super" {
+                    fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Unexpected token '${v}'")
+                }
+                if strict && (v == "implements" || v == "interface" || v == "let" || v == "package" || v == "private" || v == "protected" || v == "public" || v == "static" || v == "yield") {
+                    fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Unexpected strict mode reserved word")
+                }
+            }
+        } else {
+            let name: str = p.strings[t.data.to_u64()].clone()
+            if is_reserved_word(name, strict) {
+                fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Unexpected strict mode reserved word")
+            }
+        }
+    }
+}
+
+priv fn pp_check_bind_ident(p: Parser, strict: bool, t: Tok) fails { JsError } {
+    pp_check_ident_strict(p, strict, t)?
+    if strict {
+        if (!t.escaped && (tok_text(p.src, t) == "eval" || tok_text(p.src, t) == "arguments"))
+            || (t.escaped && (p.strings[t.data.to_u64()] == "eval" || p.strings[t.data.to_u64()] == "arguments")) {
+            fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Unexpected eval or arguments in strict mode")
+        }
+    }
+}
+
+priv fn pp_expect_bind_ident(mut p: Parser, mut pp: PpState) -> u32 fails { JsError } {
+    let idx: u32 = p.pos.to_u32()
+    let t: Tok = pp_cur(p)
+    if !pp_is_ident_tok(p, pp.strict, t.kind) { fail pp_unexpected(p, t) }
+    pp_check_bind_ident(p, pp.strict, t)?
+    let _ = pp_advance(mut p)
+    idx
+}
+
+priv fn pp_expect_ref_ident(mut p: Parser, mut pp: PpState) -> u32 fails { JsError } {
+    let idx: u32 = p.pos.to_u32()
+    let t: Tok = pp_cur(p)
+    if !pp_is_ident_tok(p, pp.strict, t.kind) { fail pp_unexpected(p, t) }
+    pp_check_ident_strict(p, pp.strict, t)?
+    let _ = pp_advance(mut p)
+    idx
+}
+
+priv fn pp_enter_scope(mut pp: PpState, is_fn: bool) {
+    pp.scopes.push(PpScope {
+        is_fn,
+        lex_from: pp.lex_names.len().to_u32(),
+        var_from: pp.var_names.len().to_u32(),
+    })
+}
+
+priv fn pp_leave_scope(mut pp: PpState) {
+    let .Some(sc) = pp.scopes.try_pop() else { return }
+    pp.lex_names.truncate(sc.lex_from.to_u64())
+    if sc.is_fn { pp.var_names.truncate(sc.var_from.to_u64()) }
+}
+
+/// Declare a lexical (`let`/`const`/`function` in block) binding in the innermost scope.
+priv fn pp_bind_lex(p: Parser, mut pp: PpState, tok: u32, check_let_kw: bool) fails { JsError } {
+    let t: Tok = p.tokens[tok.to_u64()]
+    if check_let_kw && pp_tok_is_str(p, tok, "let") {
+        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "let is disallowed as a lexically bound name")
+    }
+    let sc_idx: u64 = pp.scopes.len() - 1u64
+    let sc: PpScope = pp.scopes[sc_idx]
+    // Cannot collide with another lexical binding in the same scope
+    for i in sc.lex_from.to_u64()..pp.lex_names.len() {
+        if pp_tok_eq(p, pp.lex_names[i], tok) {
+            fail js_compile_err("Identifier '${pp_tok_str(p, t)}' has already been declared")
+        }
+    }
+    // Cannot collide with any `var` declared inside this scope (or in the function body if this is the fn scope)
+    for i in sc.var_from.to_u64()..pp.var_names.len() {
+        if pp_tok_eq(p, pp.var_names[i], tok) {
+            fail js_compile_err("Identifier '${pp_tok_str(p, t)}' has already been declared")
+        }
+    }
+    // At the outermost pre-parsed function's own scope, cannot collide with its parameters
+    if sc_idx == 0u64 {
+        for pname in pp.outer_params {
+            if pp_tok_is_str(p, tok, pname) {
+                fail js_compile_err("Identifier '${pname}' has already been declared")
+            }
+        }
+    }
+    pp.lex_names.push(tok)
+}
+
+/// Declare a `var` binding in the current function, checking collisions with enclosing lexical scopes.
+priv fn pp_bind_var(p: Parser, mut pp: PpState, tok: u32) fails { JsError } {
+    let t: Tok = p.tokens[tok.to_u64()]
+    // Walk open scopes up to (and including) the current function scope
+    let si: u64 = pp.scopes.len()
+    while si > 0u64 {
+        si -= 1u64
+        let sc: PpScope = pp.scopes[si]
+        let lex_to: u64 = if si + 1u64 < pp.scopes.len() { pp.scopes[si + 1u64].lex_from.to_u64() } else { pp.lex_names.len() }
+        // In the function's own scope, `var x` may redeclare a parameter, but NOT a top-level `let`/`const`!
+        // Note: nested function params live in `sc.lex_from..` of the fn scope; we only fail on non-param lexes
+        // when `si > 0` or if it's in the current block scope (`!sc.is_fn`), and for fn-top-level `let`/`const`
+        // we also check `sc.lex_from..lex_to` for the outermost fn (whose params are in `outer_params`, not `lex_names`!).
+        if !sc.is_fn || si == 0u64 {
+            for i in sc.lex_from.to_u64()..lex_to {
+                if pp_tok_eq(p, pp.lex_names[i], tok) {
+                    fail js_compile_err("Identifier '${pp_tok_str(p, t)}' has already been declared")
+                }
+            }
+        }
+        if sc.is_fn { break }
+    }
+    // Avoid duplicates in var_names for the current function
+    let fn_var_from: u64 = pp.fn_var_from()
+    for i in fn_var_from..pp.var_names.len() {
+        if pp_tok_eq(p, pp.var_names[i], tok) { return }
+    }
+    pp.var_names.push(tok)
+}
+
+priv fn PpState.fn_var_from(pp: PpState) -> u64 {
+    let i: u64 = pp.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if pp.scopes[i].is_fn { return pp.scopes[i].var_from.to_u64() }
+    }
+    0u64
+}
+
+priv fn PpState.fn_scope_idx(pp: PpState) -> u64 {
+    let i: u64 = pp.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if pp.scopes[i].is_fn { return i }
+    }
+    0u64
+}
+
+/// Is `tok` already bound by any open lexical scope or outer parameter?
+priv fn pp_is_lex_bound(p: Parser, pp: PpState, tok: u32) -> bool {
+    for i in 0u64..pp.lex_names.len() {
+        if pp_tok_eq(p, pp.lex_names[i], tok) { return true }
+    }
+    for pname in pp.outer_params {
+        if pp_tok_is_str(p, tok, pname) { return true }
+    }
+    false
+}
+
+/// Record an identifier reference at token `tok`.
+priv fn pp_note_ref(p: Parser, mut pp: PpState, tok: u32, assigned: bool) {
+    if pp_tok_is_str(p, tok, "arguments") {
+        pp.flags = pp.flags | PF_USES_ARGUMENTS
+    }
+    if pp_is_lex_bound(p, pp, tok) { return }
+    pp.refs.push(PpRef { tok, assigned })
+}
+
+/// Mark the last referenced identifier (if any) as assigned.
+priv fn pp_mark_assigned(p: Parser, mut pp: PpState, tok: u32) fails { JsError } {
+    if tok == NO_NODE { return }
+    if pp.strict && (pp_tok_is_str(p, tok, "eval") || pp_tok_is_str(p, tok, "arguments")) {
+        let t: Tok = p.tokens[tok.to_u64()]
+        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Unexpected eval or arguments in strict mode")
+    }
+    if pp_is_lex_bound(p, pp, tok) { return }
+    pp.refs.push(PpRef { tok, assigned: true })
+}
+
+/// Quick O(1) check whether a function body at `{` is eligible for PreParsing.
+priv fn can_preparse_fn(p: Parser, is_async: bool, is_gen: bool, is_expr: bool, param_count: u64) -> bool {
+    if !p.preparse_deferred || is_async || is_gen { return false }
+    if !p.private_scopes.is_empty() || !p.private_around.is_empty() { return false }
+    if p.ast.debug || p.ast.cover.on { return false }
+    if param_count > MAX_REG_NAMES { return false }
+    if pp_peek_kind(p) != .LBrace { return false }
+    let close_idx: u64 = pp_cur(p).data.to_u64()
+    if close_idx <= p.pos || close_idx >= p.tokens.len() { return false }
+    if is_expr && close_idx + 1u64 < p.tokens.len() {
+        let after: TokKind = p.tokens[close_idx + 1u64].kind
+        let after2: TokKind = if close_idx + 2u64 < p.tokens.len() { p.tokens[close_idx + 2u64].kind } else { .Eof }
+        // Skip IIFEs (`function(){...}()`, `(function(){...})()`, `.call`, `.apply`)
+        if after == .LParen || after == .Dot || (after == .RParen && (after2 == .LParen || after2 == .Dot)) {
+            return false
+        }
+        // Skip large UMD factory arguments (`define(function() { ... })`) so their inner functions are pre-parsed
+        let body_bytes: u64 = (p.tokens[close_idx].start - pp_cur(p).start).to_u64()
+        if body_bytes >= DEFER_MIN_LEN && (after == .RParen || after == .Comma) {
+            return false
+        }
+    }
+    true
+}
+
+/// Attempt to pre-parse a function body `{ ... }` without allocating inner AST nodes.
+/// Returns `.Some((raw_body_stmt, summary))` on success, `.None` if PreParser bailed out
+/// (leaving `p.pos` restored to `{` for normal full parsing), or propagates `JsError` on syntax/early errors.
+priv fn try_preparse_fn_body(mut p: Parser, params: [str], preamble: [u32], named: bool, is_arrow: bool) -> Option<(u32, PreparsedFn)> fails { JsError } {
+    let saved_pos: u64 = p.pos
+    let saved_stack: u64 = p.stack_used
+    let below: u64 = pp_enter(mut p, 250u64)?
+    defer p.stack_used = below
+
+    // Check `'use strict'` directive prologue (matches `parse_fn_body`)
+    let directive: Option<Tok> = if p.strict_mode && p.simple_params { .None } else { use_strict_directive(p, p.pos + 1u64) }
+    if directive is .Some(t) {
+        if !p.simple_params { fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "'use strict' needs a function with plain parameters") }
+        check_names_now_strict(p, named)?
+    }
+
+    let outer_params: Vec<str> = Vec.with_capacity(params.len() + preamble.len())
+    for pn in params { outer_params.push(pn.clone()) }
+    for ps in preamble {
+        if p.ast.stmts[ps.to_u64()] is .VarDecl { items, .. } {
+            for it in items {
+                if it.tmp_end == 0u32 { outer_params.push(it.name.clone()) }
+            }
+        }
+    }
+
+    let pp: PpState = PpState {
+        strict: p.strict_mode || directive.is_some(),
+        outer_params,
+    }
+    pp_enter_scope(mut pp, true)
+
+    let _ = pp_expect(mut p, .LBrace, "'{'")?
+    while !pp.bailed && pp_peek_kind(p) != .RBrace && pp_peek_kind(p) != .Eof {
+        pp_stmt(mut p, mut pp, true)?
+    }
+    if pp.bailed {
+        p.pos = saved_pos
+        p.stack_used = saved_stack
+        return .None
+    }
+    let _ = pp_expect(mut p, .RBrace, "'}'")?
+
+    // Build deduplicated free_vars & assigned lists, filtering out hoisted `var` declarations
+    let fn_var_from: u64 = 0u64
+    let free_vars: Vec<str> = []
+    let assigned: Vec<str> = []
+    let seen: Map<str, u8> = Map.new()
+    for r in pp.refs {
+        let is_var: bool = false
+        for vi in fn_var_from..pp.var_names.len() {
+            if pp_tok_eq(p, pp.var_names[vi], r.tok) { is_var = true; break }
+        }
+        if is_var { continue }
+        let name: str = pp_tok_str(p, p.tokens[r.tok.to_u64()])
+        let prev: u8 = seen.lookup(name) ?? 0u8
+        if prev == 0u8 {
+            if free_vars.len() >= MAX_LATER_CAPTURES {
+                p.pos = saved_pos
+                p.stack_used = saved_stack
+                return .None
+            }
+            free_vars.push(name.clone())
+            let bit: u8 = if r.assigned { 3u8 } else { 1u8 }
+            if r.assigned { assigned.push(name.clone()) }
+            seen.insert(move name, bit)
+        } else if r.assigned && (prev & 2u8) == 0u8 {
+            assigned.push(name.clone())
+            seen.insert(move name, prev | 2u8)
+        }
+    }
+
+    let flags: u8 = if is_arrow { pp.flags } else { pp.flags & ~(PF_USES_THIS | PF_USES_TARGET) }
+    let raw_body: u32 = p.ast.add_stmt(.Block { stmts: [] })
+    if directive.is_some() { p.ast.strict_bodies.insert(raw_body, 1u32) }
+    .Some((raw_body, PreparsedFn { free_vars, assigned, flags }))
+}
+
+priv fn pp_end_stmt(mut p: Parser) fails { JsError } {
+    let t: Tok = pp_cur(p)
+    if t.kind == .Semi { let _ = pp_advance(mut p); return }
+    if t.kind != .RBrace && t.kind != .Eof && !t.has_newline_before { fail pp_unexpected(p, t) }
+}
+
+priv fn pp_stmt(mut p: Parser, mut pp: PpState, allow_decl: bool) fails { JsError } {
+    if pp.bailed { return }
+    let below: u64 = pp_enter(mut p, 1100u64)?
+    defer p.stack_used = below
+    let t: Tok = pp_cur(p)
+    match t.kind {
+        .Semi => { let _ = pp_advance(mut p) },
+        .LBrace => {
+            let _ = pp_advance(mut p)
+            pp_enter_scope(mut pp, false)
+            while !pp.bailed && pp_peek_kind(p) != .RBrace && pp_peek_kind(p) != .Eof {
+                pp_stmt(mut p, mut pp, true)?
+            }
+            pp_leave_scope(mut pp)
+            if pp.bailed { return }
+            let _ = pp_expect(mut p, .RBrace, "'}'")?
+        },
+        .KwVar => {
+            let _ = pp_advance(mut p)
+            pp_var_decl_list(mut p, mut pp, .Var, false)?
+            if !pp.bailed { pp_end_stmt(mut p)? }
+        },
+        .KwConst => {
+            if !allow_decl { fail pp_unexpected(p, t) }
+            let _ = pp_advance(mut p)
+            pp_var_decl_list(mut p, mut pp, .Const, false)?
+            if !pp.bailed { pp_end_stmt(mut p)? }
+        },
+        .KwLet => {
+            if !pp.strict && !pp_let_starts_decl(p) {
+                let _ = pp_expr(mut p, mut pp, true)?
+                if !pp.bailed { pp_end_stmt(mut p)? }
+            } else {
+                if !allow_decl { fail pp_unexpected(p, t) }
+                let _ = pp_advance(mut p)
+                pp_var_decl_list(mut p, mut pp, .Let, false)?
+                if !pp.bailed { pp_end_stmt(mut p)? }
+            }
+        },
+        .KwFunction => {
+            if !allow_decl && pp.strict { fail pp_unexpected(p, t) }
+            let _ = pp_advance(mut p)
+            if pp_peek_kind(p) == .Star { pp.bailed = true; return }
+            let name_tok: u32 = pp_expect_bind_ident(mut p, mut pp)?
+            if pp.scopes.len() > 1u64 && !pp.scopes[pp.scopes.len() - 1u64].is_fn {
+                pp_bind_lex(p, mut pp, name_tok, false)?
+            } else {
+                pp_bind_var(p, mut pp, name_tok)?
+            }
+            pp_nested_func(mut p, mut pp, false, true, name_tok)?
+        },
+        .KwAsync => {
+            if pp_peek_at(p, 1u64) == .KwFunction && !p.tokens[p.pos + 1u64].has_newline_before {
+                pp.bailed = true
+                return
+            }
+            let _ = pp_expr(mut p, mut pp, true)?
+            if !pp.bailed { pp_end_stmt(mut p)? }
+        },
+        .KwClass | .KwExport | .KwImport => {
+            if t.kind == .KwImport && (pp_peek_at(p, 1u64) == .LParen || pp_peek_at(p, 1u64) == .Dot) {
+                pp.flags = pp.flags | PF_USES_IMPORT_META
+                let _ = pp_expr(mut p, mut pp, true)?
+                if !pp.bailed { pp_end_stmt(mut p)? }
+            } else {
+                pp.bailed = true
+            }
+        },
+        .KwReturn => {
+            let _ = pp_advance(mut p)
+            let next: Tok = pp_cur(p)
+            if next.kind != .Semi && next.kind != .RBrace && next.kind != .Eof && !next.has_newline_before {
+                let _ = pp_expr(mut p, mut pp, true)?
+            }
+            if !pp.bailed { pp_end_stmt(mut p)? }
+        },
+        .KwThrow => {
+            let _ = pp_advance(mut p)
+            if pp_cur(p).has_newline_before { fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Illegal newline after throw") }
+            let _ = pp_expr(mut p, mut pp, true)?
+            if !pp.bailed { pp_end_stmt(mut p)? }
+        },
+        .KwIf => {
+            let _ = pp_advance(mut p)
+            let _ = pp_expect(mut p, .LParen, "'('")?
+            let _ = pp_expr(mut p, mut pp, true)?
+            if pp.bailed { return }
+            let _ = pp_expect(mut p, .RParen, "')'")?
+            pp_stmt(mut p, mut pp, false)?
+            if !pp.bailed && pp_peek_kind(p) == .KwElse {
+                let _ = pp_advance(mut p)
+                pp_stmt(mut p, mut pp, false)?
+            }
+        },
+        .KwWhile => {
+            let _ = pp_advance(mut p)
+            let _ = pp_expect(mut p, .LParen, "'('")?
+            let _ = pp_expr(mut p, mut pp, true)?
+            if pp.bailed { return }
+            let _ = pp_expect(mut p, .RParen, "')'")?
+            pp.in_loop += 1u32
+            defer pp.in_loop -= 1u32
+            pp_stmt(mut p, mut pp, false)?
+        },
+        .KwDo => {
+            let _ = pp_advance(mut p)
+            pp.in_loop += 1u32
+            pp_stmt(mut p, mut pp, false)?
+            pp.in_loop -= 1u32
+            if pp.bailed { return }
+            let _ = pp_expect(mut p, .KwWhile, "'while'")?
+            let _ = pp_expect(mut p, .LParen, "'('")?
+            let _ = pp_expr(mut p, mut pp, true)?
+            if pp.bailed { return }
+            let _ = pp_expect(mut p, .RParen, "')'")?
+            if pp_peek_kind(p) == .Semi { let _ = pp_advance(mut p) }
+        },
+        .KwFor => pp_for_stmt(mut p, mut pp)?,
+        .KwSwitch => pp_switch_stmt(mut p, mut pp)?,
+        .KwTry => pp_try_stmt(mut p, mut pp)?,
+        .KwBreak | .KwContinue => {
+            let is_break: bool = t.kind == .KwBreak
+            let _ = pp_advance(mut p)
+            let next: Tok = pp_cur(p)
+            if next.kind != .Semi && next.kind != .RBrace && next.kind != .Eof && !next.has_newline_before {
+                let lbl: u32 = pp_expect_ref_ident(mut p, mut pp)?
+                let found: bool = false
+                for l in pp.labels {
+                    if pp_tok_eq(p, l.tok, lbl) {
+                        if !is_break && !l.is_loop {
+                            fail js_syntax_err(next.line.to_u64(), next.col.to_u64(), "Illegal continue statement: '${pp_tok_str(p, next)}' does not denote an iteration statement")
+                        }
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    fail js_syntax_err(next.line.to_u64(), next.col.to_u64(), "Undefined label '${pp_tok_str(p, next)}'")
+                }
+            } else {
+                if is_break {
+                    if pp.in_loop == 0u32 && pp.in_switch == 0u32 {
+                        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Illegal break statement")
+                    }
+                } else if pp.in_loop == 0u32 {
+                    fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Illegal continue statement")
+                }
+            }
+            pp_end_stmt(mut p)?
+        },
+        _ => {
+            // `debugger` or `with` or `using`
+            if t.kind == .Ident && !t.escaped {
+                let v: view str = tok_text(p.src, t)
+                if v == "debugger" {
+                    let _ = pp_advance(mut p)
+                    pp_end_stmt(mut p)?
+                    return
+                }
+                if v == "with" || v == "using" {
+                    pp.bailed = true
+                    return
+                }
+            }
+            // Labeled statement: `ident : stmt`
+            if pp_is_ident_tok(p, pp.strict, t.kind) && pp_peek_at(p, 1u64) == .Colon {
+                let lbl_tok: u32 = pp_expect_ref_ident(mut p, mut pp)?
+                let _ = pp_advance(mut p) // ':'
+                for l in pp.labels {
+                    if pp_tok_eq(p, l.tok, lbl_tok) {
+                        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Label '${pp_tok_str(p, t)}' has already been declared")
+                    }
+                }
+                let nk: TokKind = pp_peek_kind(p)
+                let is_loop: bool = nk == .KwFor || nk == .KwWhile || nk == .KwDo
+                pp.labels.push(PpLabel { tok: lbl_tok, is_loop })
+                defer { let _ = pp.labels.try_pop() }
+                pp_stmt(mut p, mut pp, false)?
+                return
+            }
+            let _ = pp_expr(mut p, mut pp, true)?
+            if !pp.bailed { pp_end_stmt(mut p)? }
+        },
+    }
+}
+
+priv fn pp_let_starts_decl(p: Parser) -> bool {
+    let k: TokKind = pp_peek_at(p, 1u64)
+    k == .LBracket || k == .LBrace || is_ident_like(k) || k == .KwAwait || k == .KwLet
+}
+
+priv fn pp_for_stmt(mut p: Parser, mut pp: PpState) fails { JsError } {
+    let _ = pp_advance(mut p) // 'for'
+    if pp_peek_kind(p) == .KwAwait { pp.bailed = true; return }
+    let _ = pp_expect(mut p, .LParen, "'('")?
+    pp_enter_scope(mut pp, false)
+    defer pp_leave_scope(mut pp)
+
+    let is_for_in_of: bool = false
+    let k: TokKind = pp_peek_kind(p)
+    if k == .Semi {
+        let _ = pp_advance(mut p)
+    } else if k == .KwVar || k == .KwLet || k == .KwConst {
+        let vk: VarKind = var_kind(k)
+        let _ = pp_advance(mut p)
+        pp_var_decl_list(mut p, mut pp, vk, true)?
+        if pp.bailed { return }
+        if pp_peek_kind(p) == .KwIn || pp_peek_kind(p) == .KwOf {
+            is_for_in_of = true
+            let _ = pp_advance(mut p)
+            let _ = pp_expr(mut p, mut pp, true)?
+        } else {
+            let _ = pp_expect(mut p, .Semi, "';'")?
+        }
+    } else {
+        let _ = pp_expr(mut p, mut pp, false)?
+        if pp.bailed { return }
+        if pp_peek_kind(p) == .KwIn || pp_peek_kind(p) == .KwOf {
+            is_for_in_of = true
+            let _ = pp_advance(mut p)
+            let _ = pp_expr(mut p, mut pp, true)?
+        } else {
+            let _ = pp_expect(mut p, .Semi, "';'")?
+        }
+    }
+    if pp.bailed { return }
+    if !is_for_in_of {
+        if pp_peek_kind(p) != .Semi {
+            let _ = pp_expr(mut p, mut pp, true)?
+            if pp.bailed { return }
+        }
+        let _ = pp_expect(mut p, .Semi, "';'")?
+        if pp_peek_kind(p) != .RParen {
+            let _ = pp_expr(mut p, mut pp, true)?
+            if pp.bailed { return }
+        }
+    }
+    let _ = pp_expect(mut p, .RParen, "')'")?
+    pp.in_loop += 1u32
+    defer pp.in_loop -= 1u32
+    pp_stmt(mut p, mut pp, false)?
+}
+
+priv fn pp_switch_stmt(mut p: Parser, mut pp: PpState) fails { JsError } {
+    let _ = pp_advance(mut p) // 'switch'
+    let _ = pp_expect(mut p, .LParen, "'('")?
+    let _ = pp_expr(mut p, mut pp, true)?
+    if pp.bailed { return }
+    let _ = pp_expect(mut p, .RParen, "')'")?
+    let _ = pp_expect(mut p, .LBrace, "'{'")?
+    pp_enter_scope(mut pp, false)
+    defer pp_leave_scope(mut pp)
+    pp.in_switch += 1u32
+    defer pp.in_switch -= 1u32
+    let has_default: bool = false
+    while !pp.bailed && pp_peek_kind(p) != .RBrace && pp_peek_kind(p) != .Eof {
+        if pp_peek_kind(p) == .KwCase {
+            let _ = pp_advance(mut p)
+            let _ = pp_expr(mut p, mut pp, true)?
+            if pp.bailed { return }
+            let _ = pp_expect(mut p, .Colon, "':'")?
+        } else if pp_peek_kind(p) == .KwDefault {
+            let dt: Tok = pp_advance(mut p)
+            if has_default { fail js_syntax_err(dt.line.to_u64(), dt.col.to_u64(), "More than one default clause in switch statement") }
+            has_default = true
+            let _ = pp_expect(mut p, .Colon, "':'")?
+        } else {
+            pp_stmt(mut p, mut pp, true)?
+        }
+    }
+    if pp.bailed { return }
+    let _ = pp_expect(mut p, .RBrace, "'}'")?
+}
+
+priv fn pp_try_stmt(mut p: Parser, mut pp: PpState) fails { JsError } {
+    let _ = pp_advance(mut p) // 'try'
+    pp_stmt(mut p, mut pp, true)?
+    if pp.bailed { return }
+    let has_handler: bool = false
+    if pp_peek_kind(p) == .KwCatch {
+        has_handler = true
+        let _ = pp_advance(mut p)
+        pp_enter_scope(mut pp, false)
+        if pp_peek_kind(p) == .LParen {
+            let _ = pp_advance(mut p)
+            if pp_peek_kind(p) == .LBrace || pp_peek_kind(p) == .LBracket {
+                pp_binding_pat(mut p, mut pp, .Let)?
+            } else {
+                let ct: u32 = pp_expect_bind_ident(mut p, mut pp)?
+                pp_bind_lex(p, mut pp, ct, false)?
+            }
+            if !pp.bailed { let _ = pp_expect(mut p, .RParen, "')'")? }
+        }
+        if !pp.bailed {
+            let _ = pp_expect(mut p, .LBrace, "'{'")?
+            while !pp.bailed && pp_peek_kind(p) != .RBrace && pp_peek_kind(p) != .Eof {
+                pp_stmt(mut p, mut pp, true)?
+            }
+            if !pp.bailed { let _ = pp_expect(mut p, .RBrace, "'}'")? }
+        }
+        pp_leave_scope(mut pp)
+    }
+    if !pp.bailed && pp_peek_kind(p) == .KwFinally {
+        has_handler = true
+        let _ = pp_advance(mut p)
+        pp_stmt(mut p, mut pp, true)?
+    }
+    if !pp.bailed && !has_handler {
+        let t: Tok = pp_cur(p)
+        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Missing catch or finally after try")
+    }
+}
+
+priv fn pp_var_decl_list(mut p: Parser, mut pp: PpState, kind: VarKind, in_for: bool) fails { JsError } {
+    let allow_in: bool = !in_for
+    let count: u32 = 0u32
+    loop {
+        if pp.bailed { return }
+        let k: TokKind = pp_peek_kind(p)
+        if k == .LBrace || k == .LBracket {
+            pp_binding_pat(mut p, mut pp, kind)?
+        } else {
+            let tok: u32 = pp_expect_bind_ident(mut p, mut pp)?
+            if kind == .Var { pp_bind_var(p, mut pp, tok)? }
+            else { pp_bind_lex(p, mut pp, tok, true)? }
+        }
+        if pp.bailed { return }
+        count += 1u32
+        if pp_peek_kind(p) == .Eq {
+            let _ = pp_advance(mut p)
+            let _ = pp_assign_expr(mut p, mut pp, allow_in)?
+        } else if kind == .Const {
+            let nk: TokKind = pp_peek_kind(p)
+            if !(in_for && count == 1u32 && (nk == .KwIn || nk == .KwOf)) {
+                let t: Tok = pp_cur(p)
+                fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Missing initializer in const declaration")
+            }
+        }
+        if pp_peek_kind(p) == .Comma { let _ = pp_advance(mut p) } else { break }
+    }
+}
+
+priv fn pp_binding_pat(mut p: Parser, mut pp: PpState, kind: VarKind) fails { JsError } {
+    if pp.bailed { return }
+    let below: u64 = pp_enter(mut p, 200u64)?
+    defer p.stack_used = below
+    if pp_peek_kind(p) == .LBracket {
+        let _ = pp_advance(mut p)
+        while !pp.bailed && pp_peek_kind(p) != .RBracket && pp_peek_kind(p) != .Eof {
+            if pp_peek_kind(p) == .Comma { let _ = pp_advance(mut p); continue }
+            let is_rest: bool = pp_peek_kind(p) == .DotDotDot
+            if is_rest { let _ = pp_advance(mut p) }
+            if pp_peek_kind(p) == .LBracket || pp_peek_kind(p) == .LBrace {
+                pp_binding_pat(mut p, mut pp, kind)?
+            } else {
+                let tok: u32 = pp_expect_bind_ident(mut p, mut pp)?
+                if kind == .Var { pp_bind_var(p, mut pp, tok)? }
+                else { pp_bind_lex(p, mut pp, tok, true)? }
+            }
+            if !pp.bailed && !is_rest && pp_peek_kind(p) == .Eq {
+                let _ = pp_advance(mut p)
+                let _ = pp_assign_expr(mut p, mut pp, true)?
+            }
+            if is_rest { break }
+            if pp_peek_kind(p) == .Comma { let _ = pp_advance(mut p) } else { break }
+        }
+        if !pp.bailed { let _ = pp_expect(mut p, .RBracket, "']'")? }
+    } else if pp_peek_kind(p) == .LBrace {
+        let _ = pp_advance(mut p)
+        while !pp.bailed && pp_peek_kind(p) != .RBrace && pp_peek_kind(p) != .Eof {
+            if pp_peek_kind(p) == .DotDotDot {
+                let _ = pp_advance(mut p)
+                let tok: u32 = pp_expect_bind_ident(mut p, mut pp)?
+                if kind == .Var { pp_bind_var(p, mut pp, tok)? }
+                else { pp_bind_lex(p, mut pp, tok, true)? }
+                break
+            }
+            if pp_peek_kind(p) == .LBracket {
+                let _ = pp_advance(mut p)
+                let _ = pp_assign_expr(mut p, mut pp, true)?
+                if pp.bailed { return }
+                let _ = pp_expect(mut p, .RBracket, "']'")?
+                let _ = pp_expect(mut p, .Colon, "':'")?
+                pp_binding_target(mut p, mut pp, kind)?
+            } else {
+                let key_pos: u32 = p.pos.to_u32()
+                let kt: Tok = pp_cur(p)
+                let _ = pp_advance(mut p)
+                if pp_peek_kind(p) == .Colon {
+                    let _ = pp_advance(mut p)
+                    pp_binding_target(mut p, mut pp, kind)?
+                } else {
+                    // Shorthand `{ a = 1 }`
+                    if !pp_is_ident_tok(p, pp.strict, kt.kind) { fail pp_unexpected(p, kt) }
+                    pp_check_bind_ident(p, pp.strict, kt)?
+                    if kind == .Var { pp_bind_var(p, mut pp, key_pos)? }
+                    else { pp_bind_lex(p, mut pp, key_pos, true)? }
+                    if pp_peek_kind(p) == .Eq {
+                        let _ = pp_advance(mut p)
+                        let _ = pp_assign_expr(mut p, mut pp, true)?
+                    }
+                }
+            }
+            if pp_peek_kind(p) == .Comma { let _ = pp_advance(mut p) } else { break }
+        }
+        if !pp.bailed { let _ = pp_expect(mut p, .RBrace, "'}'")? }
+    } else {
+        fail pp_unexpected(p, pp_cur(p))
+    }
+}
+
+priv fn pp_binding_target(mut p: Parser, mut pp: PpState, kind: VarKind) fails { JsError } {
+    if pp_peek_kind(p) == .LBracket || pp_peek_kind(p) == .LBrace {
+        pp_binding_pat(mut p, mut pp, kind)?
+    } else {
+        let tok: u32 = pp_expect_bind_ident(mut p, mut pp)?
+        if kind == .Var { pp_bind_var(p, mut pp, tok)? }
+        else { pp_bind_lex(p, mut pp, tok, true)? }
+    }
+    if !pp.bailed && pp_peek_kind(p) == .Eq {
+        let _ = pp_advance(mut p)
+        let _ = pp_assign_expr(mut p, mut pp, true)?
+    }
+}
+
+priv fn pp_expr(mut p: Parser, mut pp: PpState, allow_in: bool) -> u8 fails { JsError } {
+    let lhs: u8 = pp_assign_expr(mut p, mut pp, allow_in)?
+    while !pp.bailed && pp_peek_kind(p) == .Comma {
+        let _ = pp_advance(mut p)
+        let _ = pp_assign_expr(mut p, mut pp, allow_in)?
+        lhs = PP_LHS_NONE
+    }
+    lhs
+}
+
+priv fn pp_is_arrow_start(p: Parser, strict: bool) -> bool {
+    let t: Tok = pp_cur(p)
+    match t.kind {
+        .Ident | .KwOf | .KwFrom | .KwStatic | .KwAwait => pp_peek_at(p, 1u64) == .Arrow && !p.tokens[p.pos + 1u64].has_newline_before,
+        .KwLet if !strict => pp_peek_at(p, 1u64) == .Arrow && !p.tokens[p.pos + 1u64].has_newline_before,
+        .KwAsync => {
+            let k1: TokKind = pp_peek_at(p, 1u64)
+            (k1 == .Arrow && !p.tokens[p.pos + 1u64].has_newline_before)
+                || (k1 == .LParen && pp_is_arrow_params_at(p, p.pos + 1u64))
+                || ((is_ident_like(k1) || (k1 == .KwLet && !strict)) && pp_peek_at(p, 2u64) == .Arrow && !p.tokens[p.pos + 2u64].has_newline_before)
+        },
+        .LParen => {
+            let close: u64 = t.data.to_u64()
+            close > p.pos && close + 1u64 < p.tokens.len() && p.tokens[close + 1u64].kind == .Arrow && !p.tokens[close + 1u64].has_newline_before
+        },
+        _ => false,
+    }
+}
+
+priv fn pp_assign_expr(mut p: Parser, mut pp: PpState, allow_in: bool) -> u8 fails { JsError } {
+    if pp.bailed { return PP_LHS_NONE }
+    let below: u64 = pp_enter(mut p, 200u64)?
+    defer p.stack_used = below
+
+    // Arrow function
+    if pp_is_arrow_start(p, pp.strict) {
+        if pp_peek_kind(p) == .KwAsync && pp_peek_at(p, 1u64) != .Arrow {
+            pp.bailed = true
+            return PP_LHS_NONE
+        }
+        pp_nested_arrow(mut p, mut pp)?
+        return PP_LHS_NONE
+    }
+
+    // Destructuring assignment `[a, b] = ...` or `{ a, b } = ...` -> bail out
+    let k0: TokKind = pp_peek_kind(p)
+    if k0 == .LBracket || k0 == .LBrace {
+        let close: u64 = pp_cur(p).data.to_u64()
+        if close > p.pos && close + 1u64 < p.tokens.len() && p.tokens[close + 1u64].kind == .Eq {
+            pp.bailed = true
+            return PP_LHS_NONE
+        }
+    }
+
+    pp.last_ident_tok = NO_NODE
+    let lhs: u8 = pp_cond_expr(mut p, mut pp, allow_in)?
+    if pp.bailed { return PP_LHS_NONE }
+
+    let opk: TokKind = pp_peek_kind(p)
+    if tok_to_assign_op(opk).is_some() {
+        if lhs == PP_LHS_NONE {
+            let t: Tok = pp_cur(p)
+            fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Invalid left-hand side in assignment")
+        }
+        if lhs == PP_LHS_IDENT || lhs == PP_LHS_PAREN_IDENT {
+            pp_mark_assigned(p, mut pp, pp.last_ident_tok)?
+        }
+        let _ = pp_advance(mut p)
+        let _ = pp_assign_expr(mut p, mut pp, allow_in)?
+        return PP_LHS_NONE
+    }
+    lhs
+}
+
+priv fn pp_cond_expr(mut p: Parser, mut pp: PpState, allow_in: bool) -> u8 fails { JsError } {
+    let lhs: u8 = pp_bin_expr(mut p, mut pp, 1u8, allow_in)?
+    if !pp.bailed && pp_peek_kind(p) == .Question {
+        let _ = pp_advance(mut p)
+        let _ = pp_assign_expr(mut p, mut pp, true)?
+        if pp.bailed { return PP_LHS_NONE }
+        let _ = pp_expect(mut p, .Colon, "':'")?
+        let _ = pp_assign_expr(mut p, mut pp, allow_in)?
+        return PP_LHS_NONE
+    }
+    lhs
+}
+
+@inline(always)
+priv fn pp_bin_prec(k: TokKind, allow_in: bool) -> u8 {
+    match k {
+        .Nullish => 1u8,
+        .PipePipe => 2u8,
+        .AmpAmp => 3u8,
+        .Pipe => 4u8,
+        .Caret => 5u8,
+        .Amp => 6u8,
+        .EqEq | .BangEq | .EqEqEq | .BangEqEq => 7u8,
+        .Lt | .LtEq | .Gt | .GtEq | .KwInstanceof => 8u8,
+        .KwIn => if allow_in { 8u8 } else { 0u8 },
+        .Shl | .Shr | .UShr => 9u8,
+        .Plus | .Minus => 10u8,
+        .Star | .Slash | .Percent => 11u8,
+        .StarStar => 12u8,
+        _ => 0u8,
+    }
+}
+
+priv fn pp_bin_expr(mut p: Parser, mut pp: PpState, min_prec: u8, allow_in: bool) -> u8 fails { JsError } {
+    let lhs: u8 = pp_unary_expr(mut p, mut pp)?
+    while !pp.bailed {
+        let k: TokKind = pp_peek_kind(p)
+        let prec: u8 = pp_bin_prec(k, allow_in)
+        if prec < min_prec { break }
+        let _ = pp_advance(mut p)
+        let next_min: u8 = if k == .StarStar { prec } else { prec + 1u8 }
+        let _ = pp_bin_expr(mut p, mut pp, next_min, allow_in)?
+        lhs = PP_LHS_NONE
+    }
+    lhs
+}
+
+priv fn pp_unary_expr(mut p: Parser, mut pp: PpState) -> u8 fails { JsError } {
+    if pp.bailed { return PP_LHS_NONE }
+    let t: Tok = pp_cur(p)
+    match t.kind {
+        .Bang | .Tilde | .Plus | .Minus | .KwTypeof | .KwVoid => {
+            let _ = pp_advance(mut p)
+            let _ = pp_unary_expr(mut p, mut pp)?
+            PP_LHS_NONE
+        },
+        .KwDelete => {
+            let _ = pp_advance(mut p)
+            let sub: u8 = pp_unary_expr(mut p, mut pp)?
+            if !pp.bailed && pp.strict && (sub == PP_LHS_IDENT || sub == PP_LHS_PAREN_IDENT) {
+                fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Delete of an unqualified identifier in strict mode.")
+            }
+            PP_LHS_NONE
+        },
+        .PlusPlus | .MinusMinus => {
+            let _ = pp_advance(mut p)
+            pp.last_ident_tok = NO_NODE
+            let sub: u8 = pp_unary_expr(mut p, mut pp)?
+            if pp.bailed { return PP_LHS_NONE }
+            if sub == PP_LHS_NONE {
+                fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Invalid left-hand side expression in prefix operation")
+            }
+            if sub == PP_LHS_IDENT || sub == PP_LHS_PAREN_IDENT {
+                pp_mark_assigned(p, mut pp, pp.last_ident_tok)?
+            }
+            PP_LHS_NONE
+        },
+        .KwAwait => {
+            // In a non-async function, `await <expr>` is a SyntaxError (unless `await` is used as a plain identifier)
+            let next: Tok = p.tokens[p.pos + 1u64]
+            if !next.has_newline_before && pp_can_start_expr(next.kind) {
+                fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "await is only valid in async functions")
+            }
+            pp_postfix_expr(mut p, mut pp)?
+        },
+        _ => {
+            // `yield <expr>` in a non-generator function
+            if t.kind == .Ident && !t.escaped && tok_text(p.src, t) == "yield" {
+                let next: Tok = p.tokens[p.pos + 1u64]
+                if !next.has_newline_before && (next.kind == .Star || pp_can_start_expr(next.kind)) {
+                    fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Unexpected identifier 'yield'")
+                }
+            }
+            pp_postfix_expr(mut p, mut pp)?
+        },
+    }
+}
+
+priv fn pp_can_start_expr(k: TokKind) -> bool {
+    match k {
+        .Ident | .Num | .Int | .BigInt | .Str | .TplNoSub | .TplHead | .Regex
+        | .KwTrue | .KwFalse | .KwNull | .KwThis | .KwNew | .KwFunction | .KwAsync | .KwClass
+        | .KwTypeof | .KwVoid | .KwDelete | .LParen | .LBracket | .LBrace | .Bang | .Tilde | .Plus | .Minus => true,
+        _ => false,
+    }
+}
+
+priv fn pp_postfix_expr(mut p: Parser, mut pp: PpState) -> u8 fails { JsError } {
+    let lhs: u8 = pp_call_expr(mut p, mut pp)?
+    if !pp.bailed && !pp_cur(p).has_newline_before && (pp_peek_kind(p) == .PlusPlus || pp_peek_kind(p) == .MinusMinus) {
+        let t: Tok = pp_advance(mut p)
+        if lhs == PP_LHS_NONE {
+            fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Invalid left-hand side expression in postfix operation")
+        }
+        if lhs == PP_LHS_IDENT || lhs == PP_LHS_PAREN_IDENT {
+            pp_mark_assigned(p, mut pp, pp.last_ident_tok)?
+        }
+        return PP_LHS_NONE
+    }
+    lhs
+}
+
+priv fn pp_call_expr(mut p: Parser, mut pp: PpState) -> u8 fails { JsError } {
+    let lhs: u8 = pp_primary_expr(mut p, mut pp)?
+    while !pp.bailed {
+        let k: TokKind = pp_peek_kind(p)
+        if k == .Dot {
+            let _ = pp_advance(mut p)
+            if pp_peek_kind(p) == .PrivName { pp.bailed = true; return PP_LHS_NONE }
+            let _ = pp_skip_prop_name(mut p)?
+            lhs = PP_LHS_MEMBER
+        } else if k == .OptChain {
+            let _ = pp_advance(mut p)
+            if pp_peek_kind(p) == .LParen {
+                pp_call_args(mut p, mut pp)?
+            } else if pp_peek_kind(p) == .LBracket {
+                let _ = pp_advance(mut p)
+                let _ = pp_expr(mut p, mut pp, true)?
+                if !pp.bailed { let _ = pp_expect(mut p, .RBracket, "']'")? }
+            } else {
+                if pp_peek_kind(p) == .PrivName { pp.bailed = true; return PP_LHS_NONE }
+                let _ = pp_skip_prop_name(mut p)?
+            }
+            lhs = PP_LHS_NONE
+        } else if k == .LBracket {
+            let _ = pp_advance(mut p)
+            let _ = pp_expr(mut p, mut pp, true)?
+            if !pp.bailed { let _ = pp_expect(mut p, .RBracket, "']'")? }
+            lhs = PP_LHS_MEMBER
+        } else if k == .LParen {
+            // Direct eval `eval(...)` -> bail out so `SourceFacts` marks `eval_here` / `eval_in`!
+            if (lhs == PP_LHS_IDENT || lhs == PP_LHS_PAREN_IDENT) && pp.last_ident_tok != NO_NODE && pp_tok_is_str(p, pp.last_ident_tok, "eval") {
+                pp.bailed = true
+                return PP_LHS_NONE
+            }
+            pp_call_args(mut p, mut pp)?
+            lhs = PP_LHS_NONE
+        } else if k == .TplNoSub || k == .TplHead {
+            // Tagged template literal -> bail out (uses script-wide TEMPLATES_VAR)
+            pp.bailed = true
+            return PP_LHS_NONE
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn pp_call_args(mut p: Parser, mut pp: PpState) fails { JsError } {
+    let _ = pp_expect(mut p, .LParen, "'('")?
+    while !pp.bailed && pp_peek_kind(p) != .RParen && pp_peek_kind(p) != .Eof {
+        if pp_peek_kind(p) == .DotDotDot { let _ = pp_advance(mut p) }
+        let _ = pp_assign_expr(mut p, mut pp, true)?
+        if pp_peek_kind(p) == .Comma { let _ = pp_advance(mut p) } else { break }
+    }
+    if !pp.bailed { let _ = pp_expect(mut p, .RParen, "')'")? }
+}
+
+priv fn pp_skip_prop_name(mut p: Parser) fails { JsError } {
+    let t: Tok = pp_cur(p)
+    match t.kind {
+        .Ident | .KwLet | .KwConst | .KwVar | .KwFunction | .KwAsync | .KwAwait | .KwClass | .KwExtends | .KwStatic | .KwReturn | .KwIf | .KwElse | .KwFor | .KwWhile | .KwDo | .KwBreak | .KwContinue | .KwSwitch | .KwCase | .KwDefault | .KwExport | .KwImport | .KwFrom | .KwNew | .KwTypeof | .KwVoid | .KwDelete | .KwIn | .KwOf | .KwInstanceof | .KwTrue | .KwFalse | .KwNull | .KwThis | .KwTry | .KwCatch | .KwFinally | .KwThrow => {
+            let _ = pp_advance(mut p)
+        },
+        _ => fail pp_unexpected(p, t),
+    }
+}
+
+priv fn pp_primary_expr(mut p: Parser, mut pp: PpState) -> u8 fails { JsError } {
+    if pp.bailed { return PP_LHS_NONE }
+    let t: Tok = pp_cur(p)
+    match t.kind {
+        .Num | .Int | .BigInt | .Str => {
+            if pp.strict && (t.flags & TOK_STRICT_FORBIDDEN) != 0u8 {
+                fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Octal literals are not allowed in strict mode.")
+            }
+            let _ = pp_advance(mut p)
+            PP_LHS_NONE
+        },
+        .KwTrue | .KwFalse | .KwNull | .Regex => {
+            let _ = pp_advance(mut p)
+            PP_LHS_NONE
+        },
+        .TplNoSub => {
+            if (t.flags & TOK_BAD_ESCAPE) != 0u8 {
+                fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Invalid escape sequence in template literal")
+            }
+            let _ = pp_advance(mut p)
+            PP_LHS_NONE
+        },
+        .TplHead => {
+            if (t.flags & TOK_BAD_ESCAPE) != 0u8 {
+                fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Invalid escape sequence in template literal")
+            }
+            let _ = pp_advance(mut p)
+            loop {
+                let _ = pp_expr(mut p, mut pp, true)?
+                if pp.bailed { return PP_LHS_NONE }
+                let nt: Tok = pp_cur(p)
+                if nt.kind == .TplMid {
+                    if (nt.flags & TOK_BAD_ESCAPE) != 0u8 {
+                        fail js_syntax_err(nt.line.to_u64(), nt.col.to_u64(), "Invalid escape sequence in template literal")
+                    }
+                    let _ = pp_advance(mut p)
+                } else if nt.kind == .TplTail {
+                    if (nt.flags & TOK_BAD_ESCAPE) != 0u8 {
+                        fail js_syntax_err(nt.line.to_u64(), nt.col.to_u64(), "Invalid escape sequence in template literal")
+                    }
+                    let _ = pp_advance(mut p)
+                    break
+                } else {
+                    fail pp_unexpected(p, nt)
+                }
+            }
+            PP_LHS_NONE
+        },
+        .KwThis => {
+            pp.flags = pp.flags | PF_USES_THIS
+            let _ = pp_advance(mut p)
+            PP_LHS_NONE
+        },
+        .KwNew => {
+            let _ = pp_advance(mut p)
+            if pp_peek_kind(p) == .Dot {
+                let _ = pp_advance(mut p)
+                if pp_is_word(p, pp_cur(p), "target") {
+                    let _ = pp_advance(mut p)
+                    pp.flags = pp.flags | PF_USES_TARGET
+                    return PP_LHS_NONE
+                }
+                fail pp_unexpected(p, pp_cur(p))
+            }
+            let _ = pp_new_callee(mut p, mut pp)?
+            if !pp.bailed && pp_peek_kind(p) == .LParen { pp_call_args(mut p, mut pp)? }
+            PP_LHS_NONE
+        },
+        .KwImport => {
+            let _ = pp_advance(mut p)
+            if pp_peek_kind(p) == .Dot {
+                let _ = pp_advance(mut p)
+                let _ = pp_skip_prop_name(mut p)?
+                pp.flags = pp.flags | PF_USES_IMPORT_META
+                return PP_LHS_NONE
+            }
+            if pp_peek_kind(p) == .LParen {
+                pp.flags = pp.flags | PF_USES_IMPORT_META
+                pp_call_args(mut p, mut pp)?
+                return PP_LHS_NONE
+            }
+            pp.bailed = true
+            PP_LHS_NONE
+        },
+        .LParen => {
+            let _ = pp_advance(mut p)
+            let inner: u8 = pp_expr(mut p, mut pp, true)?
+            if pp.bailed { return PP_LHS_NONE }
+            let _ = pp_expect(mut p, .RParen, "')'")?
+            if inner == PP_LHS_IDENT || inner == PP_LHS_PAREN_IDENT { PP_LHS_PAREN_IDENT }
+            else if inner == PP_LHS_MEMBER || inner == PP_LHS_PAREN_MEMBER { PP_LHS_PAREN_MEMBER }
+            else { PP_LHS_NONE }
+        },
+        .LBracket => {
+            let _ = pp_advance(mut p)
+            while !pp.bailed && pp_peek_kind(p) != .RBracket && pp_peek_kind(p) != .Eof {
+                if pp_peek_kind(p) == .Comma { let _ = pp_advance(mut p); continue }
+                if pp_peek_kind(p) == .DotDotDot { let _ = pp_advance(mut p) }
+                let _ = pp_assign_expr(mut p, mut pp, true)?
+                if pp_peek_kind(p) == .Comma { let _ = pp_advance(mut p) } else { break }
+            }
+            if !pp.bailed { let _ = pp_expect(mut p, .RBracket, "']'")? }
+            PP_LHS_NONE
+        },
+        .LBrace => {
+            pp_object_lit(mut p, mut pp)?
+            PP_LHS_NONE
+        },
+        .KwFunction => {
+            let _ = pp_advance(mut p)
+            if pp_peek_kind(p) == .Star { pp.bailed = true; return PP_LHS_NONE }
+            let has_name: bool = pp_is_ident_tok(p, pp.strict, pp_peek_kind(p))
+            let name_tok: u32 = NO_NODE
+            if has_name { name_tok = pp_expect_bind_ident(mut p, mut pp)? }
+            pp_nested_func(mut p, mut pp, false, has_name, name_tok)?
+            PP_LHS_NONE
+        },
+        .KwAsync => {
+            if pp_peek_at(p, 1u64) == .KwFunction && !p.tokens[p.pos + 1u64].has_newline_before {
+                pp.bailed = true
+                return PP_LHS_NONE
+            }
+            let idx: u32 = p.pos.to_u32()
+            let _ = pp_advance(mut p)
+            pp_note_ref(p, mut pp, idx, false)
+            pp.last_ident_tok = idx
+            PP_LHS_IDENT
+        },
+        .KwClass => {
+            pp.bailed = true
+            PP_LHS_NONE
+        },
+        _ => {
+            // Check for `super` -> bail out so full parser handles exact error/semantics
+            if t.kind == .Ident && !t.escaped && tok_text(p.src, t) == "super" {
+                pp.bailed = true
+                return PP_LHS_NONE
+            }
+            let idx: u32 = pp_expect_ref_ident(mut p, mut pp)?
+            pp_note_ref(p, mut pp, idx, false)
+            pp.last_ident_tok = idx
+            PP_LHS_IDENT
+        },
+    }
+}
+
+priv fn pp_new_callee(mut p: Parser, mut pp: PpState) -> u8 fails { JsError } {
+    if pp_peek_kind(p) == .KwImport && pp_peek_at(p, 1u64) == .LParen {
+        fail js_syntax_err(pp_cur(p).line.to_u64(), pp_cur(p).col.to_u64(), "Cannot use new with import()")
+    }
+    let lhs: u8 = pp_primary_expr(mut p, mut pp)?
+    while !pp.bailed {
+        let k: TokKind = pp_peek_kind(p)
+        if k == .Dot {
+            let _ = pp_advance(mut p)
+            if pp_peek_kind(p) == .PrivName { pp.bailed = true; return PP_LHS_NONE }
+            let _ = pp_skip_prop_name(mut p)?
+            lhs = PP_LHS_MEMBER
+        } else if k == .LBracket {
+            let _ = pp_advance(mut p)
+            let _ = pp_expr(mut p, mut pp, true)?
+            if !pp.bailed { let _ = pp_expect(mut p, .RBracket, "']'")? }
+            lhs = PP_LHS_MEMBER
+        } else if k == .TplNoSub || k == .TplHead {
+            pp.bailed = true
+            return PP_LHS_NONE
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn pp_object_lit(mut p: Parser, mut pp: PpState) fails { JsError } {
+    let _ = pp_expect(mut p, .LBrace, "'{'")?
+    while !pp.bailed && pp_peek_kind(p) != .RBrace && pp_peek_kind(p) != .Eof {
+        if pp_peek_kind(p) == .DotDotDot {
+            let _ = pp_advance(mut p)
+            let _ = pp_assign_expr(mut p, mut pp, true)?
+            if pp_peek_kind(p) == .Comma { let _ = pp_advance(mut p) } else { break }
+            continue
+        }
+        // `get foo() {}`, `set foo(v) {}`, `async foo() {}`, `*foo() {}`
+        let t: Tok = pp_cur(p)
+        if t.kind == .Star { pp.bailed = true; return }
+        if t.kind == .KwAsync && pp_peek_at(p, 1u64) != .Colon && pp_peek_at(p, 1u64) != .Comma && pp_peek_at(p, 1u64) != .RBrace && pp_peek_at(p, 1u64) != .LParen {
+            pp.bailed = true
+            return
+        }
+        if t.kind == .Ident && !t.escaped && (tok_text(p.src, t) == "get" || tok_text(p.src, t) == "set") {
+            let nk: TokKind = pp_peek_at(p, 1u64)
+            if nk != .Colon && nk != .Comma && nk != .RBrace && nk != .LParen {
+                let _ = pp_advance(mut p)
+            }
+        }
+        let key_pos: u32 = p.pos.to_u32()
+        let kt: Tok = pp_cur(p)
+        let is_computed: bool = kt.kind == .LBracket
+        if is_computed {
+            let _ = pp_advance(mut p)
+            let _ = pp_assign_expr(mut p, mut pp, true)?
+            if pp.bailed { return }
+            let _ = pp_expect(mut p, .RBracket, "']'")?
+        } else if kt.kind == .Str || kt.kind == .Num || kt.kind == .Int || kt.kind == .BigInt {
+            if pp.strict && (kt.flags & TOK_STRICT_FORBIDDEN) != 0u8 {
+                fail js_syntax_err(kt.line.to_u64(), kt.col.to_u64(), "Octal literals are not allowed in strict mode.")
+            }
+            let _ = pp_advance(mut p)
+        } else {
+            let _ = pp_skip_prop_name(mut p)?
+        }
+        if pp_peek_kind(p) == .LParen {
+            // Method shorthand: `m(a) { ... }`
+            pp_nested_func(mut p, mut pp, false, false)?
+        } else if pp_peek_kind(p) == .Colon {
+            let _ = pp_advance(mut p)
+            let _ = pp_assign_expr(mut p, mut pp, true)?
+        } else if !is_computed {
+            // Shorthand property `{ x }`
+            if !pp_is_ident_tok(p, pp.strict, kt.kind) { fail pp_unexpected(p, kt) }
+            pp_check_ident_strict(p, pp.strict, kt)?
+            pp_note_ref(p, mut pp, key_pos, false)
+        } else {
+            fail pp_unexpected(p, pp_cur(p))
+        }
+        if pp_peek_kind(p) == .Comma { let _ = pp_advance(mut p) } else { break }
+    }
+    if !pp.bailed { let _ = pp_expect(mut p, .RBrace, "'}'")? }
+}
+
+/// Pre-parse a nested plain function `(params) { body }`.
+priv fn pp_nested_func(mut p: Parser, mut pp: PpState, is_arrow: bool, has_name: bool, name_tok: u32 = NO_NODE) fails { JsError } {
+    if pp.bailed { return }
+    if pp.nest_depth >= 64u32 { pp.bailed = true; return }
+    pp.nest_depth += 1u32
+    defer pp.nest_depth -= 1u32
+
+    let saved_loop: u32 = pp.in_loop
+    let saved_switch: u32 = pp.in_switch
+    let saved_labels_len: u64 = pp.labels.len()
+    let saved_strict: bool = pp.strict
+    let saved_flags: u8 = pp.flags
+    let saved_refs_len: u64 = pp.refs.len()
+    pp.in_loop = 0u32
+    pp.in_switch = 0u32
+    pp.flags = 0u8
+    pp_enter_scope(mut pp, true)
+    defer {
+        pp_leave_scope(mut pp)
+        pp.in_loop = saved_loop
+        pp.in_switch = saved_switch
+        pp.labels.truncate(saved_labels_len)
+        pp.strict = saved_strict
+    }
+
+    if name_tok != NO_NODE { pp.lex_names.push(name_tok) }
+
+    // Parse parameter list `(...)`
+    let simple: bool = pp_param_list(mut p, mut pp)?
+    if pp.bailed { return }
+
+    // Check `'use strict'` directive in nested function body
+    if pp_peek_kind(p) != .LBrace { fail pp_unexpected(p, pp_cur(p)) }
+    let directive: Option<Tok> = if pp.strict && simple { .None } else { use_strict_directive(p, p.pos + 1u64) }
+    if directive is .Some(dt) {
+        if !simple { fail js_syntax_err(dt.line.to_u64(), dt.col.to_u64(), "'use strict' needs a function with plain parameters") }
+        // Re-check strict parameter/name validity when switching to strict mode
+        if !pp.strict {
+            pp.strict = true
+            let sc: PpScope = pp.scopes[pp.scopes.len() - 1u64]
+            for i in sc.lex_from.to_u64()..pp.lex_names.len() {
+                pp_check_bind_ident(p, true, p.tokens[pp.lex_names[i].to_u64()])?
+                for j in (i + 1u64)..pp.lex_names.len() {
+                    if pp_tok_eq(p, pp.lex_names[i], pp.lex_names[j]) {
+                        fail js_syntax_err(dt.line.to_u64(), dt.col.to_u64(), "Duplicate parameter name not allowed in this context")
+                    }
+                }
+            }
+        }
+    }
+
+    // Track where body lexical decls start (after params) so `let p` collides with param `p`
+    let _ = pp_expect(mut p, .LBrace, "'{'")?
+    while !pp.bailed && pp_peek_kind(p) != .RBrace && pp_peek_kind(p) != .Eof {
+        pp_stmt(mut p, mut pp, true)?
+    }
+    if pp.bailed { return }
+    let _ = pp_expect(mut p, .RBrace, "'}'")?
+
+    // Filter nested function's own `var` declarations out of `pp.refs[saved_refs_len..]`
+    let fn_var_from: u64 = pp.fn_var_from()
+    let write: u64 = saved_refs_len
+    for ri in saved_refs_len..pp.refs.len() {
+        let r: PpRef = pp.refs[ri]
+        let is_var: bool = false
+        for vi in fn_var_from..pp.var_names.len() {
+            if pp_tok_eq(p, pp.var_names[vi], r.tok) { is_var = true; break }
+        }
+        if !is_var {
+            pp.refs[write] = r
+            write += 1u64
+        }
+    }
+    pp.refs.truncate(write)
+
+    // Propagate flags: regular functions do NOT leak `this`/`new.target`/`arguments`; only `import.meta`
+    let child_flags: u8 = pp.flags
+    pp.flags = saved_flags | (if is_arrow { child_flags } else { child_flags & PF_USES_IMPORT_META })
+}
+
+priv fn pp_nested_arrow(mut p: Parser, mut pp: PpState) fails { JsError } {
+    if pp.bailed { return }
+    if pp.nest_depth >= 64u32 { pp.bailed = true; return }
+    pp.nest_depth += 1u32
+    defer pp.nest_depth -= 1u32
+
+    let saved_loop: u32 = pp.in_loop
+    let saved_switch: u32 = pp.in_switch
+    let saved_labels_len: u64 = pp.labels.len()
+    let saved_strict: bool = pp.strict
+    let saved_flags: u8 = pp.flags
+    let saved_refs_len: u64 = pp.refs.len()
+    pp.in_loop = 0u32
+    pp.in_switch = 0u32
+    pp.flags = 0u8
+    pp_enter_scope(mut pp, true)
+    defer {
+        pp_leave_scope(mut pp)
+        pp.in_loop = saved_loop
+        pp.in_switch = saved_switch
+        pp.labels.truncate(saved_labels_len)
+        pp.strict = saved_strict
+    }
+
+    let simple: bool = true
+    if pp_peek_kind(p) == .LParen {
+        simple = pp_param_list(mut p, mut pp, true)?
+    } else {
+        let pt: u32 = pp_expect_bind_ident(mut p, mut pp)?
+        pp.lex_names.push(pt)
+    }
+    if pp.bailed { return }
+    let _ = pp_expect(mut p, .Arrow, "'=>'")?
+
+    if pp_peek_kind(p) == .LBrace {
+        let directive: Option<Tok> = if pp.strict && simple { .None } else { use_strict_directive(p, p.pos + 1u64) }
+        if directive is .Some(dt) {
+            if !simple { fail js_syntax_err(dt.line.to_u64(), dt.col.to_u64(), "'use strict' needs a function with plain parameters") }
+            if !pp.strict {
+                pp.strict = true
+                let sc: PpScope = pp.scopes[pp.scopes.len() - 1u64]
+                for i in sc.lex_from.to_u64()..pp.lex_names.len() {
+                    pp_check_bind_ident(p, true, p.tokens[pp.lex_names[i].to_u64()])?
+                }
+            }
+        }
+        let _ = pp_expect(mut p, .LBrace, "'{'")?
+        while !pp.bailed && pp_peek_kind(p) != .RBrace && pp_peek_kind(p) != .Eof {
+            pp_stmt(mut p, mut pp, true)?
+        }
+        if pp.bailed { return }
+        let _ = pp_expect(mut p, .RBrace, "'}'")?
+    } else {
+        let _ = pp_assign_expr(mut p, mut pp, true)?
+        if pp.bailed { return }
+    }
+
+    let fn_var_from: u64 = pp.fn_var_from()
+    let write: u64 = saved_refs_len
+    for ri in saved_refs_len..pp.refs.len() {
+        let r: PpRef = pp.refs[ri]
+        let is_var: bool = false
+        for vi in fn_var_from..pp.var_names.len() {
+            if pp_tok_eq(p, pp.var_names[vi], r.tok) { is_var = true; break }
+        }
+        if !is_var {
+            pp.refs[write] = r
+            write += 1u64
+        }
+    }
+    pp.refs.truncate(write)
+    // Arrows inherit `this`, `new.target`, `arguments`, and `import.meta` from enclosing function
+    pp.flags = saved_flags | pp.flags
+}
+
+/// Parse `(param, ...)` into the current function scope's `lex_names`. Returns `true` if simple params.
+priv fn pp_param_list(mut p: Parser, mut pp: PpState, forbid_dups: bool = false) -> bool fails { JsError } {
+    let _ = pp_expect(mut p, .LParen, "'('")?
+    let simple: bool = true
+    let sc_lex_from: u64 = pp.lex_names.len()
+    while !pp.bailed && pp_peek_kind(p) != .RParen && pp_peek_kind(p) != .Eof {
+        let is_rest: bool = pp_peek_kind(p) == .DotDotDot
+        if is_rest {
+            simple = false
+            let _ = pp_advance(mut p)
+        }
+        if pp_peek_kind(p) == .LBracket || pp_peek_kind(p) == .LBrace {
+            simple = false
+            pp_binding_pat(mut p, mut pp, .Let)?
+        } else {
+            let pt: u32 = pp_expect_bind_ident(mut p, mut pp)?
+            if forbid_dups || pp.strict || !simple {
+                for i in sc_lex_from..pp.lex_names.len() {
+                    if pp_tok_eq(p, pp.lex_names[i], pt) {
+                        let t: Tok = p.tokens[pt.to_u64()]
+                        fail js_syntax_err(t.line.to_u64(), t.col.to_u64(), "Duplicate parameter name not allowed in this context")
+                    }
+                }
+            }
+            pp.lex_names.push(pt)
+        }
+        if !pp.bailed && !is_rest && pp_peek_kind(p) == .Eq {
+            simple = false
+            let _ = pp_advance(mut p)
+            let _ = pp_assign_expr(mut p, mut pp, true)?
+        }
+        if is_rest { break }
+        if pp_peek_kind(p) == .Comma { let _ = pp_advance(mut p) } else { break }
+    }
+    if !pp.bailed { let _ = pp_expect(mut p, .RParen, "')'")? }
+    simple
+}
