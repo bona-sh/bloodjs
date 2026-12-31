@@ -240,9 +240,9 @@ priv fn spare_cont(mut vm: Vm, id: u32) {
 pub struct GenFrame {
     pub frame_idx: u64    // index in `vm.frames` holding this generator (or the collapsed leaf above it)
     pub gen_oid: u32      // `OBJ_GEN` id of this generator, or NO_PID when lazy
-    pub rec_oid: u32      // `OBJ_ITER_REC` id driving this generator, or NO_PID when lazy
-    pub list_aid: u32     // `for-of` loop list array id (or captured proto_oid when lazy)
-    pub step_reg: u8      // `r` of `OP_FOR_OF_STEP` (or `gen_reg` when lazy)
+    pub rec_oid: u32      // `OBJ_ITER_REC` id driving this generator, or NO_PID for direct `.next()` / lazy
+    pub list_aid: u32     // `for-of` loop list array id (or captured proto_oid when lazy), or NO_PID for direct `.next()`
+    pub step_reg: u8      // `r` of `OP_FOR_OF_STEP` (or `gen_reg` when lazy, or caller `ret_reg` for direct `.next()`)
     pub elem_dst: u8      // `dec_a(code[body_pc])` for `F_OF_ELEM`, else 255
     pub body_pc: u32      // jump target of `OP_FOR_OF_STEP`
     pub is_star: bool     // true when delegated via `yield*` from the entry beneath it
@@ -601,6 +601,158 @@ priv fn start_gen_in_loop(mut vm: Vm, protos: [RuntimeProto], mut all: Vec<u64>,
     g
 }
 
+/// Allocate `{ value: v, done }` directly in-loop when the shared `{ value, done }` shape
+/// already exists and heap headroom allows. Returns `VAL_TDZ` with nothing changed on fallback.
+@inline(always)
+priv fn iter_result_in_loop(mut vm: Vm, v: u64, done: bool) -> u64 {
+    if vm.gc_stress || !vm.has_room(80u64) { return VAL_TDZ }
+    let s1: u32 = next_shape(vm, 0u32, vm.wk.value)
+    if s1 == NO_PID { return VAL_TDZ }
+    let shape: u32 = next_shape(vm, s1, vm.wk.done)
+    if shape == NO_PID || vm.shapes[shape.to_u64()].owner != NO_PID { return VAL_TDZ }
+    vm.memory_used += 80u64
+    let vals: [u64; 2] = [v, val_bool(done)]
+    val_obj(vm.alloc_obj_of(shape, vals, 80u64))
+}
+
+/// Push an untouched sync generator directly onto `vm.frames` for a manual `.next(arg0)` call.
+/// Caller must have verified `is_kind(vm, recv, OBJ_GEN)` and that `.next` resolved to
+/// `val_native(NAT_GEN_NEXT)` without side effects.
+/// Returns `(status, closure, proto, new_base, this_val, new_pc)`. On `STEP_GEN_BAIL`, nothing changed.
+@inline(never)
+priv fn next_gen_in_loop(
+    mut vm: Vm,
+    protos: [RuntimeProto],
+    mut all: Vec<u64>,
+    cur_proto: u64,
+    base: u64,
+    pc: u64,
+    recv: u64,
+    arg0: u64,
+    ret_reg: u8,
+) -> (u8, u64, u64, u64, u64, u64) {
+    if vm.no_fast_paths || vm.debug.on || vm.step_budget > 0u64 || !is_kind(vm, recv, OBJ_GEN) {
+        return (STEP_GEN_BAIL, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    let g0: u32 = as_id(recv)
+    let ci0: u32 = vm.cont_of(g0.to_u64())
+    if ci0 == NO_PID {
+        let res: u64 = iter_result_in_loop(mut vm, VAL_UNDEFINED, true)
+        if res == VAL_TDZ { return (STEP_GEN_BAIL, 0u64, 0u64, 0u64, 0u64, 0u64) }
+        all[base + ret_reg.to_u64()] = res
+        return (STEP_GEN_DONE, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    let to: u64 = base + protos[cur_proto].max_regs.to_u64()
+    if vm.frames.len() >= vm.frame_limit || vm.gen_frames.len() >= vm.frame_limit || to + 256u64 > all.len() {
+        return (STEP_GEN_BAIL, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    let k0: u8 = vm.async_conts[ci0.to_u64()].kind
+    if k0 != CONT_START && k0 != CONT_YIELD {
+        return (STEP_GEN_BAIL, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    let leaf_pid: u64 = vm.async_conts[ci0.to_u64()].frame.proto_id.to_u64()
+    if leaf_pid >= protos.len()
+        || vm.tries.len() + vm.async_conts[ci0.to_u64()].saved_tries.len() > MAX_TRY_DEPTH
+    {
+        return (STEP_GEN_BAIL, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    let caller_fi: u64 = vm.frames.len() - 1u64
+    vm.frames[caller_fi].pc = pc
+    let gen_fi: u64 = caller_fi + 1u64
+    vm.gen_frames.push(GenFrame {
+        frame_idx: gen_fi,
+        gen_oid: g0,
+        rec_oid: NO_PID,
+        list_aid: NO_PID,
+        step_reg: ret_reg,
+        elem_dst: 255u8,
+        body_pc: 0u32,
+        is_star: false,
+    })
+    let (g_cl, g_pr, g_this, g_pc) = restore_gen_into_frame(
+        mut vm, protos, mut all, g0, gen_fi, to, if k0 == CONT_START { VAL_TDZ } else { arg0 }, k0 == CONT_START,
+    )
+    (STEP_GEN_PUSHED, g_cl, g_pr, to, g_this, g_pc)
+}
+
+/// Push an untouched sync generator onto `vm.frames` from `vm_exec_core` for `gen.next(arg0)`
+/// without spawning a nested interpreter loop. Returns `.Some((nfi, npid, ncid, nbase, npc))`
+/// when pushed, or `.None` to fall back to the general native call path.
+@inline(never)
+priv fn push_gen_next_core(
+    mut vm: Vm,
+    mut protos: Vec<RuntimeProto>,
+    fi: u64,
+    pc: u64,
+    ret_reg: u8,
+    recv: u64,
+    arg0: u64,
+) -> Option<(u64, u64, u64, u64, u64)> fails { JsError } {
+    if vm.no_fast_paths || vm.debug.on || vm.step_budget > 0u64 || !is_kind(vm, recv, OBJ_GEN) { return .None }
+    let g0: u32 = as_id(recv)
+    let ci0: u32 = vm.cont_of(g0.to_u64())
+    if ci0 == NO_PID { return .None }
+    let ci: u64 = ci0.to_u64()
+    let k0: u8 = vm.async_conts[ci].kind
+    if k0 != CONT_START && k0 != CONT_YIELD { return .None }
+    let fr: CallFrame = vm.async_conts[ci].frame
+    let leaf_pid: u64 = fr.proto_id.to_u64()
+    if vm.frames.len() >= vm.frame_limit || vm.gen_frames.len() >= vm.frame_limit
+        || leaf_pid >= protos.len()
+        || vm.tries.len() + vm.async_conts[ci].saved_tries.len() > MAX_TRY_DEPTH
+    {
+        return .None
+    }
+    let to: u64 = vm.frames[fi].base + protos[vm.frames[fi].proto_id.to_u64()].max_regs.to_u64()
+    if to + 256u64 > vm.regs.len() {
+        let mark: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(recv)
+        vm.temp_roots.push(arg0)
+        defer vm.temp_roots.truncate(mark)
+        let need: u64 = to + (if vm.memory_limit == 0u64 || (vm.memory_used < vm.memory_limit && vm.memory_limit - vm.memory_used > 65536u64) { 512u64 } else { 256u64 })
+        vm.protos = std.mem.take(mut protos)
+        let er: Result<(), JsError> = try {
+            vm.check_room((need - vm.regs.len()) * 8u64)?
+            ensure_regs(mut vm, need)?
+        }
+        protos = std.mem.take(mut vm.protos)
+        er?
+        if vm.cont_of(g0.to_u64()) != ci0 || vm.async_conts[ci].kind != k0 { return .None }
+    }
+    vm.frames[fi].pc = pc
+    let gen_fi: u64 = fi + 1u64
+    let n: u64 = vm.async_conts[ci].saved_regs.len()
+    let src: [u64] = vm.async_conts[ci].saved_regs.view_of()
+    let dst: [u64] = vm.regs.slice_mut(to, to + n)
+    for i in 0u64..n { dst[i] = src[i] }
+    vm.async_conts[ci].saved_regs.clear()
+    let try_base: u64 = vm.tries.len()
+    let nt: u64 = vm.async_conts[ci].saved_tries.len()
+    for i in 0u64..nt {
+        let h: TryHandler = vm.async_conts[ci].saved_tries[i]
+        vm.tries.push(TryHandler { frame_idx: gen_fi, ..h })
+    }
+    vm.async_conts[ci].saved_tries.clear()
+    let g_pc: u64 = fr.pc
+    if k0 != CONT_START {
+        vm.regs[to + vm.async_conts[ci].dst_reg.to_u64()] = arg0
+        g_pc = dec_imm(protos[leaf_pid].code[g_pc - 1u64]).to_u64()
+    }
+    vm.async_conts[ci].kind = CONT_RUNNING
+    vm.frames.push(CallFrame { base: to, pc: g_pc, ret_reg: 0u8, has_ret: false, try_base, is_ctor: false, ..fr })
+    vm.gen_frames.push(GenFrame {
+        frame_idx: gen_fi,
+        gen_oid: g0,
+        rec_oid: NO_PID,
+        list_aid: NO_PID,
+        step_reg: ret_reg,
+        elem_dst: 255u8,
+        body_pc: 0u32,
+        is_star: false,
+    })
+    .Some((gen_fi, leaf_pid, fr.closure_id.to_u64(), to, g_pc))
+}
+
 /// Push an untouched generator (or its active `yield*` chain) onto `vm.frames` from `OP_FOR_OF_STEP` / `F_OF_ELEM`.
 /// Returns `(status, closure, proto, new_base, this_val, new_pc)`. On `STEP_GEN_BAIL`, nothing has changed.
 @inline(never)
@@ -871,21 +1023,33 @@ priv fn yield_in_loop(
         let k: u64 = gn - 1u64
         while k > 0u64 && vm.gen_frames[k].is_star { k -= 1u64 }
         let root: GenFrame = vm.gen_frames[k]
-        let li: u64 = root.list_aid.to_u64()
-        vm.arrays[li].elems[0] = v
-        gc_wrote_arr(mut vm, li, v)
+        let is_next: bool = root.rec_oid == NO_PID
+        let res_obj: u64 = if is_next {
+            let r: u64 = iter_result_in_loop(mut vm, v, false)
+            if r == VAL_TDZ { return (YIELD_LOOP_BAIL, 0u64, 0u64, 0u64, 0u64, 0u64) }
+            r
+        } else {
+            VAL_UNDEFINED
+        }
         let cfi: u64 = root.frame_idx - 1u64
         let caller: CallFrame = vm.frames[cfi]
         let cbase: u64 = caller.base
         let step: u64 = root.step_reg.to_u64()
-        all[cbase + step + 2u64] = val_int(0i32)
         let body: u64 = root.body_pc.to_u64()
-        let next_pc: u64 = body
-        if root.elem_dst != 255u8 {
-            if ran_to == 0u64 { all[cbase + root.elem_dst.to_u64()] = v }
-            next_pc += 1u64
-            // `yield_stays` ran the consumer up to here
-            if ran_to != 0u64 { next_pc = ran_to }
+        let next_pc: u64 = if is_next { caller.pc } else { body }
+        if is_next {
+            all[cbase + step] = res_obj
+        } else {
+            let li: u64 = root.list_aid.to_u64()
+            vm.arrays[li].elems[0] = v
+            gc_wrote_arr(mut vm, li, v)
+            all[cbase + step + 2u64] = val_int(0i32)
+            if root.elem_dst != 255u8 {
+                if ran_to == 0u64 { all[cbase + root.elem_dst.to_u64()] = v }
+                next_pc += 1u64
+                // `yield_stays` ran the consumer up to here
+                if ran_to != 0u64 { next_pc = ran_to }
+            }
         }
         if gf.frame_idx > root.frame_idx {
             // Materialize any lazy children forward before putting stacked frames aside top-down.
@@ -921,14 +1085,16 @@ priv fn yield_in_loop(
             }
         }
         vm.gen_frames.truncate(k)
-        set_hidden_slot(mut vm, root.rec_oid, REC_DONE, VAL_FALSE)
-        // The producer is now fully suspended. A fused first load from
-        // the private iterator list can be replayed at the loop header.
-        if hot_limit != 0u32 && unlimited && gn == k + 1u64 && !caller.is_ctor
-            && (next_pc == body || (root.elem_dst != 255u8 && next_pc == body + 1u64
-                && (root.elem_dst.to_u64() < step || root.elem_dst.to_u64() > step + 2u64)))
-            && loop_is_hot(mut vm, caller.proto_id.to_u64(), body, hot_limit) {
-            return (YIELD_LOOP_HOT, caller.closure_id.to_u64(), caller.proto_id.to_u64(), cbase, caller.this_val, body)
+        if !is_next {
+            set_hidden_slot(mut vm, root.rec_oid, REC_DONE, VAL_FALSE)
+            // The producer is now fully suspended. A fused first load from
+            // the private iterator list can be replayed at the loop header.
+            if hot_limit != 0u32 && unlimited && gn == k + 1u64 && !caller.is_ctor
+                && (next_pc == body || (root.elem_dst != 255u8 && next_pc == body + 1u64
+                    && (root.elem_dst.to_u64() < step || root.elem_dst.to_u64() > step + 2u64)))
+                && loop_is_hot(mut vm, caller.proto_id.to_u64(), body, hot_limit) {
+                return (YIELD_LOOP_HOT, caller.closure_id.to_u64(), caller.proto_id.to_u64(), cbase, caller.this_val, body)
+            }
         }
         return (YIELD_LOOP_YIELDED, caller.closure_id.to_u64(), caller.proto_id.to_u64(), cbase, caller.this_val, next_pc)
     }
@@ -1045,6 +1211,20 @@ priv fn ret_gen_in_loop(
         )
         return (true, g_cl, g_pr, base, g_this, g_pc)
     }
+    // Root generator finished: pop frame, end generator, return to caller
+    if gf.rec_oid == NO_PID {
+        let res: u64 = iter_result_in_loop(mut vm, ret_v, true)
+        if res == VAL_TDZ { return (false, 0u64, 0u64, 0u64, 0u64, 0u64) }
+        let popped: CallFrame = vm.frames[top]
+        if vm.own_loop_len > 0u8 { clear_own_loop_from(mut vm, popped.base) }
+        vm.frames.truncate(top)
+        if vm.tries.len() > popped.try_base { vm.tries.truncate(popped.try_base) }
+        end_generator(mut vm, gf.gen_oid)
+        vm.gen_frames.truncate(gn - 1u64)
+        let caller: CallFrame = vm.frames[top - 1u64]
+        all[caller.base + gf.step_reg.to_u64()] = res
+        return (true, caller.closure_id.to_u64(), caller.proto_id.to_u64(), caller.base, caller.this_val, caller.pc)
+    }
     // Root generator of `for-of` finished: pop frame, end generator, pop TRY_ITER, return to caller at `fall_pc`
     let popped: CallFrame = vm.frames[top]
     if vm.own_loop_len > 0u8 { clear_own_loop_from(mut vm, popped.base) }
@@ -1078,6 +1258,19 @@ priv fn finish_gen_yield_core(mut vm: Vm, fi: u64, kind: u8, yielded_v: u64) -> 
     }
     vm.gen_frames.truncate(k)
     let caller_fi: u64 = fi - 1u64
+    if root.rec_oid == NO_PID {
+        let res: u64 = if kind == CONT_YIELD {
+            iter_result(mut vm, yielded_v, false)?
+        } else {
+            vm.enter_native(MID_STACK)?
+            defer vm.native_used -= MID_STACK
+            let (gk, out) = gen_resume(mut vm, root.gen_oid, RESUME_NEXT, VAL_UNDEFINED)?
+            if gk == GEN_RAW { out } else { iter_result(mut vm, out, gk == GEN_DONE)? }
+        }
+        let caller2: CallFrame = vm.frames[caller_fi]
+        vm.regs[caller2.base + root.step_reg.to_u64()] = res
+        return (caller_fi, caller2.proto_id.to_u64(), caller2.closure_id.to_u64(), caller2.base, caller2.pc)
+    }
     let item_opt: Option<u64> = if kind == CONT_YIELD {
         .Some(yielded_v)
     } else {
@@ -1140,6 +1333,12 @@ priv fn finish_gen_ret_core(mut vm: Vm, fi: u64, ret_v: u64) -> (u64, u64, u64, 
         return (fi, pfr.proto_id.to_u64(), pfr.closure_id.to_u64(), to, g_pc)
     }
     let caller_fi: u64 = fi - 1u64
+    if gf.rec_oid == NO_PID {
+        let res: u64 = iter_result(mut vm, ret_v, true)?
+        let caller: CallFrame = vm.frames[caller_fi]
+        vm.regs[caller.base + gf.step_reg.to_u64()] = res
+        return (caller_fi, caller.proto_id.to_u64(), caller.closure_id.to_u64(), caller.base, caller.pc)
+    }
     pop_iter_handler(mut vm, caller_fi)
     let caller: CallFrame = vm.frames[caller_fi]
     (caller_fi, caller.proto_id.to_u64(), caller.closure_id.to_u64(), caller.base, caller.pc)
