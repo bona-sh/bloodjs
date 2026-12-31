@@ -516,7 +516,7 @@ This experimental API supports validation, compilation, instantiation and execut
 
 ## Build from source
 
-Requires the [Blood toolchain](https://github.com/anomalyco/blood) `v0.0.25`.
+Requires the [Blood toolchain](https://github.com/anomalyco/blood) `v0.0.28`.
 
 ```sh
 blood pkg fetch   # once, in a fresh clone
@@ -555,8 +555,8 @@ Compile a numeric kernel or standalone script ahead of time (see [`aot/README.md
 Build the JIT for your machine and run its benchmarks:
 
 ```sh
-cd jit && blood build bloodjs_jit.main --opt 3 --lto thin -o ../bloodjs-jit
-../bloodjs-jit
+blood build bloodjs_jit_cli.main --opt 3 --lto thin -o ./bloodjs-jit
+./bloodjs-jit
 ```
 
 ## Repository
