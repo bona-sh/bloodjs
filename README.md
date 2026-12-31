@@ -540,10 +540,11 @@ A script that leaves a rejected promise nobody handles prints the error and exit
 Build the Wasm module for the npm package. The linker script gives it the 8 MB stack that deeply nested programs need:
 
 ```sh
-export BLOOD_WASM_LD="$PWD/wasm/wasm-ld.sh"   # needs Clang and wasm-ld 20 or later
-cd wasm && blood build bloodjs_wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 -o ../packages/bloodjs/dist/bloodjs.wasm
-wasm-opt -Os --all-features ../packages/bloodjs/dist/bloodjs.wasm -o ../packages/bloodjs/dist/bloodjs.wasm   # Binaryen: 10% smaller, as fast
+export BLOOD_WASM_LD="$PWD/wasm/wasm-ld.sh"   # needs Clang 20 or later, and a wasm-ld at least as new as that Clang
+cd wasm && blood build bloodjs_wasm --target wasm32-unknown-unknown --emit cdylib --opt z --lto full -o ../packages/bloodjs/dist/bloodjs.wasm
 ```
+
+Binaryen's `wasm-opt -Os --all-features` makes the module about 5% smaller still, but our general programs then run a few percent slower.
 
 Compile a numeric kernel or standalone script ahead of time (see [`aot/README.md`](aot/README.md) for full `--aot`, `--aot-program`, `--fresh-node`, and `--fresh-node-timed` documentation, limits, and refusal diagnostics):
 
