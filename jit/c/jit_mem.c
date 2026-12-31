@@ -1978,6 +1978,64 @@ uint64_t bjs_jit_map_delete_at(void) { return (uint64_t)(uintptr_t)bjs_jit_map_d
 uint64_t bjs_jit_map_set_at(void)    { return (uint64_t)(uintptr_t)bjs_jit_map_set; }
 uint64_t bjs_jit_obj_get_at(void)    { return (uint64_t)(uintptr_t)bjs_jit_obj_get; }
 uint64_t bjs_jit_obj_set_at(void)    { return (uint64_t)(uintptr_t)bjs_jit_obj_set; }
+
+// Fast 1-hop own-or-prototype JS closure lookup for baseline OP_CALL_METHOD.
+// Returns TAG_FN|cid on hit, BJS_VAL_TDZ on any miss or non-JS-closure value.
+uint64_t bjs_jit_method_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    if ((obj_val >> 32) != (BJS_TAG_OBJ >> 32) || (key_val >> 32) != (BJS_TAG_STR >> 32)) return BJS_VAL_TDZ;
+    uint64_t oid = obj_val & 0xFFFFFFFFULL;
+    if (oid >= st[BJS_ST_OBJS_N] || oid == st[BJS_ST_GLOBAL_OID]) return BJS_VAL_TDZ;
+    uint64_t ck = bjs_canon_key(st, key_val);
+    if (ck == BJS_VAL_TDZ) return BJS_VAL_TDZ;
+    uint64_t kid = ck & 0xFFFFFFFFULL;
+    uintptr_t obj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)(oid * st[BJS_ST_LAY_OBJ_SIZE]);
+    if (*(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_KIND]) != 0) return BJS_VAL_TDZ;
+    uint32_t sid = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
+    if (sid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
+    uintptr_t sh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)sid * st[BJS_ST_LAY_SH_SIZE]);
+    if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return BJS_VAL_TDZ;
+    uint64_t slot = bjs_cached_slot(st, sh, sid, kid);
+    if (slot == UINT64_MAX) return BJS_VAL_TDZ;
+    uint64_t target_oid = oid;
+    uintptr_t target_obj = obj;
+    if (slot == UINT64_MAX - 1) {
+        // Not an own property; check 1-hop prototype object
+        uint32_t poid = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_PROTO]);
+        if (poid == UINT32_MAX || (uint64_t)poid >= st[BJS_ST_OBJS_N]) return BJS_VAL_TDZ;
+        uintptr_t pobj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)((uint64_t)poid * st[BJS_ST_LAY_OBJ_SIZE]);
+        if (*(const uint8_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_KIND]) != 0) return BJS_VAL_TDZ;
+        uint32_t psid = *(const uint32_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
+        if (psid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
+        uintptr_t psh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)psid * st[BJS_ST_LAY_SH_SIZE]);
+        if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return BJS_VAL_TDZ;
+        slot = bjs_cached_slot(st, psh, psid, kid);
+        if (slot >= UINT64_MAX - 1) return BJS_VAL_TDZ;
+        target_oid = (uint64_t)poid;
+        target_obj = pobj;
+    }
+    uint64_t val;
+    if (slot < BJS_OBJ_INLINE) {
+        uint64_t icnt = *(const uint8_t *)(target_obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & BJS_OBJ_BITS_COUNT;
+        if (slot >= icnt) return BJS_VAL_TDZ;
+        if (slot < 2ULL) {
+            const uint64_t *col = (const uint64_t *)(uintptr_t)st[slot == 0ULL ? BJS_ST_SLOT0 : BJS_ST_SLOT1];
+            val = col[target_oid];
+        } else {
+            const uint64_t *ext = (const uint64_t *)(uintptr_t)st[BJS_ST_SLOT_EXT];
+            val = ext[target_oid * BJS_OBJ_EXT_SLOTS + (slot - 2ULL)];
+        }
+    } else {
+        uint32_t spill = *(const uint32_t *)(target_obj + (intptr_t)st[BJS_ST_LAY_O_SPILL]);
+        if (spill == UINT32_MAX || st[BJS_ST_SPILLS] == 0) return BJS_VAL_TDZ;
+        uintptr_t sp = (uintptr_t)st[BJS_ST_SPILLS] + (uintptr_t)((uint64_t)spill * st[BJS_ST_LAY_SPILL_SIZE]);
+        if (slot - BJS_OBJ_INLINE >= *(const uint64_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_LEN])) return BJS_VAL_TDZ;
+        const uint64_t *buf = *(const uint64_t *const *)(sp + (intptr_t)st[BJS_ST_LAY_SP_PTR]);
+        val = buf[slot - BJS_OBJ_INLINE];
+    }
+    return ((val >> 32) == (BJS_TAG_FN >> 32)) ? val : BJS_VAL_TDZ;
+}
+uint64_t bjs_jit_method_get_at(void) { return (uint64_t)(uintptr_t)bjs_jit_method_get; }
 uint64_t bjs_jit_str_cmp_at(void)    { return (uint64_t)(uintptr_t)bjs_jit_str_cmp; }
 uint64_t bjs_jit_ctor_proto_at(void) { return (uint64_t)(uintptr_t)bjs_jit_ctor_proto; }
 
