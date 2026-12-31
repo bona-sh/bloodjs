@@ -2010,6 +2010,188 @@ priv fn run_later_jobs(mut vm: Vm, e: Earlier) fails { JsError } {
     run_later_jobs_with(mut vm, e, 0u64) { _, v, depth => try vm_exec(mut v, depth) }?
 }
 
+/// True when the VM state allows running `kind == 3` (`queueMicrotask`) jobs directly without
+/// the full promise-job wrapper in `run_job_with`.
+@inline(always)
+priv fn can_fast_microtask_vm(vm: Vm) -> bool {
+    let max_js: u64 = if vm.max_call_depth > vm.wasm.depth { vm.max_call_depth - vm.wasm.depth } else { 0u64 }
+    vm.frames.is_empty()
+        && vm.tries.is_empty()
+        && vm.pending_throw == VAL_TDZ
+        && !vm.jobs_asked
+        && !vm.no_fast_paths
+        && !vm.gc_stress
+        && !vm.has_promise_hooks
+        && vm.continuation_data == VAL_UNDEFINED
+        && !vm.debug.on
+        && !vm.debug.asks
+        && !vm.watch.on
+        && !vm.prof.cpu_on
+        && !vm.prof.heap_on
+        && vm.plain == 0u8
+        && !vm.own_queues
+        && vm.vm_contexts.is_empty()
+        && vm.vm_ctx_import_id == VAL_UNDEFINED
+        && vm.own_loop_len == 0u8
+        && vm.native_used + RUN_STACK <= vm.native_stack
+        && vm.regs.len() >= 256u64
+        && vm.frame_limit > 0u64
+        && vm.frame_limit <= max_js
+}
+
+@inline(always)
+priv fn can_fast_microtask_job(mt: Microtask) -> bool {
+    mt.kind == 3u8
+        && mt.child_pid == NO_PID
+        && mt.cont_data == VAL_UNDEFINED
+        && is_fn(mt.fn_val)
+        && !is_native_fn(mt.fn_val)
+}
+
+@inline(always)
+priv fn is_plain_microtask_proto(protos: [RuntimeProto], pid: u64) -> bool {
+    pid < protos.len()
+        && (protos[pid].opt_flags & (PFLAG_PLAIN | PFLAG_TREE | PFLAG_ARR_TREE)) == PFLAG_PLAIN
+        && protos[pid].gen == GEN_NONE
+}
+
+@inline(always)
+priv fn can_fast_microtask_entry(vm: Vm, mt: Microtask, how: u64) -> bool {
+    if !can_fast_microtask_job(mt) || !can_fast_microtask_vm(vm) { return false }
+    let cid: u64 = as_id(mt.fn_val).to_u64()
+    if cid >= vm.closures.len() || !vm.closures[cid].alive { return false }
+    let pid: u64 = vm.closures[cid].proto_id.to_u64()
+    if !is_plain_microtask_proto(vm.protos.view_of(), pid) { return false }
+    if !tries_leaf(vm, pid) {
+        if gc_wanted(vm) { return false }
+        if how != 0u64 && vm.jit_threshold > 0u32 && vm.protos[pid].ufast.is_empty() { return false }
+    }
+    true
+}
+
+/// Drain a contiguous run of plain `queueMicrotask` (`kind == 3`) jobs directly via `run_leaf`
+/// or `vm_exec_frame`, holding `LoopState` across the run. Preserves strict FIFO order, exact
+/// step/deadline/interrupt checks, memory accounting, and error isolation.
+@inline(never)
+priv fn run_fast_microtasks(
+    mut vm: Vm,
+    kept: u64,
+    start_head: u64,
+    how: u64,
+    exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {},
+) -> (u64, u64, Result<(), JsError>) {
+    let head: u64 = start_head
+    vm.native_used += RUN_STACK
+    let prev_job: (u32, u64, bool) = (vm.job_pid, vm.job_depth, vm.job_after)
+    let prev_tries: u64 = vm.vm_ctx_tries
+    vm.job_pid = NO_PID
+    vm.job_depth = 0u64
+    vm.job_after = false
+    vm.vm_ctx_tries = 0u64
+    if vm.deadline_ns > 0u64 { reset_deadline_clock(mut vm) }
+    let held: LoopState = LoopState { protos: [], regs: [], tf: [], here: false }
+    let hot_limit: u32 = if how == 0u64 { 0u32 } else { vm.jit_threshold }
+    let no_args: [u64; 0] = []
+    defer {
+        give_back(mut vm, mut held)
+        vm.job_pid = prev_job.0
+        vm.job_depth = prev_job.1
+        vm.job_after = prev_job.2
+        vm.vm_ctx_tries = prev_tries
+        vm.continuation_data = VAL_UNDEFINED
+        vm.native_used -= RUN_STACK
+        if vm.frames.is_empty() { release_stack(mut vm) }
+    }
+    let res: Result<(), JsError> = try {
+        while head < vm.microtasks.len() {
+            let mt: Microtask = vm.microtasks[head]
+            if !can_fast_microtask_job(mt) { break }
+            let cid: u64 = as_id(mt.fn_val).to_u64()
+            if cid >= vm.closures.len() || !vm.closures[cid].alive { break }
+            let pid: u64 = vm.closures[cid].proto_id.to_u64()
+            take_state(mut vm, mut held)
+            if !is_plain_microtask_proto(held.protos.view_of(), pid) { break }
+            let leaf: bool = tries_leaf(vm, pid)
+            if !leaf {
+                if gc_wanted(vm) { break }
+                if hot_limit > 0u32 && (held.protos[pid].ufast.is_empty() || loop_is_hot(mut vm, pid, 0u64, hot_limit)) { break }
+            }
+            charge_steps(mut vm, 1u64)?
+            head += 1u64
+            if head - kept >= 64u64 && (head - kept) * 2u64 >= vm.microtasks.len() {
+                remove_jobs(mut vm, kept, head)
+                head = kept
+                vm.jobs_done = head
+            }
+            release_mem(mut vm, JOB_BYTES)
+            if leaf {
+                if run_leaf(mut vm, held.protos[pid], pid, cid, VAL_UNDEFINED, no_args) != VAL_TDZ {
+                    continue
+                }
+            }
+            let size: u64 = held.protos[pid].max_regs.to_u64()
+            clear_from(mut held.regs.slice_mut(0u64, 256u64), 0u64, size)
+            vm.frames.push(CallFrame {
+                proto_id: pid.to_u32(),
+                closure_id: cid.to_u32(),
+                base: 0u64,
+                pc: 0u64,
+                max_regs: size.to_u8(),
+                ret_reg: 0u8,
+                has_ret: false,
+                this_val: VAL_UNDEFINED,
+                try_base: 0u64,
+                async_pid: NO_PID,
+                is_ctor: false,
+            })
+            let tf_len: u64 = held.tf.len()
+            let (code, _, next_pc) = vm_exec_frame(
+                mut vm,
+                held.protos.view_of(),
+                mut held.regs,
+                mut held.tf.slice_mut(0u64, tf_len),
+                0u64,
+                0u64,
+                true,
+                hot_limit,
+            )
+            if code == FRAME_EXIT_RETURN && vm.frames.len() == 1u64 {
+                vm.frames.truncate(0u64)
+                if !vm.tries.is_empty() { vm.tries.truncate(0u64) }
+                continue
+            }
+            give_back(mut vm, mut held)
+            if code == FRAME_EXIT_BUDGET || code == FRAME_EXIT_TIMEOUT || code == FRAME_EXIT_INTERRUPT || code == FRAME_EXIT_BAD_BYTECODE {
+                cleanup_gen_frames(mut vm, 0u64)
+                vm.frames.truncate(0u64)
+                vm.tries.truncate(0u64)
+                fail match code {
+                    FRAME_EXIT_BUDGET => JsError.StepBudgetExceeded { limit: vm.step_budget },
+                    FRAME_EXIT_TIMEOUT => JsError.TimeoutExceeded { limit_ms: vm.deadline_ms },
+                    FRAME_EXIT_INTERRUPT => js_runtime_err(vm.interrupt_msg),
+                    _ => JsError.BadBytecode { msg: "invalid bytecode state during execution" },
+                }
+            }
+            let top: u64 = vm.frames.len() - 1u64
+            if code == FRAME_EXIT_TIER_UP || code == FRAME_EXIT_FUSE {
+                vm.frames[top].pc = next_pc
+            } else if next_pc > 0u64 {
+                vm.frames[top].pc = next_pc - 1u64
+            }
+            let er: Result<u64, JsError> = exec(how, mut vm, 0u64)
+            match er {
+                .Ok(_) => {},
+                .Err(JsError.JsThrow { val }) => fail vm.format_uncaught_throw(val),
+                .Err(e) => fail e,
+            }
+            vm.continuation_data = VAL_UNDEFINED
+            if !can_fast_microtask_vm(vm) { break }
+            hot_limit = if how == 0u64 { 0u32 } else { vm.jit_threshold }
+        }
+    }
+    (kept, head, res)
+}
+
 priv fn run_later_jobs_with(mut vm: Vm, e: Earlier, how: u64, exec: (u64, mut Vm, u64) -> Result<u64, JsError> from {}) fails { JsError } {
     if vm.draining { return }
     if e.jobs < vm.microtasks.len() { need_job_stack(mut vm)? }
@@ -2024,6 +2206,14 @@ priv fn run_later_jobs_with(mut vm: Vm, e: Earlier, how: u64, exec: (u64, mut Vm
     let r: Result<(), JsError> = try {
         while head < vm.microtasks.len() {
             let mt: Microtask = vm.microtasks[head]
+            if mt.kind == 3u8 && can_fast_microtask_entry(vm, mt, how) {
+                let (nk, nh, fr): (u64, u64, Result<(), JsError>) = run_fast_microtasks(mut vm, kept, head, how, exec)
+                kept = nk
+                head = nh
+                fr?
+                if head >= vm.microtasks.len() { break }
+                mt = vm.microtasks[head]
+            }
             if vm.own_queues {
                 vm.jobs_done = head + 1u64
                 let q: u32 = queue_of_job(vm, mt)
