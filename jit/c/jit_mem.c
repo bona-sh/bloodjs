@@ -971,6 +971,33 @@ static int64_t bjs_jit_decimal(uint64_t ptr, uint64_t lo, uint64_t hi) {
 
 uint64_t bjs_jit_decimal_at(void) { return (uint64_t)(uintptr_t)bjs_jit_decimal; }
 
+// Fast ASCII parseInt(s[lo..hi], radix) for explicit radix 2..36.
+// Returns non-negative integer <= 2^52, or -1 on fallback (empty, sign, space, 0x, overflow, NaN).
+static int64_t bjs_jit_parse_int(uint64_t ptr, uint64_t lo, uint64_t hi, int64_t radix) {
+    if (radix < 2 || radix > 36 || lo >= hi) return -1;
+    const unsigned char *s = (const unsigned char *)(uintptr_t)ptr;
+    uint64_t len = hi - lo;
+    uint64_t max_digits = (radix <= 16) ? 13 : 10;
+    if (len > max_digits) return -1;
+    if (radix == 16 && len >= 2 && s[lo] == '0' && (s[lo + 1] == 'x' || s[lo + 1] == 'X')) return -1;
+    int64_t n = 0;
+    uint64_t i = lo;
+    for (; i < hi; ++i) {
+        unsigned char c = s[i];
+        int64_t d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'z') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'Z') d = c - 'A' + 10;
+        else break;
+        if (d >= radix) break;
+        n = n * radix + d;
+    }
+    if (i == lo) return -1;
+    return n;
+}
+
+uint64_t bjs_jit_parse_int_at(void) { return (uint64_t)(uintptr_t)bjs_jit_parse_int; }
+
 // Compare two ASCII strings via ST_STR_TAB: returns -1, 0, +1; 2 = uncached (stored in ST_TAV); 3 = non-string, non-ASCII, or metered long scan.
 static inline int64_t bjs_string_order(uint64_t st_ptr, uint64_t a, uint64_t b, int locale) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
