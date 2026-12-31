@@ -3,11 +3,10 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { cpus, release } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { copyEngine, workspace } from '../../conformance/aot/harness.mjs';
 import { buildControls, buildNative, dir, fixtures, hash, kernelScript, pinnedBlood, script } from './sources.mjs';
-import { d8, oracle, v8 } from '../d8.mjs';
+import { d8, oracle, v8 } from '../../benchmarks/d8.mjs';
 
 const log = row => console.log(JSON.stringify(row));
 
@@ -300,7 +299,8 @@ function run(work) {
   log({type: 'complete', total, coverage, ...(warmNative && {warmCoverage})});
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// Invoked only by the subprocess tests with a stand-in compiler.
+export function runFixture() {
   mkdirSync(join(dir, '.work'), {recursive: true});
   const work = mkdtempSync(join(dir, '.work/run-'));
   try { run(work); } finally { rmSync(work, {recursive: true, force: true}); }

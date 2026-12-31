@@ -1,15 +1,15 @@
 # Standard JavaScript Benchmark Harness
 
-Reproducible runner comparing **BloodJS JIT** (`--unlimited --max-mem 1073741824 --allow-eval`)
-against standalone **V8 `d8 15.8.62`** on industry-standard external JavaScript suites:
+The harness compares **BloodJS JIT** (`--unlimited --max-mem 1073741824 --allow-eval`)
+against standalone **V8 `d8 15.8.62`** across seven groups. The JetStream groups are subsets and do not produce a full JetStream score. The final group contains local application workloads.
 
 1. **Octane 2.0** (`chromium/octane`) — all 17 subtests (`Richards`, `DeltaBlue`, `Crypto`, `RayTrace`, `EarleyBoyer`, `RegExp`, `Splay`, `SplayLatency`, `NavierStokes`, `PdfJS`, `Mandreel`, `MandreelLatency`, `Gameboy`, `CodeLoad`, `Box2D`, `zlib`, `Typescript`), with a `var print = console.log;` shim for Zlib. Reports score (higher is better) and geometric mean.
 2. **JetStream 3 — SunSpider** (`WebKit/JetStream/workloads/SunSpider`) — all 12 workloads run via `new Benchmark().runIteration()`. Reports median ms/iteration (lower is better) and geometric mean.
 3. **JetStream 3 — ARES-6** (`WebKit/JetStream/workloads/ARES-6`) — `Air`, `Basic`, `Babylon`, and `ML` run via `new Benchmark().runIteration()` (with an inline `JetStream.preload` / `JetStream.getString` shim for `Babylon`). Reports median ms/iteration (lower is better) and geometric mean.
 4. **Kraken 1.1** (`quickjs-ng/benchmarks` `kraken-1.1`) — all 14 workloads (`ai-astar`, `audio-*`, `imaging-*`, `json-*`, `stanford-crypto-*`). Loads `<name>-data.js` outside the timed window and measures `<name>.js` across fresh processes. Reports median ms, total ms, and geometric mean (lower is better).
-5. **JetStream 3 — Pure-JS** (`WebKit/JetStream`, `--suite jetstream-js`) — 28 pure-JavaScript workloads requiring neither DOM nor WebAssembly (`cdjs`, `hash-map`, `raytrace-public-class-fields`, `raytrace-private-class-fields`, `FlightPlanner`, `OfflineAssembler`, `UniPoker`, `validatorjs`, `js-tokens`, `lazy-collections`, `sync-fs`, `async-fs`, `doxbee-promise`, `doxbee-async`, `json-stringify-inspector`, `json-parse-inspector`, `proxy-mobx`, `proxy-vue`, `bigint-noble-ed25519`, `threejs`, `first-inspector-code-load`, `multi-inspector-code-load`, `prismjs-startup-es6`, `mobx-startup`, `web-ssr`, `jsdom-d3-startup`, `typescript-lib`, `WSL`). Automatically inflates `.z` zlib payloads, injects JetStream 3 `preload`/`deterministicRandom` shims, runs `validate()`, and reports median ms/iteration and geometric mean (lower is better).
+5. **JetStream 3 — Pure-JS** (`WebKit/JetStream`, `--suite jetstream-js`) — a selection of pure-JavaScript workloads requiring neither DOM nor WebAssembly (`cdjs`, `hash-map`, `raytrace-public-class-fields`, `raytrace-private-class-fields`, `FlightPlanner`, `OfflineAssembler`, `UniPoker`, `validatorjs`, `js-tokens`, `lazy-collections`, `sync-fs`, `async-fs`, `doxbee-promise`, `doxbee-async`, `json-stringify-inspector`, `json-parse-inspector`, `proxy-mobx`, `proxy-vue`, `bigint-noble-ed25519`, `threejs`, `first-inspector-code-load`, `multi-inspector-code-load`, `prismjs-startup-es6`, `mobx-startup`, `web-ssr`, `jsdom-d3-startup`, `typescript-lib`, `WSL`). Automatically inflates `.z` zlib payloads, injects JetStream 3 `preload`/`deterministicRandom` shims, runs `validate()`, and reports median ms/iteration and geometric mean (lower is better).
 6. **V8 Web Tooling Benchmark** (`v8/web-tooling-benchmark`, `--suite web-tooling`) — all 18 official real-world JavaScript developer-tool workloads (`acorn`, `babel`, `babel-minify`, `babylon`, `buble`, `chai`, `coffeescript`, `espree`, `esprima`, `jshint`, `lebab`, `postcss`, `prepack`, `prettier`, `source-map`, `terser`, `typescript`, `uglify-js`). Automatically clones `v8/web-tooling-benchmark`, builds self-contained per-target bundles into `.cache/standard-benchmarks/web-tooling/dist-targets/`, and reports median ms/iteration (lower is better), `runs/s` in JSON, and geometric mean.
-7. **React & JS App Frameworks** (`benchmarks/standard/react-apps/`, `--suite react-apps`) — 6 real-world JS framework & library workloads bundled via `esbuild` into self-contained pure-JS scripts under `.cache/standard-benchmarks/react-apps/dist/`:
+7. **React & JS App Frameworks** (`benchmarks/standard/react-apps/`, `--suite react-apps`) — 6 local framework and library workloads bundled via `esbuild` into self-contained pure-JS scripts under `.cache/standard-benchmarks/react-apps/dist/`:
    - `react-ssr-dashboard` — React 19 (`react` + `react-dom/server` `renderToString` / `renderToStaticMarkup`) rendering a multi-page SaaS dashboard with nested Context/Memo components and a 500-row sortable/filtered data table.
    - `react-todomvc-ssr` — React 19 rendering Speedometer-style TodoMVC state transitions (create, toggle, filter, edit, clear 200 items).
    - `preact-ssr` — Preact (`preact` + `preact-render-to-string`) rendering the same SaaS dashboard tree.
@@ -19,14 +19,15 @@ against standalone **V8 `d8 15.8.62`** on industry-standard external JavaScript 
 
 ## Usage
 
-From the repository root on Linux x86-64:
+From the repository root on Linux x86-64, with the pinned Blood and Node versions, npm, Git and network access:
 
 ```sh
 # Build BloodJS release binary
+blood pkg fetch
 blood build bloodjs_native.main --opt 3 --lto thin -o ./bloodjs
 
 # Install verified standalone d8 15.8.62 (optional; auto-installed on Linux x86-64 if D8 is unset)
-D8=$(bash benchmarks/install-d8.sh)
+D8=$(bash benchmarks/install-d8.sh) || exit 1
 export D8
 
 # Run one suite or all suites
@@ -40,7 +41,7 @@ node benchmarks/standard/run.mjs --suite react-apps
 node benchmarks/standard/run.mjs --suite all --json .cache/standard-benchmarks/results.json
 
 # Fast pre-merge correctness smoke gate (--no-d8, 0 warmups, 1 iter/pass, non-zero exit on error)
-node benchmarks/standard/run.mjs --suite sunspider,ares6,kraken,react-apps --smoke
+node benchmarks/standard/run.mjs --suite all --smoke
 ```
 
 External repositories and npm bundles are cached under `.cache/standard-benchmarks/` (gitignored).

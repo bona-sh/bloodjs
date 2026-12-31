@@ -1,5 +1,4 @@
-// Compare the same full functions as general.js, in fresh processes.
-// Include all programs in the overall number, including native fallbacks.
+// Compare an explicitly supplied script across tiers in fresh processes.
 import {spawnSync} from 'node:child_process';
 import {strict as assert} from 'node:assert';
 import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
@@ -8,9 +7,8 @@ import {tmpdir} from 'node:os';
 import {d8, oracle, v8} from './d8.mjs';
 
 const bin = resolve(process.argv[2] ?? './bloodjs');
-// A second positional argument accepts another self-contained suite with
-// the same T, now and say interface (e.g. Pulse's embedded Node programs).
-const source = readFileSync(process.argv[3] || new URL('./general.js', import.meta.url), 'utf8');
+assert(process.argv[3], 'Usage: node benchmarks/script_tiers.mjs ./bloodjs <script>');
+const source = readFileSync(process.argv[3], 'utf8');
 const programs = Array.from(source.matchAll(/^T\.(\w+)\s*=/gm), m => m[1]);
 assert.equal(new Set(programs).size, programs.length);
 assert(programs.length > 0);
@@ -35,12 +33,11 @@ const record = batch === 1
   ? 'recordResult(value);'
   : 'for(var iter=0;iter<' + batch + ';iter++) recordResult(value[iter]);';
 const rows = [];
-const dir = mkdtempSync(join(tmpdir(), 'bloodjs-general-tiers-'));
+const dir = mkdtempSync(join(tmpdir(), 'bloodjs-script-tiers-'));
 const file = join(dir, 'guest.js');
 try {
   for (const [i, name] of programs.entries()) {
-    // Disable the existing best-of-time driver. Only the timing and
-    // reporting code is different from the QuickJS comparison.
+    // Disable the guest driver so each call can be checked.
     const prefix = 'var ONLY = "__none__";\n' + source +
       '\nvar run = T[' + JSON.stringify(name) + '], times = [], results = [], value = [];\n' +
       'function recordResult(v) {results.push(typeof v + ":" + (v === 0 && 1/v < 0 ? "-0" : String(v)));}\n' +

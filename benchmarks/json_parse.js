@@ -1,4 +1,4 @@
-// Run with general_tiers.mjs. Generate the input once, outside all timed calls.
+// Run with script_tiers.mjs. Generate the input once, outside all timed calls.
 // Each timed call parses a string and reads a different part of the result.
 var T = {};
 var now = function () { return performance.now(); };

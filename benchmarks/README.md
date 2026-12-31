@@ -1,39 +1,45 @@
 # BloodJS benchmarks
 
-Use Node 26.15.1 (V8 14.6.202.34-node.59) to drive the tools and check results.
-For JIT comparisons with V8, use **standalone d8 15.8.62** on Linux x86-64.
-For AOT, see [native coverage](../README.md#aot-coverage).
-From the repository root:
+## Run all seven groups
+
+Use the Node version in `.node-version`, npm, Git and the [Blood toolchain](../README.md#build-from-source). Start in the repository root on Linux x86-64 with network access. The first run fetches external sources and builds bundles under `.cache/standard-benchmarks/`.
 
 ```sh
 node tools/check-node.mjs
+blood pkg fetch
+blood build bloodjs_native.main --opt 3 --lto thin -o ./bloodjs
 D8=$(bash benchmarks/install-d8.sh) || exit 1
 export D8
+node benchmarks/standard/run.mjs --suite all --json .cache/standard-benchmarks/results.json
 ```
 
-The installer verifies the official archive against its pinned SHA-256 before
-extracting a fresh directory. CI caches only the zip by digest. Keep `d8`,
-`snapshot_blob.bin` and `icudtl.dat` together; the runners verify all three
-and check `version()`. A wrong installation fails. With `D8` unset or on other
-platforms, multi-engine runs report the absence and omit V8 timings and ratios.
-The Wasm score check requires d8. Node never supplies a speed sample.
-In new `results.json` artifacts, `oracle` identifies Node, `d8` records the
-shell version and digest or the reason for absence, and `engines.d8` holds
-the timings. Pulse host benchmarks have their own runtime requirements.
+The [runner](standard/README.md) measures the native BloodJS CLI with the JIT enabled and standalone V8 `d8` 15.8.62. Node drives the harness. Use `--no-d8` to run BloodJS alone.
+
+| Group | Measurement |
+|---|---|
+| `octane` | Octane 2.0 scores (higher is better) |
+| `sunspider`, `ares6`, `jetstream-js` | Timings for SunSpider, ARES-6 and selected pure-JS JetStream 3 workloads |
+| `kraken` | Kraken 1.1 timings across fresh processes, excluding input setup |
+| `web-tooling` | V8 Web Tooling timings for bundled developer tools |
+| `react-apps` | Local app workloads using React, Preact, Marked, Zod and Immer |
+
+Elapsed times are in milliseconds (lower is better). The JetStream groups do not yield a full JetStream score. The app workloads do not measure browser performance. Keep each group's units and results separate. Check JSON for errors and missing measurements before interpreting any aggregate. Record the engine and suite revisions, host, command and warmup settings when sharing results.
+
+The [benchmark workflow](../.github/workflows/bench.yml) uploads JSON per platform. Only Linux x86-64 compares against d8. Shared runners vary in speed, so compare engines within one run.
+
+## Targeted diagnostics and historical measurements
+
+The following tools exercise specific engine features separately from the standard harness.
 
 The published tables and checked-in `results.json` are historical. The tables were measured on 25 December 2026 with `bloodjs` 0.5.0 and `bloodjs-jit` 0.4.0, on rented Linux x86-64 machines (4 cores of an AMD EPYC). Their Node 22.22 columns use V8 12.4. Times are in **µs**, lower is faster. A ratio below 1 means BloodJS was slower.
 
 The machines are shared, so ratios move with what else runs on them. For table 1, a second run gave 3.14× against QuickJS instead of 3.45×. A run while the machine was busy gave 5.36×, which we don't use.
 
-The [Benchmarks workflow](../.github/workflows/bench.yml) runs on GitHub's own shared machines, and their speed changes from run to run. Its numbers are not comparable with the ones here or with earlier ones; only the engines within one of its runs can be compared.
-
 | Script | What it measures |
 |---|---|
 | `node benchmarks/run_compare.mjs --passes 6` | VM and JIT workloads (tables 1 and 2), plus AOT kernels. Writes `results.json`. |
 | `node benchmarks/call_tiers.mjs VM,./bloodjs,--jitless,--jit-stats Native,./bloodjs,--jit-stats` | One million method calls. Rotate fresh processes, time the guest, and check the result and tier counters on every run. Includes compilation during the measured loop. |
-| `node benchmarks/general_tiers.mjs ./bloodjs` | All 28 ordinary programs against d8 and the interpreter. Reports medians, the geometric mean of time ratios and per-program JIT coverage. Includes fallbacks. |
-| `node benchmarks/general_tiers.mjs ./bloodjs benchmarks/json_parse.js` | Parse records, nested values, numbers, escaped Unicode strings, and records with a reviver. Each process serializes its inputs once before warmup. Each timed call parses one string and reads part of the result. |
-| `node benchmarks/run_general.mjs` | [Ordinary programs](#ordinary-programs), against QuickJS-NG. |
+| `node benchmarks/script_tiers.mjs ./bloodjs benchmarks/json_parse.js` | Parse records, nested values, numbers, escaped Unicode strings, and records with a reviver. Each process serializes its inputs once before warmup. Each timed call parses one string and reads part of the result. |
 | `node benchmarks/run_big_program.mjs` | [A big program](#a-big-program) of many small functions, against QuickJS-NG. |
 | `bloodjs --max-steps 2000000000 benchmarks/game_tick.js`, and the same file in `qjs` | [A whole game tick](#a-whole-game-tick), against QuickJS-NG. |
 | `node benchmarks/run_sandbox.mjs [path/to/quickjs-wasi]` | Sandbox start-up and one host call, against QuickJS-WASI. |
@@ -45,19 +51,19 @@ These are small synthetic loops written for this project, not an industry benchm
 
 ### Comparing the script tiers
 
-`node benchmarks/general_tiers.mjs ./bloodjs` times d8, the interpreter and the native CLI. The default is 20 warmups followed by 21 timed calls per program and engine. The runner checks every return value, including warmup, against an untimed Node run. It records each program's median in milliseconds and prints a JSON summary with the number of calls checked, the time ratios and the JIT counters.
+`node benchmarks/script_tiers.mjs ./bloodjs benchmarks/json_parse.js` times d8 (if configured), the interpreter and the native CLI. The default is 20 warmups followed by 21 timed calls per program and engine. It checks return values against Node and reports medians and JIT counters.
 
 Use `WARMUPS` and `SAMPLES` to change the interval counts. With `BATCH=8`, each interval includes eight calls and the stores of their results. The reported time is per call. Keep the single-call and batched numbers separate because batching changes the warmup and what the timer covers.
 
-An optional second path supplies a different script suite. For example, run `node benchmarks/general_tiers.mjs ./bloodjs ./embedded.js` with the output of Pulse's embedded-module exporter. The suite defines `now()`, `say()` and `T.name = ...` for each zero-argument workload returning a primitive value. It must skip its own driver when `ONLY` is `"__none__"`. Loading the program is outside the timed intervals.
+Supply the script explicitly. It must define `now()`, `say()` and `T.name = ...` for each zero-argument workload returning a primitive value. It must skip its own driver when `ONLY` is `"__none__"`. Loading the program is outside the timed intervals.
 
 Set `BASELINE` to a second BloodJS executable to time it alongside the available engines. To measure allocation removal, build the two revisions with the same flags and run
 
 ```sh
-BASELINE=./before WARMUPS=40 SAMPLES=31 node benchmarks/general_tiers.mjs ./after benchmarks/temporary_values.js
+BASELINE=./before WARMUPS=40 SAMPLES=31 node benchmarks/script_tiers.mjs ./after benchmarks/temporary_values.js
 ```
 
-Five programs exercise short-lived records, tuples, inlined updates and rest arguments. The escaping records control publishes the objects and requires real storage. Keep this targeted suite separate from the 28 general programs. In the JSON, `beforeOverNative` above 1 means a speedup and `nativeOverV8` below 1 means BloodJS was faster. The CLI runs with `--unlimited`. The JIT counters include both warmup and measurement. A loop hit or a whole-function entry shows that some compiled code ran, without measuring how much time the program spent in it.
+Five programs exercise short-lived records, tuples, inlined updates and rest arguments. The escaping records control publishes the objects and requires real storage. In the JSON, `beforeOverNative` above 1 means a speedup and `nativeOverV8` below 1 means BloodJS was faster. The CLI runs with `--unlimited`. The JIT counters include both warmup and measurement. A loop hit or a whole-function entry shows that some compiled code ran, without measuring how much time the program spent in it.
 
 ## How the engines are compared
 
@@ -95,49 +101,6 @@ Engines: QuickJS-NG 0.18, Hermes (`-O`, the v0.13.0 release, which reports itsel
 | **Geomean** | | | | **3.45×** | **2.50×** |
 | **Rows won** | | | | 19/19 | 19/19 |
 
-### Ordinary programs
-
-The workloads above are mostly game and number code, and the engine was tuned on them. [`general.js`](general.js) has 28 small programs of other kinds:
-
-| Program | BloodJS VM | QuickJS-NG | vs QuickJS |
-|---|---:|---:|---:|
-| `binary_trees` | 922 | 1291 | 1.40× |
-| `nqueens` | 73 | 165 | 2.25× |
-| `mandelbrot` | 730 | 2071 | 2.84× |
-| `spectral_norm` | 1108 | 1019 | 0.92× *(slower)* |
-| `fannkuch` | 779 | 1351 | 1.73× |
-| `levenshtein` | 604 | 1022 | 1.69× |
-| `word_count_map` | 868 | 1106 | 1.27× |
-| `object_dictionary` | 770 | 784 | 1.02× |
-| `classes_and_methods` | 764 | 807 | 1.06× |
-| `closures_compose` | 934 | 1010 | 1.08× |
-| `sort_records` | 449 | 850 | 1.89× |
-| `quicksort_ints` | 1609 | 1837 | 1.14× |
-| `tokenizer` | 118 | 248 | 2.11× |
-| `expression_parser` | 464 | 699 | 1.51× |
-| `string_build` | 201 | 780 | 3.88× |
-| `regex_scan` | 46 | 57 | 1.25× |
-| `generators` | 203 | 369 | 1.82× |
-| `destructure_spread` | 296 | 1440 | 4.86× |
-| `functional_chain` | 167 | 427 | 2.56× |
-| `crc32` | 229 | 387 | 1.69× |
-| `game_of_life` | 1029 | 1955 | 1.90× |
-| `heap_queue` | 950 | 1428 | 1.50× |
-| `tak` | 190 | 179 | 0.94× *(slower)* |
-| `collatz` | 1256 | 1256 | 1.00× *(slower)* |
-| `matmul_nested_arrays` | 290 | 303 | 1.04× |
-| `exceptions` | 111 | 308 | 2.77× |
-| `linked_list` | 297 | 724 | 2.44× |
-| `vm_interpreter` | 502 | 714 | 1.42× |
-| **Geomean** | | | **1.65×** |
-| **Rows won** | | | 25/28 |
-
-Two more runs gave geomeans of 1.63× and 1.65×. On a Mac (M4 Max), the same script gives 2.08×.
-
-The first time we measured these programs, the geomean was 1.08× on Linux x86-64. Since then we have looked for slow spots in them and sped those up, so expect less of a gain on your own code. Not everything got faster: `spectral_norm` takes about 17% longer than it did.
-
-Hermes is missing because the release we use cannot run `general.js`. We left out a 29th program, which fills and searches a `Set`, because QuickJS-NG was about 50× slower on it, which would have raised the geomean by itself.
-
 ### A big program
 
 The programs above spend their time in a few loops. A large program often has none: it calls many functions of a line or two, which read variables of the function around them, on objects of many different layouts. `run_big_program.mjs` makes one with about 600 functions in 60 modules, each with its own object layout, and measures one frame of it:
@@ -147,7 +110,7 @@ The programs above spend their time in a few loops. A large program often has no
 | BloodJS VM | 286 | 1.20× |
 | QuickJS-NG | 344 | |
 
-A second run gave 1.18×, and a Mac (M4 Max) 1.34×. Here the cost of a call counts most, and the work that made the programs above faster helps little: before it, the ratio was 1.16× on Linux.
+A second run gave 1.18×, and a Mac (M4 Max) 1.34×.
 
 ### A whole game tick
 
@@ -192,7 +155,7 @@ What to know before you quote these:
 
 ## 3. AOT correctness
 
-The [scoreboard](scoreboard/README.md#optional-fresh-native-general-programs) checks native programs against Node. The command-line tools also report timings and ratios. We omit those AOT comparisons here until we can verify equivalent work against other native AOT compilers on identical inputs.
+The [AOT conformance tests](../conformance/aot/program.test.mjs) compare native program output with Node and check refusal behavior.
 
 ## 4. Sandbox
 

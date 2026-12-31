@@ -1,5 +1,4 @@
-// Run with benchmarks/general_tiers.mjs. Separate from the general and held-out
-// suites. The escaping_records control publishes objects to keep them alive.
+// Run with benchmarks/script_tiers.mjs. The escaping_records control publishes objects to keep them alive.
 var now = function () { return performance.now(); };
 var say = function (s) { console.log(s); };
 var T = {};

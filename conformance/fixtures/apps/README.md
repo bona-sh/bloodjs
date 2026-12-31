@@ -2,7 +2,7 @@
 
 This optional check runs three published CLIs in fresh processes on Node
 and on Pulse's Node-compatible BloodJS host. It measures correctness only.
-It contributes no rows to the 40-case scoreboard. A hosted VM pass gives
+A hosted VM pass gives
 no evidence of AOT acceptance or native execution.
 
 From this directory, with Node 22.22.x, npm and a reviewed `pulse-node` build:

@@ -27,12 +27,21 @@ const operations = {
   typescript: 'lib.transpileModule(input, {compilerOptions: {target: 1, newLine: 1}}).outputText',
 };
 
+// Acorn's pinned AST depends on the original bytes, including comments and
+// the old timing driver. Only the definitions are executed by parity checks.
+export function programDefinitions() {
+  const source = input('conformance/fixtures/programs.js.txt');
+  const end = source.indexOf('if (typeof ONLY !==');
+  assert(end > 0);
+  return source.slice(0, end);
+}
+
 // The one-shot scripts contain no benchmark timing logic. Warm runs retain the
 // first complete result and check each later invocation before printing it.
 export function script(name, warm) {
   let definitions, operation, pre, count;
   if (Object.hasOwn(fixtures.general, name)) {
-    definitions = input('benchmarks/general.js').split("if (typeof ONLY !==")[0];
+    definitions = programDefinitions();
     operation = `T.${name}()`;
     pre = 100;
     count = 200;

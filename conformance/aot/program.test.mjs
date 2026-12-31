@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
-import { fixtures, script } from '../../benchmarks/scoreboard/sources.mjs';
+import { fixtures, script } from '../fixtures/sources.mjs';
 import { copyEngine, findBin, workspace } from './harness.mjs';
 
 const BIN = realpathSync(findBin());
@@ -241,7 +241,7 @@ test('--fresh-node: the built program does what Node does with a script of funct
   }
 });
 
-test('--fresh-node: the 28 scripts of the scoreboard print what Node prints, or are refused as unsupported', (t) => {
+test('--fresh-node: the fixture scripts print what Node prints, or are refused as unsupported', (t) => {
   const names = Object.keys(fixtures.general);
   assert.equal(names.length, 28);
   const dir = project(t);
@@ -841,7 +841,7 @@ test('nested recursion: depth failure ends execution once, mutual recursion is r
   }
 });
 
-test('--fresh-node-timed: the 28 scripts of the scoreboard, once and warm, give the results of Node or are unsupported', (t) => {
+test('--fresh-node-timed: the fixture scripts, once and warm, give the results of Node or are unsupported', (t) => {
   const names = Object.keys(fixtures.general);
   assert.equal(names.length, 28);
   const dir = project(t);

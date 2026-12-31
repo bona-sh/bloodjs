@@ -4,7 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { generalFresh, generalWarm, loadEvidence, measure, probe, sample, summarize } from './score.mjs';
+import { generalFresh, generalWarm, loadEvidence, measure, probe, sample, summarize } from './parity.mjs';
 import { dir, fixtures, script } from './sources.mjs';
 
 const js = source => [process.execPath, '-e', source];
@@ -75,6 +75,8 @@ function standIn(path, body) {
   return path;
 }
 
+const fixtureArgs = ['--input-type=module', '-e',
+  `import {runFixture} from ${JSON.stringify(new URL('./parity.mjs', import.meta.url))}; runFixture()`, '--'];
 const pin = readFileSync(join(dir, '../../workspace.blood'), 'utf8').match(/toolchain:\s*"([^"]+)"/)[1];
 
 function attemptFresh(t, {emit = 'echo generated > "$5"', program = 'echo 40', build,
@@ -173,7 +175,7 @@ cp.spawnSync = (cmd, args, options) => {
   return programs.get(readFileSync(file, 'utf8'));
 };
 syncBuiltinESMExports();`);
-  const run = (...flags) => execFileSync(process.execPath, ['--import', preload, join(dir, 'score.mjs'),
+  const run = (...flags) => execFileSync(process.execPath, ['--import', preload, ...fixtureArgs,
     '--fresh-native', '--warm-native', '--compiler', compiler, '--smoke', ...flags],
     {encoding: 'utf8', env: {...process.env, D8: '', PATH: `${work}:${process.env.PATH}`}})
     .trim().split('\n').map(line => JSON.parse(line));
@@ -222,7 +224,7 @@ test('warm CLI rejects incompatible flags and empty paths before execution', () 
     [['--warm-native', '--compiler=x', '--warm-evidence='], /nonempty path/],
     [['--warm-native', '--compiler=x', '--warm-export='], /nonempty path/],
   ]) {
-    const result = spawnSync(process.execPath, [join(dir, 'score.mjs'), ...flags], {encoding: 'utf8'});
+    const result = spawnSync(process.execPath, [...fixtureArgs, ...flags], {encoding: 'utf8'});
     assert.equal(result.status, 1);
     assert.match(result.stderr, reason);
     assert.equal(result.stdout, '');
@@ -328,7 +330,7 @@ test('reject a selected Blood version that only starts with the pin', t => {
 
 test('report checkout and compiler identity separately from the frozen corpus and record build controls', t => {
   const compiler = standIn(join(temp(t), 'compiler'), 'echo stop >&2; exit 2');
-  const result = spawnSync(process.execPath, [join(dir, 'score.mjs'), '--fresh-native', '--compiler', compiler],
+  const result = spawnSync(process.execPath, [...fixtureArgs, '--fresh-native', '--compiler', compiler],
     {encoding: 'utf8'});
   assert.equal(result.status, 1);
   assert.match(result.stderr, /stop/);
@@ -412,7 +414,7 @@ if [ "$n" = ${run} ]; then ${bad}; else echo 40; fi`;
 
 test('native build uses the repository toolchain even when its pin changes', t => {
   const root = temp(t);
-  const board = join(root, 'benchmarks/scoreboard');
+  const board = join(root, 'conformance/fixtures');
   const work = join(root, 'build');
   mkdirSync(board, {recursive: true});
   mkdirSync(join(root, 'conformance/aot'), {recursive: true});
@@ -432,6 +434,6 @@ case "$1" in
 esac
 `, {mode: 0o755});
   execFileSync(process.execPath, ['--input-type=module', '-e',
-    `import {buildNative} from './benchmarks/scoreboard/sources.mjs'; buildNative('build')`],
+    `import {buildNative} from './conformance/fixtures/sources.mjs'; buildNative('build')`],
     {cwd: root, env: {...process.env, PATH: `${root}:${process.env.PATH}`}});
 });
