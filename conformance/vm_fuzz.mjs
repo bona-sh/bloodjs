@@ -1,4 +1,4 @@
-// node conformance/vm_fuzz.mjs [--bin PATH] [--base PATH] [--seed N] [--count N] [--kind loops|arrays|callbacks|calls|generators|ints|objects|regex|text|views] [--gc-stress]
+// node conformance/vm_fuzz.mjs [--bin PATH] [--base PATH] [--seed N] [--count N] [--kind loops|arrays|callbacks|calls|generators|ints|objects|regex|scopes|text|views] [--gc-stress]
 //
 // Random programs for the interpreter's fast paths (num_loop, call_fast, cb_fast, the regular expression engine).
 // Each runs four times: with `--stats`, which leaves whole functions to the interpreter, also with `--no-fast-paths`,
@@ -621,9 +621,70 @@ function views(r) {
   return out.join('\n');
 }
 
-const KINDS = { loops: (r) => new Loops(r).program(), arrays, callbacks, calls, generators, ints, objects, regex, text, views };
+/** Few names, bound again and again in nested blocks, loops and functions, and closures that outlive all of them. */
+function scopes(r) {
+  const N = ['a', 'b', 'c', 'd'], name = () => r.of(...N);
+  let fns = 0;
+  const pick = (k) => { const l = [...N], o = []; while (o.length < k) o.push(l.splice(r.int(0, l.length - 1), 1)[0]); return o; };
+  const expr = (d) => {
+    if (d <= 0 || r.p(0.4)) return r.p(0.75) ? name() : String(r.int(0, 9));
+    return r.of(() => `(${expr(d - 1)} + ${expr(d - 1)})`, () => `T(() => ${expr(d - 1)})`, () => `(${name()} = ${expr(d - 1)})`, () => `${name()}++`, () => `(${fn(d - 1)})(${expr(0)})`, () => `[${expr(d - 1)}][0]`)();
+  };
+  const param = (n, d) => r.p(0.6) ? n : r.p(0.6) ? `${n} = ${r.p(0.5) ? expr(d) : `T(() => ${expr(d)})`}` : r.of(`{ ${n} = ${expr(0)} } = {}`, `[${n} = 1] = []`);
+  const params = (d, own = pick(r.int(0, 2))) => own.map((n) => param(n, d)).join(', ');
+  const fn = (d) => {
+    if (r.p(0.4)) return `(${params(d)}) => ${expr(d)}`;
+    const own = pick(r.int(0, 2));
+    return r.p(0.5) ? `(${params(d, own)}) => { ${body(d - 1, own)} return ${expr(0)}; }` : `function ${r.p(0.5) ? name() : ''}(${params(d, own)}) { ${body(d - 1, own)} return ${expr(1)}; }`;
+  };
+  // What a block declares, each name at most once. A function, with parameters `args`, can also have a `var`.
+  const body = (d, args) => {
+    const own = pick(r.int(0, 2)).filter((n) => !args?.includes(n)), out = [];
+    if (args && r.p(0.4)) { const v = r.of(...N.filter((n) => !own.includes(n))); out.push(`var ${v}${r.p(0.3) ? '' : ` = ${expr(1)}`}; ${r.p(0.5) ? `K(() => ${v});` : ''}`); }
+    for (let i = r.int(1, 4); i > 0; i--) out.push(stmt(d));
+    for (const n of own) out.splice(r.p(0.75) ? 0 : r.int(0, out.length), 0, r.of(`let ${n} = ${expr(1)};`, `const ${n} = ${r.p(0.3) ? fn(d - 1) : expr(1)};`, `function ${n}(${params(0)}) { return ${expr(1)}; }`, `class ${n} { static x = T(() => ${expr(0)}); m(${name()}) { return ${expr(0)}; } }`, `let { ${n} } = { ${n}: ${expr(0)} };`));
+    return out.join(' ');
+  };
+  const stmt = (d) => {
+    if (d <= 0 || r.p(0.3)) return r.of(() => `K(() => ${expr(1)});`, () => `P(${name()});`, () => `T(() => { ${name()} = ${expr(1)}; });`, () => `P(T(() => ${expr(1)}));`)();
+    const v = name(), let1 = r.of('let', 'const');
+    const block = () => `{ ${body(d - 1)} }`;
+    return r.of(
+      () => `for (let ${v} = ${r.int(0, 3)}${r.p(0.3) ? `, ${v}2 = () => ${v}` : ''}; F(); ${v}++) { if (!(${v} < ${r.int(1, 5)})) break; ${block()} }`,
+      () => `for (let ${v} = 0; ${v} < ${r.int(1, 4)}; ${v}++) { P(${v}); let ${name()}_ = ${v}; if (!F()) break; ${r.p(0.4) ? block() : ''} }`,
+      () => `for (${let1} ${v} of [${expr(0)}, ${r.p(0.2) ? `() => ${v}` : expr(1)}]) ${r.p(0.8) ? block() : `K(() => ${v});`}`,
+      () => `for (${let1} ${v} in { p: 1, q: 2 }) ${block()}`,
+      () => `for (${let1} { ${v} } of [{ ${v}: ${expr(0)} }, {}]) ${block()}`,
+      () => `while (F()) { ${body(d - 1)} break; }`,
+      () => `do ${block()} while (F() && ${expr(0)} === 1);`,
+      () => `try { ${body(d - 1)} throw ${expr(0)}; } catch (${v}) ${`{ { ${body(d - 1)} } P(${v}); }`}`,
+      () => `switch (${expr(0)}) { case ${r.int(0, 3)}: let ${v} = ${expr(0)}; K(() => ${v}); default: P(T(() => ${v})); }`,
+      () => `{ ${body(d - 1)} }`,
+      (own = pick(r.int(0, 2)), f = `f${++fns}`) => `{ function ${f}(${params(1, own)}) { ${body(d - 1, own)} } T(() => ${f}(${expr(0)})); K(() => ${f}(1)); }`,
+      (own = pick(r.int(0, 2))) => `new (class ${r.p(0.5) ? v : ''} { ${name()} = ${expr(1)}; constructor(${params(1, own)}) { ${body(d - 1, own)} } })();`,
+      () => `{ const ${v} = class {}; class ${v}2 extends ${v} { m() { return ${expr(0)}; } } P(new ${v}2().m()); }`,
+      () => `if (${expr(0)}) ${block()} else ${block()}`,
+      () => (r.p(0.15) ? `T(() => eval(${JSON.stringify(expr(1))}));` : `(${fn(d)})(${expr(0)});`),
+    )();
+  };
+  const list = r.list(r.int(2, 5), () => `T(() => { ${r.p(0.5) ? stmt(4) : ''} }); try { ${stmt(4)} } catch (e) { P(e.name); }`).join('\n');
+  // The text of a function is not what this is about
+  const text = `Function.prototype.toString = () => 'fn';
+const log = [], kept = []; let fuel = 200, calls = 0;
+const F = () => fuel-- > 0, show = (v) => typeof v === 'function' ? 'fn' : typeof v === 'object' && v !== null ? 'ob' : String(v).slice(0, 40);
+const P = (v) => { if (log.length < 400) log.push(show(v)); }, K = (f) => { if (kept.length < 60) kept.push(f); };
+const T = (f) => { if (calls++ > 2000) return 0; try { return f(); } catch (e) { return e.name; } };
+let ${N.map((n, i) => `${n} = ${i + 1}`).join(', ')};
+${list}
+for (let round = 0; round < 2; round++) for (const f of kept) P(T(f));
+P(a); P(b); P(c); P(d);
+console.log(log.join(' '));`;
+  return r.p(0.5) ? text : `(function () { 'use strict'; ${text} })();`;
+}
+
+const KINDS = { loops: (r) => new Loops(r).program(), arrays, callbacks, calls, generators, ints, objects, regex, scopes, text, views };
 export function generate(seed, kind) {
-  const names = ['loops', 'generators', 'text', 'arrays', 'ints', 'loops', 'calls', 'callbacks', 'regex', 'objects'];
+  const names = ['loops', 'generators', 'text', 'arrays', 'ints', 'loops', 'calls', 'callbacks', 'regex', 'objects'];   // `scopes` only by --kind: half of it is sloppy code, which differs from the strict code that Node runs
   const k = kind ?? names[seed % names.length];
   return `// ${k} ${seed}\n${SHOW}try {\n${KINDS[k](new Rng(seed))}\n} catch (e) { console.log('throws', e.name); }\n`;
 }
