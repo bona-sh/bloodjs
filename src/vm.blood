@@ -459,6 +459,9 @@ pub struct Vm {
     priv own_elem_adds: Map<u32, Vec<u32>> = Map.new() // transient cached owned OP_GET_ELEM_ADD_TO PCs by proto id
     priv last_line_pair: u64 = std.u64.MAX // transient 1-entry cache for last `(line, key_id) -> slot` lookup
     priv last_line_slot: u64 = 0u64
+    priv arr_clean_proto: u32 = NO_PID    // transient: last verified index-free array prototype oid
+    priv arr_clean_proto2: u32 = NO_PID   // transient: second verified index-free array prototype oid
+    priv arr_clean_epoch: u32 = 0u32      // transient: vm.proto_epoch when arr_clean_proto* were verified
     pub obj_tag_names: Vec<u64> = []  // cached `[object ...]` tags for `Object.prototype.toString.call`; filled on first use
 }
 
@@ -1060,6 +1063,9 @@ pub fn Vm.swap(mut a: Vm, mut b: Vm) {
     std.mem.swap(mut a.own_loop_key, mut b.own_loop_key)
     std.mem.swap(mut a.own_loop_len, mut b.own_loop_len)
     std.mem.swap(mut a.own_elem_adds, mut b.own_elem_adds)
+    std.mem.swap(mut a.arr_clean_proto, mut b.arr_clean_proto)
+    std.mem.swap(mut a.arr_clean_proto2, mut b.arr_clean_proto2)
+    std.mem.swap(mut a.arr_clean_epoch, mut b.arr_clean_epoch)
 }
 
 /// Plain data the embedding program publishes for its hooks to read while a script runs.
@@ -6881,7 +6887,7 @@ priv fn prop_in_loop(mut vm: Vm, protos: [RuntimeProto], meta: u64, ins: u64, ob
         if is_arr(obj_v) && id < vm.arrays.len() && vm.arrays[id].alive { return (CHAIN_DATA, val_int(vm.arrays[id].elems.len().to_i32())) }
         if is_str(obj_v) && id < vm.strings.len() { return (CHAIN_DATA, val_int(vm.str_u16[id].to_i32())) }
     }
-    if is_arr(obj_v) && id < vm.arrays.len() && vm.arrays[id].alive && vm.arrays[id].props_oid != NO_PID {
+    if is_arr(obj_v) && id < vm.arrays.len() && vm.arrays[id].alive && vm.arrays[id].props_oid != NO_PID && !arr_key_is_index(vm, key) {
         let poid: u32 = vm.arrays[id].props_oid
         let oi: u64 = poid.to_u64()
         let (hit, v) = chain_get(mut vm, poid, key)
@@ -6894,6 +6900,9 @@ priv fn prop_in_loop(mut vm: Vm, protos: [RuntimeProto], meta: u64, ins: u64, ob
             }
             return (CHAIN_GETTER, v)
         }
+    }
+    if obj_v == val_native(NAT_CTOR_SYMBOL) && symbol_species_static(vm, key) {
+        return (CHAIN_DATA, val_symbol(vm.wk.sym_species))
     }
     if obj_v < TAG_STR { return (CHAIN_NONE, 0u64) }
     if is_fn(obj_v) && !is_native_fn(obj_v) && (key == vm.wk.name || key == vm.wk.length) {
@@ -6957,12 +6966,98 @@ priv fn elem_quick(vm: Vm, v: u64, at: u64) -> u64 {
     VAL_TDZ
 }
 
-/// `arr_v[idx_v] = val` on an open plain array without side properties (overwrite or dense append).
+priv fn symbol_species_static(vm: Vm, key: u32) -> bool {
+    !vm.no_fast_paths && !vm.fn_objs.any_native_gone && vm.strings[key.to_u64()] == "species"
+        && (vm.native_props.is_empty() || !side_props_has(vm, val_native(NAT_CTOR_SYMBOL)))
+}
+
+/// Only call an explicit JS accessor found by the same lookup as prop_get_raw.
+/// Leave virtual species getters, proxy traps and mixed prototype chains to dispatch.
+@inline(never)
+priv fn species_in_loop(mut vm: Vm, protos: [RuntimeProto], v: u64, hot_limit: u32) -> u64 {
+    if vm.no_fast_paths || vm.host_exotic_dispatch.is_some() || !is_fn(v) || is_native_fn(v) { return VAL_TDZ }
+    let poid: u32 = own_props(vm, v)
+    if poid == NO_PID { return VAL_TDZ }
+    let h: PropHit = vm.prop_find(poid, vm.wk.sym_species, false)
+    if h.kind != PROP_ACCESSOR || h.links.to_u64() > FREE_LINKS || !is_fn(h.val) || is_native_fn(h.val) { return VAL_TDZ }
+    call_getter_in_loop(mut vm, protos, h.val, v, hot_limit)
+}
+
+/// Check both public index names and the internal names of descriptor slots.
+@cold
+priv fn arr_shape_has_index(vm: Vm, sh: u32) -> bool {
+    let si: u64 = sh.to_u64()
+    if si >= vm.shapes.len() || vm.shapes[si].keys.len() > 1024u64 { return true }
+    for k in vm.shapes[si].keys {
+        let s: view str = vm.strings[k.to_u64()]
+        if s.is_empty() { continue }
+        let b: u8 = s.byte(0u64)
+        if b >= '0' && b <= '9' {
+            if key_index(s).is_some() { return true }
+        } else if b == 1u8 && s.len() > ACC_LEN && (is_accessor_name(s) || is_attr_name(s)) {
+            let rest: view str = s[ACC_LEN..s.len()]
+            if !rest.is_empty() && rest.byte(0u64) >= '0' && rest.byte(0u64) <= '9' && key_index(rest).is_some() { return true }
+        }
+    }
+    false
+}
+
+/// True when prototype chain starting at `proto` has no exotic traps, no wrapper prototypes,
+/// and no array-index properties/accessors/attributes. Marks traversed prototypes so future
+/// mutations or GC frees bump `vm.proto_epoch`, and caches the last two verified prototypes in `Vm`.
+@inline(never)
+priv fn arr_proto_chain_clean(mut vm: Vm, proto: u32) -> bool {
+    let cur: u32 = proto
+    for _ in 0u64..8u64 {
+        if cur == NO_PID {
+            if vm.arr_clean_epoch != vm.proto_epoch {
+                vm.arr_clean_proto = proto
+                vm.arr_clean_proto2 = NO_PID
+                vm.arr_clean_epoch = vm.proto_epoch
+            } else {
+                vm.arr_clean_proto2 = vm.arr_clean_proto
+                vm.arr_clean_proto = proto
+            }
+            return true
+        }
+        let ci: u64 = cur.to_u64()
+        if ci >= vm.objects.len() || !vm.objects[ci].alive || cur == vm.global_this_oid { return false }
+        let k: u8 = vm.objects[ci].kind
+        if k != OBJ_PLAIN && k != OBJ_CLASS_PROTO && k != OBJ_FN_PROTO && k != OBJ_NULL_PROTO && k != OBJ_BUILTIN_PROTO && k != OBJ_LIB_PROTO {
+            return false
+        }
+        if arr_shape_has_index(vm, vm.objects[ci].shape_id) { return false }
+        vm.mark_proto(ci)
+        cur = vm.objects[ci].proto
+    }
+    false
+}
+
+/// True when array side-property object `poid` has no own index/length descriptors or accessors,
+/// is open/extensible, and inherits no exotic/wrapper/index-bearing prototypes.
+@inline(always)
+priv fn arr_props_plain_set(mut vm: Vm, poid: u32) -> bool {
+    if vm.no_fast_paths || vm.step_budget != 0u64 || vm.fn_objs.known_changed || !root_proto_none(vm) { return false }
+    let oi: u64 = poid.to_u64()
+    if oi >= vm.objects.len() || !vm.objects[oi].alive { return false }
+    let k: u8 = vm.objects[oi].kind
+    if k != OBJ_PLAIN && k != OBJ_NULL_PROTO { return false }
+    let sh: u32 = vm.objects[oi].shape_id
+    let si: u64 = sh.to_u64()
+    if si >= vm.shapes.len() || vm.shapes[si].level != OPEN { return false }
+    if !plain_shape(mut vm, sh) { return false }
+    let proto: u32 = vm.objects[oi].proto
+    proto == NO_PID || (vm.arr_clean_epoch == vm.proto_epoch && (proto == vm.arr_clean_proto || proto == vm.arr_clean_proto2)) || arr_proto_chain_clean(mut vm, proto)
+}
+
+/// `arr_v[idx_v] = val` on an open plain or clean subclassed array (overwrite or dense append).
 @inline(always)
 priv fn put_own_elem(mut vm: Vm, arr_v: u64, idx_v: u64, val: u64) -> bool {
     if !is_int(idx_v) || !is_arr(arr_v) { return false }
     let (raw, ai) = (as_i32_raw(idx_v), as_id(arr_v).to_u64())
-    if raw < 0i32 || ai >= vm.arrays.len() || !vm.arrays[ai].alive || vm.arrays[ai].level != OPEN || vm.arrays[ai].props_oid != NO_PID { return false }
+    if raw < 0i32 || ai >= vm.arrays.len() || !vm.arrays[ai].alive || vm.arrays[ai].level != OPEN { return false }
+    let poid: u32 = vm.arrays[ai].props_oid
+    if poid != NO_PID && !arr_props_plain_set(mut vm, poid) { return false }
     let idx: u64 = raw.to_u64()
     let n: u64 = vm.arrays[ai].elems.len()
     if idx < n {
@@ -7038,48 +7133,51 @@ priv fn op_set_elem_charged(mut vm: Vm, arr_v: u64, idx_v: u64, val: u64, off: u
         let len: u64 = vm.arrays[aid].elems.len()
         let is_hole: bool = idx >= len || (vm.arrays[aid].elems[idx] == VAL_TDZ && !arr_has_own_elem(vm, aid, idx))
         let oid: u32 = vm.arrays[aid].props_oid
+        let proto_hidden: bool = false
         if oid != NO_PID {
             let shape: u32 = vm.objects[oid.to_u64()].shape_id
             let key_opt: Option<u32> = vm.str_intern.get_cloned("${idx}")
             let key_id: u32 = match key_opt {
                 .Some(k) => k,
-                .None => if is_hole && has_readonly_proto(mut vm, oid.to_u64())? { vm.intern_checked("${idx}")? } else { NO_PID },
+                .None => if is_hole && has_readonly_proto(mut vm, oid.to_u64(), true)? { vm.intern_checked("${idx}")? } else { NO_PID },
             }
             if key_id != NO_PID {
-                let h: PropHit = find_prop(mut vm, oid, key_id, true)?
-                if h.kind == PROP_PROXY { return (SET_PROXY, h.val) }
-                if is_hole && h.kind == PROP_NONE && h.links > 0u32 && is_proto_holder_oid(vm, h.oid) {
-                    if h.links > 1u32 {
-                        let next_oid: u32 = vm.objects[oid.to_u64()].proto
-                        if has_virtual_before_holder(vm, next_oid, h.links - 1u32) {
-                            return (SET_MIXED, pack_mixed_at(next_oid, 1u32, h.links))
-                        }
-                    }
-                    return (SET_MIXED, pack_mixed(h.oid, h.links))
-                }
-                if h.kind == PROP_ACCESSOR && h.val != VAL_UNDEFINED { return (SET_CALL, h.val) }
-                if h.kind == PROP_ACCESSOR || h.kind == PROP_HALF_ACCESSOR {
-                    fail refuse(mut vm, "Cannot set property ${idx} of [object Array] which has only a getter")
-                }
-                if idx < len && !is_hole && is_readonly(vm, shape, key_id) {
+                // Own dense elements shadow inherited setters and non-writable properties.
+                if is_hole || has_accessor_slot(vm, oid, key_id) {
+                    let (action, setter, found) = found_setter(mut vm, oid, key_id, oid)?
+                    if action != SET_DONE { return (action, setter) }
+                    proto_hidden = found
+                } else if is_readonly(vm, shape, key_id) {
                     fail refuse(mut vm, "Cannot assign to read only property '${idx}' of object '[object Array]'")
                 }
             }
         }
-        if vm.fn_objs.known_changed && is_hole && !vm.lib_protos.is_empty() {
+        if !proto_hidden && vm.fn_objs.known_changed && is_hole && !vm.lib_protos.is_empty() {
             let arr_p: u32 = vm.lib_protos[LIB_ARRAY]
             let obj_p: u32 = vm.lib_protos[LIB_OBJECT]
-            let key_id: u32 = match vm.str_intern.get_cloned("${idx}") {
-                .Some(k) => k,
-                .None => if has_readonly_proto(mut vm, arr_p.to_u64())? || has_readonly_proto(mut vm, obj_p.to_u64())? {
-                    vm.intern_checked("${idx}")?
-                } else { NO_PID },
-            }
-            if key_id != NO_PID {
-                let (ak, av) = inherited_setter(mut vm, arr_p, key_id, NO_PID)?
-                if ak != SET_DONE { return (ak, av) }
-                let (ok, ov) = inherited_setter(mut vm, obj_p, key_id, NO_PID)?
-                if ok != SET_DONE { return (ok, ov) }
+            let linked: bool = native_props_link(vm, arr_v) != NO_PID
+            let check_arr: bool = !linked
+            let check_obj: bool = if linked { inherits_builtins(mut vm, oid)? } else { inherits_builtins(mut vm, arr_p)? }
+            if check_arr || check_obj {
+                let key_id: u32 = match vm.str_intern.get_cloned("${idx}") {
+                    .Some(k) => k,
+                    .None => if (check_arr && has_readonly_proto(mut vm, arr_p.to_u64(), true)?)
+                        || (check_obj && has_readonly_proto(mut vm, obj_p.to_u64(), true)?) {
+                        vm.intern_checked("${idx}")?
+                    } else { NO_PID },
+                }
+                if key_id != NO_PID {
+                    let arr_hidden: bool = false
+                    if check_arr {
+                        let (ak, av, ah) = found_setter(mut vm, arr_p, key_id, NO_PID)?
+                        if ak != SET_DONE { return (ak, av) }
+                        arr_hidden = ah
+                    }
+                    if check_obj && !arr_hidden {
+                        let (ok, ov) = inherited_setter(mut vm, obj_p, key_id, NO_PID)?
+                        if ok != SET_DONE { return (ok, ov) }
+                    }
+                }
             }
         }
         if is_hole && vm.arrays[aid].level != OPEN { fail refuse(mut vm, "Cannot add property ${idx}, object is not extensible") }
@@ -7140,7 +7238,19 @@ priv fn op_set_elem_slow(mut vm: Vm, arr_v: u64, idx_v: u64, val: u64, off: u32)
     if is_arr(arr_v) {
         let aid: u64 = as_id(arr_v).to_u64()
         if aid >= vm.arrays.len() || !vm.arrays[aid].alive { return true }
-        if vm.arrays[aid].props_oid != NO_PID { return false }
+        let poid: u32 = vm.arrays[aid].props_oid
+        if poid != NO_PID {
+            if vm.arrays[aid].level != OPEN || !arr_props_plain_set(mut vm, poid) { return false }
+            if idx < vm.arrays[aid].elems.len() {
+                vm.arrays[aid].elems[idx] = val; gc_wrote_arr(mut vm, aid, val)
+                return true
+            }
+            if idx == vm.arrays[aid].elems.len() && room_for_elems(mut vm, aid, 1u64) {
+                arr_push(mut vm, aid, val)
+                return true
+            }
+            return false
+        }
         if idx < vm.arrays[aid].elems.len() && vm.arrays[aid].level != FROZEN && ((vm.arrays[aid].level == OPEN && !vm.fn_objs.known_changed) || vm.arrays[aid].elems[idx] != VAL_TDZ) {
             vm.arrays[aid].elems[idx] = val; gc_wrote_arr(mut vm, aid, val)
             return true
@@ -10575,6 +10685,10 @@ priv fn vm_exec_frame(
                         if hit == CHAIN_MISSING { regs[dst] = VAL_UNDEFINED; continue }
                     }
                 }
+                if budget == 0u64 && idx_v == val_symbol(vm.wk.sym_species) && next_base + 256u64 <= register_count {
+                    let sp: u64 = species_in_loop(mut vm, protos, arr_v, hot_limit)
+                    if sp != VAL_TDZ { regs[dst] = sp; continue }
+                }
                 let got: u64 = fast_get_elem_off(vm, tf, arr_v, idx_v, 0u32)
                 if got == VAL_TDZ { vm.steps_used = steps; return (FRAME_EXIT_DISPATCH, ins, pc) }
                 if got == VAL_UNDEFINED && hot != 0u32 && !vm.jit_directions.is_empty() {
@@ -10671,7 +10785,7 @@ priv fn vm_exec_frame(
                     if is_arr(arr_v) && raw_i >= 0i64 {
                         let ai: u64 = as_id(arr_v).to_u64()
                         let idx: u64 = raw_i.to_u64()
-                        if ai < vm.arrays.len() && vm.arrays[ai].alive && vm.arrays[ai].level == OPEN && proto_clean && (vm.arrays[ai].props_oid == NO_PID || vm.jit_plain_arr_props(vm.arrays[ai].props_oid)) {
+                        if ai < vm.arrays.len() && vm.arrays[ai].alive && vm.arrays[ai].level == OPEN && proto_clean && (vm.arrays[ai].props_oid == NO_PID || arr_props_plain_set(mut vm, vm.arrays[ai].props_oid)) {
                             let n: u64 = vm.arrays[ai].elems.len()
                             if idx < n {
                                 vm.arrays[ai].elems[idx] = val; gc_wrote_arr(mut vm, ai, val)
@@ -10705,7 +10819,7 @@ priv fn vm_exec_frame(
                         let top: u64 = arr_v & 0xFFFF_FFFF_0000_0000u64
                         if top == TAG_ARR {
                             let ai: u64 = as_id(arr_v).to_u64()
-                            if ai < vm.arrays.len() && vm.arrays[ai].alive && vm.arrays[ai].level == OPEN && proto_clean && (vm.arrays[ai].props_oid == NO_PID || vm.jit_plain_arr_props(vm.arrays[ai].props_oid)) {
+                            if ai < vm.arrays.len() && vm.arrays[ai].alive && vm.arrays[ai].level == OPEN && proto_clean && (vm.arrays[ai].props_oid == NO_PID || arr_props_plain_set(mut vm, vm.arrays[ai].props_oid)) {
                                 let n: u64 = vm.arrays[ai].elems.len()
                                 if idx < n {
                                     vm.arrays[ai].elems[idx] = val; gc_wrote_arr(mut vm, ai, val)
@@ -11656,7 +11770,7 @@ priv fn vm_exec_frame(
                     let oi: u64 = as_id(obj_v).to_u64()
                     if is_arr(obj_v) && oi < vm.arrays.len() && vm.arrays[oi].alive { regs[dst] = val_int(vm.arrays[oi].elems.len().to_i32()); continue }
                     if is_str(obj_v) && oi < vm.strings.len() { regs[dst] = val_int(vm.str_u16[oi].to_i32()); continue }
-                } else if is_arr(obj_v) {
+                } else if is_arr(obj_v) && !arr_key_is_index(vm, prop_key) {
                     let ai: u64 = as_id(obj_v).to_u64()
                     if ai < vm.arrays.len() && vm.arrays[ai].alive && vm.arrays[ai].props_oid != NO_PID {
                         let poid: u32 = vm.arrays[ai].props_oid
@@ -11717,6 +11831,10 @@ priv fn vm_exec_frame(
                             }
                         }
                     }
+                }
+                if obj_v == val_native(NAT_CTOR_SYMBOL) && symbol_species_static(vm, prop_key) {
+                    regs[dst] = val_symbol(vm.wk.sym_species)
+                    continue
                 }
                 if (prop_key == vm.wk.name || prop_key == vm.wk.length) && is_fn(obj_v) && !is_native_fn(obj_v) {
                     let mv: u64 = fn_meta_in_loop(mut vm, protos, obj_v, prop_key)
@@ -11825,7 +11943,7 @@ priv fn vm_exec_frame(
                         vm.arrays[ai].elems.truncate(as_i32_raw(len).to_u64())
                         continue
                     }
-                } else if is_arr(obj_v) && protos[cur_proto].str_ids[dec_imm(ins).to_u64()] != vm.wk.length {
+                } else if is_arr(obj_v) && protos[cur_proto].str_ids[dec_imm(ins).to_u64()] != vm.wk.length && !arr_key_is_index(vm, protos[cur_proto].str_ids[dec_imm(ins).to_u64()]) {
                     let ai: u64 = as_id(obj_v).to_u64()
                     if ai < vm.arrays.len() && vm.arrays[ai].alive && vm.arrays[ai].level == OPEN && vm.arrays[ai].props_oid != NO_PID {
                         let poid: u32 = vm.arrays[ai].props_oid
@@ -12084,6 +12202,10 @@ priv fn vm_exec_frame(
                         if hit == CHAIN_MISSING { regs[dec_a(ins)] = VAL_UNDEFINED; continue }
                     }
                 }
+                if budget == 0u64 && idx_v == val_symbol(vm.wk.sym_species) && next_base + 256u64 <= register_count {
+                    let sp: u64 = species_in_loop(mut vm, protos, arr_v, hot_limit)
+                    if sp != VAL_TDZ { regs[dec_a(ins)] = sp; continue }
+                }
                 let got: u64 = fast_get_elem_off(vm, tf, arr_v, idx_v, 0u32)
                 if got == VAL_TDZ { vm.steps_used = steps; return (FRAME_EXIT_DISPATCH, with_op(ins, OP_GET_ELEM), pc) }
                 regs[dec_a(ins)] = got
@@ -12107,6 +12229,10 @@ priv fn vm_exec_frame(
                         if hit == CHAIN_DATA { regs[dec_a(ins)] = got; continue }
                         if hit == CHAIN_MISSING { regs[dec_a(ins)] = VAL_UNDEFINED; continue }
                     }
+                }
+                if budget == 0u64 && idx_v == val_symbol(vm.wk.sym_species) && next_base + 256u64 <= register_count {
+                    let sp: u64 = species_in_loop(mut vm, protos, arr_v, hot_limit)
+                    if sp != VAL_TDZ { regs[dec_a(ins)] = sp; continue }
                 }
                 let got: u64 = fast_get_elem_off(vm, tf, arr_v, idx_v, 0u32)
                 if got == VAL_TDZ { vm.steps_used = steps; return (FRAME_EXIT_DISPATCH, with_op(ins, OP_GET_ELEM), pc) }
