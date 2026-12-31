@@ -79,7 +79,7 @@ With this option **you promise what the compiler cannot see**. If any of it is n
 
 The function that is called takes no arguments and computes one number from its own variables. The others are checked for syntax but left out. The script can have at most 512 KB. Loops can run forever outside the private array cases with work limits described below.
 
-Loops can be `for`, `while`, and `do`, also without an end of their own, as in `for (;;)` and `while (true)`. `break` can leave the nearest loop, and `return` any of them. `continue`, labels, and a `break` from the middle of a `switch` clause are refused.
+Loops can be `for`, `while`, and `do`, also without an end of their own, as in `for (;;)` and `while (true)`. `break` can leave the nearest loop, and `return` any of them. `continue`, labels, and a `break` from the middle of a `switch` clause are refused. An innermost loop with a `switch` that reads a local table of integer literals at `n % M`, with a counter `n` of proven range and a constant `M` of 2 to 16, gets one copy of its round for each remainder, so that the table read and a `switch` on it are decided at compile time.
 
 Local arrays of numbers can be filled in a counted loop, several at once. Outside the private recursive numeric array case below, each numeric array index needs a proof that the element exists. The compiler finds it by following the integers that variables and array elements can hold, through arithmetic, conditions, and loops. So `a[b[i]]` compiles if everything that is ever stored in `b` is an index of `a`.
 
