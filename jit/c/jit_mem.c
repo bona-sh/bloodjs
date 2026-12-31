@@ -1245,6 +1245,15 @@ void bjs_jit_format_put(uint64_t state, uint64_t result) {
     e->epoch = st[BJS_ST_FORMATS + 1];
 }
 
+// Only an OBJ_HOST_ALL object has [[IsHTMLDDA]]. A live JS object has
+// a stable kind; the driver refreshes the table when entering machine code.
+static inline int bjs_object_kind(uint64_t state, uint32_t oid) {
+    const uint64_t *st = (const uint64_t *)(uintptr_t)state;
+    if (!st[BJS_ST_OBJS] || oid >= st[BJS_ST_OBJS_N] || !st[BJS_ST_LAY_OBJ_SIZE]) return -1;
+    uintptr_t obj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)(oid * st[BJS_ST_LAY_OBJ_SIZE]);
+    return *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_KIND]);
+}
+
 // ToBoolean cannot call user code. Like a direct string length load,
 // the operand is a live JS value and the length table stays pinned
 // during this unit, including while an ASCII append is in progress.
@@ -1260,6 +1269,7 @@ static uint64_t bjs_jit_truth(uint64_t state, uint64_t v) {
         const uint32_t *len = (const uint32_t *)(uintptr_t)st[BJS_ST_STR_U16];
         return len[(uint32_t)v] != 0;
     }
+    if ((v >> 32) == (BJS_TAG_OBJ >> 32)) return bjs_object_kind(state, (uint32_t)v) != BJS_OBJ_HOST_ALL;
     return v != UINT64_C(0xffff800000000000); // the unique zero BigInt
 }
 
@@ -1309,11 +1319,9 @@ static uint64_t bjs_jit_compare(uint64_t state, uint64_t a, uint64_t b, uint64_t
             if (anil && bnil) return BJS_VAL_TRUE;
             uint64_t other = anil ? b : a;
             if ((other >> 32) == (BJS_TAG_OBJ >> 32)) {
-                const uint64_t *st = (const uint64_t *)(uintptr_t)state;
-                uint64_t oid = other & 0xFFFFFFFFULL;
-                if (!st[BJS_ST_OBJS] || oid >= st[BJS_ST_OBJS_N] || !st[BJS_ST_LAY_OBJ_SIZE]) return BJS_VAL_TDZ;
-                uintptr_t obj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)(oid * st[BJS_ST_LAY_OBJ_SIZE]);
-                if (*(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_KIND]) == BJS_OBJ_HOST_ALL) return BJS_VAL_TRUE;
+                int kind = bjs_object_kind(state, (uint32_t)other);
+                if (kind < 0) return BJS_VAL_TDZ;
+                if (kind == BJS_OBJ_HOST_ALL) return BJS_VAL_TRUE;
             }
             return BJS_VAL_FALSE;
         }
