@@ -1,0 +1,757 @@
+namespace bloodjs_jit
+
+// Dedicated Tier-2 IR Optimizer:
+//   1. Fine-grained alias-aware Load Elimination & Store-to-Load Forwarding
+//      (canonical (base, offset, width, root) + disjoint VM table roots)
+//   2. Dominator-Tree Global Value Numbering (GVN) across diamond merges
+//      with commutative canonicalization
+//   3. Dead Store Elimination (DSE) within blocks and across unconditional jump chains
+//   4. Fine-grained Loop-Invariant Load Hoisting (shape/proto/length/slot_ext/st)
+
+const OPT_MAX_INS: u64 = 40_000u64
+const OPT_MAX_BLKS: u64 = 4_000u64
+const OPT_MEM_CAP: u64 = 48u64
+
+// Disjoint memory root tags derived from block-0 `st` (ParI 0) loads.
+const ROOT_UNK: u8 = 0u8
+const ROOT_ST: u8 = 1u8
+const ROOT_CELLS: u8 = 2u8
+const ROOT_OBJS: u8 = 3u8
+const ROOT_ARRAYS: u8 = 4u8
+const ROOT_CELL_MARKS: u8 = 5u8
+const ROOT_SLOT_EXT: u8 = 6u8
+const ROOT_SLOT0: u8 = 7u8
+const ROOT_SLOT1: u8 = 8u8
+const ROOT_SPILLS: u8 = 9u8
+const ROOT_REGS: u8 = 10u8
+const ROOT_CLOSURES: u8 = 11u8
+
+@derive(Copy)
+priv struct AddrInfo {
+    base: u32       // canonical base SSA id
+    off: i64        // byte offset from `base`
+    width: i64      // access width in bytes (1, 2, 4, 8, 16, 32)
+    root: u8        // ROOT_* disjoint memory partition
+    indexed: bool   // true when Load/Store has c != NONE or d != NONE
+    alias_set: u16
+    const_idx: bool // true when base is AddSh(root_ptr, ConstI(idx_val), _)
+    idx_val: i64
+    idx_base: u32
+}
+
+@derive(Copy)
+priv struct MemEntry {
+    addr: AddrInfo
+    val: u32        // SSA value to reuse/forward
+    mk: u32         // MK_* element kind
+    ty: Ty          // result Ty of `val`
+    from_store: bool
+    blk: u32
+}
+
+priv fn opt_dom_by(idom: Vec<u32>, a: u32, b: u32) -> bool {
+    let cur: u32 = b
+    while cur != NONE {
+        if cur == a { return true }
+        if cur == 0u32 { return false }
+        let nxt: u32 = idom[cur.to_u64()]
+        if nxt == cur { return false }
+        cur = nxt
+    }
+    false
+}
+
+priv fn opt_pure_call(f: Ir, x: Ins) -> bool {
+    if x.op != .Call { return false }
+    if x.imm == CALL_INDIRECT { return false }
+    if x.imm == -1i64 { return f.pure_sub && !f.pure_sub_fail }
+    if x.imm <= -2i64 {
+        let idx: u64 = (-2i64 - x.imm).to_u64()
+        return idx < f.subs.len() && f.subs[idx].pure_sub && !f.subs[idx].pure_sub_fail
+    }
+    false
+}
+
+priv fn opt_mk_width(mk: u32) -> i64 {
+    match mk {
+        MK_U8 => 1i64,
+        MK_U16 => 2i64,
+        MK_F32 | MK_I32 | MK_U32 => 4i64,
+        MK_F64 | MK_I64 => 8i64,
+        MK_Q => 16i64,
+        MK_W => 32i64,
+        _ => 8i64,
+    }
+}
+
+priv fn opt_st_root(off: i64) -> u8 {
+    match off {
+        32i64 => ROOT_CELLS,       // ST_CELLS
+        40i64 => ROOT_OBJS,        // ST_OBJS
+        48i64 => ROOT_ARRAYS,      // ST_ARRAYS
+        56i64 => ROOT_CELL_MARKS,  // ST_CELL_MARKS
+        31000i64 => ROOT_SLOT_EXT, // ST_SLOT_EXT
+        31024i64 => ROOT_SLOT0,    // ST_SLOT0
+        31032i64 => ROOT_SLOT1,    // ST_SLOT1
+        31040i64 => ROOT_SPILLS,   // ST_SPILLS
+        31288i64 => ROOT_REGS,     // ST_REGS
+        31984i64 => ROOT_CLOSURES, // ST_CLOSURES
+        _ => ROOT_UNK,
+    }
+}
+
+priv fn opt_trace_root(f: Ir, v0: u32) -> u8 {
+    let cur: u32 = v0
+    for _ in 0u64..6u64 {
+        if cur == NONE || cur.to_u64() >= f.ins.len() { return ROOT_UNK }
+        let x: Ins = f.ins[cur.to_u64()]
+        if x.op == .ParI && x.imm == 0i64 { return ROOT_ST }
+        if x.op == .Load && x.c == NONE && x.d == NONE && x.cc == MK_I64 && x.a != NONE {
+            let p: Ins = f.ins[x.a.to_u64()]
+            if p.op == .ParI && p.imm == 0i64 { return opt_st_root(x.imm) }
+            return ROOT_UNK
+        }
+        if x.op == .Add || x.op == .AddSh {
+            if x.a == NONE { return ROOT_UNK }
+            let r: u8 = opt_trace_root_leaf(f, x.a)
+            if r != ROOT_UNK { return r }
+            if x.op == .Add && x.b != NONE {
+                let r2: u8 = opt_trace_root_leaf(f, x.b)
+                if r2 != ROOT_UNK { return r2 }
+            }
+            cur = x.a
+            continue
+        }
+        if x.op == .UMadd && x.c != NONE {
+            cur = x.c
+            continue
+        }
+        return ROOT_UNK
+    }
+    ROOT_UNK
+}
+
+priv fn opt_trace_root_leaf(f: Ir, v: u32) -> u8 {
+    if v == NONE || v.to_u64() >= f.ins.len() { return ROOT_UNK }
+    let x: Ins = f.ins[v.to_u64()]
+    if x.op == .ParI && x.imm == 0i64 { return ROOT_ST }
+    if x.op == .Load && x.c == NONE && x.d == NONE && x.cc == MK_I64 && x.a != NONE {
+        let p: Ins = f.ins[x.a.to_u64()]
+        if p.op == .ParI && p.imm == 0i64 { return opt_st_root(x.imm) }
+    }
+    ROOT_UNK
+}
+
+priv fn opt_addr_info(f: Ir, x: Ins, to: Vec<u32>) -> AddrInfo {
+    let base: u32 = if x.a == NONE { NONE } else { to[x.a.to_u64()] }
+    let off: i64 = x.imm
+    let indexed: bool = x.c != NONE || x.d != NONE
+    let width: i64 = opt_mk_width(x.cc)
+    // Peel Add(ptr, ConstI(k)) up to 2 levels for canonical (base, off).
+    if !indexed {
+        for _ in 0u64..2u64 {
+            if base == NONE || base.to_u64() >= f.ins.len() { break }
+            let bi: Ins = f.ins[base.to_u64()]
+            if bi.op == .Add && bi.a != NONE && bi.b != NONE {
+                let a_id: u32 = to[bi.a.to_u64()]
+                let b_id: u32 = to[bi.b.to_u64()]
+                if f.ins[b_id.to_u64()].op == .ConstI {
+                    let k: i64 = f.ins[b_id.to_u64()].imm
+                    if k >= -1_000_000_000i64 && k <= 1_000_000_000i64 && off >= -1_000_000_000i64 && off <= 1_000_000_000i64 {
+                        off += k
+                        base = a_id
+                        continue
+                    }
+                }
+                if f.ins[a_id.to_u64()].op == .ConstI {
+                    let k: i64 = f.ins[a_id.to_u64()].imm
+                    if k >= -1_000_000_000i64 && k <= 1_000_000_000i64 && off >= -1_000_000_000i64 && off <= 1_000_000_000i64 {
+                        off += k
+                        base = b_id
+                        continue
+                    }
+                }
+            }
+            break
+        }
+    }
+    let root: u8 = if base != NONE { opt_trace_root(f, base) } else { ROOT_UNK }
+    let const_idx: bool = false
+    let idx_val: i64 = 0i64
+    let idx_base: u32 = NONE
+    if !indexed && base != NONE && base.to_u64() < f.ins.len() {
+        let bi: Ins = f.ins[base.to_u64()]
+        if bi.op == .AddSh && bi.a != NONE && bi.b != NONE && bi.imm >= 0i64 && bi.imm <= 8i64 {
+            let b_id: u32 = to[bi.b.to_u64()]
+            if f.ins[b_id.to_u64()].op == .ConstI {
+                let raw: i64 = f.ins[b_id.to_u64()].imm
+                if raw >= -1_000_000i64 && raw <= 1_000_000i64 && off >= -1_000_000_000i64 && off <= 1_000_000_000i64 {
+                    const_idx = true
+                    idx_base = to[bi.a.to_u64()]
+                    idx_val = (raw << bi.imm) + off
+                }
+            }
+        }
+    }
+    AddrInfo { base, off, width, root, indexed, alias_set: x.alias_set, const_idx, idx_val, idx_base }
+}
+
+/// Exact fine-grained alias query: returns `false` only when `a` and `b` are proven disjoint.
+priv fn opt_may_alias(a: AddrInfo, b: AddrInfo) -> bool {
+    if (a.alias_set & b.alias_set) == 0u16 { return false }
+    // Different known disjoint VM table roots (e.g. ST_SLOT0 vs ST_SLOT1 vs ST_SLOT_EXT vs ST_OBJS).
+    if a.root != ROOT_UNK && b.root != ROOT_UNK && a.root != b.root { return false }
+    // Same canonical base pointer with non-overlapping byte intervals [off, off + width).
+    if !a.indexed && !b.indexed && a.base != NONE && a.base == b.base {
+        if a.off + a.width <= b.off || b.off + b.width <= a.off { return false }
+    }
+    // Same root array base with distinct constant scaled offsets.
+    if a.const_idx && b.const_idx && a.idx_base == b.idx_base {
+        if a.idx_val + a.width <= b.idx_val || b.idx_val + b.width <= a.idx_val { return false }
+    }
+    true
+}
+
+priv fn opt_same_addr(a: AddrInfo, b: AddrInfo) -> bool {
+    !a.indexed && !b.indexed && a.base != NONE && a.base == b.base && a.off == b.off && a.width == b.width
+}
+
+/// Can a stored value `val` (stored with `store_mk`) be forwarded directly to a load of `(load_mk, load_ty)`?
+priv fn opt_can_forward(f: Ir, val: u32, store_mk: u32, load_mk: u32, load_ty: Ty) -> bool {
+    if store_mk != load_mk || val == NONE || val.to_u64() >= f.ins.len() { return false }
+    let x: Ins = f.ins[val.to_u64()]
+    if x.ty != load_ty { return false }
+    match load_mk {
+        MK_I64 | MK_F64 | MK_F32 | MK_Q | MK_W => true,
+        MK_U32 => x.op == .Uxtw || (x.op == .Load && x.cc == MK_U32) || (x.op == .ConstI && x.imm >= 0i64 && x.imm <= 0xFFFF_FFFFi64),
+        MK_I32 => x.op == .Sxtw || (x.op == .Load && x.cc == MK_I32) || (x.op == .ConstI && x.imm >= -2147483648i64 && x.imm <= 2147483647i64),
+        MK_U16 => (x.op == .Load && x.cc == MK_U16) || (x.op == .ConstI && x.imm >= 0i64 && x.imm <= 65535i64),
+        MK_U8 => (x.op == .Load && x.cc == MK_U8) || (x.op == .ConstI && x.imm >= 0i64 && x.imm <= 255i64),
+        _ => false,
+    }
+}
+
+priv fn opt_is_pure_gvn(op: JOp) -> bool {
+    match op {
+        .Add | .Sub | .Mul | .And | .Or | .Xor | .Neg | .Not
+        | .Lsl | .Asr | .Lsr | .Sxtw | .Uxtw | .Clz32 | .AddSh | .UMadd
+        | .FAdd | .FSub | .FMul | .FDiv | .FMin | .FMax | .FSqrt | .FNeg | .FAbs
+        | .FFloor | .FCeil | .FTrunc | .Narrow | .Widen | .I2F | .F2I | .ToI32
+        | .Bitcast | .SetI | .SetF | .SelI | .SelF => true,
+        _ => false,
+    }
+}
+
+priv fn opt_commutes(op: JOp, cc: u32) -> bool {
+    match op {
+        .Add | .Mul | .And | .Or | .Xor | .FAdd | .FMul | .FMin | .FMax => true,
+        .SetI | .SetF => cc == CC_EQ || cc == CC_NE,
+        _ => false,
+    }
+}
+
+priv fn opt_hash_ins(x: Ins) -> u64 {
+    let h: u64 = (op_no(x.op) << 8u64) ^ (ty_no(x.ty) << 16u64) ^ (x.cc.to_u64() << 24u64)
+    h = ((h << 7u64) ^ (h >> 3u64)) ^ x.a.to_u64()
+    h = ((h << 11u64) ^ (h >> 5u64)) ^ x.b.to_u64()
+    h = ((h << 13u64) ^ (h >> 7u64)) ^ x.c.to_u64()
+    h = ((h << 17u64) ^ (h >> 9u64)) ^ x.d.to_u64()
+    h = ((h << 19u64) ^ (h >> 11u64)) ^ x.imm.to_u64()
+    h ^ (h >> 32u64) ^ (h >> 16u64)
+}
+
+/// Rewrite all uses in `f` according to `to`.
+priv fn opt_apply_rewrites(mut f: Ir, mut to: Vec<u32>) {
+    for bi in 0u64..f.blks.len() {
+        if f.blks[bi].a != NONE { f.blks[bi].a = find_val(mut to, f.blks[bi].a) }
+        if f.blks[bi].b != NONE { f.blks[bi].b = find_val(mut to, f.blks[bi].b) }
+        for p in f.blks[bi].phis {
+            let ai: u64 = f.ins[p.to_u64()].c.to_u64()
+            for k in 0u64..f.args[ai].len() { f.args[ai][k] = find_val(mut to, f.args[ai][k]) }
+        }
+        for v in f.blks[bi].ins {
+            let i: u64 = v.to_u64()
+            let op: JOp = f.ins[i].op
+            if op == .Call || op == .Ask {
+                let ai: u64 = f.ins[i].c.to_u64()
+                for k in 0u64..f.args[ai].len() { f.args[ai][k] = find_val(mut to, f.args[ai][k]) }
+                continue
+            }
+            if f.ins[i].a != NONE { f.ins[i].a = find_val(mut to, f.ins[i].a) }
+            if f.ins[i].b != NONE { f.ins[i].b = find_val(mut to, f.ins[i].b) }
+            if f.ins[i].c != NONE { f.ins[i].c = find_val(mut to, f.ins[i].c) }
+            if f.ins[i].d != NONE { f.ins[i].d = find_val(mut to, f.ins[i].d) }
+        }
+    }
+}
+
+/// Filter `entries` in-place, removing any entry clobbered by side effects in `blk_list`.
+priv fn opt_filter_clobbers(f: Ir, to: Vec<u32>, blks: Vec<u32>, mut entries: Vec<MemEntry>) {
+    if entries.is_empty() { return }
+    for b in blks {
+        for v in f.blks[b.to_u64()].ins {
+            let x: Ins = f.ins[v.to_u64()]
+            match x.op {
+                .Call if opt_pure_call(f, x) => continue,
+                .Store => {
+                    let sa: AddrInfo = opt_addr_info(f, x, to)
+                    let keep: Vec<MemEntry> = Vec.with_capacity(entries.len())
+                    for e in entries {
+                        if !opt_may_alias(sa, e.addr) { keep.push(e) }
+                    }
+                    entries = move keep
+                },
+                .Ask if x.cc == ASK_NARROW => {
+                    let mask: u16 = x.alias_set
+                    let keep: Vec<MemEntry> = Vec.with_capacity(entries.len())
+                    for e in entries {
+                        if e.addr.alias_set == MEM_IMMUT || (e.addr.alias_set & mask) == 0u16 { keep.push(e) }
+                    }
+                    entries = move keep
+                },
+                .Fill | .Call | .Ask => {
+                    let keep: Vec<MemEntry> = Vec.with_capacity(entries.len())
+                    for e in entries {
+                        if e.addr.alias_set == MEM_IMMUT { keep.push(e) }
+                    }
+                    entries = move keep
+                },
+                _ => {},
+            }
+            if entries.is_empty() { return }
+        }
+    }
+}
+
+/// Collect blocks in the natural loop `(head, back)` up to `lim` blocks.
+priv fn opt_collect_loop(f: Ir, idom: Vec<u32>, head: u32, back: u32, lim: u64) -> (Vec<bool>, Vec<u32>) {
+    let nb: u64 = f.blks.len()
+    let in_body: Vec<bool> = std.Vec.filled(nb, false)
+    let list: Vec<u32> = []
+    if !opt_dom_by(idom, head, back) { return (move in_body, move list) }
+    in_body[head.to_u64()] = true
+    list.push(head)
+    let work: Vec<u32> = []
+    if back != head {
+        in_body[back.to_u64()] = true
+        list.push(back)
+        work.push(back)
+    }
+    while !work.is_empty() {
+        let u: u32 = work.pop() ?? 0u32
+        for p in f.blks[u.to_u64()].preds {
+            let pu: u64 = p.to_u64()
+            if pu >= nb || in_body[pu] { continue }
+            if !opt_dom_by(idom, head, p) || list.len() >= lim { return (std.Vec.filled(nb, false), []) }
+            in_body[pu] = true
+            list.push(p)
+            work.push(p)
+        }
+    }
+    (move in_body, move list)
+}
+
+/// Collect blocks between `dom` (exclusive) and `merge` (exclusive) for a small diamond merge.
+priv fn opt_collect_diamond(f: Ir, idom: Vec<u32>, dom: u32, merge: u32, lim: u64) -> Option<Vec<u32>> {
+    let nb: u64 = f.blks.len()
+    let seen: Vec<bool> = std.Vec.filled(nb, false)
+    let list: Vec<u32> = []
+    let work: Vec<u32> = []
+    for p in f.blks[merge.to_u64()].preds {
+        if p == dom { continue }
+        if p.to_u64() >= merge.to_u64() || !opt_dom_by(idom, dom, p) { return .None }
+        if !seen[p.to_u64()] {
+            seen[p.to_u64()] = true
+            list.push(p)
+            work.push(p)
+        }
+    }
+    while !work.is_empty() {
+        let u: u32 = work.pop() ?? 0u32
+        for p in f.blks[u.to_u64()].preds {
+            if p == dom { continue }
+            if p.to_u64() >= u.to_u64() || !opt_dom_by(idom, dom, p) { return .None }
+            if !seen[p.to_u64()] {
+                if list.len() >= lim { return .None }
+                seen[p.to_u64()] = true
+                list.push(p)
+                work.push(p)
+            }
+        }
+    }
+    .Some(move list)
+}
+
+/// Pass 1: Dominator-Tree GVN (pure ALU/compare/conversion) + Fine-Grained Alias-Aware
+/// Load Elimination & Store-to-Load Forwarding across blocks, diamonds, and loops.
+priv fn Ir.tier2_gvn_mem(mut f: Ir) -> bool {
+    let nb: u64 = f.blks.len()
+    let ni: u64 = f.ins.len()
+    if nb == 0u64 || ni == 0u64 || nb > OPT_MAX_BLKS || ni > OPT_MAX_INS { return false }
+    let idom: Vec<u32> = f.dominators()
+    let to: Vec<u32> = Vec.with_capacity(ni)
+    for i in 0u64..ni { to.push(i.to_u32()) }
+    // Pure GVN hash table (8-way chained via `gvn_prev`).
+    let gvn_size: u64 = if ni < 1024u64 { 512u64 } else { 2048u64 }
+    let gvn_head: Vec<u32> = std.Vec.filled(gvn_size, NONE)
+    let gvn_prev: Vec<u32> = std.Vec.filled(ni, NONE)
+    // Per-block exit memory tables.
+    let mem_out: Vec<Vec<MemEntry>> = std.Vec.filled(nb, [])
+    let changed: bool = false
+
+    for bi in 0u64..nb {
+        if bi > 0u64 && idom[bi] == NONE { continue }
+        let b_id: u32 = bi.to_u32()
+        let preds: view Vec<u32> = f.blks[bi].preds
+        let cur_mem: Vec<MemEntry> = []
+        if preds.len() == 1u64 && preds[0].to_u64() < bi {
+            cur_mem = mem_out[preds[0].to_u64()].clone()
+        } else if preds.len() == 2u64 && preds[0].to_u64() < bi && preds[1].to_u64() >= bi {
+            // Natural loop header: inherit preheader entries not clobbered by the loop body.
+            let pre: u32 = preds[0]
+            let back: u32 = preds[1]
+            if !mem_out[pre.to_u64()].is_empty() {
+                let (_, body) = opt_collect_loop(f, idom, b_id, back, 96u64)
+                if !body.is_empty() {
+                    cur_mem = mem_out[pre.to_u64()].clone()
+                    opt_filter_clobbers(f, to, body, mut cur_mem)
+                }
+            }
+        } else if preds.len() >= 2u64 && idom[bi] != NONE && idom[bi].to_u64() < bi {
+            // Diamond merge: inherit idom's memory entries not clobbered by any arm.
+            let dom: u32 = idom[bi]
+            if !mem_out[dom.to_u64()].is_empty() {
+                if opt_collect_diamond(f, idom, dom, b_id, 24u64) is .Some(arms) {
+                    cur_mem = mem_out[dom.to_u64()].clone()
+                    opt_filter_clobbers(f, to, arms, mut cur_mem)
+                }
+            }
+        }
+
+        for v in f.blks[bi].ins {
+            let vi: u64 = v.to_u64()
+            let x: Ins = f.ins[vi]
+            match x.op {
+                .Call if opt_pure_call(f, x) => continue,
+                .Store => {
+                    let sa: AddrInfo = opt_addr_info(f, x, to)
+                    let keep: Vec<MemEntry> = Vec.with_capacity(cur_mem.len() + 1u64)
+                    for e in cur_mem {
+                        if !opt_may_alias(sa, e.addr) { keep.push(e) }
+                    }
+                    cur_mem = move keep
+                    if !sa.indexed && sa.base != NONE && x.b != NONE && sa.alias_set != MEM_ANY {
+                        let sval: u32 = to[x.b.to_u64()]
+                        if cur_mem.len() >= OPT_MEM_CAP { try { let _ = cur_mem.remove(0u64)? } catch { std.NotFound { .. } => {} } }
+                        cur_mem.push(MemEntry { addr: sa, val: sval, mk: x.cc, ty: f.ins[sval.to_u64()].ty, from_store: true, blk: b_id })
+                    }
+                    continue
+                },
+                .Ask if x.cc == ASK_NARROW => {
+                    let mask: u16 = x.alias_set
+                    let keep: Vec<MemEntry> = Vec.with_capacity(cur_mem.len())
+                    for e in cur_mem {
+                        if e.addr.alias_set == MEM_IMMUT || (e.addr.alias_set & mask) == 0u16 { keep.push(e) }
+                    }
+                    cur_mem = move keep
+                    continue
+                },
+                .Fill | .Call | .Ask | .Trap => {
+                    let keep: Vec<MemEntry> = Vec.with_capacity(cur_mem.len())
+                    for e in cur_mem {
+                        if e.addr.alias_set == MEM_IMMUT { keep.push(e) }
+                    }
+                    cur_mem = move keep
+                    continue
+                },
+                .Load => {
+                    let la: AddrInfo = opt_addr_info(f, x, to)
+                    if !la.indexed && la.base != NONE {
+                        let found: u32 = NONE
+                        let idx: u64 = cur_mem.len()
+                        while idx > 0u64 {
+                            idx -= 1u64
+                            let e: MemEntry = cur_mem[idx]
+                            if opt_same_addr(la, e.addr) && opt_dom_by(idom, e.blk, b_id) {
+                                if e.from_store {
+                                    if opt_can_forward(f, e.val, e.mk, x.cc, x.ty) {
+                                        found = e.val
+                                        break
+                                    }
+                                } else if e.mk == x.cc && e.ty == x.ty {
+                                    found = e.val
+                                    break
+                                }
+                            }
+                        }
+                        if found != NONE {
+                            to[vi] = found
+                            changed = true
+                            continue
+                        }
+                        if cur_mem.len() >= OPT_MEM_CAP { try { let _ = cur_mem.remove(0u64)? } catch { std.NotFound { .. } => {} } }
+                        cur_mem.push(MemEntry { addr: la, val: v, mk: x.cc, ty: x.ty, from_store: false, blk: b_id })
+                    }
+                    continue
+                },
+                _ => {},
+            }
+
+            if !opt_is_pure_gvn(x.op) { continue }
+            let k: Ins = x
+            if k.a != NONE { k.a = to[k.a.to_u64()] }
+            if k.b != NONE { k.b = to[k.b.to_u64()] }
+            if k.c != NONE { k.c = to[k.c.to_u64()] }
+            if k.d != NONE { k.d = to[k.d.to_u64()] }
+            if opt_commutes(k.op, k.cc) && k.a != NONE && k.b != NONE && k.a > k.b {
+                let tmp: u32 = k.a
+                k.a = k.b
+                k.b = tmp
+            }
+            let bucket: u64 = opt_hash_ins(k) & (gvn_size - 1u64)
+            let cur: u32 = gvn_head[bucket]
+            let hit: u32 = NONE
+            for _ in 0u64..8u64 {
+                if cur == NONE { break }
+                let y: Ins = f.ins[cur.to_u64()]
+                if y.op == k.op && y.ty == k.ty && y.cc == k.cc && y.imm == k.imm
+                    && opt_dom_by(idom, y.blk, b_id) {
+                    let ya: u32 = if y.a == NONE { NONE } else { to[y.a.to_u64()] }
+                    let yb: u32 = if y.b == NONE { NONE } else { to[y.b.to_u64()] }
+                    let yc: u32 = if y.c == NONE { NONE } else { to[y.c.to_u64()] }
+                    let yd: u32 = if y.d == NONE { NONE } else { to[y.d.to_u64()] }
+                    if opt_commutes(y.op, y.cc) && ya != NONE && yb != NONE && ya > yb {
+                        let tmp: u32 = ya
+                        ya = yb
+                        yb = tmp
+                    }
+                    if ya == k.a && yb == k.b && yc == k.c && yd == k.d {
+                        hit = cur
+                        break
+                    }
+                }
+                cur = gvn_prev[cur.to_u64()]
+            }
+            if hit != NONE {
+                to[vi] = hit
+                changed = true
+            } else {
+                gvn_prev[vi] = gvn_head[bucket]
+                gvn_head[bucket] = v
+            }
+        }
+        mem_out[bi] = move cur_mem
+    }
+
+    if changed { opt_apply_rewrites(mut f, mut to) }
+    changed
+}
+
+/// Pass 2: Dead Store Elimination (DSE) within basic blocks and across unconditional `.Jump` chains.
+/// Eliminates a store `s1` when a subsequent store `s2` on a guaranteed path overwrites the exact
+/// same `(base, off)` with `width(s2) >= width(s1)` and no intervening load/call/ask/branch can
+/// observe `s1`.
+priv fn Ir.tier2_dse(mut f: Ir) -> bool {
+    let nb: u64 = f.blks.len()
+    let ni: u64 = f.ins.len()
+    if nb == 0u64 || ni == 0u64 || nb > OPT_MAX_BLKS || ni > OPT_MAX_INS { return false }
+    let id_to: Vec<u32> = Vec.with_capacity(ni)
+    for i in 0u64..ni { id_to.push(i.to_u32()) }
+    let changed: bool = false
+
+    for bi in 0u64..nb {
+        let ins_list: view Vec<u32> = f.blks[bi].ins
+        let n: u64 = ins_list.len()
+        if n == 0u64 { continue }
+        for idx in 0u64..n {
+            let v: u32 = ins_list[idx]
+            let s1: Ins = f.ins[v.to_u64()]
+            if s1.op != .Store || s1.alias_set == MEM_ANY || s1.alias_set == MEM_BARRIER || s1.alias_set == MEM_STATE { continue }
+            let a1: AddrInfo = opt_addr_info(f, s1, id_to)
+            if a1.indexed || a1.base == NONE { continue }
+
+            // Scan forward in the same block, then follow up to 3 unconditional `.Jump` hops.
+            let dead: bool = false
+            let blocked: bool = false
+            for j in idx + 1u64..n {
+                let w: Ins = f.ins[ins_list[j].to_u64()]
+                match w.op {
+                    .Call if opt_pure_call(f, w) => continue,
+                    .Call | .Ask | .Fill | .Trap => { blocked = true; break },
+                    .Load => {
+                        if opt_may_alias(a1, opt_addr_info(f, w, id_to)) { blocked = true; break }
+                    },
+                    .Store => {
+                        let a2: AddrInfo = opt_addr_info(f, w, id_to)
+                        if !a2.indexed && a2.base == a1.base && a2.off <= a1.off && a2.off + a2.width >= a1.off + a1.width {
+                            dead = true
+                            break
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if !dead && !blocked && f.blks[bi].t == .Jump {
+                let cur_b: u32 = f.blks[bi].s1
+                for _ in 0u64..3u64 {
+                    // Never cross a back-edge or a merge/loop-header with phis: a phi SSA id
+                    // holds a different runtime address on the next iteration.
+                    if cur_b == NONE || cur_b.to_u64() >= nb || cur_b <= bi.to_u32() || !f.blks[cur_b.to_u64()].phis.is_empty() { break }
+                    let nxt_ins: view Vec<u32> = f.blks[cur_b.to_u64()].ins
+                    for w_id in nxt_ins {
+                        let w: Ins = f.ins[w_id.to_u64()]
+                        match w.op {
+                            .Call if opt_pure_call(f, w) => continue,
+                            .Call | .Ask | .Fill | .Trap => { blocked = true; break },
+                            .Load => {
+                                if opt_may_alias(a1, opt_addr_info(f, w, id_to)) { blocked = true; break }
+                            },
+                            .Store => {
+                                let a2: AddrInfo = opt_addr_info(f, w, id_to)
+                                if !a2.indexed && a2.base == a1.base && a2.off <= a1.off && a2.off + a2.width >= a1.off + a1.width {
+                                    dead = true
+                                    break
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    if dead || blocked || f.blks[cur_b.to_u64()].t != .Jump { break }
+                    cur_b = f.blks[cur_b.to_u64()].s1
+                }
+            }
+            if dead {
+                let nop: Ins = ins(.Nop, .No)
+                nop.blk = s1.blk
+                f.ins[v.to_u64()] = nop
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+/// Pass 3: Fine-grained Loop-Invariant Load Hoisting.
+/// Hoists loop-invariant shape/proto/length/slot_ext/st loads out of natural loops even when
+/// unrelated fields are written (using exact `opt_may_alias` instead of 4-bit `MEM_FIELDS`).
+priv fn Ir.tier2_hoist_loads(mut f: Ir) -> bool {
+    let nb: u64 = f.blks.len()
+    let ni: u64 = f.ins.len()
+    if nb < 3u64 || ni == 0u64 || nb > OPT_MAX_BLKS || ni > OPT_MAX_INS { return false }
+    let idom: Vec<u32> = f.dominators()
+    let id_to: Vec<u32> = Vec.with_capacity(ni)
+    for i in 0u64..ni { id_to.push(i.to_u32()) }
+    let has_state: bool = f.ins[0].op == .ParI && f.ins[0].imm == 0i64
+
+    let loops: Vec<(u32, u32, u32, u32)> = []
+    for bi in 1u64..nb {
+        if idom[bi] == NONE || f.blks[bi].cold || f.blks[bi].preds.len() != 2u64 || f.blks[bi].phis.is_empty() { continue }
+        if f.x64 && f.blks[bi].phis.len() > 24u64 { continue }
+        let head: u32 = bi.to_u32()
+        let pre: u32 = f.blks[bi].preds[0]
+        let back: u32 = f.blks[bi].preds[1]
+        if pre == head || back == head || pre == back { continue }
+        if f.blks[pre.to_u64()].t != .Jump || f.blks[pre.to_u64()].s1 != head { continue }
+        if opt_dom_by(idom, head, pre) || !opt_dom_by(idom, head, back) { continue }
+        loops.push((f.blks[bi].depth, head, pre, back))
+    }
+    if loops.is_empty() { return false }
+    loops.sort_by({ a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } })
+
+    let any_hoisted: bool = false
+    let cap: u64 = if f.x64 { 10u64 } else { 14u64 }
+
+    for lp in loops {
+        let (_, head, pre, back) = lp
+        let (in_body, body_list) = opt_collect_loop(f, idom, head, back, 120u64)
+        if body_list.is_empty() { continue }
+        body_list.sort()
+
+        // Summarize all side effects in the loop body.
+        let has_opaque_call: bool = false
+        let narrow_mask: u16 = 0u16
+        let stores: Vec<AddrInfo> = []
+        for u in body_list {
+            for v in f.blks[u.to_u64()].ins {
+                let x: Ins = f.ins[v.to_u64()]
+                match x.op {
+                    .Call if opt_pure_call(f, x) => {},
+                    .Store => stores.push(opt_addr_info(f, x, id_to)),
+                    .Ask if x.cc == ASK_NARROW => narrow_mask |= x.alias_set,
+                    .Fill | .Call | .Ask => has_opaque_call = true,
+                    _ => {},
+                }
+            }
+        }
+
+        // Collect base pointers already proven dereferenceable before `pre`.
+        let safe_ptrs: std.Set<u32> = std.Set.new()
+        for bi in 0u64..nb {
+            if bi < in_body.len() && in_body[bi] { continue }
+            if idom[bi] == NONE || !opt_dom_by(idom, bi.to_u32(), pre) { continue }
+            for v in f.blks[bi].ins {
+                let x: Ins = f.ins[v.to_u64()]
+                if x.op == .Load && x.c == NONE && x.d == NONE && x.a != NONE && x.imm >= 0i64 && x.imm < 64i64 {
+                    let _ = safe_ptrs.insert(x.a)
+                }
+            }
+        }
+
+        let hoisted_here: u64 = 0u64
+        for u in body_list {
+            if hoisted_here >= cap { break }
+            let uu: u64 = u.to_u64()
+            // Only hoist from non-cold blocks that dominate the back-edge (guaranteed to execute).
+            if f.blks[uu].cold || !opt_dom_by(idom, u, back) { continue }
+            let uins: Vec<u32> = std.mem.take(mut f.blks[uu].ins)
+            let keep: Vec<u32> = Vec.with_capacity(uins.len())
+            for v in uins {
+                let x: Ins = f.ins[v.to_u64()]
+                let ok: bool = hoisted_here < cap && x.op == .Load && x.c == NONE && x.d == NONE && x.a != NONE
+                if ok {
+                    let deref_ok: bool = (has_state && x.a == 0u32 && x.imm >= 0i64)
+                        || (x.imm >= 0i64 && x.imm < 64i64 && safe_ptrs.contains(x.a))
+                    if !deref_ok { ok = false }
+                }
+                if ok {
+                    let ob: u32 = f.ins[x.a.to_u64()].blk
+                    if (ob.to_u64() < in_body.len() && in_body[ob.to_u64()]) || !opt_dom_by(idom, ob, pre) {
+                        ok = false
+                    }
+                }
+                if ok {
+                    if x.alias_set != MEM_IMMUT {
+                        if has_opaque_call || (narrow_mask & x.alias_set) != 0u16 {
+                            ok = false
+                        } else {
+                            let la: AddrInfo = opt_addr_info(f, x, id_to)
+                            for sa in stores {
+                                if opt_may_alias(sa, la) { ok = false; break }
+                            }
+                        }
+                    }
+                }
+                if ok {
+                    f.ins[v.to_u64()].blk = pre
+                    f.blks[pre.to_u64()].ins.push(v)
+                    hoisted_here += 1u64
+                    any_hoisted = true
+                } else {
+                    keep.push(v)
+                }
+            }
+            f.blks[uu].ins = move keep
+        }
+    }
+    any_hoisted
+}
+
+/// Entry point for the dedicated Tier-2 IR optimizer, invoked from `Ir.improve()`.
+pub fn Ir.tier2_opt(mut f: Ir) {
+    if f.tier2_gvn_mem() { f.clean() }
+    if f.tier2_dse() { f.clean() }
+    if f.tier2_hoist_loads() {
+        let _ = f.tier2_gvn_mem()
+        f.clean()
+    }
+}
