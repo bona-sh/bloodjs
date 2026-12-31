@@ -157,6 +157,7 @@ struct Site {
     compact: bool = false  // a larger compilation failed, keep using the smaller budget
     unit: u64      // index into `units`, or MAX
     wider: Wider = .No
+    promoting: Wider = .No
     off: bool
     naps: u32      // how often it was off for a while only
     put_off: u32 = 0u32   // how often there was no time to compile it
@@ -2488,10 +2489,25 @@ priv fn Driver.go(mut d: Driver, mut vm: bloodjs.Vm, si: u64, ui: u64, base: u64
     // Not where a generator waits: it goes on there by no return
     if (why == X_QUIT || why == X_CALL) && !reads {
         d.count_quit(mut vm, exit_ui, id - 1u64)
-        // Lazily recompile a hot caller once its X_CALL exit has fired >= 8 times and a target is now in ST_CODE_TAB.
+        // Lazily recompile a hot caller once its X_CALL exit has fired >= 8 times and THIS call site's target is now in ST_CODE_TAB.
         if exit_ui == ui && why == X_CALL && !d.units[ui].dead && !d.list[si].off && d.list[si].tries < 4u32
             && !d.units[ui].hot.call_pids.is_empty() && d.units[ui].hot.exits[id - 1u64].quits >= 8u32 {
-            let ready: bool = for p in d.units[ui].hot.call_pids { if d.direct_pids.contains(p) { break true } } else { false }
+            let ready: bool = false
+            if op == bloodjs.OP_CALL || op == bloodjs.OP_CALL_SPREAD || op == bloodjs.OP_CALL_UV1 {
+                let b: u64 = bloodjs.dec_b(ins)
+                let v: u64 = if op != bloodjs.OP_CALL_UV1 { vm.regs[top + b] } else {
+                    let c: u64 = vm.frames[vm.frames.len() - 1u64].closure_id.to_u64()
+                    if b < vm.closures[c].upvals.len() { vm.cells[vm.closures[c].upvals[b].to_u64()] } else { bloodjs.VAL_UNDEFINED }
+                }
+                if bloodjs.is_fn(v) && !bloodjs.is_native_fn(v) {
+                    let tpid: u64 = vm.closures[bloodjs.as_id(v).to_u64()].proto_id.to_u64()
+                    ready = d.direct_pids.contains(tpid)
+                }
+            } else if d.callees.get_view(key) is .Some(cs) {
+                for t in cs {
+                    if t.valid(vm) && d.direct_pids.contains(t.pid.to_u64()) { ready = true; break }
+                }
+            }
             if ready && (d.policy.max_units == 0u64 || d.units.len() < d.policy.max_units) {
                 d.drop_unit(mut vm, si)
             }
@@ -2501,12 +2517,14 @@ priv fn Driver.go(mut d: Driver, mut vm: bloodjs.Vm, si: u64, ui: u64, base: u64
     .None
 }
 
-/// More inlining is optional. Keep the current unit if the driver cannot
-/// build its replacement. Invalidations still drop the unit unconditionally.
-priv fn Driver.promote(mut d: Driver, mut vm: bloodjs.Vm, si: u64) needs { JitMem } {
+/// More inlining is optional. Keep the current unit alive while the promoted
+/// replacement compiles, swapping atomically on success and keeping the incumbent
+/// if compilation is refused. Invalidations still drop the unit unconditionally.
+priv fn Driver.promote(mut d: Driver, mut _vm: bloodjs.Vm, si: u64) needs { JitMem } {
     if d.units.len() >= d.policy.max_units { return }
-    d.list[si].many = true
-    d.drop_unit(mut vm, si)
+    if d.list[si].promoting is .No && !d.list[si].compact {
+        d.list[si].promoting = .Wanted
+    }
 }
 
 /// Remember one live sample of each code body, including calls through
@@ -2794,10 +2812,78 @@ priv fn Driver.widen(mut d: Driver, mut vm: bloodjs.Vm, si: u64, pid: u64, cid: 
     }
 }
 
+/// Build and atomically swap a promoted (`many = true`) replacement for site `si`
+/// while keeping the working incumbent unit executing until the replacement is ready.
+@cold
+priv fn Driver.finish_promote(mut d: Driver, mut vm: bloodjs.Vm, si: u64, pid: u64, cid: u32, base: u64, pc: u64) needs { JitMem } {
+    let old: u64 = d.list[si].unit
+    if old == std.u64.MAX || d.units[old].job != 0u64 { return }
+    if d.list[si].promoting is .Made(u) {
+        let job: u64 = d.units[u].job
+        let state: i32 = JitMem.job_state(job)
+        if d.lag > 0u64 {
+            d.units[u].polls += 1u64
+            if d.units[u].polls <= (d.lag * 5u64 + u * (d.lag + 2u64)) % (4u64 + d.lag * 3u64) { return }
+            while state == 0i32 { state = JitMem.job_state(job) }
+        }
+        if state == 0i32 { return }
+        let code: JitCode = JitCode { addr: 0u64, alloc_size: 0u64, code_bytes: 0u64 }
+        if state == 1i32 {
+            try { code = d.code.publish_job(job)? } catch { e => { if d.show { d.log.push("no promoted code from the other thread: ${error_text(e)}") } } }
+        }
+        if code.addr != 0u64 {
+            d.units[u].code = code
+            JitMem.job_drop(job)
+            d.units[u].job = 0u64
+            d.list[si].unit = u
+            d.list[si].promoting = .No
+            d.retire(old)
+            vm.jit_mark_ready(pid, pc, true)
+            d.publish_direct(mut vm, u)
+            if d.units[u].hot.self_calls {
+                let ring: Vec<u64> = if d.units[u].hot.straight { [] } else { d.units[u].hot.ring.clone() }
+                d.adopt_self(mut vm, pid, ring)
+            }
+        } else {
+            if d.show { d.tell(d.list[si].key, "PROMOTE REFUSED by the other thread: keeping incumbent") }
+            d.retire(u)
+            d.list[si].many = false
+            d.list[si].compact = true
+            d.list[si].promoting = .Refused
+        }
+        return
+    }
+    if d.units.len() >= d.policy.max_units { d.list[si].promoting = .Refused; return }
+    if vm.native_used + d.compile_stack > vm.native_stack || !d.may_compile() { return }
+    let raw_this: u64 = vm.frames[vm.frames.len() - 1u64].this_val
+    if vm.jit_needs_box_this(cid, raw_this) { return }
+    let .Some(lay) = d.lay else { return }
+    let old_many: bool = d.list[si].many
+    d.list[si].many = true
+    d.list[si].unit = std.u64.MAX
+    d.compile(mut vm, lay, si, pid, cid, vm.jit_this(cid, raw_this), base, pc)
+    let u: u64 = d.list[si].unit
+    if u == std.u64.MAX {
+        d.list[si].many = old_many
+        d.list[si].compact = true
+        d.list[si].off = false
+        d.list[si].promoting = .Refused
+        d.list[si].unit = old
+    } else if d.units[u].job != 0u64 {
+        d.list[si].promoting = .Made(u)
+        d.list[si].unit = old
+    } else {
+        d.list[si].promoting = .No
+        d.retire(old)
+    }
+}
+
 priv fn Driver.drop_unit(mut d: Driver, mut vm: bloodjs.Vm, si: u64) needs { JitMem } {
     d.retire(d.list[si].unit)
     if d.list[si].wider is .Made(u) { d.retire(u) }
     if d.list[si].wider is .Wanted | .Made(_) { d.list[si].wider = .No }
+    if d.list[si].promoting is .Made(u) { d.retire(u) }
+    if d.list[si].promoting is .Wanted | .Made(_) { d.list[si].promoting = .No }
     d.list[si].unit = std.u64.MAX
     vm.jit_mark_ready(d.list[si].pid, d.list[si].key & 0xFF_FFFFu64, false)
     vm.jit_sooner(d.list[si].pid)
@@ -3056,6 +3142,7 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
                 if d.lay is .Some(lay) { d.compile(mut vm, lay, si, pid, cid, this, base, pc) }
             }
             if d.list[si].wider is .Wanted | .Made(_) { d.widen(mut vm, si, pid, cid, base, pc) }
+            if d.list[si].promoting is .Wanted | .Made(_) { d.finish_promote(mut vm, si, pid, cid, base, pc) }
             let ui: u64 = d.list[si].unit
             if ui == std.u64.MAX { break }
             if d.units[ui].job != 0u64 && !d.collect(mut vm, si) { if d.show { d.tell_wait(key) }; if !d.list[si].off { vm.jit_later(pid, pc) }; break }
@@ -3152,11 +3239,12 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
             break
         }
         let used_baseline: bool = false
-        let want_baseline: bool = !ran_unit && (d.list[si].off || d.list[si].put_off > 0u32
+        let osr_pending: bool = !d.list[si].off && (d.list[si].put_off > 0u32
             || d.list[si].deferred > 0u32
             || (d.list[si].unit != std.u64.MAX && d.units[d.list[si].unit].job != 0u64))
+        let want_baseline: bool = !ran_unit && (d.list[si].off || osr_pending)
         if want_baseline {
-            if d.try_run_baseline(mut vm, pid, cid, base, pc)? is .Some(ret_opt) {
+            if d.try_run_baseline(mut vm, pid, cid, base, pc, osr_pending)? is .Some(ret_opt) {
                 used_baseline = true
                 if ret_opt is .Some(v) {
                     let r: Option<u64> = vm.finish_jit_ret(depth, v)?
@@ -3164,6 +3252,14 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
                     stay = false
                     again = d.after_call(vm)
                     behind = again.is_some()
+                } else if osr_pending && d.list[si].unit != std.u64.MAX
+                    && d.units[d.list[si].unit].job != 0u64
+                    && JitMem.job_state(d.units[d.list[si].unit].job) != 0i32
+                    && vm.frames[vm.frames.len() - 1u64].pc == pc {
+                    // Pending Tier-2 job finished while baseline ran its OSR slice:
+                    // immediately collect and enter the optimized unit at `pc`.
+                    again = .Some((pid, cid, base, pc))
+                    behind = false
                 }
                 if d.list[si].off && !d.baseline_off.contains(key) { vm.jit_mark_ready(pid, pc, true) }
             }
@@ -3176,7 +3272,7 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
 /// Fallback / first-tier x86-64 baseline template JIT execution when an optimizing unit
 /// was refused, gave up, or deferred compilation. Returns `.None` if baseline cannot run
 /// or is not profitable at `pc`; `.Some(ret_opt)` when baseline executed native code.
-priv fn Driver.try_run_baseline(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, cid: u32, base: u64, pc: u64) -> Option<Option<u64>> needs { JitMem } fails { bloodjs.JsError } {
+priv fn Driver.try_run_baseline(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, cid: u32, base: u64, pc: u64, osr_pending: bool) -> Option<Option<u64>> needs { JitMem } fails { bloodjs.JsError } {
     let .Some(lay) = d.lay else { return .None }
     if !lay.x64 || d.fail.at != NONE || vm.jit_never(pid) { return .None }
     if d.pool_tab == 0u64 && !d.set_up() { return .None }
@@ -3241,7 +3337,9 @@ priv fn Driver.try_run_baseline(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, cid
     d.words[ST_REC_LIMIT.to_u64() / 8u64] = rec_limit
     if uses_props || needs.room { d.memory_room(vm) }
     let most: u64 = vm.jit_step_limit()
-    d.words[ST_BUDGET.to_u64() / 8u64] = if most == 0u64 || most > std.i64.MAX.to_u64() { std.i64.MAX.to_u64() } else { if vm.prof.cpu_on { vm.profile_entered() }; most }
+    let raw_budget: u64 = if most == 0u64 || most > std.i64.MAX.to_u64() { std.i64.MAX.to_u64() } else { if vm.prof.cpu_on { vm.profile_entered() }; most }
+    let osr_limit: u64 = if osr_pending && steps_before <= std.i64.MAX.to_u64() - 256u64 { steps_before + 256u64 } else { std.i64.MAX.to_u64() }
+    d.words[ST_BUDGET.to_u64() / 8u64] = std.num.min(raw_budget, osr_limit)
     let regs_addr: u64 = JitMem.addr_of(mut vm.regs.items.slice_mut(base, base + 1u64))
     d.words[ST_REGS.to_u64() / 8u64] = regs_addr
     d.words[ST_REGS_END.to_u64() / 8u64] = regs_addr + (vm.regs.len() - base) * 8u64
@@ -3276,7 +3374,7 @@ priv fn Driver.try_run_baseline(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, cid
     let exit_code: u32 = (raw_u >> 32u64).to_u32()
     let exit_pc: u64 = raw_u & 0xFFFF_FFFFu64
     // Credit both loop backedges/direct calls (`taken`) and substantial completed straight-line bodies
-    // so call-heavy non-loopy functions stay in baseline without keeping tiny stubs enabled.
+    // (aligned with the 20-bytecode admission floor for non-loopy functions).
     let instr_work: u64 = if exit_code == BL_X64_RET {
         std.num.max(taken, if bl_code_len >= 20u64 { bl_code_len } else { 0u64 })
     } else if exit_pc > pc && exit_pc - pc >= 16u64 {
@@ -3301,7 +3399,7 @@ priv fn Driver.try_run_baseline(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, cid
     }
     if exit_code == BL_X64_RET {
         let ret_v: u64 = d.words[ST_RET.to_u64() / 8u64]
-        if most != 0u64 && vm.steps_used > d.words[ST_BUDGET.to_u64() / 8u64] { poll_unit_limits(vm)? }
+        if most != 0u64 && vm.steps_used > raw_budget { poll_unit_limits(vm)? }
         return .Some(.Some(ret_v))
     }
     let fi: u64 = vm.frames.len() - 1u64
@@ -3368,12 +3466,12 @@ priv fn Driver.try_run_baseline(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, cid
             let to: u64 = fi + o.frame.to_u64()
             if o.reg == ASK { vm.frames[to].closure_id = bloodjs.as_id(v) } else { vm.frames[to].this_val = v }
         }
-        if most != 0u64 && vm.steps_used > d.words[ST_BUDGET.to_u64() / 8u64] { poll_unit_limits(vm)? }
+        if most != 0u64 && vm.steps_used > raw_budget { poll_unit_limits(vm)? }
         return .Some(.None)
     }
     vm.frames[fi].pc = exit_pc
     if exit_code == BL_X64_BUDGET {
-        poll_unit_limits(vm)?
+        if most != 0u64 && vm.steps_used > raw_budget { poll_unit_limits(vm)? }
         return .Some(.None)
     }
     if disable || (exit_pc == pc && taken == 0u64) {
@@ -3619,6 +3717,7 @@ priv fn Driver.forget(mut d: Driver, mut vm: bloodjs.Vm) needs { JitMem } {
             let has: bool = of
             for p in d.units[u].hot.pids { if gone.contains(p) { has = true } }
             if d.list[i].wider is .Made(w) { for p in d.units[w].hot.pids { if gone.contains(p) { has = true } } }
+            if d.list[i].promoting is .Made(w) { for p in d.units[w].hot.pids { if gone.contains(p) { has = true } } }
             if has { d.drop_unit(mut vm, i); d.freed += 1u64 } else { left += 1u64 }
         }
         if of && !d.list[i].off || d.sites.lookup(d.list[i].key) == .Some(i) && of { d.sites.remove(d.list[i].key); d.list[i].off = true }
