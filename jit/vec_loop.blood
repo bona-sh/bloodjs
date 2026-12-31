@@ -378,7 +378,7 @@ pub fn Ir.vectorize_inner_loops(mut f: Ir) -> bool fails { bloodjs.JsError } {
         let vec_stores: u64 = 0u64
 
         for u in chain {
-            for v in f.blks[u.to_u64()].ins {
+            for v in f.blks[u.to_u64()].ins.clone() {
                 let x: Ins = f.at(v)
                 if x.ty == .W || x.ty == .V { body_ok = false; break }
                 // Check escaping values: only counter/reduction `next` may be used outside the loop.
@@ -987,6 +987,629 @@ pub fn Ir.vectorize_inner_loops(mut f: Ir) -> bool fails { bloodjs.JsError } {
 
         changed = true
         // Recompute dominators if another loop exists in this function
+        idom = f.dominators()
+    }
+    if f.vectorize_i32_loops()? { changed = true }
+    changed
+}
+
+/// Vectorize eligible innermost counted integer typed-array loops (`Int32Array` / `Uint32Array`)
+/// on x86-64 using 8-lane 256-bit AVX2 i32 ops (`W_I32`: `vpaddd`, `vpsubd`, `vpmulld`, bitwise,
+/// `vpslld`/`vpsrld`/`vpsrad`, and 32-byte `Load/Store(MK_W)`).
+priv fn Ir.vectorize_i32_loops(mut f: Ir) -> bool fails { bloodjs.JsError } {
+    if !f.x64 { return false }
+    let orig_blks: u64 = f.blks.len()
+    if orig_blks < 3u64 || f.ins.len() + 256u64 >= IR_MAX_INS { return false }
+    let idom: Vec<u32> = f.dominators()
+    let changed: bool = false
+
+    for bi in 1u64..orig_blks {
+        if f.ins.len() + 256u64 >= IR_MAX_INS { break }
+        if idom[bi] == NONE { continue }
+        if f.blks[bi].cold || f.blks[bi].preds.len() != 2u64 || f.blks[bi].phis.is_empty() { continue }
+        let head: u32 = bi.to_u32()
+        let p0: u32 = f.blks[bi].preds[0]
+        let p1: u32 = f.blks[bi].preds[1]
+        if p0 == head || p1 == head || p0 == p1 { continue }
+        if p0.to_u64() >= orig_blks || p1.to_u64() >= orig_blks { continue }
+        let (pre, back, pre_idx, back_idx): (u32, u32, u64, u64) =
+            if !dom_by(idom, head, p0) && dom_by(idom, head, p1) { (p0, p1, 0u64, 1u64) }
+            else if !dom_by(idom, head, p1) && dom_by(idom, head, p0) { (p1, p0, 1u64, 0u64) }
+            else { continue }
+        let pb: view Blk = f.blks[pre.to_u64()]
+        if pb.s1 == head && pb.s2 == head { continue }
+        if pb.s1 != head && pb.s2 != head { continue }
+
+        let (in_body, body_list) = collect_natural_loop(f, idom, head, back, 32u64)
+        if body_list.is_empty() { continue }
+
+        // Require a straight-line chain `head -> ... -> back` where side branches exit to cold Ret.
+        let chain: Vec<u32> = []
+        let cur: u32 = head
+        let chain_ok: bool = true
+        while chain.len() < body_list.len() {
+            chain.push(cur)
+            let cb: view Blk = f.blks[cur.to_u64()]
+            if cur != head && (cb.preds.len() != 1u64 || !cb.phis.is_empty()) { chain_ok = false; break }
+            if cur == back { break }
+            if cb.t == .Jump {
+                if cb.s1 == NONE || cb.s1 == head || cb.s1.to_u64() >= in_body.len() || !in_body[cb.s1.to_u64()] { chain_ok = false; break }
+                cur = cb.s1
+            } else if cb.t == .BrI && cb.bit == NONE && cb.s1 != cb.s2 {
+                let in1: bool = cb.s1 != NONE && cb.s1 != head && cb.s1.to_u64() < in_body.len() && in_body[cb.s1.to_u64()]
+                let in2: bool = cb.s2 != NONE && cb.s2 != head && cb.s2.to_u64() < in_body.len() && in_body[cb.s2.to_u64()]
+                if in1 == in2 { chain_ok = false; break }
+                let (next_b, out_b): (u32, u32) = if in1 { (cb.s1, cb.s2) } else { (cb.s2, cb.s1) }
+                if !f.blks[out_b.to_u64()].cold || f.blks[out_b.to_u64()].t != .Ret { chain_ok = false; break }
+                cur = next_b
+            } else {
+                chain_ok = false
+                break
+            }
+        }
+        if !chain_ok || chain.len() != body_list.len() || chain[chain.len() - 1u64] != back { continue }
+
+        let bb: view Blk = f.blks[back.to_u64()]
+        if bb.t != .BrI || bb.bit != NONE || bb.s1 == bb.s2 || (bb.s1 != head && bb.s2 != head) { continue }
+        let exit_blk: u32 = if bb.s1 == head { bb.s2 } else { bb.s1 }
+        if exit_blk == NONE || f.blks[exit_blk.to_u64()].cold || f.blks[exit_blk.to_u64()].preds.len() != 1u64 { continue }
+        let back_cc: u32 = if bb.s1 == head { bb.cc } else { bb.cc ^ 1u32 }
+        let (main_next, limit, inclusive): (u32, u32, bool) = match back_cc {
+            CC_LT => (bb.a, bb.b, false),
+            CC_LE => (bb.a, bb.b, true),
+            CC_GT => (bb.b, bb.a, false),
+            CC_GE => (bb.b, bb.a, true),
+            _ => continue,
+        }
+        if main_next == NONE || limit == NONE { continue }
+        if f.at(limit).blk.to_u64() < in_body.len() && in_body[f.at(limit).blk.to_u64()] { continue }
+
+        // Only unit-stride integer counters (no reductions in 8-lane i32 map/transform loops).
+        let counters: Vec<VCounter> = []
+        let phi_ok: bool = true
+        for p in f.blks[bi].phis {
+            let px: Ins = f.at(p)
+            let pa: view Vec<u32> = f.args[px.c.to_u64()]
+            if pa.len() != 2u64 || px.ty != .I { phi_ok = false; break }
+            let init_v: u32 = pa[pre_idx]
+            let next_v: u32 = pa[back_idx]
+            if ir_is_add_one(f, next_v, p) {
+                counters.push(VCounter { phi: p, init: init_v, next: next_v })
+            } else {
+                phi_ok = false
+                break
+            }
+        }
+        if !phi_ok || counters.is_empty() { continue }
+        let main_iv: u32 = NONE
+        for c in counters { if c.next == main_next { main_iv = c.phi } }
+        if main_iv == NONE { continue }
+
+        let nv: u64 = f.ins.len()
+        let use_out: Vec<bool> = std.Vec.filled(nv, false)
+        for ubi in 0u64..f.blks.len() {
+            if ubi < in_body.len() && in_body[ubi] { continue }
+            for p in f.blks[ubi].phis { for a in f.args[f.at(p).c.to_u64()] { if a != NONE { use_out[a.to_u64()] = true } } }
+            for iv in f.blks[ubi].ins {
+                let x: Ins = f.at(iv)
+                if x.op == .Call || x.op == .Ask {
+                    for a in f.args[x.c.to_u64()] { if a != NONE { use_out[a.to_u64()] = true } }
+                } else {
+                    for o in [x.a, x.b, x.c, x.d] { if o != NONE { use_out[o.to_u64()] = true } }
+                }
+            }
+            if f.blks[ubi].a != NONE { use_out[f.blks[ubi].a.to_u64()] = true }
+            if f.blks[ubi].b != NONE { use_out[f.blks[ubi].b.to_u64()] = true }
+        }
+
+        // Scan intermediate guards (bounds checks and ST_STEPS budget).
+        let bounds: Vec<VBound> = []
+        let steps: VSteps = VSteps { load: NONE, add: NONE, store: NONE, st: NONE, inc: 0i64, budget: NONE, budget_cc: 0u32 }
+        let guards_ok: bool = true
+        for ci in 0u64..chain.len() - 1u64 {
+            let ub: view Blk = f.blks[chain[ci].to_u64()]
+            if ub.t == .Jump { continue }
+            let next_b: u32 = chain[ci + 1u64]
+            let pass_cc: u32 = if ub.s1 == next_b { ub.cc } else { ub.cc ^ 1u32 }
+            let (b_idx, b_len): (u32, u32) = match pass_cc {
+                CC_LO => (ub.a, ub.b),
+                COND_HI => (ub.b, ub.a),
+                _ => (NONE, NONE),
+            }
+            if b_idx != NONE && b_len != NONE && !(f.at(b_len).blk.to_u64() < in_body.len() && in_body[f.at(b_len).blk.to_u64()]) {
+                let (civ, coff) = vec_resolve_idx(f, b_idx, counters, 4u32)
+                if civ != NONE {
+                    bounds.push(VBound { iv: civ, off: coff, len: b_len })
+                    continue
+                }
+            }
+            if (pass_cc == CC_LO || pass_cc == CC_LT) && ub.a != NONE && ub.b != NONE {
+                let sx: Ins = f.at(ub.a)
+                if sx.op == .Add && f.is_const_i(sx.b) && sx.a != NONE {
+                    let lx: Ins = f.at(sx.a)
+                    if lx.op == .Load && lx.cc == MK_I64 && lx.c == NONE && lx.imm == ST_STEPS && !(f.at(ub.b).blk.to_u64() < in_body.len() && in_body[f.at(ub.b).blk.to_u64()]) {
+                        steps.load = sx.a
+                        steps.add = ub.a
+                        steps.st = lx.a
+                        steps.inc = f.at(sx.b).imm
+                        steps.budget = ub.b
+                        steps.budget_cc = pass_cc
+                        continue
+                    }
+                }
+            }
+            guards_ok = false
+            break
+        }
+        if !guards_ok { continue }
+
+        // Analyze instructions in `chain` for 8-lane i32 vectorizability.
+        let mems: Vec<VMem> = []
+        let body_ok: bool = true
+        let vec_ops: u64 = 0u64
+        let vec_loads: u64 = 0u64
+        let vec_stores: u64 = 0u64
+        let kind: Vec<u8> = std.Vec.filled(nv, VK_INV)
+        for c in counters { kind[c.phi.to_u64()] = VK_IDX }
+
+        for u in chain {
+            for v in f.blks[u.to_u64()].ins.clone() {
+                let x: Ins = f.at(v)
+                if x.ty == .W || x.ty == .V { body_ok = false; break }
+                if use_out[v.to_u64()] {
+                    let is_cnt_next: bool = false
+                    for c in counters { if c.next == v { is_cnt_next = true } }
+                    if !is_cnt_next { body_ok = false; break }
+                }
+                if v == steps.load || v == steps.add { kind[v.to_u64()] = VK_SKIP; continue }
+                let is_cnt_next: bool = false
+                for c in counters { if c.next == v { is_cnt_next = true } }
+                if is_cnt_next { kind[v.to_u64()] = VK_IDX; continue }
+
+                match x.op {
+                    .Nop => { kind[v.to_u64()] = VK_SKIP },
+                    .ConstI => { kind[v.to_u64()] = VK_INV },
+                    .AddSh => {
+                        if x.a == NONE || x.b == NONE || kind[x.a.to_u64()] != VK_INV || kind[x.b.to_u64()] != VK_IDX {
+                            body_ok = false; break
+                        }
+                        kind[v.to_u64()] = VK_SKIP
+                    },
+                    .Load => {
+                        if x.cc == MK_I64 && x.c == NONE && x.imm == ST_STEPS && steps.load == NONE {
+                            steps.load = v; steps.st = x.a; kind[v.to_u64()] = VK_SKIP; continue
+                        }
+                        if !(x.cc == MK_I32 || x.cc == MK_U32) { body_ok = false; break }
+                        let (base, idx, bdisp) = vec_mem_addr(f, x, 2u32)
+                        if base == NONE || bdisp % 4i64 != 0i64 { body_ok = false; break }
+                        if f.at(base).blk.to_u64() < in_body.len() && in_body[f.at(base).blk.to_u64()] { body_ok = false; break }
+                        let (civ, coff) = vec_resolve_idx(f, idx, counters, 4u32)
+                        if civ == NONE { body_ok = false; break }
+                        let off: i64 = coff + bdisp / 4i64
+                        mems.push(VMem { ins: v, is_store: false, cc: x.cc, base, iv: civ, off, val: NONE, shift: 2u32, nan_lim: 0i64 })
+                        kind[v.to_u64()] = VK_VEC
+                        vec_loads += 1u64
+                    },
+                    .Store => {
+                        if x.cc == MK_I64 && x.c == NONE && x.imm == ST_STEPS && x.b == steps.add && x.a == steps.st {
+                            steps.store = v; kind[v.to_u64()] = VK_SKIP; continue
+                        }
+                        if !(x.cc == MK_I32 || x.cc == MK_U32) { body_ok = false; break }
+                        let (base, idx, bdisp) = vec_mem_addr(f, x, 2u32)
+                        if base == NONE || bdisp % 4i64 != 0i64 { body_ok = false; break }
+                        if f.at(base).blk.to_u64() < in_body.len() && in_body[f.at(base).blk.to_u64()] { body_ok = false; break }
+                        let (civ, coff) = vec_resolve_idx(f, idx, counters, 4u32)
+                        if civ == NONE { body_ok = false; break }
+                        let off: i64 = coff + bdisp / 4i64
+                        let sk: u8 = kind[x.b.to_u64()]
+                        if sk != VK_VEC && sk != VK_INV { body_ok = false; break }
+                        mems.push(VMem { ins: v, is_store: true, cc: x.cc, base, iv: civ, off, val: x.b, shift: 2u32, nan_lim: 0i64 })
+                        kind[v.to_u64()] = VK_VEC
+                        vec_stores += 1u64
+                    },
+                    .Add | .Sub => {
+                        if x.a == steps.load && steps.load != NONE && steps.add == NONE && f.is_const_i(x.b) {
+                            steps.add = v; steps.inc = f.at(x.b).imm; kind[v.to_u64()] = VK_SKIP; continue
+                        }
+                        if x.ty != .I { body_ok = false; break }
+                        let ka: u8 = kind[x.a.to_u64()]
+                        let kb: u8 = kind[x.b.to_u64()]
+                        if (ka == VK_IDX && kb == VK_INV) || (x.op == .Add && ka == VK_INV && kb == VK_IDX) {
+                            kind[v.to_u64()] = VK_IDX
+                        } else if (ka == VK_VEC || ka == VK_INV) && (kb == VK_VEC || kb == VK_INV) {
+                            kind[v.to_u64()] = if ka == VK_VEC || kb == VK_VEC { VK_VEC } else { VK_INV }
+                            if kind[v.to_u64()] == VK_VEC { vec_ops += 1u64 }
+                        } else {
+                            body_ok = false; break
+                        }
+                    },
+                    .Mul | .And | .Or | .Xor => {
+                        if x.ty != .I { body_ok = false; break }
+                        let ka: u8 = kind[x.a.to_u64()]
+                        let kb: u8 = kind[x.b.to_u64()]
+                        if (ka != VK_VEC && ka != VK_INV) || (kb != VK_VEC && kb != VK_INV) { body_ok = false; break }
+                        kind[v.to_u64()] = if ka == VK_VEC || kb == VK_VEC { VK_VEC } else { VK_INV }
+                        if kind[v.to_u64()] == VK_VEC { vec_ops += 1u64 }
+                    },
+                    .Lsl | .Lsr | .Asr => {
+                        if x.ty != .I || x.b == NONE || !f.is_const_i(x.b) { body_ok = false; break }
+                        let sh_k: i64 = f.at(x.b).imm
+                        if sh_k < 0i64 || sh_k >= 32i64 { body_ok = false; break }
+                        let ka: u8 = kind[x.a.to_u64()]
+                        if ka != VK_VEC && ka != VK_INV { body_ok = false; break }
+                        // Verify upper-32-bit soundness for Lsr (needs zero-extended i32) and Asr (needs sign-extended i32)
+                        if x.op == .Lsr {
+                            let ax: Ins = f.at(x.a)
+                            let zero_ext: bool = ax.op == .Uxtw || (ax.op == .Load && ax.cc == MK_U32)
+                                || (ax.op == .And && ax.b != NONE && f.is_const_i(ax.b) && (f.at(ax.b).imm.to_u64() >> 32u64) == 0u64)
+                            if !zero_ext { body_ok = false; break }
+                        } else if x.op == .Asr {
+                            let ax: Ins = f.at(x.a)
+                            let sign_ext: bool = ax.op == .Sxtw || (ax.op == .Load && ax.cc == MK_I32)
+                            if !sign_ext { body_ok = false; break }
+                        }
+                        kind[v.to_u64()] = ka
+                        if ka == VK_VEC { vec_ops += 1u64 }
+                    },
+                    .Sxtw | .Uxtw | .Not | .Neg => {
+                        if x.ty != .I { body_ok = false; break }
+                        let ka: u8 = kind[x.a.to_u64()]
+                        if ka != VK_VEC && ka != VK_INV { body_ok = false; break }
+                        kind[v.to_u64()] = ka
+                        if ka == VK_VEC && (x.op == .Not || x.op == .Neg) { vec_ops += 1u64 }
+                    },
+                    _ => { body_ok = false; break },
+                }
+            }
+            if !body_ok { break }
+        }
+        if !body_ok || vec_stores == 0u64 || (vec_loads == 0u64 && vec_ops == 0u64) { continue }
+        if steps.load != NONE && (steps.add == NONE || steps.store == NONE) { continue }
+
+        // Alias safety for 8-lane (32-byte) stride.
+        let alias_pairs: Vec<(VMem, VMem)> = []
+        let alias_ok: bool = true
+        for si in 0u64..mems.len() {
+            if !mems[si].is_store { continue }
+            let sm: VMem = mems[si]
+            for oi in 0u64..mems.len() {
+                if oi == si { continue }
+                let om: VMem = mems[oi]
+                if sm.base == om.base {
+                    if sm.iv != om.iv { alias_ok = false; break }
+                    if sm.off != om.off {
+                        let d: i64 = if sm.off > om.off { sm.off - om.off } else { om.off - sm.off }
+                        if d < 8i64 { alias_ok = false; break }
+                    }
+                } else {
+                    alias_pairs.push((sm, om))
+                }
+            }
+            if !alias_ok { break }
+        }
+        if !alias_ok || alias_pairs.len() > 8u64 { continue }
+
+        // Transform: emit 8-lane i32 AVX2 vector loop (`vec_guard -> vec_head -> vec_done -> tail_pre -> head`).
+        let pre_depth: u32 = f.blks[pre.to_u64()].depth
+        let loop_depth: u32 = f.blks[bi].depth
+        let tail_pre: u32 = f.new_blk()
+        f.blks[tail_pre.to_u64()].depth = pre_depth
+        let vec_guard: u32 = f.new_blk()
+        f.blks[vec_guard.to_u64()].depth = pre_depth
+
+        if f.blks[pre.to_u64()].s1 == head { f.blks[pre.to_u64()].s1 = vec_guard }
+        if f.blks[pre.to_u64()].s2 == head { f.blks[pre.to_u64()].s2 = vec_guard }
+        f.blks[vec_guard.to_u64()].preds.push(pre)
+
+        let main_init: u32 = NONE
+        for c in counters { if c.phi == main_iv { main_init = c.init } }
+
+        let gcur: u32 = vec_guard
+        let fail_preds: Vec<u32> = []
+        let limit_excl: u32 = limit
+        if inclusive {
+            let max_safe: u32 = vec_c(mut f, 0x7FFF_FFFF_FFFF_FFFEi64)?
+            fail_preds.push(gcur)
+            gcur = vec_guard_br(mut f, gcur, CC_LT, limit, max_safe, tail_pre, pre_depth)
+            let c1: u32 = vec_c(mut f, 1i64)?
+            limit_excl = f.append(gcur, Ins { a: limit, b: c1, ..ins(.Add, .I) })?
+        }
+        let c0: u32 = vec_c(mut f, 0i64)?
+        fail_preds.push(gcur)
+        gcur = vec_guard_br(mut f, gcur, CC_GE, main_init, c0, tail_pre, pre_depth)
+        fail_preds.push(gcur)
+        gcur = vec_guard_br(mut f, gcur, CC_LT, main_init, limit_excl, tail_pre, pre_depth)
+        let count: u32 = f.append(gcur, Ins { a: limit_excl, b: main_init, ..ins(.Sub, .I) })?
+        let c8: u32 = vec_c(mut f, 8i64)?
+        fail_preds.push(gcur)
+        gcur = vec_guard_br(mut f, gcur, CC_GE, count, c8, tail_pre, pre_depth)
+
+        for bnd in bounds {
+            let c_init: u32 = NONE
+            for c in counters { if c.phi == bnd.iv { c_init = c.init } }
+            let lo_idx: u32 = if bnd.off == 0i64 { c_init } else { let coff: u32 = vec_c(mut f, bnd.off)?; f.append(gcur, Ins { a: c_init, b: coff, ..ins(.Add, .I) })? }
+            fail_preds.push(gcur)
+            gcur = vec_guard_br(mut f, gcur, CC_GE, lo_idx, c0, tail_pre, pre_depth)
+            fail_preds.push(gcur)
+            gcur = vec_guard_br(mut f, gcur, CC_LO, lo_idx, bnd.len, tail_pre, pre_depth)
+            let avail: u32 = f.append(gcur, Ins { a: bnd.len, b: lo_idx, ..ins(.Sub, .I) })?
+            fail_preds.push(gcur)
+            gcur = vec_guard_br(mut f, gcur, CC_LS, count, avail, tail_pre, pre_depth)
+        }
+
+        for ap in alias_pairs {
+            let (sm, om) = ap
+            let s_init: u32 = NONE
+            let o_init: u32 = NONE
+            for c in counters {
+                if c.phi == sm.iv { s_init = c.init }
+                if c.phi == om.iv { o_init = c.init }
+            }
+            let s_idx0: u32 = if sm.off == 0i64 { s_init } else { let k: u32 = vec_c(mut f, sm.off)?; f.append(gcur, Ins { a: s_init, b: k, ..ins(.Add, .I) })? }
+            let o_idx0: u32 = if om.off == 0i64 { o_init } else { let k: u32 = vec_c(mut f, om.off)?; f.append(gcur, Ins { a: o_init, b: k, ..ins(.Add, .I) })? }
+            let s_lo: u32 = f.append(gcur, Ins { a: sm.base, b: s_idx0, imm: 2i64, ..ins(.AddSh, .I) })?
+            let s_hi: u32 = f.append(gcur, Ins { a: s_lo, b: count, imm: 2i64, ..ins(.AddSh, .I) })?
+            let o_lo: u32 = f.append(gcur, Ins { a: om.base, b: o_idx0, imm: 2i64, ..ins(.AddSh, .I) })?
+            let o_hi: u32 = f.append(gcur, Ins { a: o_lo, b: count, imm: 2i64, ..ins(.AddSh, .I) })?
+            let ok_blk: u32 = f.new_blk()
+            let chk2: u32 = f.new_blk()
+            f.blks[ok_blk.to_u64()].depth = pre_depth
+            f.blks[chk2.to_u64()].depth = pre_depth
+            f.blks[gcur.to_u64()].t = .BrI
+            f.blks[gcur.to_u64()].cc = CC_LS
+            f.blks[gcur.to_u64()].a = s_hi
+            f.blks[gcur.to_u64()].b = o_lo
+            f.blks[gcur.to_u64()].s1 = ok_blk
+            f.blks[gcur.to_u64()].s2 = chk2
+            f.blks[ok_blk.to_u64()].preds.push(gcur)
+            f.blks[chk2.to_u64()].preds.push(gcur)
+            fail_preds.push(chk2)
+            f.blks[chk2.to_u64()].t = .BrI
+            f.blks[chk2.to_u64()].cc = CC_LS
+            f.blks[chk2.to_u64()].a = o_hi
+            f.blks[chk2.to_u64()].b = s_lo
+            f.blks[chk2.to_u64()].s1 = ok_blk
+            f.blks[chk2.to_u64()].s2 = tail_pre
+            f.blks[ok_blk.to_u64()].preds.push(chk2)
+            f.blks[tail_pre.to_u64()].preds.push(chk2)
+            gcur = ok_blk
+        }
+
+        let c7: u32 = vec_c(mut f, 7i64)?
+        let vec_end: u32 = f.append(gcur, Ins { a: limit_excl, b: c7, ..ins(.Sub, .I) })?
+        let splats: Map<u32, u32> = Map.new()
+        let vec_head: u32 = f.new_blk()
+        f.blks[vec_head.to_u64()].depth = loop_depth
+        f.blks[gcur.to_u64()].t = .Jump
+        f.blks[gcur.to_u64()].s1 = vec_head
+        f.blks[vec_head.to_u64()].preds.push(gcur)
+
+        let orig_phis: Vec<u32> = f.blks[bi].phis.clone()
+        let vphi_map: Map<u32, u32> = Map.new()
+        let vphis: Vec<u32> = []
+        for p in orig_phis {
+            let px: Ins = f.at(p)
+            let init_v: u32 = f.args[px.c.to_u64()][pre_idx]
+            let vp: u32 = f.phi(vec_head, px.ty, [init_v])?
+            vphi_map.insert(p, vp)
+            vphis.push(vp)
+        }
+
+        let vcur: u32 = vec_head
+        let vmap: Map<u32, u32> = Map.new()
+        let dyn_fail_preds: Vec<u32> = []
+        let pending_stores: Vec<(VMem, u32)> = []
+        let const_m1: u32 = NONE
+        let const_0w: u32 = NONE
+
+        for u in chain {
+            for v in f.blks[u.to_u64()].ins.clone() {
+                if kind[v.to_u64()] != VK_VEC { continue }
+                let x: Ins = f.at(v)
+                match x.op {
+                    .Load => {
+                        let (base, idx, bdisp) = vec_mem_addr(f, x, 2u32)
+                        let (civ, coff) = vec_resolve_idx(f, idx, counters, 4u32)
+                        let off: i64 = coff + bdisp / 4i64
+                        let vp_iv: u32 = vphi_map.get(civ) ?? civ
+                        let ptr: u32 = f.append(vcur, Ins { a: base, b: vp_iv, imm: 2i64, ..ins(.AddSh, .I) })?
+                        let ld: u32 = f.append(vcur, Ins { a: ptr, cc: MK_W, imm: off * 4i64, alias_set: x.alias_set, ..ins(.Load, .W) })?
+                        vmap.insert(v, ld)
+                    },
+                    .Sxtw | .Uxtw => {
+                        let wa: u32 = if vmap.contains(x.a) { vmap.get(x.a) ?? x.a } else if splats.contains(x.a) { splats.get(x.a) ?? x.a } else {
+                            let sp: u32 = f.append(gcur, Ins { a: x.a, cc: W_I32, ..ins(.VDup, .W) })?
+                            splats.insert(x.a, sp)
+                            sp
+                        }
+                        vmap.insert(v, wa)
+                    },
+                    .Not => {
+                        let wa: u32 = if vmap.contains(x.a) { vmap.get(x.a) ?? x.a } else if splats.contains(x.a) { splats.get(x.a) ?? x.a } else {
+                            let sp: u32 = f.append(gcur, Ins { a: x.a, cc: W_I32, ..ins(.VDup, .W) })?
+                            splats.insert(x.a, sp)
+                            sp
+                        }
+                        if const_m1 == NONE { const_m1 = f.append(gcur, Ins { imm: -1i64, ..ins(.ConstV, .W) })? }
+                        let wv: u32 = f.append(vcur, Ins { a: wa, b: const_m1, ..ins(.Xor, .W) })?
+                        vmap.insert(v, wv)
+                    },
+                    .Neg => {
+                        let wa: u32 = if vmap.contains(x.a) { vmap.get(x.a) ?? x.a } else if splats.contains(x.a) { splats.get(x.a) ?? x.a } else {
+                            let sp: u32 = f.append(gcur, Ins { a: x.a, cc: W_I32, ..ins(.VDup, .W) })?
+                            splats.insert(x.a, sp)
+                            sp
+                        }
+                        if const_0w == NONE { const_0w = f.append(gcur, Ins { imm: 0i64, ..ins(.ConstV, .W) })? }
+                        let wv: u32 = f.append(vcur, Ins { a: const_0w, b: wa, cc: W_I32, ..ins(.Sub, .W) })?
+                        vmap.insert(v, wv)
+                    },
+                    .Lsl | .Lsr | .Asr => {
+                        let wa: u32 = if vmap.contains(x.a) { vmap.get(x.a) ?? x.a } else if splats.contains(x.a) { splats.get(x.a) ?? x.a } else {
+                            let sp: u32 = f.append(gcur, Ins { a: x.a, cc: W_I32, ..ins(.VDup, .W) })?
+                            splats.insert(x.a, sp)
+                            sp
+                        }
+                        let sh_k: i64 = f.at(x.b).imm & 31i64
+                        let wv: u32 = f.append(vcur, Ins { a: wa, cc: W_I32, imm: sh_k, ..ins(x.op, .W) })?
+                        vmap.insert(v, wv)
+                    },
+                    .Add | .Sub | .Mul | .And | .Or | .Xor => {
+                        let wa: u32 = if vmap.contains(x.a) { vmap.get(x.a) ?? x.a } else if splats.contains(x.a) { splats.get(x.a) ?? x.a } else {
+                            let sp: u32 = if f.is_const_i(x.a) {
+                                let w32: u64 = f.at(x.a).imm.to_u64() & 0xFFFF_FFFFu64
+                                f.append(gcur, Ins { imm: (w32 | (w32 << 32u64)).to_i64(), ..ins(.ConstV, .W) })?
+                            } else {
+                                f.append(gcur, Ins { a: x.a, cc: W_I32, ..ins(.VDup, .W) })?
+                            }
+                            splats.insert(x.a, sp)
+                            sp
+                        }
+                        let wb: u32 = if vmap.contains(x.b) { vmap.get(x.b) ?? x.b } else if splats.contains(x.b) { splats.get(x.b) ?? x.b } else {
+                            let sp: u32 = if f.is_const_i(x.b) {
+                                let w32: u64 = f.at(x.b).imm.to_u64() & 0xFFFF_FFFFu64
+                                f.append(gcur, Ins { imm: (w32 | (w32 << 32u64)).to_i64(), ..ins(.ConstV, .W) })?
+                            } else {
+                                f.append(gcur, Ins { a: x.b, cc: W_I32, ..ins(.VDup, .W) })?
+                            }
+                            splats.insert(x.b, sp)
+                            sp
+                        }
+                        let op_cc: u32 = if x.op is .Add | .Sub | .Mul { W_I32 } else { 0u32 }
+                        let wv: u32 = f.append(vcur, Ins { a: wa, b: wb, cc: op_cc, ..ins(x.op, .W) })?
+                        vmap.insert(v, wv)
+                    },
+                    .Store => {
+                        let (base, idx, bdisp) = vec_mem_addr(f, x, 2u32)
+                        let (civ, coff) = vec_resolve_idx(f, idx, counters, 4u32)
+                        let off: i64 = coff + bdisp / 4i64
+                        let wval: u32 = if vmap.contains(x.b) { vmap.get(x.b) ?? x.b } else if splats.contains(x.b) { splats.get(x.b) ?? x.b } else {
+                            let sp: u32 = if f.is_const_i(x.b) {
+                                let w32: u64 = f.at(x.b).imm.to_u64() & 0xFFFF_FFFFu64
+                                f.append(gcur, Ins { imm: (w32 | (w32 << 32u64)).to_i64(), ..ins(.ConstV, .W) })?
+                            } else {
+                                f.append(gcur, Ins { a: x.b, cc: W_I32, ..ins(.VDup, .W) })?
+                            }
+                            splats.insert(x.b, sp)
+                            sp
+                        }
+                        pending_stores.push((VMem { ins: v, is_store: true, cc: x.cc, base, iv: civ, off, val: x.b, shift: 2u32, nan_lim: 0i64 }, wval))
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        let steps_next_v: u32 = NONE
+        if steps.store != NONE {
+            let st_ld: u32 = f.append(vcur, Ins { a: steps.st, cc: MK_I64, imm: ST_STEPS, alias_set: f.at(steps.load).alias_set, ..ins(.Load, .I) })?
+            let c_inc8: u32 = vec_c(mut f, steps.inc * 8i64)?
+            steps_next_v = f.append(vcur, Ins { a: st_ld, b: c_inc8, ..ins(.Add, .I) })?
+            if steps.budget != NONE {
+                dyn_fail_preds.push(vcur)
+                vcur = vec_guard_br(mut f, vcur, steps.budget_cc, steps_next_v, steps.budget, tail_pre, loop_depth)
+            }
+        }
+
+        for ps in pending_stores {
+            let (sm, wval) = ps
+            let vp_iv: u32 = vphi_map.get(sm.iv) ?? sm.iv
+            let ptr: u32 = f.append(vcur, Ins { a: sm.base, b: vp_iv, imm: 2i64, ..ins(.AddSh, .I) })?
+            let _ = f.append(vcur, Ins { a: ptr, b: wval, cc: MK_W, imm: sm.off * 4i64, alias_set: f.at(sm.ins).alias_set, ..ins(.Store, .No) })?
+        }
+        if steps.store != NONE {
+            let _ = f.append(vcur, Ins { a: steps.st, b: steps_next_v, cc: MK_I64, imm: ST_STEPS, alias_set: f.at(steps.store).alias_set, ..ins(.Store, .No) })?
+        }
+
+        let vnext_map: Map<u32, u32> = Map.new()
+        let vnext_by_orig_next: Map<u32, u32> = Map.new()
+        for c in counters {
+            let vp: u32 = vphi_map.get(c.phi) ?? c.phi
+            let vn: u32 = f.append(vcur, Ins { a: vp, b: c8, ..ins(.Add, .I) })?
+            vnext_map.insert(c.phi, vn)
+            vnext_by_orig_next.insert(c.next, vn)
+        }
+        for pi in 0u64..orig_phis.len() {
+            let op: u32 = orig_phis[pi]
+            let vp: u32 = vphis[pi]
+            let vn: u32 = vnext_map.get(op) ?? op
+            f.args[f.at(vp).c.to_u64()].push(vn)
+        }
+        f.blks[vec_head.to_u64()].preds.push(vcur)
+
+        let vec_done: u32 = f.new_blk()
+        f.blks[vec_done.to_u64()].depth = pre_depth
+        let main_next_v: u32 = vnext_map.get(main_iv) ?? main_iv
+        f.blks[vcur.to_u64()].t = .BrI
+        f.blks[vcur.to_u64()].cc = CC_LT
+        f.blks[vcur.to_u64()].a = main_next_v
+        f.blks[vcur.to_u64()].b = vec_end
+        f.blks[vcur.to_u64()].s1 = vec_head
+        f.blks[vcur.to_u64()].s2 = vec_done
+        f.blks[vec_done.to_u64()].preds.push(vcur)
+
+        f.blks[vec_done.to_u64()].t = .BrI
+        f.blks[vec_done.to_u64()].cc = CC_LT
+        f.blks[vec_done.to_u64()].a = main_next_v
+        f.blks[vec_done.to_u64()].b = limit_excl
+        f.blks[vec_done.to_u64()].s1 = tail_pre
+        f.blks[vec_done.to_u64()].s2 = exit_blk
+        f.blks[tail_pre.to_u64()].preds.push(vec_done)
+        f.blks[exit_blk.to_u64()].preds.push(vec_done)
+
+        let tail_phis: Vec<u32> = []
+        for pi in 0u64..orig_phis.len() {
+            let op: u32 = orig_phis[pi]
+            let px: Ins = f.at(op)
+            let init_v: u32 = f.args[px.c.to_u64()][pre_idx]
+            let vp: u32 = vphis[pi]
+            let vn: u32 = vnext_map.get(op) ?? op
+            let targs: Vec<u32> = []
+            for _ in fail_preds { targs.push(init_v) }
+            for _ in dyn_fail_preds { targs.push(vp) }
+            targs.push(vn)
+            let tp: u32 = f.phi(tail_pre, px.ty, move targs)?
+            tail_phis.push(tp)
+        }
+        f.blks[tail_pre.to_u64()].t = .Jump
+        f.blks[tail_pre.to_u64()].s1 = head
+
+        f.blks[bi].preds[pre_idx] = tail_pre
+        for pi in 0u64..orig_phis.len() {
+            let op: u32 = orig_phis[pi]
+            f.args[f.at(op).c.to_u64()][pre_idx] = tail_phis[pi]
+        }
+
+        for ep in f.blks[exit_blk.to_u64()].phis {
+            let eargs: u64 = f.at(ep).c.to_u64()
+            let from_back: u32 = f.args[eargs][0]
+            let from_vec: u32 = vnext_by_orig_next.lookup(from_back) ?? from_back
+            f.args[eargs].push(from_vec)
+        }
+        for c in counters {
+            if use_out[c.next.to_u64()] {
+                let vn: u32 = vnext_map.get(c.phi) ?? c.phi
+                let ep: u32 = f.phi(exit_blk, .I, [c.next, vn])?
+                vec_rewrite_outside(mut f, in_body, c.next, ep, exit_blk)
+                let ilen: u64 = f.blks[exit_blk.to_u64()].ins.len()
+                for ii in 0u64..ilen {
+                    let iv: u64 = f.blks[exit_blk.to_u64()].ins[ii].to_u64()
+                    if f.ins[iv].op == .Call || f.ins[iv].op == .Ask {
+                        let ai: u64 = f.ins[iv].c.to_u64()
+                        for k in 0u64..f.args[ai].len() { if f.args[ai][k] == c.next { f.args[ai][k] = ep } }
+                    } else {
+                        if f.ins[iv].a == c.next { f.ins[iv].a = ep }
+                        if f.ins[iv].b == c.next { f.ins[iv].b = ep }
+                        if f.ins[iv].c == c.next { f.ins[iv].c = ep }
+                        if f.ins[iv].d == c.next { f.ins[iv].d = ep }
+                    }
+                }
+                if f.blks[exit_blk.to_u64()].a == c.next { f.blks[exit_blk.to_u64()].a = ep }
+                if f.blks[exit_blk.to_u64()].b == c.next { f.blks[exit_blk.to_u64()].b = ep }
+            }
+        }
+
+        changed = true
         idom = f.dominators()
     }
     changed
