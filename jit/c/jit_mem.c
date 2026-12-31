@@ -842,6 +842,8 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_TAG_BIG       0xFFFF000200000000ULL
 #define BJS_TA_MAP_TOP    0xFFFE0006ULL
 #define BJS_TA_SET_TOP    0xFFFE0007ULL
+#define BJS_TA_SYMBOL_TOP 0xFFFE000EULL
+#define BJS_OBJ_HOST_ALL  33u
 #define BJS_GC_DIRTY      3u
 
 // State word indices matching jit/hot.blood
@@ -1180,7 +1182,8 @@ static uint64_t bjs_jit_truth(uint64_t state, uint64_t v) {
 
 uint64_t bjs_jit_truth_at(void) { return (uint64_t)(uintptr_t)bjs_jit_truth; }
 
-// Polymorphic primitive comparison. Modes 0, 1, 2 are ===, <, <=.
+// Polymorphic primitive comparison. Modes 0, 1, 2 are ===, <, <=; mode 3 is ==
+// for same-type primitives, objects, and nullish (coercing pairs return TDZ).
 // Relational comparisons needing conversion and heap BigInts stay in the VM.
 static uint64_t bjs_jit_compare(uint64_t state, uint64_t a, uint64_t b, uint64_t mode) {
     int ax = (a >> 32) == (BJS_TAG_INT >> 32);
@@ -1196,6 +1199,17 @@ static uint64_t bjs_jit_compare(uint64_t state, uint64_t a, uint64_t b, uint64_t
         return yes ? BJS_VAL_TRUE : BJS_VAL_FALSE;
     }
     if ((a >> 32) == (BJS_TAG_STR >> 32) && (b >> 32) == (BJS_TAG_STR >> 32)) {
+        if (mode == 0 || mode == 3) {
+            if (a == b) return BJS_VAL_TRUE;
+            const uint64_t *st = (const uint64_t *)(uintptr_t)state;
+            uint64_t aid = a & 0xFFFFFFFFULL;
+            uint64_t bid = b & 0xFFFFFFFFULL;
+            uint64_t in = st[BJS_ST_INTERNED_N];
+            if (aid < in && bid < in) {
+                const uint8_t *interned = (const uint8_t *)(uintptr_t)st[BJS_ST_INTERNED];
+                if (interned && interned[aid] && interned[bid]) return BJS_VAL_FALSE;
+            }
+        }
         int64_t cmp = bjs_jit_str_cmp(state, a, b);
         if (cmp > 1) {
             // The slow path refreshes both entries before resuming.
@@ -1206,9 +1220,29 @@ static uint64_t bjs_jit_compare(uint64_t state, uint64_t a, uint64_t b, uint64_t
         return yes ? BJS_VAL_TRUE : BJS_VAL_FALSE;
     }
     if (mode == 3) {
-        int a_nullish = (a & ~1ULL) == BJS_TAG_PRIM;
-        int b_nullish = (b & ~1ULL) == BJS_TAG_PRIM;
-        if (a_nullish || b_nullish) return (a_nullish && b_nullish) ? BJS_VAL_TRUE : BJS_VAL_FALSE;
+        int anil = (a & ~UINT64_C(1)) == BJS_TAG_PRIM;
+        int bnil = (b & ~UINT64_C(1)) == BJS_TAG_PRIM;
+        if (anil || bnil) {
+            if (anil && bnil) return BJS_VAL_TRUE;
+            uint64_t other = anil ? b : a;
+            if ((other >> 32) == (BJS_TAG_OBJ >> 32)) {
+                const uint64_t *st = (const uint64_t *)(uintptr_t)state;
+                uint64_t oid = other & 0xFFFFFFFFULL;
+                if (!st[BJS_ST_OBJS] || oid >= st[BJS_ST_OBJS_N] || !st[BJS_ST_LAY_OBJ_SIZE]) return BJS_VAL_TDZ;
+                uintptr_t obj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)(oid * st[BJS_ST_LAY_OBJ_SIZE]);
+                if (*(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_KIND]) == BJS_OBJ_HOST_ALL) return BJS_VAL_TRUE;
+            }
+            return BJS_VAL_FALSE;
+        }
+        if ((a - BJS_VAL_FALSE) < 2 && (b - BJS_VAL_FALSE) < 2) {
+            return a == b ? BJS_VAL_TRUE : BJS_VAL_FALSE;
+        }
+        int asym = (a >> 32) == BJS_TA_SYMBOL_TOP;
+        int bsym = (b >> 32) == BJS_TA_SYMBOL_TOP;
+        if (asym && bsym) return a == b ? BJS_VAL_TRUE : BJS_VAL_FALSE;
+        int aobj = !asym && (a - BJS_TAG_OBJ) < (BJS_TAG_BIG - BJS_TAG_OBJ);
+        int bobj = !bsym && (b - BJS_TAG_OBJ) < (BJS_TAG_BIG - BJS_TAG_OBJ);
+        if (aobj && bobj) return a == b ? BJS_VAL_TRUE : BJS_VAL_FALSE;
         return BJS_VAL_TDZ;
     }
     if (mode != 0) {
