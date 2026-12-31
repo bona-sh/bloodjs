@@ -309,10 +309,11 @@ uint64_t bjs_jit_slab_create(uint64_t cap) {
 uint64_t bjs_jit_slab_emit(uint64_t handle, const uint8_t *src, size_t len) {
     if (handle == 0 || src == NULL || len == 0) return 0;
     BjsSlab *s = (BjsSlab *)(uintptr_t)handle;
+    if (len > s->cap) return 0;
     // Preserve 64-byte alignment so per-unit loop header alignment (32B on x86-64)
     // and op-cache line placement do not depend on publication order.
     size_t aligned = (len + 63u) & ~(size_t)63u;
-    if (s->used + aligned > s->cap) return 0;
+    if (aligned < len || s->used + aligned > s->cap) return 0;
     size_t off = s->used;
     if (bjs_slab_write(s, off, src, len) != 0) return 0;
     s->used = off + aligned;
