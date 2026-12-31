@@ -543,16 +543,39 @@ await test("saving and restoring twice gives the same bytes, and toBytes returns
   assert.deepEqual(sb.step([ok(sb.pendingCalls[0])]).value, { a: [1.5, "x"] });
 });
 
-await test("a snapshot in another format version is refused", async () => {
+await test("snapshot v13 keeps constant array templates across a host call", async () => {
+  const elements = Array.from({ length: 600 }, (_, i) => i).join(",");
+  const sb = await start(`
+    function make() { return [${elements}]; }
+    const first = make();
+    first[0] = -1;
+    const index = await f();
+    const next = make();
+    return [first[0], next[0], next[index], next.length];
+  `);
+  const [call] = sb.pendingCalls;
+  const bytes = sb.toBytes();
+  assert.equal(new DataView(bytes.buffer, bytes.byteOffset).getUint32(4, true), 13);
+  const restored = await Sandbox.fromBytes(bytes);
+  const result = restored.step([ok(call, 599)]);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(result.value, [-1, 0, 599, 600]);
+});
+
+await test("snapshots without array templates still resume as v12; unsupported versions are refused", async () => {
   const sb = await Sandbox.start("return await host.f(1)", { namespaces: { host: [["f", 1]] } });
   const bytes = sb.toBytes();
-  assert.equal(bytes[4], 12);
+  const header = new DataView(bytes.buffer, bytes.byteOffset);
+  assert.equal(header.getUint32(4, true), 13);
   const [call] = sb.pendingCalls;
-  for (const old of [3, 5]) { // what 0.3.0 and 0.4.0 wrote
-    bytes[4] = old;
-    const done = (await Sandbox.fromBytes(bytes)).step([{ promiseId: call.promiseId, ok: true, value: 1 }]);
+  // A snapshot with no constant array templates has the same payload in both versions.
+  header.setUint32(4, 12, true);
+  assert.equal((await Sandbox.fromBytes(bytes)).step([ok(call, 42)]).value, 42);
+  for (const version of [3, 5, 7, 14]) {
+    header.setUint32(4, version, true);
+    const done = (await Sandbox.fromBytes(bytes)).step([ok(call, 1)]);
     assert.equal(done.ok, false);
-    assert.match(done.error, new RegExp(`unsupported snapshot version ${old}`));
+    assert.match(done.error, new RegExp(`unsupported snapshot version ${version}`));
   }
 });
 
