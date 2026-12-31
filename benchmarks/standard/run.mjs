@@ -600,15 +600,17 @@ BenchmarkSuite.RunSuites({
       const scores = new Map();
       const errors = new Map();
       if (out.ok) {
-        for (const line of out.stdout.split("\n")) {
-          const rm = line.match(/^OCTANE_RESULT\s+(\S+)\s+(\S+)\s*$/);
+        for (const line of out.stdout.split(/\r?\n/)) {
+          const rm = line.match(/^OCTANE_RESULT\s+(\S+)(?:\s+(.*))?$/);
           if (rm) {
-            const score = Number(rm[2]);
-            if (Number.isFinite(score) && score > 0) scores.set(rm[1], score);
-            else errors.set(rm[1], `invalid score: ${rm[2]}`);
+            const [, name, raw = ""] = rm;
+            const score = Number(raw);
+            if (scores.has(name)) errors.set(name, "duplicate score");
+            else if (Number.isFinite(score) && score > 0) scores.set(name, score);
+            else errors.set(name, `invalid score: ${raw}`);
           }
-          const em = line.match(/^OCTANE_ERROR\s+(\S+)\s+(.+)/);
-          if (em) errors.set(em[1], em[2]);
+          const em = line.match(/^OCTANE_ERROR\s+(\S+)(?:\s+(.*))?$/);
+          if (em) errors.set(em[1], em[2] || "benchmark error");
         }
       }
       perEngine[eng.id] = { ok: out.ok, error: out.error, scores, errors, stderr: out.stderr };
@@ -627,9 +629,13 @@ BenchmarkSuite.RunSuites({
     }
   }
 
-  return reportSuite("octane", "Octane 2.0 (score, higher is better)", engines, {
+  const report = reportSuite("octane", "Octane 2.0 (score, higher is better)", engines, {
     metric: "score", higherIsBetter: true, results,
   });
+  // Keep paired subset statistics useful for diagnosis, and give comparisons
+  // of entire runs an unambiguous field that excludes smoke and partial data.
+  report.fullSuiteGeomean = !opts.smoke && report.geomean.count === 17 ? report.geomean : null;
+  return report;
 }
 
 // ---------------------------------------------------------------------------

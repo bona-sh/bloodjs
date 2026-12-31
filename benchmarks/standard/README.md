@@ -52,6 +52,8 @@ External repositories and npm bundles are cached under `.cache/standard-benchmar
 
 Each geometric mean includes only workloads with valid results on both engines. Its `count` and the number of `results` give the coverage. In a BloodJS-only run, the mean includes all successful BloodJS results and both comparison fields are `null`. A partial mean describes only the completed subset. Compare revisions over the same workloads with matching settings and hardware. Kraken requires every pass for each workload and reports a complete total only when all workloads finish.
 
+For whole-suite Octane comparisons, use `suites.octane.fullSuiteGeomean` in the JSON report. It contains the geometric mean of the 17 reported scores only when every selected engine produced all 17 scores exactly once. It is `null` for smoke runs, subsets and incomplete runs. `suites.octane.geomean` still reports the successful subset with its count.
+
 The runner saves the requested JSON before exiting with status 1 for missing scores, invalid samples, failed processes, timeouts or an empty selection. Individual rows retain error messages, timing samples and any requested JIT diagnostics. Use `--smoke` for correctness checks and run without diagnostics for timing.
 
 ### Options

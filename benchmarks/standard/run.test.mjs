@@ -15,7 +15,11 @@ function run(t, args, engine, octaneBase = "") {
   copyFileSync(new URL("./run.mjs", import.meta.url), runner);
   const cache = join(dir, ".cache/standard-benchmarks");
   for (const [file, content = ""] of [
-    ["octane/base.js", octaneBase], ["octane/splay.js"],
+    ["octane/base.js", octaneBase],
+    ...["richards", "deltablue", "crypto", "raytrace", "earley-boyer", "regexp", "splay",
+        "navier-stokes", "pdfjs", "mandreel", "gbemu-part1", "gbemu-part2", "code-load",
+        "box2d", "zlib", "zlib-data", "typescript", "typescript-input", "typescript-compiler"]
+      .map((name) => [`octane/${name}.js`]),
     ["kraken/kraken-1.1/LIST", "fast\nslow\n"],
     ["kraken/kraken-1.1/fast-data.js"], ["kraken/kraken-1.1/fast.js"],
     ["kraken/kraken-1.1/slow-data.js"], ["kraken/kraken-1.1/slow.js"],
@@ -51,7 +55,57 @@ test("Octane reports speed from scores and retains explanations for both subtest
   const { results, geomean } = r.suites.octane;
   assert.deepEqual(results.map((x) => x.speedPercent), [200, 50]);
   assert.equal(geomean.speedPercent, 100);
+  assert.equal(r.suites.octane.fullSuiteGeomean, null);
   for (const row of results) assert.equal(row.jitExplain, "diagnostic for Splay");
+});
+
+test("Octane accepts exactly one valid score per subtest and keeps paired coverage", (t) => {
+  for (const [bad, reason] of [
+    ["OCTANE_RESULT Splay 10\\nOCTANE_RESULT Splay 50", /duplicate/],
+    ["OCTANE_RESULT Splay 10\\nOCTANE_ERROR Splay wrong result", /wrong result/],
+    ["OCTANE_RESULT Splay NaN", /invalid/],
+    ["OCTANE_RESULT Splay 0", /invalid/],
+    ["", /missing/],
+  ]) {
+    const r = run(t, ["--suite", "octane", "--filter", "splay"], `
+      console.log(blood ? "${bad}" : "OCTANE_RESULT Splay 20");
+      console.log("OCTANE_RESULT SplayLatency " + (blood ? 10 : 20));
+    `);
+    assert.equal(r.status, 1, r.stderr);
+    const { results: [score], geomean, fullSuiteGeomean } = r.suites.octane;
+    assert.equal(score.bloodjs, null);
+    assert.match(score.bloodjsError, reason);
+    assert.equal(score.d8, 20);
+    assert.equal(geomean.count, 1);
+    assert.equal(geomean.speedPercent, 50);
+    assert.equal(fullSuiteGeomean, null);
+    assert.match(r.stdout, /1\/2/);
+  }
+});
+
+test("Octane publishes a full-suite mean only for all 17 measured scores", (t) => {
+  const engine = `
+    const id = require("node:path").basename(file, ".js").slice("octane-".length);
+    const names = ["Richards", "DeltaBlue", "Crypto", "RayTrace", "EarleyBoyer", "RegExp",
+      "Splay", "NavierStokes", "PdfJS", "Mandreel", "Gameboy", "CodeLoad", "Box2D", "zlib", "Typescript"];
+    const name = id === "gbemu" ? "Gameboy" : names.find(n => n.toLowerCase() === id.replace("-", ""));
+    console.log("OCTANE_RESULT " + name + " 100");
+    if (name === "Splay" || name === "Mandreel") console.log("OCTANE_RESULT " + name + "Latency 100");
+  `;
+  const r = run(t, ["--suite", "octane", "--no-d8"], engine);
+  assert.equal(r.status, 0, r.stderr);
+  const mean = r.suites.octane.fullSuiteGeomean;
+  assert.equal(mean.count, 17);
+  assert.equal(Math.round(mean.bloodjs), 100);
+  assert.equal(mean.d8, null);
+  const smoke = run(t, ["--suite", "octane", "--smoke"], engine);
+  assert.equal(smoke.status, 0, smoke.stderr);
+  assert.equal(smoke.suites.octane.fullSuiteGeomean, null);
+  const failed = run(t, ["--suite", "octane", "--no-d8"],
+    `if (file.endsWith("box2d.js")) process.exit(1);\n${engine}`);
+  assert.equal(failed.status, 1);
+  assert.equal(failed.suites.octane.geomean.count, 16);
+  assert.equal(failed.suites.octane.fullSuiteGeomean, null);
 });
 
 test("Octane smoke runs each benchmark once and records its latency result", (t) => {
