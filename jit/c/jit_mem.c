@@ -1306,6 +1306,50 @@ static uint64_t bjs_jit_cursor_next(uint64_t st_ptr) {
 }
 uint64_t bjs_jit_cursor_next_at(void) { return (uint64_t)(uintptr_t)bjs_jit_cursor_next; }
 
+// For the walk of `forEach` over a Map or Set, which goes by the numbers of the entries: see `Vm.table_entry_at`. `what` 0:
+// the number of the first entry from number `from` on that is not deleted, or -1; 1 and 2: key and value of entry `from`.
+// It only reads the table. Generated code comes here for holes, the end and compacted tables. TDZ: the VM has to look.
+static uint64_t bjs_jit_table_entry(uint64_t st_ptr, uint64_t tab, uint64_t from, uint64_t what) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    int set = (tab >> 32) == BJS_TA_SET_TOP;
+    if (!set && (tab >> 32) != BJS_TA_MAP_TOP) return BJS_VAL_TDZ;
+    const uint64_t *lay = st + (set ? BJS_ST_SETS : BJS_ST_LAY_MAP);
+    const uint64_t *o = set ? lay + 8 : st + BJS_ST_MAP_ORDER;
+    uint64_t id = (uint32_t)tab;
+    if (id >= (set ? lay[18] : st[BJS_ST_MAPS_N])) return BJS_VAL_TDZ;
+    uintptr_t m = (set ? lay[17] : st[BJS_ST_MAPS]) + id * lay[0];
+    const uint64_t *keys = *(const uint64_t **)bjs_map_field(m, o[0]);
+    uint64_t n = *bjs_map_field(m, o[1]);
+    uint64_t first = *bjs_map_field(m, set ? o[4] : o[15]);
+    const uint64_t *seqs = *bjs_map_field(m, o[7]) ? *(const uint64_t **)bjs_map_field(m, o[6]) : NULL;
+    uint64_t p = 0;
+    if (seqs) {
+        // Most often it is the entry that was asked for last, or the one behind it. Only a place to look at first: the
+        // table may be another one now
+        uint64_t hi = n, h = st[BJS_ST_MAP_ORDER + 16];
+        if (h < n && seqs[h] < from) h++;
+        if (h < n && seqs[h] >= from && (h == 0 || seqs[h - 1] < from)) p = hi = h;
+        while (p < hi) {
+            uint64_t mid = (p + hi) / 2;
+            if (seqs[mid] < from) p = mid + 1; else hi = mid;
+        }
+    } else if (from > first) p = from - first < n ? from - first : n;
+    st[BJS_ST_MAP_ORDER + 16] = p;
+    if (what) {
+        if (p >= n) return BJS_VAL_TDZ;
+        return what == 1 || set ? keys[p] : (*(const uint64_t **)bjs_map_field(m, lay[4]))[p];
+    }
+    // A long way over holes is work that the VM counts
+    uint64_t stop = n;
+    if (st[BJS_ST_BUDGET] != (uint64_t)INT64_MAX && stop - p > 64) stop = p + 64;
+    while (p < stop && keys[p] == BJS_VAL_TDZ) p++;
+    if (p >= n) return BJS_TAG_INT | (uint32_t)-1;
+    if (keys[p] == BJS_VAL_TDZ) return BJS_VAL_TDZ;
+    uint64_t seq = seqs ? seqs[p] : first + p;
+    return seq < INT32_MAX ? BJS_TAG_INT | seq : BJS_VAL_TDZ;
+}
+uint64_t bjs_jit_table_entry_at(void) { return (uint64_t)(uintptr_t)bjs_jit_table_entry; }
+
 static uint64_t bjs_jit_set_add(uint64_t st_ptr, uint64_t tab, uint64_t key) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     const uint64_t *lay = st + BJS_ST_SETS;
