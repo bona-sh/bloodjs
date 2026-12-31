@@ -1736,8 +1736,13 @@ static _Thread_local uint64_t *tls_fields = NULL;
 static _Thread_local uint64_t tls_fields_gen = 0;
 
 static inline uint64_t bjs_cached_slot(uint64_t *st, uintptr_t sh, uint32_t sid, uint64_t kid) {
-    if (*(const uint32_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_OWNER]) != UINT32_MAX)
+    if (*(const uint32_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_OWNER]) != UINT32_MAX) {
+        // Owned shapes never enter the chain cache. Defer wide reads,
+        // method lookups and writes to the VM before any side effect.
+        if (st[BJS_ST_BUDGET] != (uint64_t)INT64_MAX &&
+            *(const uint64_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEN]) > 256ULL) return UINT64_MAX;
         return bjs_find_shape_slot(st, sh, kid);
+    }
     uint64_t *tab = tls_fields;
     uint64_t cur_gen = st[BJS_ST_FIELDS];
     if (__builtin_expect(tab == NULL, 0)) {
