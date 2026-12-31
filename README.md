@@ -6,14 +6,14 @@
 
 **A fast, embeddable JavaScript engine — an alternative to V8 and QuickJS with a resumable sandbox, a native JIT for ARM64 and x86-64, and an ahead-of-time compiler.**
 
-BloodJS passes **99.5% of Test262** (filtered; **94.5%** language & built-ins, **87.9%** all 50,572 files) — ahead of QuickJS-NG on all three sets — while beating QuickJS-NG in interpreter mode and matching or beating V8 with its native JIT:
+BloodJS passes **99.5% of Test262** (filtered; **94.5%** language & built-ins, **87.9%** all 50,572 files) — ahead of QuickJS-NG on all three sets — and on average faster than QuickJS-NG in interpreter mode and than V8 with its native JIT:
 
 | Tier | Baseline | Result (Linux x86-64, 28 ordinary programs) |
 |---|---|---|
-| **JIT** (native, 20 / 1,000 warmups) | V8 15.8 (`d8`) | **1.58× faster** (`0.63×`) / **1.44× faster** (`0.69×`) — 27/28 ≤ 1.45× |
+| **JIT** (native, 20 / 1,000 warmups) | V8 15.8 (`d8`) | **1.46× faster** (`0.69×`, 21/28 won) / **1.38× faster** (`0.73×`, 19/28 won) on average; slowest `linked_list` `2.78×` / `binary_trees` `2.42×` |
 | **AOT** (`--aot-program`, fresh / warm) | V8 15.8 (`d8`) | **8.53× faster** (`0.12×`, 28/28 fresh) / **2.78× faster** (`0.36×`, 27/27 warm) |
 | **AOT** (`--aot-program`, fresh process) | Static Hermes | **4.86× faster** (`0.21×`, 28/28 won, start to exit) |
-| **VM** (`--jitless`, no JIT) | QuickJS-NG 0.19 | **1.90× faster** (28/28 ordinary) · **4.77× faster** (19/19 game workloads) |
+| **VM** (`--jitless`, no JIT) | QuickJS-NG 0.19 | **1.68–1.84× faster** on average (24–26/28 ordinary) · **4.77× faster** (19/19 game workloads) |
 | **Test262** | QuickJS-NG 0.18 | **99.5%** filtered / **94.5%** core / **87.9%** all (ahead on all 3) |
 
 See [Benchmarks](#benchmarks) and [Compared with QuickJS and Psychoscript](#compared-with-quickjs-and-psychoscript) for methodology, caveats, and full tables.
@@ -227,17 +227,17 @@ Separate whole-library probes remain **0/3** (Acorn and Marked clear the size ga
 
 ### 28 ordinary programs vs. V8 15.8 and QuickJS-NG 0.19
 
-The JIT and VM measurements used Linux x86-64 machines (4 cores of an AMD EPYC). The engines ran the same programs and matched V8’s results. JIT ratios below 1 mean less time than standalone `d8` 15.8.62.
+The JIT and VM rows are from 31 December 2026 (`79a099dc`, Linux x86-64), each with the machine to itself. The JIT was timed on an Intel Core i9-13980HX, the VM on that one and on 4 cores of an AMD EPYC. In the runs on the i9, every JIT result matched V8’s and every VM and QuickJS-NG result Node’s. JIT ratios below 1 mean less time than standalone `d8` 15.8.62.
 
 | BloodJS tier | Baseline | Geometric mean | Programs won | Notes |
 |---|---|---:|---:|---|
 | **AOT** (`--aot-program`, fresh process) | V8 15.8 (`d8`) | **0.12×** (**8.53× faster**) | **28 / 28** | 7 rotating paired rounds (`63105cc8`, start to exit; `0.66–1.82 ms` vs. `6.95–13.49 ms`) |
 | **AOT** (`--aot-program`, warm steady-state) | V8 15.8 (`d8`) | **0.36×** (**2.78× faster**) | **27 / 27** | 7 rotating paired rounds (`63105cc8`, 100 warmups + 200 calls, excl. constant-folded `destructure_spread`; **0.37×** if capped at 1×) |
-| **JIT** (units on, 20 warmups) | V8 15.8 (`d8`) | **0.63×** (**1.58× faster**) | **19–21 / 28** | 3 rounds × 21 samples (`6b035205`, 9.0× vs `--jitless`); **0.73×** if `destructure_spread` (0.02×) is capped at 1×; **27 of 28 ≤ 1.36×** (only `linked_list` 2.47× >1.5×) |
-| **JIT** (units on, 1,000 warmups) | V8 15.8 (`d8`) | **0.69×** (**1.44× faster**) | **14–16 / 28** | 3 rounds × 21 samples (`6b035205`, 10.0× vs `--jitless`); **0.80×** if `destructure_spread` is capped at 1×; **27 of 28 ≤ 1.45×** (only `linked_list` 2.71× >1.5×) |
-| **VM** (`--jitless`, no JIT) | QuickJS-NG 0.19.0 | **1.90× faster** | **28 / 28** | 36 paired rounds (`dd220ab`, 95% CI 1.87–1.91×); closest: `spectral_norm` (1.03×), `classes` (1.14×), and `dictionary` (1.15×) |
+| **JIT** (units on, 20 warmups) | V8 15.8 (`d8`) | **0.69×** (**1.46× faster**) | **21 / 28** | 7 rotating paired rounds × 21 samples, rounds `0.62–0.80×`; **0.77×** if `destructure_spread` (0.04×) is capped at 1×; slowest: `linked_list` 2.78×, `mandelbrot` 1.52×, `binary_trees` 1.22× |
+| **JIT** (units on, 1,000 warmups) | V8 15.8 (`d8`) | **0.73×** (**1.38× faster**) | **19 / 28** | 5 rotating paired rounds × 21 samples, rounds `0.73–0.77×`; **0.83×** if `destructure_spread` (0.03×) is capped at 1×; slowest: `binary_trees` 2.42×, `linked_list` 2.11×, `expression_parser` 1.36× |
+| **VM** (`--jitless`, no JIT) | QuickJS-NG 0.19.0 | **1.68–1.84× faster** | **24–26 / 28** | Fastest of 5 runs on the i9 (1.68×, 26 won) and of 9 on the EPYC (the same build twice: 1.79× and 1.84×, 24 and 26 won). Behind or level: `spectral_norm` (0.84–0.96×), `object_dictionary` (0.92–1.00×) and `classes_and_methods` (0.79–1.04×) |
 
-- **Caveats for the JIT:** whole-function compilation is on by default on ARM64 and Linux x86-64 (AVX2/BMI1/BMI2/FMA/LZCNT), but only without a step budget (`--unlimited` on the CLI). The timings here do not cover step-limited runs. Only `linked_list` (2.47× at 20 warmups, 2.71× at 1,000 warmups) remains above 1.5× of V8 15.8.
+- **Caveats for the JIT:** whole-function compilation is on by default on ARM64 and Linux x86-64 (AVX2/BMI1/BMI2/FMA/LZCNT), but only without a step budget (`--unlimited` on the CLI). The timings here do not cover step-limited runs. `linked_list` takes 2.78× of V8 15.8’s time at 20 warmups and 2.11× at 1,000, and `binary_trees` 2.42× at 1,000. Single programs vary by up to 1.7× between two runs of the same build at 20 warmups, so read the averages.
 - **VM startup:** deferred compilation for plain and arrow functions in uncached scripts cut jitless startup time by **24.5%** on Vue (13.1 → 9.9 ms) and **25.7%** on ReactDOM (13.6 → 10.1 ms) on Linux x86-64 (`e833e50`, 60 paired rounds).
 
 ### Game workloads
@@ -257,12 +257,12 @@ BloodJS offers snapshots, a native JIT, ahead-of-time compilation, and higher Te
 
 ### vs. QuickJS-NG
 
-Measured on Linux x86-64 machines (4 AMD EPYC cores) unless a row says otherwise — the 28 ordinary programs on 29 December 2026 (`dd220ab`), and the remaining rows on 30 December 2026 (`63105cc8`, `bloodjs` 0.7.1) against QuickJS-NG 0.19.0 and QuickJS-WASI 3.12.0. [`benchmarks/`](benchmarks/) has the rows and the scripts:
+Measured on Linux x86-64 machines (4 AMD EPYC cores) unless a row says otherwise — the 28 ordinary programs on 31 December 2026 (`79a099dc`, also on an Intel Core i9-13980HX), and the remaining rows on 30 December 2026 (`63105cc8`, `bloodjs` 0.7.1) against QuickJS-NG 0.19.0 and QuickJS-WASI 3.12.0. [`benchmarks/`](benchmarks/) has the rows and the scripts:
 
 | | BloodJS | QuickJS-NG |
 |---|---:|---:|
 | Speed on 19 game and number workloads, no JIT | **4.77× faster** (19/19 won) | 1× |
-| Speed on 28 ordinary programs, no JIT | **1.90× faster** (28/28 won) | 1× |
+| Speed on 28 ordinary programs, no JIT | **1.68–1.84× faster** (24–26/28 won) | 1× |
 | The same on a Mac (M4 Max, `63105cc8`) | **1.89× faster** (28/28 won) | 1× |
 | Speed on [one big program](benchmarks/README.md#a-big-program) of many small functions, no JIT | **1.16× faster** | 1× |
 | Cold start, whole process | 4.0 ms | **2.7 ms** |
@@ -272,7 +272,7 @@ Measured on Linux x86-64 machines (4 AMD EPYC cores) unless a row says otherwise
 | Native command, stripped | 13.3 MB | **1.8 MB** |
 | Wasm module (BloodJS 0.7.1) | 6.54 MB (2.35 MB gzipped) | **0.68 MB** (QuickJS-WASI 3.12.0) |
 
-How much faster depends on the program. The first 19 are the ones that the engine was tuned on most. The [ordinary programs](benchmarks/README.md#ordinary-programs) are parsers, sorting, maps, classes and strings, and we have sped up slow spots in them too, so expect less on your own code. On Linux x86-64 against QuickJS-NG 0.19.0, BloodJS VM (`--jitless`) now wins all 28 of 28 in every paired round; the closest cases are `spectral_norm` (1.03×), `classes` (1.14×), and `dictionary` (1.15×).
+How much faster depends on the program. The first 19 are the ones that the engine was tuned on most. The [ordinary programs](benchmarks/README.md#ordinary-programs) are parsers, sorting, maps, classes and strings, and we have sped up slow spots in them too, so expect less on your own code. On Linux x86-64 against QuickJS-NG 0.19.0, BloodJS VM (`--jitless`) wins 24 to 26 of the 28. `spectral_norm` is slower than in QuickJS-NG (0.84–0.96×), `object_dictionary` about level (0.92–1.00×), and `classes_and_methods` changes from run to run (0.79–1.04×).
 
 Start-up times are medians of five runs, and they depend on the machine: an empty process took 1.8 ms of the 4.0 ms cold start on this host.
 
