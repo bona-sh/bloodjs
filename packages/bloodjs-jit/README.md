@@ -14,7 +14,7 @@ Emits ARM64 or x86-64 machine code directly from JavaScript in about a milliseco
 - **Native CLI on Node:** invokes the bundled native `bloodjs-jit` binary with zero build step
 - **C-ABI header included:** `resolveNativePaths()` exposes `dylibPath` and `headerPath` (`bloodjs_jit.h`) for C/Rust/Zig embedders
 
-> Currently ships prebuilt binaries for **macOS Apple Silicon (`darwin-arm64`)**. On Linux x86-64, [download](https://github.com/bona-sh/bloodjs/releases) the JIT or build it from source. For universal Wasm (Linux, Windows, Cloudflare Workers, browsers), install [`bloodjs`](https://www.npmjs.com/package/bloodjs).
+> Currently ships prebuilt binaries for **macOS Apple Silicon (`darwin-arm64`)** and **Linux x86-64 (`linux-x64`, AVX2/BMI2/FMA)**. For universal Wasm (Linux ARM64, Windows, Cloudflare Workers, browsers), install [`bloodjs`](https://www.npmjs.com/package/bloodjs).
 
 ```sh
 npm install bloodjs-jit
