@@ -10,7 +10,7 @@ BloodJS passes **99.5% of Test262** (filtered; **94.5%** language & built-ins, *
 
 | Tier | Baseline | Result (Linux x86-64, 28 ordinary programs) |
 |---|---|---|
-| **JIT** (native, 20 / 1,000 warmups) | V8 15.8 (`d8`) | **1.46× faster** (`0.69×`, 21/28 won) / **1.38× faster** (`0.73×`, 19/28 won) on average; slowest `linked_list` `2.78×` / `binary_trees` `2.42×` |
+| **JIT** (native, 20 / 1,000 warmups) | V8 15.8 (`d8`) | **1.46–1.60× faster** (`0.63–0.69×`, 20–21/28 won) / **1.38–1.48× faster** (`0.67–0.73×`, 18–19/28 won) on average; slowest `linked_list`, up to `2.8×` |
 | **AOT** (`--aot-program`, fresh / warm) | V8 15.8 (`d8`) | **8.53× faster** (`0.12×`, 28/28 fresh) / **2.78× faster** (`0.36×`, 27/27 warm) |
 | **AOT** (`--aot-program`, fresh process) | Static Hermes | **4.86× faster** (`0.21×`, 28/28 won, start to exit) |
 | **VM** (`--jitless`, no JIT) | QuickJS-NG 0.19 | **1.68–1.84× faster** on average (24–26/28 ordinary) · **4.77× faster** (19/19 game workloads) |
@@ -227,17 +227,17 @@ Separate whole-library probes remain **0/3** (Acorn and Marked clear the size ga
 
 ### 28 ordinary programs vs. V8 15.8 and QuickJS-NG 0.19
 
-The JIT and VM rows are from 31 December 2026 (`79a099dc`, Linux x86-64), each with the machine to itself. The JIT was timed on an Intel Core i9-13980HX, the VM on that one and on 4 cores of an AMD EPYC. In the runs on the i9, every JIT result matched V8’s and every VM and QuickJS-NG result Node’s. JIT ratios below 1 mean less time than standalone `d8` 15.8.62.
+The JIT and VM rows are from 31 December 2026 (`79a099dc`, Linux x86-64), each with the machine to itself. Both were timed on two machines, 4 cores of an AMD EPYC and an Intel Core i9-13980HX, and the ranges span the two. In the runs on the i9, every JIT result matched V8’s and every VM and QuickJS-NG result Node’s. JIT ratios below 1 mean less time than standalone `d8` 15.8.62.
 
 | BloodJS tier | Baseline | Geometric mean | Programs won | Notes |
 |---|---|---:|---:|---|
 | **AOT** (`--aot-program`, fresh process) | V8 15.8 (`d8`) | **0.12×** (**8.53× faster**) | **28 / 28** | 7 rotating paired rounds (`63105cc8`, start to exit; `0.66–1.82 ms` vs. `6.95–13.49 ms`) |
 | **AOT** (`--aot-program`, warm steady-state) | V8 15.8 (`d8`) | **0.36×** (**2.78× faster**) | **27 / 27** | 7 rotating paired rounds (`63105cc8`, 100 warmups + 200 calls, excl. constant-folded `destructure_spread`; **0.37×** if capped at 1×) |
-| **JIT** (units on, 20 warmups) | V8 15.8 (`d8`) | **0.69×** (**1.46× faster**) | **21 / 28** | 7 rotating paired rounds × 21 samples, rounds `0.62–0.80×`; **0.77×** if `destructure_spread` (0.04×) is capped at 1×; slowest: `linked_list` 2.78×, `mandelbrot` 1.52×, `binary_trees` 1.22× |
-| **JIT** (units on, 1,000 warmups) | V8 15.8 (`d8`) | **0.73×** (**1.38× faster**) | **19 / 28** | 5 rotating paired rounds × 21 samples, rounds `0.73–0.77×`; **0.83×** if `destructure_spread` (0.03×) is capped at 1×; slowest: `binary_trees` 2.42×, `linked_list` 2.11×, `expression_parser` 1.36× |
+| **JIT** (units on, 20 warmups) | V8 15.8 (`d8`) | **0.63–0.69×** (**1.46–1.60× faster**) | **20–21 / 28** | EPYC 0.63× (6 rounds), i9 0.69× (7 noisier rounds, `0.62–0.80×`); **0.72–0.77×** if `destructure_spread` is capped at 1×. Slowest on the EPYC: `linked_list` 2.4×, `expression_parser` 1.4–1.6×; on the i9: `linked_list` 2.8×, `mandelbrot` 1.5× |
+| **JIT** (units on, 1,000 warmups) | V8 15.8 (`d8`) | **0.67–0.73×** (**1.38–1.48× faster**) | **18–19 / 28** | EPYC 0.67× (6 rounds), i9 0.73× (5 rounds, `0.73–0.77×`); **0.77–0.83×** if `destructure_spread` is capped at 1×. On the EPYC 27 of 28 at or below 1.5×, only `linked_list` (2.8×) above; on the i9 also `binary_trees` (2.4×, `linked_list` 2.1×) |
 | **VM** (`--jitless`, no JIT) | QuickJS-NG 0.19.0 | **1.68–1.84× faster** | **24–26 / 28** | Fastest of 5 runs on the i9 (1.68×, 26 won) and of 9 on the EPYC (the same build twice: 1.79× and 1.84×, 24 and 26 won). Behind or level: `spectral_norm` (0.84–0.96×), `object_dictionary` (0.92–1.00×) and `classes_and_methods` (0.79–1.04×) |
 
-- **Caveats for the JIT:** whole-function compilation is on by default on ARM64 and Linux x86-64 (AVX2/BMI1/BMI2/FMA/LZCNT), but only without a step budget (`--unlimited` on the CLI). The timings here do not cover step-limited runs. `linked_list` takes 2.78× of V8 15.8’s time at 20 warmups and 2.11× at 1,000, and `binary_trees` 2.42× at 1,000. Single programs vary by up to 1.7× between two runs of the same build at 20 warmups, so read the averages.
+- **Caveats for the JIT:** whole-function compilation is on by default on ARM64 and Linux x86-64 (AVX2/BMI1/BMI2/FMA/LZCNT), but only without a step budget (`--unlimited` on the CLI). The timings here do not cover step-limited runs. `linked_list` takes 2.1 to 2.8× of V8 15.8’s time. Single programs vary by up to 1.7× between two runs of the same build at 20 warmups, so read the averages. `destructure_spread` (0.02–0.04×) is no measure of object speed: the JIT proves its temporary objects unnecessary and leaves them out. When they have to exist, V8 is faster (86 against 120 µs a call, i9, 1,000 warmups).
 - **VM startup:** deferred compilation for plain and arrow functions in uncached scripts cut jitless startup time by **24.5%** on Vue (13.1 → 9.9 ms) and **25.7%** on ReactDOM (13.6 → 10.1 ms) on Linux x86-64 (`e833e50`, 60 paired rounds).
 
 ### Game workloads
