@@ -1,0 +1,592 @@
+namespace bloodjs
+
+/// Splay-shaped deep live tree with heavy rotations and subtree churn across incremental `GC_MARK`,
+/// crossing `+16 MiB` of allocations without a stop-the-world cliff and terminating under continuous mutation.
+test "gc latency: splay tree mutations across +16 MiB incremental GC_MARK stay sound and terminate" {
+    let vm: Vm = Vm.new()
+    vm.memory_limit = 256u64 * 1024u64 * 1024u64
+    let _ = vm.eval("splay_setup.js", """
+        function Node(key, val) {
+            this.key = key;
+            this.val = val;
+            this.left = null;
+            this.right = null;
+        }
+        function makePayload(depth, tag) {
+            if (depth === 0) return { array: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], string: "leaf_" + tag };
+            return { left: makePayload(depth - 1, tag), right: makePayload(depth - 1, tag) };
+        }
+        globalThis.treeRoot = null;
+        globalThis.treeKeys = [];
+        globalThis.insertNode = function(k) {
+            const node = new Node(k, makePayload(2, String(k)));
+            if (!treeRoot) { treeRoot = node; return; }
+            let cur = treeRoot;
+            while (true) {
+                if (k < cur.key) {
+                    if (!cur.left) { cur.left = node; return; }
+                    cur = cur.left;
+                } else {
+                    if (!cur.right) { cur.right = node; return; }
+                    cur = cur.right;
+                }
+            }
+        };
+        globalThis.rotateRoot = function() {
+            if (treeRoot && treeRoot.left) {
+                const l = treeRoot.left;
+                treeRoot.left = l.right;
+                l.right = treeRoot;
+                treeRoot = l;
+            } else if (treeRoot && treeRoot.right) {
+                const r = treeRoot.right;
+                treeRoot.right = r.left;
+                r.left = treeRoot;
+                treeRoot = r;
+            }
+        };
+        // Seed ~2000 nodes (~14K objects + ~8K arrays + strings) into old generation.
+        let seed = 1337;
+        for (let i = 0; i < 2000; i++) {
+            seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+            insertNode(seed);
+            if (i < 64) treeKeys.push(seed);
+        }
+        globalThis.countNodes = function(n) {
+            if (!n) return 0;
+            return 1 + countNodes(n.left) + countNodes(n.right);
+        };
+        globalThis.checkTree = function() {
+            let n = treeRoot;
+            let seen = 0;
+            const stack = n ? [n] : [];
+            while (stack.length > 0) {
+                const cur = stack.pop();
+                if (!cur.val || !cur.val.left || !cur.val.left.left || cur.val.left.left.string !== "leaf_" + cur.key) {
+                    return "corrupt:" + cur.key;
+                }
+                seen++;
+                if (cur.left) stack.push(cur.left);
+                if (cur.right) stack.push(cur.right);
+            }
+            return "ok:" + seen;
+        };
+        checkTree();
+    """)?
+    vm.gc_collect()
+    assert gc_check(mut vm) == 0u64 && vm.count_memory() == vm.memory_used
+
+    // Start incremental marking, artificially lower gc_mem_next to force crossing the +16 MiB boundary mid-mark,
+    // and continuously mutate the tree while stepping GC_MARK to verify incremental gc_dirty drain + termination.
+    vm.reset_gc_time()
+    gc_start_full(mut vm)
+    assert vm.gc_phase == GC_MARK
+    vm.gc_mem_next = vm.memory_used
+    vm.mem_trip = vm.gc_mem_next
+
+    let mark_steps: u64 = 0u64
+    let saw_mem_advance: bool = false
+    while vm.gc_phase == GC_MARK && mark_steps < 200u64 {
+        let prev_mem_next: u64 = vm.gc_mem_next
+        let _ = vm.eval("mutate_step.js", """
+            rotateRoot();
+            insertNode(1000000000 + ${mark_steps});
+            // Also allocate dead young objects/arrays/strings to exercise young sweep at finish_mark.
+            for (let j = 0; j < 20; j++) {
+                const tmp = { x: [j, j + 1], s: "tmp_" + ${mark_steps} + "_" + j };
+                if (tmp.x.length < 0) globalThis.never = tmp;
+            }
+        """)?
+        vm.gc_step()
+        if vm.gc_mem_next > prev_mem_next { saw_mem_advance = true }
+        mark_steps += 1u64
+    }
+    assert vm.gc_phase == GC_SWEEP
+    assert mark_steps < 200u64
+    assert saw_mem_advance
+    assert vm.gc_longest_us() < 500_000u64
+
+    while vm.gc_phase != GC_IDLE { vm.gc_step() }
+    assert gc_check(mut vm) == 0u64 && vm.count_memory() == vm.memory_used
+    let expected: u64 = 2000u64 + mark_steps
+    assert vm.val_to_str(vm.eval("verify_tree.js", "checkTree()")?) == "ok:${expected}"
+
+    // Continuous mutation on every slice MUST still terminate cleanly via gc_mark_dirty_passes cap.
+    gc_start_full(mut vm)
+    let rounds: u64 = 0u64
+    while vm.gc_phase == GC_MARK && rounds < 100u64 {
+        let _ = vm.eval("cont_dirty.js", "treeRoot.extra = { r: ${rounds}, s: 'd_' + ${rounds} };")?
+        vm.gc_step()
+        rounds += 1u64
+    }
+    assert vm.gc_phase == GC_SWEEP && rounds < 100u64
+    gc_sweep_old(mut vm, GC_EVERYTHING)
+    assert gc_check(mut vm) == 0u64 && vm.count_memory() == vm.memory_used
+    assert vm.val_to_str(vm.eval("verify_extra.js", "treeRoot.extra.s")?) == "d_${rounds - 1u64}"
+}
+
+/// Target-mark write barriers skip old->old mutations without dirtying, and the O(1) large-array barrier
+/// retains young objects, strings, BigInts, Symbols, WeakMaps, WeakSets, and promise resolvers across
+/// minor GC, incremental GC_MARK, GC_SWEEP, young_roots cap fallback, and stress_gc.
+test "gc latency: target-mark and O(1) large-array write barriers preserve all ref kinds" {
+    let vm: Vm = Vm.new()
+    let _ = vm.eval("wb_setup.js", """
+        globalThis.oldA = { p: null, q: null };
+        globalThis.oldB = { name: "old_b" };
+        globalThis.bigArr = new Array(2000);
+        for (let i = 0; i < 2000; i++) bigArr[i] = i;
+        let captured = oldB;
+        globalThis.setCell = (v) => { captured = v; };
+        globalThis.getCell = () => captured;
+        globalThis.wm = new WeakMap();
+        globalThis.ws = new WeakSet();
+    """)?
+    vm.gc_collect()
+    assert gc_check(mut vm) == 0u64
+
+    // 1. Old -> old writes must NOT dirty oldA, bigArr, or the captured cell!
+    let dirty_before: u64 = vm.gc_dirty.len()
+    let yroots_before: u64 = vm.gc_young_roots.len()
+    let _ = vm.eval("old_to_old.js", """
+        oldA.p = oldB;
+        bigArr[500] = oldB;
+        setCell(oldB);
+    """)?
+    assert vm.gc_dirty.len() == dirty_before
+    assert vm.gc_young_roots.len() == yroots_before
+    assert gc_check(mut vm) == 0u64
+
+    // 2. Old -> young writes into large old array (len = 2000) across minor GC:
+    //    must use gc_young_roots (O(1), NOT dirtying bigArr) and retain all ref types.
+    let _ = vm.eval("large_arr_minor.js", """
+        const yObj = { tag: "y_minor" };
+        const yStr = "young_minor_" + "z".repeat(30);
+        const yBig = (10n ** 42n) + 7n;
+        const ySmallBig = 12345n;
+        const ySym = Symbol("minor_sym");
+        let resolveFn;
+        const yProm = new Promise((res) => { resolveFn = res; });
+        yProm.then((v) => { globalThis.promOut = "minor:" + v; });
+        wm.set(ySym, { ok: yStr });
+        ws.add(ySym);
+        bigArr[10] = yObj;
+        bigArr[11] = yStr;
+        bigArr[12] = yBig;
+        bigArr[13] = ySmallBig;
+        bigArr[14] = ySym;
+        bigArr[15] = resolveFn;
+        // Allocate dead garbage
+        for (let i = 0; i < 500; i++) ({ g: "dead_" + i, a: [i] });
+    """)?
+    assert vm.objects[as_id(vm.eval("get_oldA.js", "oldA")?).to_u64()].mark != GC_DIRTY
+    assert vm.arrays[as_id(vm.eval("get_bigArr.js", "bigArr")?).to_u64()].mark != GC_DIRTY
+    gc_minor(mut vm)
+    assert gc_check(mut vm) == 0u64 && vm.count_memory() == vm.memory_used
+    assert vm.val_to_str(vm.eval("check_minor.js", """
+        bigArr[15]("done");
+        const ok = bigArr[10].tag === "y_minor"
+            && bigArr[11] === "young_minor_" + "z".repeat(30)
+            && bigArr[12] === (10n ** 42n) + 7n
+            && bigArr[13] === 12345n
+            && ws.has(bigArr[14])
+            && wm.get(bigArr[14]).ok === bigArr[11];
+        String(ok);
+    """)?) == "true"
+    vm.drain_microtasks()?
+    assert vm.val_to_str(vm.eval("check_prom_minor.js", "promOut")?) == "minor:done"
+
+    // 3. Old -> young writes into large old array DURING incremental GC_MARK:
+    //    must push directly to gc_worklist without dirtying bigArr, and retain symbols/WeakMaps/BigInts/strings!
+    gc_start_full(mut vm)
+    assert vm.gc_phase == GC_MARK
+    // Drain partway so bigArr itself gets marked in the new epoch
+    let aid: u64 = as_id(vm.eval("get_bigArr2.js", "bigArr")?).to_u64()
+    while vm.gc_phase == GC_MARK && vm.arrays[aid].mark != vm.gc_epoch {
+        let _ = gc_drain(mut vm, 256u64)
+        if vm.gc_worklist.is_empty() { break }
+    }
+    assert vm.arrays[aid].mark == vm.gc_epoch
+    let _ = vm.eval("large_arr_inc.js", """
+        const mObj = { tag: "y_inc" };
+        const mStr = "young_inc_" + "q".repeat(28);
+        const mBig = (10n ** 48n) + 99n;
+        const mSym = Symbol("inc_sym");
+        wm.set(mSym, { val: mStr, b: mBig });
+        ws.add(mSym);
+        bigArr[20] = mObj;
+        bigArr[21] = mStr;
+        bigArr[22] = mBig;
+        bigArr[23] = mSym;
+    """)?
+    assert vm.arrays[aid].mark == vm.gc_epoch
+    while vm.gc_phase == GC_MARK { vm.gc_step() }
+    assert vm.gc_phase == GC_SWEEP
+    // Also mutate during GC_SWEEP!
+    let _ = vm.eval("large_arr_sweep.js", """
+        const sSym = Symbol("sweep_sym");
+        wm.set(sSym, { s: "sweep_val" });
+        ws.add(sSym);
+        bigArr[30] = { tag: "y_sweep" };
+        bigArr[31] = sSym;
+    """)?
+    while vm.gc_phase != GC_IDLE { vm.gc_step() }
+    assert gc_check(mut vm) == 0u64 && vm.count_memory() == vm.memory_used
+    assert vm.val_to_str(vm.eval("check_inc_sweep.js", """
+        const ok = bigArr[20].tag === "y_inc"
+            && bigArr[21] === "young_inc_" + "q".repeat(28)
+            && bigArr[22] === (10n ** 48n) + 99n
+            && ws.has(bigArr[23])
+            && wm.get(bigArr[23]).val === bigArr[21]
+            && wm.get(bigArr[23]).b === bigArr[22]
+            && bigArr[30].tag === "y_sweep"
+            && ws.has(bigArr[31])
+            && wm.get(bigArr[31]).s === "sweep_val";
+        String(ok);
+    """)?) == "true"
+
+    // 4. Overflowing gc_young_roots cap (> 4096 writes into large old array) falls back cleanly to gc_redo_arr.
+    vm.gc_collect()
+    let _ = vm.eval("cap_overflow.js", """
+        globalThis.hugeArr = new Array(5000);
+        for (let i = 0; i < 5000; i++) hugeArr[i] = i;
+    """)?
+    vm.gc_collect()
+    let _ = vm.eval("cap_fill.js", """
+        for (let i = 0; i < 4500; i++) hugeArr[i] = { k: i, s: "cap_" + i };
+    """)?
+    gc_minor(mut vm)
+    assert gc_check(mut vm) == 0u64 && vm.count_memory() == vm.memory_used
+    assert vm.val_to_str(vm.eval("cap_verify.js", """
+        let ok = true;
+        for (let i = 0; i < 4500; i++) {
+            if (hugeArr[i].k !== i || hugeArr[i].s !== "cap_" + i) { ok = false; break; }
+        }
+        String(ok);
+    """)?) == "true"
+
+    // 5. Same large-array + WeakMap/Symbol scenario under stress_gc.
+    let vm2: Vm = Vm.new()
+    vm2.stress_gc()
+    assert vm2.val_to_str(vm2.eval("stress_wb.js", """
+        const a = new Array(200);
+        const wm = new WeakMap();
+        const ws = new WeakSet();
+        for (let i = 0; i < 200; i++) {
+            const sym = Symbol("st_" + i);
+            const s = "str_" + i + "_" + "x".repeat(26);
+            const b = (10n ** 35n) + BigInt(i);
+            wm.set(sym, { s, b });
+            ws.add(sym);
+            a[i] = { sym, s, b };
+        }
+        let ok = true;
+        for (let i = 0; i < 200; i++) {
+            const e = a[i];
+            if (!ws.has(e.sym) || wm.get(e.sym).s !== e.s || wm.get(e.sym).b !== e.b) ok = false;
+        }
+        String(ok);
+    """)?) == "true"
+    assert gc_check(mut vm2) == 0u64 && vm2.count_memory() == vm2.memory_used
+}
+
+/// Interleaved `GC_SWEEP` replenishes `free_objects`, `free_arrays`, and `free_strings` from slice 1,
+/// batches `str_key_epoch` bumps, resets freed `mark` bytes to `GC_NEW`, and preserves strict `memory_limit` OOM.
+test "gc latency: interleaved GC_SWEEP refills all 3 hot free-lists on slice 1 and enforces memory_limit" {
+    let vm: Vm = Vm.new()
+    let _ = vm.eval("sweep_seed.js", """
+        globalThis.objs = [];
+        globalThis.arrs = [];
+        globalThis.strs = [];
+        for (let i = 0; i < 4000; i++) objs.push({ a: i, b: i + 1 });
+        for (let i = 0; i < 2000; i++) arrs.push([i, i + 1, i + 2]);
+        for (let i = 0; i < 2000; i++) strs.push("old_dyn_str_" + i + "_" + "k".repeat(24));
+        globalThis.keep = { ok: true };
+    """)?
+    // Promote all three arenas into old generation.
+    vm.gc_collect()
+    assert gc_check(mut vm) == 0u64
+
+    // Drop references so old objects, arrays, and strings become dead in the next full cycle.
+    let _ = vm.eval("sweep_drop.js", "objs = null; arrs = null; strs = null;")?
+    gc_start_full(mut vm)
+    gc_finish_mark(mut vm, true)
+    assert vm.gc_phase == GC_SWEEP
+
+    let fo0: u64 = vm.free_objects.len()
+    let fa0: u64 = vm.free_arrays.len()
+    let fs0: u64 = vm.free_strings.len()
+    let ep0: u64 = vm.str_key_epoch
+
+    // One small sweep slice (2000 slots out of >8000) MUST replenish ALL THREE hot free-lists immediately!
+    gc_sweep_old(mut vm, 2000u64)
+    assert vm.gc_phase == GC_SWEEP
+    assert vm.free_objects.len() > fo0
+    assert vm.free_arrays.len() > fa0
+    assert vm.free_strings.len() > fs0
+    // str_key_epoch bumped once for the whole string slice, not once per freed string!
+    assert vm.str_key_epoch == ep0 + 1u64
+
+    // Verify freed slots have mark reset to GC_NEW.
+    for id in vm.free_objects { assert vm.objects[id.to_u64()].mark == GC_NEW }
+    for id in vm.free_arrays { assert vm.arrays[id.to_u64()].mark == GC_NEW }
+    for id in vm.free_strings { assert vm.str_mark[id.to_u64()] == GC_NEW }
+
+    // Finish sweep cleanly.
+    while vm.gc_phase != GC_IDLE { gc_sweep_old(mut vm, 2000u64) }
+    assert gc_check(mut vm) == 0u64 && vm.count_memory() == vm.memory_used
+    assert vm.val_to_str(vm.eval("sweep_ok.js", "String(keep.ok)")?) == "true"
+
+    // Verify batched gc_sweep_young also bumps str_key_epoch only once for hundreds of dead young strings!
+    let _ = vm.eval("young_strs.js", """
+        for (let i = 0; i < 300; i++) {
+            const s = "ephem_young_str_" + i + "_" + "y".repeat(25);
+            if (s.length < 0) globalThis.never = s;
+        }
+    """)?
+    let yep0: u64 = vm.str_key_epoch
+    gc_minor(mut vm)
+    assert vm.str_key_epoch == yep0 + 1u64
+    assert gc_check(mut vm) == 0u64 && vm.count_memory() == vm.memory_used
+
+    // Strict memory_limit OOM enforcement even when triggered during GC_MARK.
+    let lim_vm: Vm = Vm.new()
+    let _ = lim_vm.eval("lim_seed.js", "globalThis.anchor = []; for (let i = 0; i < 200; i++) anchor.push({ i });")?
+    lim_vm.gc_collect()
+    lim_vm.memory_limit = lim_vm.memory_used + 262_144u64
+    gc_start_full(mut lim_vm)
+    assert lim_vm.gc_phase == GC_MARK
+    // Hard memory pressure (memory_used + 16 MiB >= memory_limit) must finish marking synchronously on gc_step!
+    lim_vm.gc_step()
+    assert lim_vm.gc_phase == GC_SWEEP
+    let oom: Result<u64, JsError> = try lim_vm.eval("oom.js", "const leak = []; for (let i = 0; i < 50000; i++) leak.push({ a: i, b: [i, i + 1] }); leak.length")
+    assert oom is .Err(JsError.MemoryLimitExceeded { .. })
+    assert gc_check(mut lim_vm) == 0u64 && lim_vm.count_memory() == lim_vm.memory_used
+}
+
+/// `new Array(...)` and `new Object(...)` in-loop fast path in `OP_NEW_CALL`:
+/// equivalence with `no_fast_paths`, exact `step_budget` parity, `gc_stress`, `memory_limit`,
+/// `gc_check == 0`, `Vm.swap`, and snapshot round-trip.
+test "gc latency: OP_NEW_CALL new Array / new Object equivalence, step_budget parity, and snapshot" {
+    let code: str = """
+        const out = [];
+        const plain = { k: 42 };
+        const arr = [1, 2];
+        const fn = () => 9;
+        for (let i = 0; i < 6; i++) {
+            const a0 = new Array();
+            const az = new Array(0);
+            const an0 = new Array(-0);
+            const a5 = new Array(5);
+            const a1024 = new Array(1024);
+            const a1025 = new Array(1025);
+            const as = new Array("3");
+            const am = new Array(1, 2.5, "x");
+            const o0 = new Object();
+            const o1 = new Object(null);
+            const o2 = new Object(undefined);
+            const op = new Object(plain);
+            const oa = new Object(arr);
+            const ofn = new Object(fn);
+            const wn = new Object(7);
+            const ws = new Object("hi");
+            if (i === 5) {
+                out.push(
+                    a0.length, az.length, an0.length,
+                    a5.length, (0 in a5), (4 in a5), a5[0] === undefined,
+                    a1024.length, (0 in a1024), (1023 in a1024),
+                    a1025.length, (0 in a1025),
+                    as.length, as[0],
+                    am.join(":"),
+                    o0 !== o1, o1 !== o2,
+                    Object.getPrototypeOf(o0) === Object.prototype,
+                    op === plain, oa === arr, ofn === fn,
+                    typeof wn, wn instanceof Number, wn.valueOf(),
+                    typeof ws, ws instanceof String, ws.valueOf()
+                );
+            }
+        }
+        for (const bad of [-1, 2.5, NaN, Infinity, 4294967296]) {
+            try { new Array(bad); out.push("ok"); } catch (e) { out.push(e.name); }
+        }
+        const origA = Array, origO = Object;
+        Array = function(n) { return { custom: n + 1 }; };
+        Object = function() { return { customObj: true }; };
+        out.push((new Array(3)).custom, (new Object()).customObj);
+        Array = origA; Object = origO;
+        out.join(",")
+    """
+    let want: str = "0,0,0,5,false,false,true,1024,false,false,1025,false,1,3,1:2.5:x,true,true,true,true,true,true,object,true,7,object,true,hi,RangeError,RangeError,RangeError,RangeError,RangeError,4,true"
+
+    let fast: Vm = Vm.new()
+    let vf: u64 = fast.eval("new_fast.js", code)?
+    assert fast.val_to_str(vf) == want
+    assert gc_check(mut fast) == 0u64 && fast.count_memory() == fast.memory_used
+
+    let slow: Vm = Vm.new()
+    slow.no_fast_paths = true
+    let vs: u64 = slow.eval("new_slow.js", code)?
+    assert slow.val_to_str(vs) == want
+
+    // Exact step_budget (--max-steps) parity
+    let step_src: str = """
+        let sum = 0;
+        const base = { z: 1 };
+        for (let i = 0; i < 64; i++) {
+            const a = new Array(8);
+            const b = new Array(i, i + 1, "k");
+            const c = new Object();
+            const d = new Object(base);
+            sum += a.length + b.length + (d === base ? 1 : 0) + (c !== base ? 1 : 0);
+        }
+        sum
+    """
+    let slow_b: Vm = Vm.new()
+    slow_b.no_fast_paths = true
+    slow_b.step_budget = 200_000u64
+    let wb: u64 = slow_b.eval("slow_b.js", step_src)?
+
+    let exact_b: Vm = Vm.new()
+    exact_b.step_budget = slow_b.steps_used
+    let gb: u64 = exact_b.eval("exact_b.js", step_src)?
+    assert exact_b.val_to_str(gb) == slow_b.val_to_str(wb)
+    assert exact_b.steps_used == slow_b.steps_used
+    assert gc_check(mut exact_b) == 0u64
+
+    let short_b: Vm = Vm.new()
+    short_b.step_budget = slow_b.steps_used - 1u64
+    let err: Result<u64, JsError> = try short_b.eval("short_b.js", step_src)
+    assert err is .Err(JsError.StepBudgetExceeded { .. })
+
+    // Vm.swap + snapshot round-trip preserving new GC fields cleanly
+    let snap_vm: Vm = Vm.new()
+    let _ = snap_vm.eval("snap_state.js", """
+        globalThis.saved = [];
+        for (let i = 0; i < 64; i++) saved.push({ a: new Array(4), o: new Object(), k: i });
+        saved.length;
+    """)?
+    let other: Vm = Vm.empty()
+    Vm.swap(mut snap_vm, mut other)
+    Vm.swap(mut snap_vm, mut other)
+    let bytes: Vec<u8> = snap_vm.to_bytes()?
+    let back: Vm = Vm.from_bytes(bytes.view_of())?
+    assert gc_check(mut back) == 0u64 && back.count_memory() == back.memory_used
+    assert back.val_to_str(back.eval("snap_verify.js", "saved.length + ':' + saved[63].k + ':' + saved[63].a.length")?) == "64:63:4"
+}
+
+/// Blocker #1A regression: repeated writes of an unmarked object into a marked large array (`len > 32`)
+/// during `GC_MARK` under a tight `memory_limit` must cap direct `gc_worklist` pushes and fall back
+/// to dirtying the array once (no unbounded `gc_worklist` growth / `memory_limit` bypass).
+test "gc latency: large-array GC_MARK barrier caps worklist pushes under tight memory_limit" {
+    let vm: Vm = Vm.new()
+    let _ = vm.eval("cap_setup.js", """
+        globalThis.pad = [];
+        for (let i = 0; i < 500; i++) pad.push({ a: i, b: [i] });
+        globalThis.bigArr = new Array(64);
+        for (let i = 0; i < 64; i++) bigArr[i] = i;
+    """)?
+    vm.gc_collect()
+    assert gc_check(mut vm) == 0u64
+
+    // Tight memory limit while marking.
+    let aid: u64 = as_id(vm.eval("get_big.js", "bigArr")?).to_u64()
+    vm.memory_limit = vm.memory_used + 4u64 * 1024u64 * 1024u64
+    gc_start_full(mut vm)
+    assert vm.gc_phase == GC_MARK
+    while vm.arrays[aid].mark != vm.gc_epoch && !vm.gc_worklist.is_empty() {
+        let _ = gc_drain(mut vm, 256u64)
+    }
+    assert vm.gc_phase == GC_MARK && vm.arrays[aid].mark == vm.gc_epoch
+
+    let wl_before: u64 = vm.gc_worklist.len()
+    let dirty_before: u64 = vm.gc_dirty.len()
+    // 50,000 writes of ONE unmarked young object with zero extra allocations during the loop.
+    let _ = vm.eval("write_storm.js", """
+        const x = { tag: "storm_ok" };
+        for (let i = 0; i < 50000; i++) bigArr[i & 63] = x;
+    """)?
+    assert vm.gc_phase == GC_MARK
+    assert vm.gc_mark_arr_pushes == GC_YOUNG_ROOTS_CAP
+    assert vm.gc_worklist.len() <= wl_before + GC_YOUNG_ROOTS_CAP
+    assert vm.arrays[aid].mark == GC_DIRTY
+    assert vm.gc_dirty.len() <= dirty_before + 8u64
+
+    while vm.gc_phase != GC_IDLE { vm.gc_step() }
+    assert gc_check(mut vm) == 0u64 && vm.count_memory() == vm.memory_used
+    assert vm.val_to_str(vm.eval("storm_check.js", "bigArr[0].tag + ':' + bigArr[63].tag")?) == "storm_ok:storm_ok"
+}
+
+/// Blocker #1B regression: writing freshly allocated `new Array(100)` into a marked 64-element ring buffer
+/// during `GC_MARK` with `memory_limit == 0` must fall back to `gc_dirty`, terminate `GC_MARK` without
+/// livelock, and keep `memory_used` bounded.
+test "gc latency: large-array ring buffer allocating arrays during GC_MARK terminates without livelock" {
+    let vm: Vm = Vm.new()
+    vm.memory_limit = 0u64
+    let _ = vm.eval("ring_setup.js", """
+        globalThis.pad = [];
+        for (let i = 0; i < 1000; i++) pad.push({ k: i, arr: [i, i + 1] });
+        globalThis.ring = new Array(64);
+        for (let i = 0; i < 64; i++) ring[i] = i;
+    """)?
+    vm.gc_collect()
+    assert gc_check(mut vm) == 0u64
+
+    let rid: u64 = as_id(vm.eval("get_ring.js", "ring")?).to_u64()
+    gc_start_full(mut vm)
+    while vm.arrays[rid].mark != vm.gc_epoch && !vm.gc_worklist.is_empty() {
+        let _ = gc_drain(mut vm, 256u64)
+    }
+    assert vm.gc_phase == GC_MARK && vm.arrays[rid].mark == vm.gc_epoch
+
+    let runs_before: u64 = vm.gc_runs
+    // 40,000 * 100 = 4M elements (> 6x total mark budget if uncapped); must terminate & collect cleanly.
+    let _ = vm.eval("ring_loop.js", """
+        for (let i = 0; i < 40000; i++) {
+            const a = new Array(100);
+            a[0] = i;
+            ring[i & 63] = a;
+        }
+    """)?
+    assert vm.gc_runs > runs_before
+    assert vm.memory_used < 24u64 * 1024u64 * 1024u64
+
+    while vm.gc_phase != GC_IDLE { vm.gc_step() }
+    assert gc_check(mut vm) == 0u64 && vm.count_memory() == vm.memory_used
+    assert vm.val_to_str(vm.eval("ring_verify.js", "ring[63].length + ':' + ring[39999 & 63][0]")?) == "100:39999"
+}
+
+/// Blocker #2 regression: large dead allocations (`new Array(10000)`) while a large live graph is in `GC_MARK`
+/// with `memory_limit == 0` must trip the soft memory-growth pacing/termination backstop so `memory_used`
+/// stays bounded instead of growing unboundedly.
+test "gc latency: large dead allocations during GC_MARK with memory_limit == 0 stay bounded" {
+    let vm: Vm = Vm.new()
+    vm.memory_limit = 0u64
+    let _ = vm.eval("soft_cap_setup.js", """
+        globalThis.live = [];
+        for (let i = 0; i < 6000; i++) {
+            const a = new Array(64);
+            a[63] = i;
+            live.push(a);
+        }
+    """)?
+    vm.gc_collect()
+    assert gc_check(mut vm) == 0u64 && vm.count_memory() == vm.memory_used
+
+    gc_start_full(mut vm)
+    assert vm.gc_phase == GC_MARK && vm.gc_mark_mem_cap > vm.memory_used
+    let runs_before: u64 = vm.gc_runs
+
+    // ~160 MiB of dead 10,000-element arrays in only 2,000 allocations (only ~2 GC_MARK_EVERY intervals).
+    let _ = vm.eval("soft_cap_churn.js", """
+        for (let i = 0; i < 2000; i++) {
+            const tmp = new Array(10000);
+            if (tmp.length < 0) globalThis.never = tmp;
+        }
+    """)?
+    assert vm.gc_runs > runs_before
+    assert vm.memory_used < 96u64 * 1024u64 * 1024u64
+
+    while vm.gc_phase != GC_IDLE { vm.gc_step() }
+    assert gc_check(mut vm) == 0u64 && vm.count_memory() == vm.memory_used
+    assert vm.val_to_str(vm.eval("soft_cap_verify.js", "live.length + ':' + live[5999][63]")?) == "6000:5999"
+}
+
