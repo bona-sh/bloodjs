@@ -1,0 +1,994 @@
+namespace bloodjs_jit
+
+// Inner-loop 4-lane AVX2 auto-vectorizer for x86-64.
+//
+// Vectorizes innermost counted loops (`iv += 1`, `iv_next < limit` or `iv_next <= limit`) with
+// contiguous stride-1 loads/stores on:
+//   - Float64Array (`MK_F64` -> 4xf64 `vmovupd` via `Load/Store(MK_W)`)
+//   - Float32Array (`MK_F32` -> 4xf32->f64 `vcvtps2pd` via `Load(MK_Q)` and `vcvtpd2ps`+`vmovups` via `Store(MK_Q)`)
+//   - Plain JS Array of unboxed f64 (`MK_I64` + NaN-box guard -> 4xf64 `Load/Store(MK_W)` + 4-lane `<u NUM_LIMIT` guard)
+//
+// Supports both map/stencil loops (`dst[i] = a[i] * c + b[i]`) and horizontal FP reductions
+// (`sum += a[i] * b[i]`, accumulated in exact JS lane order 0->1->2->3 for bit-exact IEEE-754 results).
+// Emits preheader trip-count (`count >= 4`), bounds, and byte-range alias guards, falling back to
+// the original scalar loop on guard failure or for the 0..3 remainder iterations.
+
+const VK_INV: u8 = 0u8   // loop-invariant scalar
+const VK_IDX: u8 = 1u8   // affine index `base_iv + const_off`
+const VK_VEC: u8 = 2u8   // 4-lane f64 vector (`.W`)
+const VK_RED: u8 = 3u8   // horizontal FP reduction phi / accumulator
+const VK_SKIP: u8 = 4u8  // dead/consumed helper (AddSh, step counter, NaN-box raw load)
+
+/// Parsed contiguous memory access inside a candidate inner loop.
+@derive(Copy)
+struct VMem {
+    ins: u32
+    is_store: bool
+    cc: u32        // MK_F64, MK_F32, or MK_I64 (boxed f64)
+    base: u32      // loop-invariant base pointer
+    iv: u32        // induction phi in `head`
+    off: i64       // element offset from `iv`
+    val: u32       // stored value (for Store) or NONE
+    shift: u32     // 3 for f64/i64, 2 for f32
+    nan_lim: i64   // > 0 when MK_I64 requires `<u nan_lim` check
+}
+
+/// Bounds check `base_iv + off <u len` hoisted to the vector preheader.
+@derive(Copy)
+struct VBound {
+    iv: u32
+    off: i64
+    len: u32
+}
+
+/// Reduction phi `acc = Phi(init, op(acc, rhs))` in `head`.
+@derive(Copy)
+struct VRed {
+    phi: u32
+    init: u32
+    next: u32
+    op: JOp        // .FAdd or .FSub
+    rhs: u32
+}
+
+/// Induction / affine stride-1 counter phi in `head`.
+@derive(Copy)
+struct VCounter {
+    phi: u32
+    init: u32
+    next: u32
+}
+
+/// Optional `ST_STEPS` increment and budget check inside the loop.
+@derive(Copy)
+struct VSteps {
+    load: u32
+    add: u32
+    store: u32
+    st: u32
+    inc: i64
+    budget: u32    // NONE if no budget check
+    budget_cc: u32 // CC_LO or CC_LT
+}
+
+/// Helper: extract `(base, idx, byte_disp, shift)` from a contiguous Load or Store.
+priv fn vec_mem_addr(f: Ir, x: Ins, shift: u32) -> (u32, u32, i64) {
+    if x.c != NONE && x.imm == 0i64 {
+        return (x.a, x.c, 0i64)
+    }
+    if x.c == NONE && x.a != NONE {
+        let ax: Ins = f.at(x.a)
+        if ax.op == .AddSh && ax.imm == shift.to_i64() {
+            return (ax.a, ax.b, x.imm)
+        }
+    }
+    (NONE, NONE, 0i64)
+}
+
+/// Resolve an integer SSA value to `(counter_phi, element_offset)` if affine stride-1.
+priv fn vec_resolve_idx(f: Ir, v: u32, counters: Vec<VCounter>, depth: u32) -> (u32, i64) {
+    if v == NONE || depth == 0u32 { return (NONE, 0i64) }
+    for c in counters { if c.phi == v { return (v, 0i64) } }
+    let x: Ins = f.at(v)
+    if x.op == .Add {
+        if x.b != NONE && f.is_const_i(x.b) {
+            let (p, o) = vec_resolve_idx(f, x.a, counters, depth - 1u32)
+            if p != NONE { return (p, o + f.at(x.b).imm) }
+        }
+        if x.a != NONE && f.is_const_i(x.a) {
+            let (p, o) = vec_resolve_idx(f, x.b, counters, depth - 1u32)
+            if p != NONE { return (p, o + f.at(x.a).imm) }
+        }
+    } else if x.op == .Sub && x.b != NONE && f.is_const_i(x.b) {
+        let (p, o) = vec_resolve_idx(f, x.a, counters, depth - 1u32)
+        if p != NONE { return (p, o - f.at(x.b).imm) }
+    }
+    (NONE, 0i64)
+}
+
+/// Whether `v` is a NaN-canonicalizing `SelF(CC_EQ, x, x, x, const_nan)`.
+priv fn vec_is_nan_canon(f: Ir, v: u32) -> u32 {
+    if v == NONE { return NONE }
+    let x: Ins = f.at(v)
+    if x.op == .SelF && x.cc == CC_EQ && x.a != NONE && x.a == x.b && x.a == x.c && x.d != NONE && f.at(x.d).op == .ConstF {
+        return x.a
+    }
+    NONE
+}
+
+/// Replace all uses of `old_v` outside `in_body` with `new_v`.
+priv fn vec_rewrite_outside(mut f: Ir, in_body: Vec<bool>, old_v: u32, new_v: u32, skip_blk: u32) {
+    for bi in 0u64..f.blks.len() {
+        if bi.to_u32() == skip_blk { continue }
+        if bi < in_body.len() && in_body[bi] { continue }
+        let blen: u64 = f.blks[bi].phis.len()
+        for pi in 0u64..blen {
+            let p: u32 = f.blks[bi].phis[pi]
+            let ai: u64 = f.ins[p.to_u64()].c.to_u64()
+            for k in 0u64..f.args[ai].len() {
+                if f.args[ai][k] == old_v { f.args[ai][k] = new_v }
+            }
+        }
+        let ilen: u64 = f.blks[bi].ins.len()
+        for ii in 0u64..ilen {
+            let iv: u64 = f.blks[bi].ins[ii].to_u64()
+            if f.ins[iv].op == .Call || f.ins[iv].op == .Ask {
+                let ai: u64 = f.ins[iv].c.to_u64()
+                for k in 0u64..f.args[ai].len() {
+                    if f.args[ai][k] == old_v { f.args[ai][k] = new_v }
+                }
+            } else {
+                if f.ins[iv].a == old_v { f.ins[iv].a = new_v }
+                if f.ins[iv].b == old_v { f.ins[iv].b = new_v }
+                if f.ins[iv].c == old_v { f.ins[iv].c = new_v }
+                if f.ins[iv].d == old_v { f.ins[iv].d = new_v }
+            }
+        }
+        if f.blks[bi].a == old_v { f.blks[bi].a = new_v }
+        if f.blks[bi].b == old_v { f.blks[bi].b = new_v }
+    }
+}
+
+/// Emit a constant integer in block `b` (or reuse `f.const_i`).
+priv fn vec_c(mut f: Ir, k: i64) -> u32 fails { bloodjs.JsError } { f.const_i(k)? }
+
+/// Append a branch guard in block `cur`: if `cc(a, b)` jump to a new `ok` block, else jump to `fail_blk`.
+/// Returns the new `ok` block.
+priv fn vec_guard_br(mut f: Ir, cur: u32, cc: u32, a: u32, b: u32, fail_blk: u32, depth: u32) -> u32 {
+    let ok: u32 = f.new_blk()
+    f.blks[ok.to_u64()].depth = depth
+    f.blks[cur.to_u64()].t = .BrI
+    f.blks[cur.to_u64()].cc = cc
+    f.blks[cur.to_u64()].a = a
+    f.blks[cur.to_u64()].b = b
+    f.blks[cur.to_u64()].s1 = ok
+    f.blks[cur.to_u64()].s2 = fail_blk
+    f.blks[ok.to_u64()].preds.push(cur)
+    f.blks[fail_blk.to_u64()].preds.push(cur)
+    ok
+}
+
+/// Vectorize eligible innermost counted loops on x86-64 using 4-lane AVX2 `.W` ops.
+pub fn Ir.vectorize_inner_loops(mut f: Ir) -> bool fails { bloodjs.JsError } {
+    if !f.x64 { return false }
+    // Skip functions already widened by `widen_outer_loops` (their remaining scalar loops are 0..3-iter tails).
+    for x in f.ins { if x.ty == .W { return false } }
+    let orig_blks: u64 = f.blks.len()
+    if orig_blks < 3u64 || f.ins.len() + 256u64 >= IR_MAX_INS { return false }
+    let idom: Vec<u32> = f.dominators()
+    let changed: bool = false
+
+    for bi in 1u64..orig_blks {
+        if f.ins.len() + 256u64 >= IR_MAX_INS { break }
+        if idom[bi] == NONE { continue }
+        if f.blks[bi].cold || f.blks[bi].preds.len() != 2u64 || f.blks[bi].phis.is_empty() { continue }
+        let head: u32 = bi.to_u32()
+        let p0: u32 = f.blks[bi].preds[0]
+        let p1: u32 = f.blks[bi].preds[1]
+        if p0 == head || p1 == head || p0 == p1 { continue }
+        if p0.to_u64() >= orig_blks || p1.to_u64() >= orig_blks { continue }
+        let (pre, back, pre_idx, back_idx): (u32, u32, u64, u64) =
+            if !dom_by(idom, head, p0) && dom_by(idom, head, p1) { (p0, p1, 0u64, 1u64) }
+            else if !dom_by(idom, head, p1) && dom_by(idom, head, p0) { (p1, p0, 1u64, 0u64) }
+            else { continue }
+        // Require single edge from `pre` to `head` so we can splice `vec_guard` cleanly.
+        let pb: view Blk = f.blks[pre.to_u64()]
+        if pb.s1 == head && pb.s2 == head { continue }
+        if pb.s1 != head && pb.s2 != head { continue }
+
+        let (in_body, body_list) = collect_natural_loop(f, idom, head, back, 32u64)
+        if body_list.is_empty() { continue }
+
+        // Require a straight-line chain `head -> b1 -> ... -> back` where any side branch exits to a cold Ret.
+        let chain: Vec<u32> = []
+        let cur: u32 = head
+        let chain_ok: bool = true
+        while chain.len() < body_list.len() {
+            chain.push(cur)
+            let cb: view Blk = f.blks[cur.to_u64()]
+            if cur != head && (cb.preds.len() != 1u64 || !cb.phis.is_empty()) { chain_ok = false; break }
+            if cur == back { break }
+            if cb.t == .Jump {
+                if cb.s1 == NONE || cb.s1 == head || cb.s1.to_u64() >= in_body.len() || !in_body[cb.s1.to_u64()] { chain_ok = false; break }
+                cur = cb.s1
+            } else if cb.t == .BrI && cb.bit == NONE && cb.s1 != cb.s2 {
+                let in1: bool = cb.s1 != NONE && cb.s1 != head && cb.s1.to_u64() < in_body.len() && in_body[cb.s1.to_u64()]
+                let in2: bool = cb.s2 != NONE && cb.s2 != head && cb.s2.to_u64() < in_body.len() && in_body[cb.s2.to_u64()]
+                if in1 == in2 { chain_ok = false; break }
+                let (next_b, out_b): (u32, u32) = if in1 { (cb.s1, cb.s2) } else { (cb.s2, cb.s1) }
+                if !f.blks[out_b.to_u64()].cold || f.blks[out_b.to_u64()].t != .Ret { chain_ok = false; break }
+                cur = next_b
+            } else {
+                chain_ok = false
+                break
+            }
+        }
+        if !chain_ok || chain.len() != body_list.len() || chain[chain.len() - 1u64] != back { continue }
+
+        // Check latch: `iv_next < limit` or `iv_next <= limit`.
+        let bb: view Blk = f.blks[back.to_u64()]
+        if bb.t != .BrI || bb.bit != NONE || bb.s1 == bb.s2 || (bb.s1 != head && bb.s2 != head) { continue }
+        let exit_blk: u32 = if bb.s1 == head { bb.s2 } else { bb.s1 }
+        if exit_blk == NONE || exit_blk.to_u64() >= orig_blks || in_body[exit_blk.to_u64()] { continue }
+        // Keep exit SSA merge clean: require `exit_blk` to have `back` as its sole predecessor.
+        if f.blks[exit_blk.to_u64()].preds.len() != 1u64 || f.blks[exit_blk.to_u64()].preds[0] != back { continue }
+        let cont_cc: u32 = if bb.s1 == head { bb.cc } else { bb.cc ^ 1u32 }
+        let (lhs, limit, inclusive): (u32, u32, bool) = match cont_cc {
+            CC_LT => (bb.a, bb.b, false),
+            CC_GT => (bb.b, bb.a, false),
+            CC_LE => (bb.a, bb.b, true),
+            CC_GE => (bb.b, bb.a, true),
+            _ => continue,
+        }
+        if limit == NONE || (f.at(limit).blk.to_u64() < in_body.len() && in_body[f.at(limit).blk.to_u64()]) { continue }
+        if !dom_by(idom, f.at(limit).blk, pre) { continue }
+
+        // Classify all Phis in `head`: stride-1 integer counters and horizontal FP reductions.
+        let counters: Vec<VCounter> = []
+        let reds: Vec<VRed> = []
+        let main_iv: u32 = NONE
+        let phis_ok: bool = true
+        for p in f.blks[bi].phis {
+            let px: Ins = f.at(p)
+            let pargs: view Vec<u32> = f.args[px.c.to_u64()]
+            if pargs.len() != 2u64 { phis_ok = false; break }
+            let init_v: u32 = pargs[pre_idx]
+            let next_v: u32 = pargs[back_idx]
+            if f.at(init_v).blk.to_u64() < in_body.len() && in_body[f.at(init_v).blk.to_u64()] { phis_ok = false; break }
+            if px.ty == .I && ir_is_add_one(f, next_v, p) {
+                counters.push(VCounter { phi: p, init: init_v, next: next_v })
+                if next_v == lhs { main_iv = p }
+            } else if px.ty == .F {
+                let nx: Ins = f.at(next_v)
+                if nx.ty == .F && nx.op == .FAdd && (nx.a == p || nx.b == p) && nx.a != nx.b {
+                    let rhs: u32 = if nx.a == p { nx.b } else { nx.a }
+                    reds.push(VRed { phi: p, init: init_v, next: next_v, op: .FAdd, rhs })
+                } else if nx.ty == .F && nx.op == .FSub && nx.a == p && nx.b != p {
+                    reds.push(VRed { phi: p, init: init_v, next: next_v, op: .FSub, rhs: nx.b })
+                } else {
+                    phis_ok = false
+                    break
+                }
+            } else {
+                phis_ok = false
+                break
+            }
+        }
+        if !phis_ok || main_iv == NONE { continue }
+
+        // Check if any instruction in `chain` is already `.W` or has forbidden side effects.
+        let n_ins: u64 = f.ins.len()
+        let kind: Vec<u8> = std.Vec.filled(n_ins, VK_INV)
+        for c in counters { kind[c.phi.to_u64()] = VK_IDX }
+        for r in reds { kind[r.phi.to_u64()] = VK_RED }
+
+        // Collect all uses of every instruction inside `chain` and outside `in_body`.
+        let use_in: Vec<u32> = std.Vec.filled(n_ins, 0u32)
+        let use_out: Vec<bool> = std.Vec.filled(n_ins, false)
+        for blk_i in 0u64..f.blks.len() {
+            let inside: bool = blk_i < in_body.len() && in_body[blk_i]
+            let b: view Blk = f.blks[blk_i]
+            for p in b.phis {
+                for a in f.args[f.at(p).c.to_u64()] {
+                    if inside { use_in[a.to_u64()] += 1u32 } else { use_out[a.to_u64()] = true }
+                }
+            }
+            for v in b.ins {
+                let x: Ins = f.at(v)
+                if x.op == .Call || x.op == .Ask {
+                    for a in f.args[x.c.to_u64()] {
+                        if inside { use_in[a.to_u64()] += 1u32 } else { use_out[a.to_u64()] = true }
+                    }
+                } else {
+                    for o in [x.a, x.b, x.c, x.d] {
+                        if o != NONE {
+                            if inside { use_in[o.to_u64()] += 1u32 } else { use_out[o.to_u64()] = true }
+                        }
+                    }
+                }
+            }
+            if b.a != NONE { if inside { use_in[b.a.to_u64()] += 1u32 } else { use_out[b.a.to_u64()] = true } }
+            if b.b != NONE { if inside { use_in[b.b.to_u64()] += 1u32 } else { use_out[b.b.to_u64()] = true } }
+        }
+
+        // Verify reduction phis are only used by their own update instruction inside the loop,
+        // and no arbitrary loop body value escapes to outside the loop (only counter/red `next` may escape).
+        let red_ok: bool = true
+        for r in reds {
+            if use_in[r.phi.to_u64()] != 1u32 || use_out[r.phi.to_u64()] { red_ok = false; break }
+        }
+        if !red_ok { continue }
+
+        // Map of raw MK_I64 loads that have a `<u NUM_LIMIT` NaN-box guard in `chain`.
+        let nan_guarded: Map<u32, i64> = Map.new()
+        let bounds: Vec<VBound> = []
+        let steps: VSteps = VSteps { load: NONE, add: NONE, store: NONE, st: NONE, inc: 0i64, budget: NONE, budget_cc: 0u32 }
+
+        // First scan guards on intermediate blocks of `chain`.
+        let guards_ok: bool = true
+        for ci in 0u64..chain.len() - 1u64 {
+            let ub: view Blk = f.blks[chain[ci].to_u64()]
+            if ub.t == .Jump { continue }
+            let next_b: u32 = chain[ci + 1u64]
+            let pass_cc: u32 = if ub.s1 == next_b { ub.cc } else { ub.cc ^ 1u32 }
+            // Case 1: bounds check `idx <u len`
+            let (b_idx, b_len): (u32, u32) = match pass_cc {
+                CC_LO => (ub.a, ub.b),
+                COND_HI => (ub.b, ub.a),
+                _ => (NONE, NONE),
+            }
+            if b_idx != NONE && b_len != NONE && !(f.at(b_len).blk.to_u64() < in_body.len() && in_body[f.at(b_len).blk.to_u64()]) {
+                let (civ, coff) = vec_resolve_idx(f, b_idx, counters, 4u32)
+                if civ != NONE {
+                    bounds.push(VBound { iv: civ, off: coff, len: b_len })
+                    continue
+                }
+                // Case 2: NaN-box check `raw <u NUM_LIMIT` where raw is Load(MK_I64) in `chain`
+                let rx: Ins = f.at(b_idx)
+                if rx.op == .Load && rx.cc == MK_I64 && f.is_const_i(b_len) && f.at(b_len).imm < 0i64 {
+                    nan_guarded.insert(b_idx, f.at(b_len).imm)
+                    continue
+                }
+            }
+            // Case 3: step budget check `steps1 < budget`
+            if (pass_cc == CC_LO || pass_cc == CC_LT) && ub.a != NONE && ub.b != NONE {
+                let sx: Ins = f.at(ub.a)
+                if sx.op == .Add && f.is_const_i(sx.b) && sx.a != NONE {
+                    let lx: Ins = f.at(sx.a)
+                    if lx.op == .Load && lx.cc == MK_I64 && lx.c == NONE && lx.imm == ST_STEPS && !(f.at(ub.b).blk.to_u64() < in_body.len() && in_body[f.at(ub.b).blk.to_u64()]) {
+                        steps.load = sx.a
+                        steps.add = ub.a
+                        steps.st = lx.a
+                        steps.inc = f.at(sx.b).imm
+                        steps.budget = ub.b
+                        steps.budget_cc = pass_cc
+                        continue
+                    }
+                }
+            }
+            guards_ok = false
+            break
+        }
+        if !guards_ok { continue }
+
+        // Analyze every instruction in `chain`.
+        let mems: Vec<VMem> = []
+        let body_ok: bool = true
+        let vec_ops: u64 = 0u64
+        let vec_loads: u64 = 0u64
+        let vec_stores: u64 = 0u64
+
+        for u in chain {
+            for v in f.blks[u.to_u64()].ins {
+                let x: Ins = f.at(v)
+                if x.ty == .W || x.ty == .V { body_ok = false; break }
+                // Check escaping values: only counter/reduction `next` may be used outside the loop.
+                if use_out[v.to_u64()] {
+                    let is_allowed_escape: bool = false
+                    for c in counters { if c.next == v { is_allowed_escape = true } }
+                    for r in reds { if r.next == v { is_allowed_escape = true } }
+                    if !is_allowed_escape { body_ok = false; break }
+                }
+                match x.op {
+                    .Nop => { kind[v.to_u64()] = VK_SKIP },
+                    .Call | .Ask | .Fill | .Trap | .ParI | .ParF => { body_ok = false; break },
+                    .Add | .Sub => {
+                        if x.ty != .I { body_ok = false; break }
+                        // Counter increment or affine index expression or step counter
+                        let (civ, _) = vec_resolve_idx(f, v, counters, 4u32)
+                        if civ != NONE {
+                            kind[v.to_u64()] = VK_IDX
+                        } else if v == steps.add {
+                            kind[v.to_u64()] = VK_SKIP
+                        } else if x.op == .Add && f.is_const_i(x.b) && x.a != NONE && f.at(x.a).op == .Load && f.at(x.a).cc == MK_I64 && f.at(x.a).c == NONE && f.at(x.a).imm == ST_STEPS && steps.load == NONE {
+                            steps.load = x.a
+                            steps.add = v
+                            steps.st = f.at(x.a).a
+                            steps.inc = f.at(x.b).imm
+                            kind[v.to_u64()] = VK_SKIP
+                        } else {
+                            body_ok = false
+                            break
+                        }
+                    },
+                    .AddSh => {
+                        if x.ty != .I || !(x.imm == 2i64 || x.imm == 3i64) { body_ok = false; break }
+                        let base_in: bool = f.at(x.a).blk.to_u64() < in_body.len() && in_body[f.at(x.a).blk.to_u64()]
+                        let (civ, _) = vec_resolve_idx(f, x.b, counters, 4u32)
+                        if base_in || civ == NONE { body_ok = false; break }
+                        kind[v.to_u64()] = VK_SKIP
+                    },
+                    .Load => {
+                        if v == steps.load || (x.cc == MK_I64 && x.c == NONE && x.imm == ST_STEPS && steps.load == NONE && !(f.at(x.a).blk.to_u64() < in_body.len() && in_body[f.at(x.a).blk.to_u64()])) {
+                            kind[v.to_u64()] = VK_SKIP
+                            continue
+                        }
+                        if !(x.cc == MK_F64 || x.cc == MK_F32 || x.cc == MK_I64) { body_ok = false; break }
+                        let sh: u32 = if x.cc == MK_F32 { 2u32 } else { 3u32 }
+                        let (base, idx, bdisp) = vec_mem_addr(f, x, sh)
+                        let elem_sz: i64 = 1i64 << sh.to_i64()
+                        if base == NONE || bdisp % elem_sz != 0i64 { body_ok = false; break }
+                        if f.at(base).blk.to_u64() < in_body.len() && in_body[f.at(base).blk.to_u64()] { body_ok = false; break }
+                        let (civ, coff) = vec_resolve_idx(f, idx, counters, 4u32)
+                        if civ == NONE { body_ok = false; break }
+                        let off: i64 = coff + bdisp / elem_sz
+                        let nlim: i64 = 0i64
+                        if x.cc == MK_I64 {
+                            let .Some(lim_val) = nan_guarded.lookup(v) else { body_ok = false; break }
+                            nlim = lim_val
+                            kind[v.to_u64()] = VK_VEC
+                        } else {
+                            kind[v.to_u64()] = VK_VEC
+                        }
+                        mems.push(VMem { ins: v, is_store: false, cc: x.cc, base, iv: civ, off, val: NONE, shift: sh, nan_lim: nlim })
+                        vec_loads += 1u64
+                    },
+                    .Store => {
+                        if x.cc == MK_I64 && x.c == NONE && x.imm == ST_STEPS && x.b == steps.add && x.a == steps.st {
+                            steps.store = v
+                            kind[v.to_u64()] = VK_SKIP
+                            continue
+                        }
+                        if !(x.cc == MK_F64 || x.cc == MK_F32 || x.cc == MK_I64) { body_ok = false; break }
+                        let sh: u32 = if x.cc == MK_F32 { 2u32 } else { 3u32 }
+                        let (base, idx, bdisp) = vec_mem_addr(f, x, sh)
+                        let elem_sz: i64 = 1i64 << sh.to_i64()
+                        if base == NONE || bdisp % elem_sz != 0i64 { body_ok = false; break }
+                        if f.at(base).blk.to_u64() < in_body.len() && in_body[f.at(base).blk.to_u64()] { body_ok = false; break }
+                        let (civ, coff) = vec_resolve_idx(f, idx, counters, 4u32)
+                        if civ == NONE { body_ok = false; break }
+                        let off: i64 = coff + bdisp / elem_sz
+                        let sval: u32 = x.b
+                        let nlim: i64 = 0i64
+                        if x.cc == MK_I64 {
+                            // Must store a Bitcast(.I, f64) (optionally through NaN-canon SelF)
+                            let bx: Ins = f.at(sval)
+                            if bx.op != .Bitcast || bx.ty != .I || f.at(bx.a).ty != .F { body_ok = false; break }
+                            nlim = -0x0004_0000_0000_0000i64 // 0xFFFC_0000_0000_0000 (NUM_LIMIT)
+                        }
+                        let sk: u8 = kind[sval.to_u64()]
+                        if sk != VK_VEC && sk != VK_INV { body_ok = false; break }
+                        mems.push(VMem { ins: v, is_store: true, cc: x.cc, base, iv: civ, off, val: sval, shift: sh, nan_lim: nlim })
+                        kind[v.to_u64()] = VK_VEC
+                        vec_stores += 1u64
+                    },
+                    .FAdd | .FSub | .FMul | .FDiv => {
+                        if !(x.ty is .F | .S) { body_ok = false; break }
+                        let is_red_upd: bool = false
+                        for r in reds { if r.next == v { is_red_upd = true } }
+                        if is_red_upd {
+                            let rk: u8 = if kind[x.a.to_u64()] == VK_RED { kind[x.b.to_u64()] } else { kind[x.a.to_u64()] }
+                            if rk != VK_VEC && rk != VK_INV { body_ok = false; break }
+                            kind[v.to_u64()] = VK_RED
+                            vec_ops += 1u64
+                        } else {
+                            let ka: u8 = kind[x.a.to_u64()]
+                            let kb: u8 = kind[x.b.to_u64()]
+                            if (ka != VK_VEC && ka != VK_INV) || (kb != VK_VEC && kb != VK_INV) { body_ok = false; break }
+                            kind[v.to_u64()] = if ka == VK_VEC || kb == VK_VEC { VK_VEC } else { VK_INV }
+                            if kind[v.to_u64()] == VK_VEC { vec_ops += 1u64 }
+                        }
+                    },
+                    .FSqrt | .FNeg | .FAbs => {
+                        if !(x.ty is .F | .S) { body_ok = false; break }
+                        let ka: u8 = kind[x.a.to_u64()]
+                        if ka != VK_VEC && ka != VK_INV { body_ok = false; break }
+                        kind[v.to_u64()] = ka
+                        if ka == VK_VEC { vec_ops += 1u64 }
+                    },
+                    .Widen => {
+                        let ka: u8 = kind[x.a.to_u64()]
+                        if ka != VK_VEC && ka != VK_INV { body_ok = false; break }
+                        kind[v.to_u64()] = ka
+                    },
+                    .Narrow => {
+                        // Only treat Narrow as identity when feeding MK_F32 Store (exact f64->f32 via vcvtpd2ps)
+                        let ka: u8 = kind[x.a.to_u64()]
+                        if ka != VK_VEC && ka != VK_INV { body_ok = false; break }
+                        kind[v.to_u64()] = ka
+                    },
+                    .Bitcast => {
+                        let ka: u8 = kind[x.a.to_u64()]
+                        if ka != VK_VEC && ka != VK_INV { body_ok = false; break }
+                        if x.ty == .F && f.at(x.a).ty == .I && nan_guarded.contains(x.a) {
+                            kind[v.to_u64()] = VK_VEC
+                        } else if x.ty == .I && f.at(x.a).ty == .F {
+                            kind[v.to_u64()] = ka
+                        } else {
+                            body_ok = false
+                            break
+                        }
+                    },
+                    .SelF => {
+                        let src: u32 = vec_is_nan_canon(f, v)
+                        if src == NONE { body_ok = false; break }
+                        let ka: u8 = kind[src.to_u64()]
+                        if ka != VK_VEC && ka != VK_INV { body_ok = false; break }
+                        kind[v.to_u64()] = ka
+                    },
+                    _ => { body_ok = false; break },
+                }
+            }
+            if !body_ok { break }
+        }
+        if !body_ok || vec_loads == 0u64 || (vec_ops == 0u64 && vec_stores == 0u64) { continue }
+        // Require every reduction rhs to be vectorized (otherwise scalar is already fine).
+        let has_vec_red: bool = true
+        for r in reds { if kind[r.rhs.to_u64()] != VK_VEC { has_vec_red = false } }
+        if !has_vec_red { continue }
+
+        // Static dependence check for same-base accesses, and collect runtime alias pairs for distinct bases.
+        let alias_ok: bool = true
+        let alias_pairs: Vec<(VMem, VMem)> = []
+        for si in 0u64..mems.len() {
+            let sm: VMem = mems[si]
+            if !sm.is_store { continue }
+            for mi in 0u64..mems.len() {
+                if mi == si { continue }
+                let om: VMem = mems[mi]
+                if sm.base == om.base {
+                    // Same base: safe only if same counter, same element size, and no loop-carried backward dep
+                    if sm.iv != om.iv || sm.shift != om.shift || om.off < sm.off {
+                        alias_ok = false
+                        break
+                    }
+                    // If two stores to same base with different offsets, reject to avoid overlap hazard
+                    if om.is_store && om.off != sm.off {
+                        alias_ok = false
+                        break
+                    }
+                } else {
+                    // Distinct bases: check runtime non-overlap in preheader (deduplicate by base pair + shift + off)
+                    alias_pairs.push((sm, om))
+                }
+            }
+            if !alias_ok { break }
+        }
+        if !alias_ok { continue }
+
+        // Every load/store must either have a matching bounds check in `bounds` OR be already proved safe
+        // (i.e. `hoist_counted_bounds` already hoisted its bounds check for read-only loops!).
+        // For loops WITH stores, every memory access's bounds check was in `chain` and is now in `bounds`
+        // (we check all `bounds` in the preheader).
+
+        // --- Emit vectorized loop + preheader guards + scalar tail ---
+        let pre_depth: u32 = f.blks[pre.to_u64()].depth
+        let loop_depth: u32 = f.blks[bi].depth
+        let tail_pre: u32 = f.new_blk()
+        f.blks[tail_pre.to_u64()].depth = pre_depth
+        let vec_guard: u32 = f.new_blk()
+        f.blks[vec_guard.to_u64()].depth = pre_depth
+
+        // Redirect `pre -> head` to `pre -> vec_guard`.
+        if f.blks[pre.to_u64()].s1 == head { f.blks[pre.to_u64()].s1 = vec_guard }
+        if f.blks[pre.to_u64()].s2 == head { f.blks[pre.to_u64()].s2 = vec_guard }
+        f.blks[vec_guard.to_u64()].preds.push(pre)
+
+        let main_init: u32 = NONE
+        for c in counters { if c.phi == main_iv { main_init = c.init } }
+
+        // Build preheader guard chain; every failing edge targets `tail_pre` with original init values.
+        let gcur: u32 = vec_guard
+        let fail_preds: Vec<u32> = []
+
+        // 1. Compute `limit_excl` and check `count = limit_excl - main_init >= 4`.
+        let limit_excl: u32 = limit
+        if inclusive {
+            let max_safe: u32 = vec_c(mut f, 0x7FFF_FFFF_FFFF_FFFEi64)?
+            fail_preds.push(gcur)
+            gcur = vec_guard_br(mut f, gcur, CC_LT, limit, max_safe, tail_pre, pre_depth)
+            let c1: u32 = vec_c(mut f, 1i64)?
+            limit_excl = f.append(gcur, Ins { a: limit, b: c1, ..ins(.Add, .I) })?
+        }
+        // Check `main_init < limit_excl` and `count = limit_excl - main_init >= 4` (signed, overflow-free for non-neg).
+        let c0: u32 = vec_c(mut f, 0i64)?
+        fail_preds.push(gcur)
+        gcur = vec_guard_br(mut f, gcur, CC_GE, main_init, c0, tail_pre, pre_depth)
+        fail_preds.push(gcur)
+        gcur = vec_guard_br(mut f, gcur, CC_LT, main_init, limit_excl, tail_pre, pre_depth)
+        let count: u32 = f.append(gcur, Ins { a: limit_excl, b: main_init, ..ins(.Sub, .I) })?
+        let c4: u32 = vec_c(mut f, 4i64)?
+        fail_preds.push(gcur)
+        gcur = vec_guard_br(mut f, gcur, CC_GE, count, c4, tail_pre, pre_depth)
+
+        // 2. Preheader bounds checks: for each `(iv, off, len)`, check `0 <= lo <u len` and `count <=u len - lo`.
+        for bnd in bounds {
+            let c_init: u32 = NONE
+            for c in counters { if c.phi == bnd.iv { c_init = c.init } }
+            let lo_idx: u32 = if bnd.off == 0i64 {
+                c_init
+            } else {
+                let coff: u32 = vec_c(mut f, bnd.off)?
+                f.append(gcur, Ins { a: c_init, b: coff, ..ins(.Add, .I) })?
+            }
+            fail_preds.push(gcur)
+            gcur = vec_guard_br(mut f, gcur, CC_GE, lo_idx, c0, tail_pre, pre_depth)
+            fail_preds.push(gcur)
+            gcur = vec_guard_br(mut f, gcur, CC_LO, lo_idx, bnd.len, tail_pre, pre_depth)
+            let avail: u32 = f.append(gcur, Ins { a: bnd.len, b: lo_idx, ..ins(.Sub, .I) })?
+            fail_preds.push(gcur)
+            gcur = vec_guard_br(mut f, gcur, CC_LS, count, avail, tail_pre, pre_depth)
+        }
+
+        // 3. Preheader runtime byte-range non-overlap alias checks for distinct base pointers.
+        for ap in alias_pairs {
+            let (sm, om) = ap
+            let s_init: u32 = NONE
+            let o_init: u32 = NONE
+            for c in counters {
+                if c.phi == sm.iv { s_init = c.init }
+                if c.phi == om.iv { o_init = c.init }
+            }
+            let s_idx0: u32 = if sm.off == 0i64 { s_init } else { let k: u32 = vec_c(mut f, sm.off)?; f.append(gcur, Ins { a: s_init, b: k, ..ins(.Add, .I) })? }
+            let o_idx0: u32 = if om.off == 0i64 { o_init } else { let k: u32 = vec_c(mut f, om.off)?; f.append(gcur, Ins { a: o_init, b: k, ..ins(.Add, .I) })? }
+            let s_lo: u32 = f.append(gcur, Ins { a: sm.base, b: s_idx0, imm: sm.shift.to_i64(), ..ins(.AddSh, .I) })?
+            let s_hi: u32 = f.append(gcur, Ins { a: s_lo, b: count, imm: sm.shift.to_i64(), ..ins(.AddSh, .I) })?
+            let o_lo: u32 = f.append(gcur, Ins { a: om.base, b: o_idx0, imm: om.shift.to_i64(), ..ins(.AddSh, .I) })?
+            let o_hi: u32 = f.append(gcur, Ins { a: o_lo, b: count, imm: om.shift.to_i64(), ..ins(.AddSh, .I) })?
+            // Safe if `s_hi <=u o_lo || o_hi <=u s_lo`
+            let ok_blk: u32 = f.new_blk()
+            let chk2: u32 = f.new_blk()
+            f.blks[ok_blk.to_u64()].depth = pre_depth
+            f.blks[chk2.to_u64()].depth = pre_depth
+            f.blks[gcur.to_u64()].t = .BrI
+            f.blks[gcur.to_u64()].cc = CC_LS
+            f.blks[gcur.to_u64()].a = s_hi
+            f.blks[gcur.to_u64()].b = o_lo
+            f.blks[gcur.to_u64()].s1 = ok_blk
+            f.blks[gcur.to_u64()].s2 = chk2
+            f.blks[ok_blk.to_u64()].preds.push(gcur)
+            f.blks[chk2.to_u64()].preds.push(gcur)
+            fail_preds.push(chk2)
+            f.blks[chk2.to_u64()].t = .BrI
+            f.blks[chk2.to_u64()].cc = CC_LS
+            f.blks[chk2.to_u64()].a = o_hi
+            f.blks[chk2.to_u64()].b = s_lo
+            f.blks[chk2.to_u64()].s1 = ok_blk
+            f.blks[chk2.to_u64()].s2 = tail_pre
+            f.blks[ok_blk.to_u64()].preds.push(chk2)
+            f.blks[tail_pre.to_u64()].preds.push(chk2)
+            gcur = ok_blk
+        }
+
+        // 4. Preheader setup: `vec_end = limit_excl - 3` and loop-invariant scalar splats.
+        let c3: u32 = vec_c(mut f, 3i64)?
+        let vec_end: u32 = f.append(gcur, Ins { a: limit_excl, b: c3, ..ins(.Sub, .I) })?
+        let splats: Map<u32, u32> = Map.new()
+        let vec_head: u32 = f.new_blk()
+        f.blks[vec_head.to_u64()].depth = loop_depth
+        f.blks[gcur.to_u64()].t = .Jump
+        f.blks[gcur.to_u64()].s1 = vec_head
+        f.blks[vec_head.to_u64()].preds.push(gcur)
+
+        // Create vector-loop Phis in `vec_head` mirroring `head`'s Phis.
+        let orig_phis: Vec<u32> = f.blks[bi].phis.clone()
+        let vphi_map: Map<u32, u32> = Map.new()
+        let vphis: Vec<u32> = []
+        for p in orig_phis {
+            let px: Ins = f.at(p)
+            let init_v: u32 = f.args[px.c.to_u64()][pre_idx]
+            let vp: u32 = f.phi(vec_head, px.ty, [init_v])?
+            vphi_map.insert(p, vp)
+            vphis.push(vp)
+        }
+
+        // Emit vectorized body inside `vec_head` (may split into `vcur` if dynamic NaN-box/budget guards exist).
+        let vcur: u32 = vec_head
+        let vmap: Map<u32, u32> = Map.new()
+        let dyn_fail_preds: Vec<u32> = []
+        let sign_w: u32 = NONE
+
+        // Helper closure-free inline splat lookup: splat loop-invariant `.F`/`.S`/`.I` in `gcur`.
+        // Phase A: emit all Loads, NaN-box load guards, pure FP ops, and step budget check BEFORE any stores!
+        let pending_stores: Vec<(VMem, u32)> = []
+        for u in chain {
+            let uins: Vec<u32> = f.blks[u.to_u64()].ins.clone()
+            for v in uins {
+                let x: Ins = f.at(v)
+                if kind[v.to_u64()] == VK_SKIP || kind[v.to_u64()] == VK_IDX || kind[v.to_u64()] == VK_INV { continue }
+                match x.op {
+                    .Load => {
+                        let sh: u32 = if x.cc == MK_F32 { 2u32 } else { 3u32 }
+                        let (base, idx, bdisp) = vec_mem_addr(f, x, sh)
+                        let (civ, coff) = vec_resolve_idx(f, idx, counters, 4u32)
+                        let off_bytes: i64 = (coff << sh.to_i64()) + bdisp
+                        let vp_iv: u32 = vphi_map.get(civ) ?? civ
+                        let ptr: u32 = f.append(vcur, Ins { a: base, b: vp_iv, imm: sh.to_i64(), ..ins(.AddSh, .I) })?
+                        let lcc: u32 = if x.cc == MK_F32 { MK_Q } else { MK_W }
+                        let wld: u32 = f.append(vcur, Ins { a: ptr, cc: lcc, imm: off_bytes, alias_set: x.alias_set, ..ins(.Load, .W) })?
+                        if x.cc == MK_I64 {
+                            // Guard all 4 lanes `<u nan_lim` via biased signed `vpcmpgtq`: `(raw ^ SIGN) > ((lim - 1) ^ SIGN)`
+                            let lim: i64 = nan_guarded.lookup(v) ?? -0x0004_0000_0000_0000i64
+                            if sign_w == NONE {
+                                sign_w = f.append(gcur, Ins { imm: std.i64.MIN, ..ins(.ConstV, .W) })?
+                            }
+                            let bias_lim: u32 = f.append(gcur, Ins { imm: (lim - 1i64) ^ std.i64.MIN, ..ins(.ConstV, .W) })?
+                            let biased: u32 = f.append(vcur, Ins { a: wld, b: sign_w, ..ins(.Xor, .W) })?
+                            let bad: u32 = f.append(vcur, Ins { a: biased, b: bias_lim, cc: CC_GT, ..ins(.SetI, .W) })?
+                            let any_bad: u32 = f.append(vcur, Ins { a: bad, imm: -1i64, ..ins(.VAny, .I) })?
+                            dyn_fail_preds.push(vcur)
+                            vcur = vec_guard_br(mut f, vcur, CC_EQ, any_bad, c0, tail_pre, loop_depth)
+                        }
+                        vmap.insert(v, wld)
+                    },
+                    .Widen | .Narrow | .Bitcast => {
+                        let wa: u32 = if vmap.contains(x.a) {
+                            vmap.get(x.a) ?? x.a
+                        } else if splats.contains(x.a) {
+                            splats.get(x.a) ?? x.a
+                        } else {
+                            let sv: u32 = if f.at(x.a).ty == .S { f.append(gcur, Ins { a: x.a, ..ins(.Widen, .F) })? } else { x.a }
+                            let sp: u32 = f.append(gcur, Ins { a: sv, ..ins(.VDup, .W) })?
+                            splats.insert(x.a, sp)
+                            sp
+                        }
+                        vmap.insert(v, wa)
+                    },
+                    .SelF => {
+                        let src: u32 = vec_is_nan_canon(f, v)
+                        let wa: u32 = if vmap.contains(src) {
+                            vmap.get(src) ?? src
+                        } else if splats.contains(src) {
+                            splats.get(src) ?? src
+                        } else {
+                            let sp: u32 = f.append(gcur, Ins { a: src, ..ins(.VDup, .W) })?
+                            splats.insert(src, sp)
+                            sp
+                        }
+                        vmap.insert(v, wa)
+                    },
+                    .FSqrt | .FNeg | .FAbs => {
+                        let wa: u32 = if vmap.contains(x.a) {
+                            vmap.get(x.a) ?? x.a
+                        } else if splats.contains(x.a) {
+                            splats.get(x.a) ?? x.a
+                        } else {
+                            let sv: u32 = if f.at(x.a).ty == .S { f.append(gcur, Ins { a: x.a, ..ins(.Widen, .F) })? } else { x.a }
+                            let sp: u32 = f.append(gcur, Ins { a: sv, ..ins(.VDup, .W) })?
+                            splats.insert(x.a, sp)
+                            sp
+                        }
+                        let wv: u32 = f.append(vcur, Ins { a: wa, ..ins(x.op, .W) })?
+                        vmap.insert(v, wv)
+                    },
+                    .FAdd | .FSub | .FMul | .FDiv => {
+                        if kind[v.to_u64()] == VK_RED {
+                            // Exact-order 4-lane scalar reduction update (deferred until after dynamic guards!)
+                            continue
+                        }
+                        let wa: u32 = if vmap.contains(x.a) {
+                            vmap.get(x.a) ?? x.a
+                        } else if splats.contains(x.a) {
+                            splats.get(x.a) ?? x.a
+                        } else {
+                            let sv: u32 = if f.at(x.a).ty == .S { f.append(gcur, Ins { a: x.a, ..ins(.Widen, .F) })? } else { x.a }
+                            let sp: u32 = f.append(gcur, Ins { a: sv, ..ins(.VDup, .W) })?
+                            splats.insert(x.a, sp)
+                            sp
+                        }
+                        let wb: u32 = if vmap.contains(x.b) {
+                            vmap.get(x.b) ?? x.b
+                        } else if splats.contains(x.b) {
+                            splats.get(x.b) ?? x.b
+                        } else {
+                            let sv: u32 = if f.at(x.b).ty == .S { f.append(gcur, Ins { a: x.b, ..ins(.Widen, .F) })? } else { x.b }
+                            let sp: u32 = f.append(gcur, Ins { a: sv, ..ins(.VDup, .W) })?
+                            splats.insert(x.b, sp)
+                            sp
+                        }
+                        let wv: u32 = f.append(vcur, Ins { a: wa, b: wb, ..ins(x.op, .W) })?
+                        vmap.insert(v, wv)
+                    },
+                    .Store => {
+                        let sh: u32 = if x.cc == MK_F32 { 2u32 } else { 3u32 }
+                        let (base, idx, bdisp) = vec_mem_addr(f, x, sh)
+                        let (civ, coff) = vec_resolve_idx(f, idx, counters, 4u32)
+                        let off: i64 = coff + bdisp / (1i64 << sh.to_i64())
+                        let wval: u32 = if vmap.contains(x.b) {
+                            vmap.get(x.b) ?? x.b
+                        } else if splats.contains(x.b) {
+                            splats.get(x.b) ?? x.b
+                        } else {
+                            let sv: u32 = if f.at(x.b).ty == .S { f.append(gcur, Ins { a: x.b, ..ins(.Widen, .F) })? } else { x.b }
+                            let sp: u32 = f.append(gcur, Ins { a: sv, ..ins(.VDup, .W) })?
+                            splats.insert(x.b, sp)
+                            sp
+                        }
+                        if x.cc == MK_I64 {
+                            // Guard all 4 lanes `<u NUM_LIMIT` before storing to plain JS Array
+                            let lim: i64 = -0x0004_0000_0000_0000i64
+                            if sign_w == NONE {
+                                sign_w = f.append(gcur, Ins { imm: std.i64.MIN, ..ins(.ConstV, .W) })?
+                            }
+                            let bias_lim: u32 = f.append(gcur, Ins { imm: (lim - 1i64) ^ std.i64.MIN, ..ins(.ConstV, .W) })?
+                            let biased: u32 = f.append(vcur, Ins { a: wval, b: sign_w, ..ins(.Xor, .W) })?
+                            let bad: u32 = f.append(vcur, Ins { a: biased, b: bias_lim, cc: CC_GT, ..ins(.SetI, .W) })?
+                            let any_bad: u32 = f.append(vcur, Ins { a: bad, imm: -1i64, ..ins(.VAny, .I) })?
+                            dyn_fail_preds.push(vcur)
+                            vcur = vec_guard_br(mut f, vcur, CC_EQ, any_bad, c0, tail_pre, loop_depth)
+                        }
+                        pending_stores.push((VMem { ins: v, is_store: true, cc: x.cc, base, iv: civ, off, val: x.b, shift: sh, nan_lim: 0i64 }, wval))
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        // Step budget check (before any store!).
+        let steps_next_v: u32 = NONE
+        if steps.store != NONE {
+            let st_ld: u32 = f.append(vcur, Ins { a: steps.st, cc: MK_I64, imm: ST_STEPS, alias_set: f.at(steps.load).alias_set, ..ins(.Load, .I) })?
+            let c_inc4: u32 = vec_c(mut f, steps.inc * 4i64)?
+            steps_next_v = f.append(vcur, Ins { a: st_ld, b: c_inc4, ..ins(.Add, .I) })?
+            if steps.budget != NONE {
+                dyn_fail_preds.push(vcur)
+                vcur = vec_guard_br(mut f, vcur, steps.budget_cc, steps_next_v, steps.budget, tail_pre, loop_depth)
+            }
+        }
+
+        // Phase B: all guards passed for all 4 lanes — emit stores, ST_STEPS store, and exact-order reductions!
+        for ps in pending_stores {
+            let (sm, wval) = ps
+            let vp_iv: u32 = vphi_map.get(sm.iv) ?? sm.iv
+            let ptr: u32 = f.append(vcur, Ins { a: sm.base, b: vp_iv, imm: sm.shift.to_i64(), ..ins(.AddSh, .I) })?
+            let scc: u32 = if sm.cc == MK_F32 { MK_Q } else { MK_W }
+            let off_bytes: i64 = sm.off << sm.shift.to_i64()
+            let _ = f.append(vcur, Ins { a: ptr, b: wval, cc: scc, imm: off_bytes, alias_set: f.at(sm.ins).alias_set, ..ins(.Store, .No) })?
+        }
+        if steps.store != NONE {
+            let _ = f.append(vcur, Ins { a: steps.st, b: steps_next_v, cc: MK_I64, imm: ST_STEPS, alias_set: f.at(steps.store).alias_set, ..ins(.Store, .No) })?
+        }
+
+        // Advance all counters by +4 and reductions by 4 lanes in exact order 0->1->2->3.
+        let vnext_map: Map<u32, u32> = Map.new() // orig_phi -> vec_next
+        let vnext_by_orig_next: Map<u32, u32> = Map.new() // orig_next -> vec_next
+        for c in counters {
+            let vp: u32 = vphi_map.get(c.phi) ?? c.phi
+            let vn: u32 = f.append(vcur, Ins { a: vp, b: c4, ..ins(.Add, .I) })?
+            vnext_map.insert(c.phi, vn)
+            vnext_by_orig_next.insert(c.next, vn)
+        }
+        for r in reds {
+            let acc: u32 = vphi_map.get(r.phi) ?? r.phi
+            let wrhs: u32 = vmap.get(r.rhs) ?? r.rhs
+            for lane in 0i64..4i64 {
+                let lv: u32 = f.append(vcur, Ins { a: wrhs, imm: lane, ..ins(.VLane, .F) })?
+                acc = f.append(vcur, Ins { a: acc, b: lv, ..ins(r.op, .F) })?
+            }
+            vnext_map.insert(r.phi, acc)
+            vnext_by_orig_next.insert(r.next, acc)
+        }
+
+        // Close `vec_head` Phis with backedge from `vcur`.
+        let vec_done: u32 = f.new_blk()
+        f.blks[vec_done.to_u64()].depth = pre_depth
+        let main_next_v: u32 = vnext_map.get(main_iv) ?? main_iv
+        f.blks[vcur.to_u64()].t = .BrI
+        f.blks[vcur.to_u64()].cc = CC_LT
+        f.blks[vcur.to_u64()].a = main_next_v
+        f.blks[vcur.to_u64()].b = vec_end
+        f.blks[vcur.to_u64()].s1 = vec_head
+        f.blks[vcur.to_u64()].s2 = vec_done
+        f.blks[vec_head.to_u64()].preds.push(vcur)
+        f.blks[vec_done.to_u64()].preds.push(vcur)
+        for pi in 0u64..orig_phis.len() {
+            let op: u32 = orig_phis[pi]
+            let vn: u32 = vnext_map.get(op) ?? op
+            f.args[f.at(vphis[pi]).c.to_u64()].push(vn)
+        }
+
+        // `vec_done`: if `main_next_v < limit_excl` go to `tail_pre` (1..3 scalar iterations), else `exit_blk`!
+        f.blks[vec_done.to_u64()].t = .BrI
+        f.blks[vec_done.to_u64()].cc = CC_LT
+        f.blks[vec_done.to_u64()].a = main_next_v
+        f.blks[vec_done.to_u64()].b = limit_excl
+        f.blks[vec_done.to_u64()].s1 = tail_pre
+        f.blks[vec_done.to_u64()].s2 = exit_blk
+        f.blks[tail_pre.to_u64()].preds.push(vec_done)
+        f.blks[exit_blk.to_u64()].preds.push(vec_done)
+
+        // Build Phis in `tail_pre` matching `tail_pre.preds` order:
+        // preds are `[fail_preds..., dyn_fail_preds..., vec_done]` in exact push order!
+        let tail_phis: Vec<u32> = []
+        for pi in 0u64..orig_phis.len() {
+            let op: u32 = orig_phis[pi]
+            let px: Ins = f.at(op)
+            let init_v: u32 = f.args[px.c.to_u64()][pre_idx]
+            let vp: u32 = vphis[pi]
+            let vn: u32 = vnext_map.get(op) ?? op
+            let targs: Vec<u32> = []
+            for _ in fail_preds { targs.push(init_v) }
+            for _ in dyn_fail_preds { targs.push(vp) }
+            targs.push(vn)
+            let tp: u32 = f.phi(tail_pre, px.ty, move targs)?
+            tail_phis.push(tp)
+        }
+        f.blks[tail_pre.to_u64()].t = .Jump
+        f.blks[tail_pre.to_u64()].s1 = head
+
+        // Wire `tail_pre` into `head` in place of `pre`!
+        f.blks[bi].preds[pre_idx] = tail_pre
+        for pi in 0u64..orig_phis.len() {
+            let op: u32 = orig_phis[pi]
+            f.args[f.at(op).c.to_u64()][pre_idx] = tail_phis[pi]
+        }
+
+        // Update `exit_blk` Phis and any escaping loop values (`counter.next` / `red.next`) for `vec_done -> exit_blk`!
+        for ep in f.blks[exit_blk.to_u64()].phis {
+            let eargs: u64 = f.at(ep).c.to_u64()
+            let from_back: u32 = f.args[eargs][0]
+            let from_vec: u32 = vnext_by_orig_next.lookup(from_back) ?? from_back
+            f.args[eargs].push(from_vec)
+        }
+        for c in counters {
+            if use_out[c.next.to_u64()] {
+                let vn: u32 = vnext_map.get(c.phi) ?? c.phi
+                let ep: u32 = f.phi(exit_blk, .I, [c.next, vn])?
+                vec_rewrite_outside(mut f, in_body, c.next, ep, exit_blk)
+                // Also rewrite non-phi uses inside `exit_blk` itself!
+                let ilen: u64 = f.blks[exit_blk.to_u64()].ins.len()
+                for ii in 0u64..ilen {
+                    let iv: u64 = f.blks[exit_blk.to_u64()].ins[ii].to_u64()
+                    if f.ins[iv].op == .Call || f.ins[iv].op == .Ask {
+                        let ai: u64 = f.ins[iv].c.to_u64()
+                        for k in 0u64..f.args[ai].len() { if f.args[ai][k] == c.next { f.args[ai][k] = ep } }
+                    } else {
+                        if f.ins[iv].a == c.next { f.ins[iv].a = ep }
+                        if f.ins[iv].b == c.next { f.ins[iv].b = ep }
+                        if f.ins[iv].c == c.next { f.ins[iv].c = ep }
+                        if f.ins[iv].d == c.next { f.ins[iv].d = ep }
+                    }
+                }
+                if f.blks[exit_blk.to_u64()].a == c.next { f.blks[exit_blk.to_u64()].a = ep }
+                if f.blks[exit_blk.to_u64()].b == c.next { f.blks[exit_blk.to_u64()].b = ep }
+            }
+        }
+        for r in reds {
+            if use_out[r.next.to_u64()] {
+                let vn: u32 = vnext_map.get(r.phi) ?? r.phi
+                let ep: u32 = f.phi(exit_blk, .F, [r.next, vn])?
+                vec_rewrite_outside(mut f, in_body, r.next, ep, exit_blk)
+                let ilen: u64 = f.blks[exit_blk.to_u64()].ins.len()
+                for ii in 0u64..ilen {
+                    let iv: u64 = f.blks[exit_blk.to_u64()].ins[ii].to_u64()
+                    if f.ins[iv].op == .Call || f.ins[iv].op == .Ask {
+                        let ai: u64 = f.ins[iv].c.to_u64()
+                        for k in 0u64..f.args[ai].len() { if f.args[ai][k] == r.next { f.args[ai][k] = ep } }
+                    } else {
+                        if f.ins[iv].a == r.next { f.ins[iv].a = ep }
+                        if f.ins[iv].b == r.next { f.ins[iv].b = ep }
+                        if f.ins[iv].c == r.next { f.ins[iv].c = ep }
+                        if f.ins[iv].d == r.next { f.ins[iv].d = ep }
+                    }
+                }
+                if f.blks[exit_blk.to_u64()].a == r.next { f.blks[exit_blk.to_u64()].a = ep }
+                if f.blks[exit_blk.to_u64()].b == r.next { f.blks[exit_blk.to_u64()].b = ep }
+            }
+        }
+
+        changed = true
+        // Recompute dominators if another loop exists in this function
+        idom = f.dominators()
+    }
+    changed
+}
