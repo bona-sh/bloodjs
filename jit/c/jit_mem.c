@@ -785,6 +785,7 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 // ---------------------------------------------------------------------------
 
 #define BJS_VAL_UNDEFINED 0xFFF9000000000000ULL
+#define BJS_VAL_NULL      0xFFF9000000000001ULL
 #define BJS_VAL_FALSE     0xFFF9000000000002ULL
 #define BJS_VAL_TRUE      0xFFF9000000000003ULL
 #define BJS_VAL_TDZ       0xFFF9000000000004ULL
@@ -794,6 +795,7 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_TAG_INT       0xFFFA000000000000ULL
 #define BJS_TAG_STR       0xFFFB000000000000ULL
 #define BJS_TAG_OBJ       0xFFFC000000000000ULL
+#define BJS_TAG_ARR       0xFFFD000000000000ULL
 #define BJS_TAG_FN        0xFFFF000000000000ULL
 #define BJS_TAG_BIG       0xFFFF000200000000ULL
 #define BJS_TA_MAP_TOP    0xFFFE0006ULL
@@ -803,6 +805,7 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 // State word indices matching jit/hot.blood
 #define BJS_ST_BUDGET         3
 #define BJS_ST_OBJS           5
+#define BJS_ST_ARRAYS         6
 #define BJS_ST_EPOCH          8
 #define BJS_ST_INTERNED       9
 #define BJS_ST_TAV            12
@@ -841,6 +844,7 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_ST_FIELDS         5904
 #define BJS_ST_DATE           6928
 #define BJS_ST_FN_META        6966
+#define BJS_ST_LAY_ARR        6976  // arr_size, a_elems, a_len, a_kind, arrays_n
 #define BJS_ST_LAY_S_OWNER    4567
 #define BJS_ST_TRANSITIONS    4562
 #define BJS_ST_SLICES         4624
@@ -2081,6 +2085,298 @@ static uint64_t bjs_jit_fn_meta(uint64_t st_ptr, uint64_t fn_val, uint64_t is_le
 }
 
 uint64_t bjs_jit_fn_meta_at(void) { return (uint64_t)(uintptr_t)bjs_jit_fn_meta; }
+
+// Zero-.Ask String.prototype.{indexOf, includes, startsWith, endsWith, lastIndexOf}
+// on flat ASCII strings via ST_STR_TAB.
+// mode: 0 = indexOf, 1 = includes, 2 = startsWith, 3 = endsWith, 4 = lastIndexOf.
+// Returns BJS_VAL_TDZ on any non-fast case (sets ST_TAV for uncached flat strings).
+static uint64_t bjs_jit_str_index_of(uint64_t st_ptr, uint64_t str_val, uint64_t needle_val, uint64_t pos_val, uint64_t mode) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    if ((str_val >> 32) != (BJS_TAG_STR >> 32) || (needle_val >> 32) != (BJS_TAG_STR >> 32)) return BJS_VAL_TDZ;
+    uint64_t sid = str_val & 0xFFFFFFFFULL;
+    uint64_t nid = needle_val & 0xFFFFFFFFULL;
+    uint64_t tab_n = st[BJS_ST_STR_TAB_N];
+    const uint64_t *tab = (const uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB];
+    if (sid >= tab_n || tab[2 * sid] == 0) { st[BJS_ST_TAV] = str_val; return BJS_VAL_TDZ; }
+    if (nid >= tab_n || tab[2 * nid] == 0) { st[BJS_ST_TAV] = needle_val; return BJS_VAL_TDZ; }
+    uint64_t sp = tab[2 * sid];
+    uint64_t np = tab[2 * nid];
+    if (sp == 1 || np == 1) return BJS_VAL_TDZ;
+    uint64_t slen = tab[2 * sid + 1];
+    uint64_t nlen = tab[2 * nid + 1];
+    if (slen > 0x7FFFFFFFULL) return BJS_VAL_TDZ;
+    if (slen >= 512 && st[BJS_ST_BUDGET] != (uint64_t)INT64_MAX) return BJS_VAL_TDZ;
+
+    int64_t pos;
+    if (pos_val == BJS_VAL_UNDEFINED) {
+        pos = (mode == 3ULL || mode == 4ULL) ? (int64_t)slen : 0;
+    } else if ((pos_val >> 32) == (BJS_TAG_INT >> 32)) {
+        pos = (int64_t)(int32_t)(uint32_t)pos_val;
+    } else if (pos_val < BJS_TAG_BASE) {
+        double d;
+        memcpy(&d, &pos_val, sizeof d);
+        if (isnan(d)) {
+            pos = (mode == 4ULL) ? (int64_t)slen : 0;
+        } else if (d <= 0.0) {
+            pos = 0;
+        } else if (d >= (double)slen) {
+            pos = (int64_t)slen;
+        } else {
+            pos = (int64_t)trunc(d);
+        }
+    } else {
+        return BJS_VAL_TDZ;
+    }
+    if (pos < 0) pos = 0;
+    if ((uint64_t)pos > slen) pos = (int64_t)slen;
+    uint64_t u = (uint64_t)pos;
+
+    const uint8_t *s = (const uint8_t *)(uintptr_t)sp;
+    const uint8_t *nd = (const uint8_t *)(uintptr_t)np;
+
+    if (mode == 2ULL) {
+        // startsWith
+        if (nlen == 0) return BJS_VAL_TRUE;
+        if (u + nlen > slen) return BJS_VAL_FALSE;
+        return memcmp(s + u, nd, (size_t)nlen) == 0 ? BJS_VAL_TRUE : BJS_VAL_FALSE;
+    }
+    if (mode == 3ULL) {
+        // endsWith
+        if (nlen == 0) return BJS_VAL_TRUE;
+        if (nlen > u) return BJS_VAL_FALSE;
+        return memcmp(s + (u - nlen), nd, (size_t)nlen) == 0 ? BJS_VAL_TRUE : BJS_VAL_FALSE;
+    }
+    if (mode == 4ULL) {
+        // lastIndexOf
+        if (nlen == 0) return BJS_TAG_INT | (uint32_t)u;
+        if (nlen > slen) return BJS_TAG_INT | 0xFFFFFFFFULL;
+        uint64_t start = slen - nlen;
+        if (u < start) start = u;
+        uint8_t first = nd[0];
+        for (int64_t i = (int64_t)start; i >= 0; --i) {
+            if (s[i] == first && (nlen == 1 || memcmp(s + i + 1, nd + 1, (size_t)(nlen - 1)) == 0)) {
+                return BJS_TAG_INT | (uint32_t)i;
+            }
+        }
+        return BJS_TAG_INT | 0xFFFFFFFFULL;
+    }
+    // indexOf (0) or includes (1)
+    if (nlen == 0) return mode == 1ULL ? BJS_VAL_TRUE : (BJS_TAG_INT | (uint32_t)u);
+    if (nlen > slen - u) return mode == 1ULL ? BJS_VAL_FALSE : (BJS_TAG_INT | 0xFFFFFFFFULL);
+    uint8_t first = nd[0];
+    const uint8_t *cur = s + u;
+    const uint8_t *limit = s + (slen - nlen) + 1;
+    while (cur < limit) {
+        const uint8_t *hit = (const uint8_t *)memchr(cur, first, (size_t)(limit - cur));
+        if (!hit) break;
+        if (nlen == 1 || memcmp(hit + 1, nd + 1, (size_t)(nlen - 1)) == 0) {
+            return mode == 1ULL ? BJS_VAL_TRUE : (BJS_TAG_INT | (uint32_t)(hit - s));
+        }
+        cur = hit + 1;
+    }
+    return mode == 1ULL ? BJS_VAL_FALSE : (BJS_TAG_INT | 0xFFFFFFFFULL);
+}
+uint64_t bjs_jit_str_index_of_at(void) { return (uint64_t)(uintptr_t)bjs_jit_str_index_of; }
+
+// Zero-.Ask Array.prototype.{indexOf, includes, lastIndexOf} on packed JsArrays (any length).
+// mode: 0 = indexOf, 1 = includes (SameValueZero), 2 = lastIndexOf.
+// from_val == BJS_VAL_TDZ means the second argument was omitted.
+static uint64_t bjs_jit_arr_index_of(uint64_t st_ptr, uint64_t arr_val, uint64_t needle_val, uint64_t from_val, uint64_t mode) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    if ((arr_val >> 32) != (BJS_TAG_ARR >> 32)) return BJS_VAL_TDZ;
+    uint64_t aid = arr_val & 0xFFFFFFFFULL;
+    if (aid >= st[BJS_ST_LAY_ARR + 4]) return BJS_VAL_TDZ;
+    uintptr_t arr = (uintptr_t)st[BJS_ST_ARRAYS] + (uintptr_t)(aid * st[BJS_ST_LAY_ARR]);
+    uint8_t ek = *(const uint8_t *)(arr + (intptr_t)st[BJS_ST_LAY_ARR + 3]);
+    if (ek >= 3u) return BJS_VAL_TDZ; // EK_HOLEY: defer to VM for prototype-chain holes
+    uint64_t len = *(const uint64_t *)(arr + (intptr_t)st[BJS_ST_LAY_ARR + 2]);
+    if (len == 0) return mode == 1ULL ? BJS_VAL_FALSE : (BJS_TAG_INT | 0xFFFFFFFFULL);
+    if (len > 0x7FFFFFFFULL) return BJS_VAL_TDZ;
+    if (len >= 512 && st[BJS_ST_BUDGET] != (uint64_t)INT64_MAX) return BJS_VAL_TDZ;
+
+    int64_t k;
+    if (from_val == BJS_VAL_TDZ) {
+        k = (mode == 2ULL) ? (int64_t)len - 1 : 0;
+    } else if (from_val == BJS_VAL_UNDEFINED) {
+        k = 0;
+    } else if ((from_val >> 32) == (BJS_TAG_INT >> 32)) {
+        k = (int64_t)(int32_t)(uint32_t)from_val;
+    } else if (from_val < BJS_TAG_BASE) {
+        double d;
+        memcpy(&d, &from_val, sizeof d);
+        if (isnan(d)) {
+            k = 0;
+        } else if (d >= (double)len) {
+            k = (int64_t)len;
+        } else if (d <= -(double)len - 1.0) {
+            k = -(int64_t)len - 1;
+        } else {
+            k = (int64_t)trunc(d);
+        }
+    } else {
+        return BJS_VAL_TDZ;
+    }
+
+    uint64_t miss = (mode == 1ULL) ? BJS_VAL_FALSE : (BJS_TAG_INT | 0xFFFFFFFFULL);
+    if (mode == 2ULL) {
+        if (k >= 0) {
+            if ((uint64_t)k >= len) k = (int64_t)len - 1;
+        } else {
+            k += (int64_t)len;
+            if (k < 0) return miss;
+        }
+    } else {
+        if (k < 0) {
+            k += (int64_t)len;
+            if (k < 0) k = 0;
+        }
+        if ((uint64_t)k >= len) return miss;
+    }
+
+    const uint64_t *elems = *(const uint64_t *const *)(arr + (intptr_t)st[BJS_ST_LAY_ARR + 1]);
+    int step = (mode == 2ULL) ? -1 : 1;
+    int64_t end = (mode == 2ULL) ? -1 : (int64_t)len;
+
+    if ((needle_val >> 32) == (BJS_TAG_INT >> 32)) {
+        if (ek == 0u) {
+            for (int64_t i = k; i != end; i += step) {
+                if (elems[i] == needle_val) return mode == 1ULL ? BJS_VAL_TRUE : (BJS_TAG_INT | (uint32_t)i);
+            }
+            return miss;
+        }
+        double nd = (double)(int32_t)(uint32_t)needle_val;
+        for (int64_t i = k; i != end; i += step) {
+            uint64_t e = elems[i];
+            if (e == needle_val) return mode == 1ULL ? BJS_VAL_TRUE : (BJS_TAG_INT | (uint32_t)i);
+            if (e < BJS_TAG_BASE) {
+                double ed;
+                memcpy(&ed, &e, sizeof ed);
+                if (ed == nd) return mode == 1ULL ? BJS_VAL_TRUE : (BJS_TAG_INT | (uint32_t)i);
+            }
+        }
+        return miss;
+    }
+    if (needle_val < BJS_TAG_BASE) {
+        double nd;
+        memcpy(&nd, &needle_val, sizeof nd);
+        if (isnan(nd)) {
+            if (mode != 1ULL) return miss; // === never matches NaN
+            for (int64_t i = k; i != end; i += step) {
+                uint64_t e = elems[i];
+                if (e < BJS_TAG_BASE) {
+                    double ed;
+                    memcpy(&ed, &e, sizeof ed);
+                    if (isnan(ed)) return BJS_VAL_TRUE;
+                }
+            }
+            return BJS_VAL_FALSE;
+        }
+        for (int64_t i = k; i != end; i += step) {
+            uint64_t e = elems[i];
+            if (e == needle_val) return mode == 1ULL ? BJS_VAL_TRUE : (BJS_TAG_INT | (uint32_t)i);
+            if (e < BJS_TAG_BASE) {
+                double ed;
+                memcpy(&ed, &e, sizeof ed);
+                if (ed == nd) return mode == 1ULL ? BJS_VAL_TRUE : (BJS_TAG_INT | (uint32_t)i);
+            } else if ((e >> 32) == (BJS_TAG_INT >> 32)) {
+                if ((double)(int32_t)(uint32_t)e == nd) return mode == 1ULL ? BJS_VAL_TRUE : (BJS_TAG_INT | (uint32_t)i);
+            }
+        }
+        return miss;
+    }
+    if ((needle_val >> 32) == (BJS_TAG_STR >> 32)) {
+        for (int64_t i = k; i != end; i += step) {
+            uint64_t e = elems[i];
+            if (e == needle_val) return mode == 1ULL ? BJS_VAL_TRUE : (BJS_TAG_INT | (uint32_t)i);
+            if ((e >> 32) == (BJS_TAG_STR >> 32)) {
+                int64_t c = bjs_string_order(st_ptr, e, needle_val, 0);
+                if (c == 0) return mode == 1ULL ? BJS_VAL_TRUE : (BJS_TAG_INT | (uint32_t)i);
+                if (c == 2 || c == 3) return BJS_VAL_TDZ;
+            }
+        }
+        return miss;
+    }
+    if ((needle_val >> 32) == (BJS_TAG_BIG >> 32)) return BJS_VAL_TDZ;
+    // Reference identity or primitive singleton (null, undefined, bool, symbol, obj, arr, fn).
+    for (int64_t i = k; i != end; i += step) {
+        if (elems[i] == needle_val) return mode == 1ULL ? BJS_VAL_TRUE : (BJS_TAG_INT | (uint32_t)i);
+    }
+    return miss;
+}
+uint64_t bjs_jit_arr_index_of_at(void) { return (uint64_t)(uintptr_t)bjs_jit_arr_index_of; }
+
+// Zero-.Ask Object.assign(dst, src) / { ...src } fast path for an empty plain dst (shape 0)
+// and a plain inline src (kind == 0, inline slots <= 6, shared unmarked OPEN shape, no spill).
+static uint64_t bjs_jit_obj_assign_plain(uint64_t st_ptr, uint64_t dst_val, uint64_t src_val) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    if ((dst_val >> 32) != (BJS_TAG_OBJ >> 32)) return BJS_VAL_TDZ;
+    uint64_t doid = dst_val & 0xFFFFFFFFULL;
+    if (doid >= st[BJS_ST_OBJS_N] || doid == st[BJS_ST_GLOBAL_OID]) return BJS_VAL_TDZ;
+    if (src_val == BJS_VAL_NULL || src_val == BJS_VAL_UNDEFINED) return dst_val;
+    if ((src_val >> 32) != (BJS_TAG_OBJ >> 32)) return BJS_VAL_TDZ;
+    uint64_t soid = src_val & 0xFFFFFFFFULL;
+    if (soid >= st[BJS_ST_OBJS_N] || soid == st[BJS_ST_GLOBAL_OID]) return BJS_VAL_TDZ;
+    if (doid == soid) return dst_val;
+
+    uintptr_t objs = (uintptr_t)st[BJS_ST_OBJS];
+    uint64_t obj_sz = st[BJS_ST_LAY_OBJ_SIZE];
+    uintptr_t dobj = objs + (uintptr_t)(doid * obj_sz);
+    uintptr_t sobj = objs + (uintptr_t)(soid * obj_sz);
+
+    if (*(const uint8_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_KIND]) != 0) return BJS_VAL_TDZ;
+    if (*(const uint32_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]) != 0u) return BJS_VAL_TDZ;
+    uint8_t dbits = *(const uint8_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_BITS]);
+    if (dbits != 0u) return BJS_VAL_TDZ; // must have 0 inline slots and not be a prototype
+    if (*(const uint32_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_SPILL]) != UINT32_MAX) return BJS_VAL_TDZ;
+    for (int i = 0; i < 5; i++) if (st[BJS_ST_CTORS + i] == dst_val) return BJS_VAL_TDZ;
+
+    if (*(const uint8_t *)(sobj + (intptr_t)st[BJS_ST_LAY_O_KIND]) != 0) return BJS_VAL_TDZ;
+    if (*(const uint32_t *)(sobj + (intptr_t)st[BJS_ST_LAY_O_SPILL]) != UINT32_MAX) return BJS_VAL_TDZ;
+    uint32_t sshape = *(const uint32_t *)(sobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
+    if (sshape >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
+    uint64_t icnt = *(const uint8_t *)(sobj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & BJS_OBJ_BITS_COUNT;
+    if (icnt == 0) return dst_val;
+    if (icnt > BJS_OBJ_INLINE) return BJS_VAL_TDZ;
+
+    uintptr_t sh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)sshape * st[BJS_ST_LAY_SH_SIZE]);
+    if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEVEL]) != 0) return BJS_VAL_TDZ;
+    if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return BJS_VAL_TDZ;
+    if (*(const uint32_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_OWNER]) != UINT32_MAX) return BJS_VAL_TDZ;
+    if (*(const uint64_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEN]) != icnt) return BJS_VAL_TDZ;
+
+    uint64_t bytes = icnt * 8ULL;
+    uint64_t room = st[BJS_ST_MAP_ORDER + 11];
+    if (room < bytes || st[BJS_ST_GROWN] > room - bytes) return BJS_VAL_TDZ;
+
+    uint8_t *dmp = (uint8_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_MARK]);
+    if (*dmp == (uint8_t)st[BJS_ST_EPOCH]) {
+        uint64_t cnt = st[BJS_ST_DIRTY_LEN];
+        if (cnt >= 4096ULL) return BJS_VAL_TDZ;
+        ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = dst_val;
+        st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
+        *dmp = BJS_GC_DIRTY;
+    }
+
+    uint64_t *col0 = (uint64_t *)(uintptr_t)st[BJS_ST_SLOT0];
+    col0[doid] = col0[soid];
+    if (icnt >= 2ULL) {
+        uint64_t *col1 = (uint64_t *)(uintptr_t)st[BJS_ST_SLOT1];
+        col1[doid] = col1[soid];
+    }
+    if (icnt > 2ULL) {
+        uint64_t *ext = (uint64_t *)(uintptr_t)st[BJS_ST_SLOT_EXT];
+        uint64_t db = doid * BJS_OBJ_EXT_SLOTS;
+        uint64_t sb = soid * BJS_OBJ_EXT_SLOTS;
+        for (uint64_t k = 0; k < icnt - 2ULL; ++k) ext[db + k] = ext[sb + k];
+    }
+
+    *(uint64_t *)dobj += bytes;
+    st[BJS_ST_GROWN] += bytes;
+    *(uint32_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]) = sshape;
+    *(uint8_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_BITS]) = (uint8_t)icnt;
+    return dst_val;
+}
+uint64_t bjs_jit_obj_assign_plain_at(void) { return (uint64_t)(uintptr_t)bjs_jit_obj_assign_plain; }
 
 uint64_t bjs_jit_add_lookup_at(void) { return (uint64_t)(uintptr_t)bjs_jit_add_lookup; }
 uint64_t bjs_jit_table_has_at(void)  { return (uint64_t)(uintptr_t)bjs_jit_table_has; }
