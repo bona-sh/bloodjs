@@ -2,22 +2,26 @@
 // Standard JavaScript benchmark harness: BloodJS JIT vs standalone V8 d8 15.8.62.
 //
 // Suites:
-//   octane     Octane 2.0 (chromium/octane, all 17 subtests)
-//   sunspider  JetStream 3 — SunSpider (WebKit/JetStream/workloads/SunSpider, 12 workloads)
-//   ares6      JetStream 3 — ARES-6 (WebKit/JetStream/workloads/ARES-6: Air, Basic, Babylon, ML)
-//   kraken     Kraken 1.1 (14 workloads: audio, imaging, stanford-crypto, json, ai-astar)
-//   all        Run all four suites
+//   octane        Octane 2.0 (chromium/octane, all 17 subtests)
+//   sunspider     JetStream 3 — SunSpider (WebKit/JetStream/workloads/SunSpider, 12 workloads)
+//   ares6         JetStream 3 — ARES-6 (WebKit/JetStream/workloads/ARES-6: Air, Basic, Babylon, ML)
+//   kraken        Kraken 1.1 (14 workloads: audio, imaging, stanford-crypto, json, ai-astar)
+//   jetstream-js  JetStream 3 — Pure-JS (28 workloads: cdjs, RexBench, hash-map, class fields,
+//                 validatorjs, js-tokens, lazy-collections, sync/async-fs, doxbee, inspector JSON,
+//                 proxy-mobx/vue, bigint-noble-ed25519, threejs, code-load, startup apps, typescript-lib, WSL)
+//   all           Run all five suites
 //
 // Usage:
 //   node benchmarks/standard/run.mjs --suite all [--bloodjs ./bloodjs] [--d8 /path/to/d8]
 //                                    [--filter substr] [--passes 3] [--warmups N] [--iterations N]
-//                                    [--jit-stats] [--no-d8] [--json out.json]
+//                                    [--jit-stats] [--jit-explain] [--no-d8] [--json out.json]
 
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { inflateSync } from "node:zlib";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
@@ -41,6 +45,7 @@ function parseArgs(argv) {
     iterations: null,
     timeoutMs: 180_000,
     jitStats: false,
+    jitExplain: false,
     jsonOut: null,
   };
 
@@ -66,6 +71,8 @@ function parseArgs(argv) {
       opts.timeoutMs = Number(argv[++i]);
     } else if (arg === "--jit-stats") {
       opts.jitStats = true;
+    } else if (arg === "--jit-explain") {
+      opts.jitExplain = true;
     } else if (arg === "--json" && argv[i + 1]) {
       opts.jsonOut = resolve(argv[++i]);
     } else if (arg === "--help" || arg === "-h") {
@@ -74,16 +81,17 @@ function parseArgs(argv) {
           "Usage: node benchmarks/standard/run.mjs [options]",
           "",
           "Options:",
-          "  --suite <list>      octane|sunspider|ares6|kraken|all (comma-separated, default: all)",
+          "  --suite <list>      octane|sunspider|ares6|kraken|jetstream-js|all (comma-separated, default: all)",
           "  --bloodjs <path>    Path to bloodjs binary (default: ./bloodjs)",
           "  --d8 <path>         Path to standalone d8 binary (default: $D8 or install-d8.sh on Linux x64)",
           "  --no-d8             Skip V8 d8 comparison",
           "  --filter <substr>   Run only workloads whose name contains <substr>",
           "  --passes <N>        Fresh-process passes for Kraken (default: 3)",
-          "  --warmups <N>       Override warmup iterations for SunSpider / ARES-6",
-          "  --iterations <N>    Override measured iterations for SunSpider / ARES-6",
+          "  --warmups <N>       Override warmup iterations for SunSpider / ARES-6 / JetStream-JS",
+          "  --iterations <N>    Override measured iterations for SunSpider / ARES-6 / JetStream-JS",
           "  --timeout <ms>      Per-process timeout in milliseconds (default: 180000)",
           "  --jit-stats         Pass --jit-stats to BloodJS",
+          "  --jit-explain       Pass --jit-explain to BloodJS",
           "  --json <path>       Write full JSON results to <path>",
         ].join("\n"),
       );
@@ -93,12 +101,12 @@ function parseArgs(argv) {
     }
   }
 
-  const valid = new Set(["octane", "sunspider", "ares6", "kraken", "all"]);
+  const valid = new Set(["octane", "sunspider", "ares6", "kraken", "jetstream-js", "all"]);
   for (const s of opts.suites) {
     if (!valid.has(s)) throw new Error(`Unknown suite: ${s}`);
   }
   if (opts.suites.includes("all")) {
-    opts.suites = ["octane", "sunspider", "ares6", "kraken"];
+    opts.suites = ["octane", "sunspider", "ares6", "kraken", "jetstream-js"];
   }
   return opts;
 }
@@ -137,13 +145,23 @@ function ensureSuites(suites) {
     revs.octane = gitHead(dir);
   }
 
-  if (suites.includes("sunspider") || suites.includes("ares6")) {
+  if (suites.includes("sunspider") || suites.includes("ares6") || suites.includes("jetstream-js")) {
     const dir = join(cacheDir, "jetstream");
-    if (
-      !existsSync(join(dir, "workloads/SunSpider/3d-cube.js")) ||
-      !existsSync(join(dir, "workloads/ARES-6/Air/benchmark.js"))
-    ) {
-      console.error("[cache] Sparse-cloning WebKit/JetStream (SunSpider + ARES-6)...");
+    const needsJs3 = suites.includes("jetstream-js");
+    const basePresent =
+      existsSync(join(dir, "workloads/SunSpider/3d-cube.js")) &&
+      existsSync(join(dir, "workloads/ARES-6/Air/benchmark.js"));
+    const js3Present =
+      !needsJs3 ||
+      (existsSync(join(dir, "utils/StartupBenchmark.js")) &&
+        existsSync(join(dir, "workloads/cdjs/benchmark.js")) &&
+        existsSync(join(dir, "workloads/typescript-lib/benchmark.js")) &&
+        existsSync(join(dir, "workloads/WSL/Test.js")));
+
+    if (!existsSync(join(dir, ".git"))) {
+      console.error(
+        `[cache] Sparse-cloning WebKit/JetStream (${needsJs3 ? "SunSpider + ARES-6 + pure-JS" : "SunSpider + ARES-6"})...`,
+      );
       rmSync(dir, { recursive: true, force: true });
       git(
         [
@@ -157,7 +175,12 @@ function ensureSuites(suites) {
         ],
         cacheDir,
       );
-      git(["sparse-checkout", "set", "workloads/SunSpider", "workloads/ARES-6"], dir);
+    }
+    if (!basePresent || !js3Present) {
+      const sparseDirs = ["workloads/SunSpider", "workloads/ARES-6"];
+      if (needsJs3) sparseDirs.push(...JETSTREAM_JS_SPARSE_DIRS);
+      console.error(`[cache] Updating WebKit/JetStream sparse-checkout (${sparseDirs.length} paths)...`);
+      git(["sparse-checkout", "set", ...sparseDirs], dir);
     }
     revs.jetstream = gitHead(dir);
   }
@@ -222,8 +245,10 @@ function runEngine(bin, args, scriptPath, timeoutMs) {
     return { ok: false, error: res.error.message, stdout: res.stdout || "", stderr: res.stderr || "" };
   }
   if (res.status !== 0) {
-    const tail = ((res.stderr || "") + "\n" + (res.stdout || "")).trim().split("\n").slice(-4).join(" | ");
-    return { ok: false, error: `exit ${res.status}: ${tail}`, stdout: res.stdout || "", stderr: res.stderr || "" };
+    const lines = ((res.stderr || "") + "\n" + (res.stdout || "")).trim().split("\n").filter(Boolean);
+    const summary =
+      lines.length <= 5 ? lines.join(" | ") : [...lines.slice(0, 2), "...", ...lines.slice(-2)].join(" | ");
+    return { ok: false, error: `exit ${res.status}: ${summary}`, stdout: res.stdout || "", stderr: res.stderr || "" };
   }
   return { ok: true, stdout: res.stdout || "", stderr: res.stderr || "" };
 }
@@ -278,6 +303,81 @@ var __now = (typeof performance !== "undefined" && typeof performance.now === "f
   ? function () { return performance.now(); }
   : function () { return Date.now(); };
 `;
+
+const JS3_ENV_SHIM = `
+if (typeof globalThis.self === "undefined") globalThis.self = globalThis;
+if (typeof globalThis.performance === "undefined") {
+  globalThis.performance = { now: __now };
+}
+if (typeof performance.mark !== "function") {
+  performance.mark = function(name) { return { name: name }; };
+}
+if (typeof performance.measure !== "function") {
+  performance.measure = function() {};
+}
+if (typeof performance.timeOrigin === "undefined") {
+  performance.timeOrigin = performance.now();
+}
+if (typeof console.assert !== "function") {
+  console.assert = function(cond, msg) {
+    if (!cond) throw new Error("Assertion failed: " + (msg || ""));
+  };
+}
+`;
+
+const DETERMINISTIC_RANDOM_SHIM = `
+(function() {
+  var initialSeed = 49734321;
+  var seed = initialSeed;
+  Math.random = function() {
+    seed = ((seed + 0x7ed55d16) + (seed << 12)) & 0xffffffff;
+    seed = ((seed ^ 0xc761c23c) ^ (seed >>> 19)) & 0xffffffff;
+    seed = ((seed + 0x165667b1) + (seed << 5)) & 0xffffffff;
+    seed = ((seed + 0xd3a2646c) ^ (seed << 9)) & 0xffffffff;
+    seed = ((seed + 0xfd7046c5) + (seed << 3)) & 0xffffffff;
+    seed = ((seed ^ 0xb55a4f09) ^ (seed >>> 16)) & 0xffffffff;
+    return (seed >>> 0) / 4294967296;
+  };
+  Math.random.__resetSeed = function() {
+    seed = initialSeed;
+  };
+})();
+`;
+
+const JETSTREAM_JS_SPARSE_DIRS = [
+  "utils",
+  "workloads/cdjs",
+  "workloads/hash-map",
+  "workloads/raytrace-public-class-fields",
+  "workloads/raytrace-private-class-fields",
+  "workloads/RexBench",
+  "workloads/validatorjs",
+  "workloads/js-tokens",
+  "workloads/lazy-collections",
+  "workloads/sync-fs",
+  "workloads/async-fs",
+  "workloads/doxbee-promise",
+  "workloads/doxbee-async",
+  "workloads/SeaMonster",
+  "workloads/proxy",
+  "workloads/bigint",
+  "workloads/threejs",
+  "workloads/code-load",
+  "workloads/prismjs",
+  "workloads/mobx-startup",
+  "workloads/web-ssr",
+  "workloads/jsdom-d3-startup",
+  "workloads/typescript-lib",
+  "workloads/WSL",
+];
+
+function readJetStreamFile(dir, relPath) {
+  const fullPath = join(dir, relPath);
+  if (relPath.endsWith(".z")) {
+    return inflateSync(readFileSync(fullPath)).toString("utf8");
+  }
+  return readFileSync(fullPath, "utf8");
+}
 
 // ---------------------------------------------------------------------------
 // Suite 1: Octane 2.0 (17 subtests)
@@ -484,25 +584,444 @@ const ARES6_WORKLOADS = [
   },
 ];
 
+const WSL_FILES = [
+  "workloads/WSL/Node.js",
+  "workloads/WSL/Type.js",
+  "workloads/WSL/ReferenceType.js",
+  "workloads/WSL/Value.js",
+  "workloads/WSL/Expression.js",
+  "workloads/WSL/Rewriter.js",
+  "workloads/WSL/Visitor.js",
+  "workloads/WSL/CreateLiteral.js",
+  "workloads/WSL/CreateLiteralType.js",
+  "workloads/WSL/PropertyAccessExpression.js",
+  "workloads/WSL/AddressSpace.js",
+  "workloads/WSL/AnonymousVariable.js",
+  "workloads/WSL/ArrayRefType.js",
+  "workloads/WSL/ArrayType.js",
+  "workloads/WSL/Assignment.js",
+  "workloads/WSL/AutoWrapper.js",
+  "workloads/WSL/Block.js",
+  "workloads/WSL/BoolLiteral.js",
+  "workloads/WSL/Break.js",
+  "workloads/WSL/CallExpression.js",
+  "workloads/WSL/CallFunction.js",
+  "workloads/WSL/Check.js",
+  "workloads/WSL/CheckLiteralTypes.js",
+  "workloads/WSL/CheckLoops.js",
+  "workloads/WSL/CheckRecursiveTypes.js",
+  "workloads/WSL/CheckRecursion.js",
+  "workloads/WSL/CheckReturns.js",
+  "workloads/WSL/CheckUnreachableCode.js",
+  "workloads/WSL/CheckWrapped.js",
+  "workloads/WSL/Checker.js",
+  "workloads/WSL/CloneProgram.js",
+  "workloads/WSL/CommaExpression.js",
+  "workloads/WSL/ConstexprFolder.js",
+  "workloads/WSL/ConstexprTypeParameter.js",
+  "workloads/WSL/Continue.js",
+  "workloads/WSL/ConvertPtrToArrayRefExpression.js",
+  "workloads/WSL/DereferenceExpression.js",
+  "workloads/WSL/DoWhileLoop.js",
+  "workloads/WSL/DotExpression.js",
+  "workloads/WSL/DoubleLiteral.js",
+  "workloads/WSL/DoubleLiteralType.js",
+  "workloads/WSL/EArrayRef.js",
+  "workloads/WSL/EBuffer.js",
+  "workloads/WSL/EBufferBuilder.js",
+  "workloads/WSL/EPtr.js",
+  "workloads/WSL/EnumLiteral.js",
+  "workloads/WSL/EnumMember.js",
+  "workloads/WSL/EnumType.js",
+  "workloads/WSL/EvaluationCommon.js",
+  "workloads/WSL/Evaluator.js",
+  "workloads/WSL/ExpressionFinder.js",
+  "workloads/WSL/ExternalOrigin.js",
+  "workloads/WSL/Field.js",
+  "workloads/WSL/FindHighZombies.js",
+  "workloads/WSL/FlattenProtocolExtends.js",
+  "workloads/WSL/FlattenedStructOffsetGatherer.js",
+  "workloads/WSL/FloatLiteral.js",
+  "workloads/WSL/FloatLiteralType.js",
+  "workloads/WSL/FoldConstexprs.js",
+  "workloads/WSL/ForLoop.js",
+  "workloads/WSL/Func.js",
+  "workloads/WSL/FuncDef.js",
+  "workloads/WSL/FuncInstantiator.js",
+  "workloads/WSL/FuncParameter.js",
+  "workloads/WSL/FunctionLikeBlock.js",
+  "workloads/WSL/HighZombieFinder.js",
+  "workloads/WSL/IdentityExpression.js",
+  "workloads/WSL/IfStatement.js",
+  "workloads/WSL/IndexExpression.js",
+  "workloads/WSL/InferTypesForCall.js",
+  "workloads/WSL/Inline.js",
+  "workloads/WSL/Inliner.js",
+  "workloads/WSL/InstantiateImmediates.js",
+  "workloads/WSL/IntLiteral.js",
+  "workloads/WSL/IntLiteralType.js",
+  "workloads/WSL/Intrinsics.js",
+  "workloads/WSL/LateChecker.js",
+  "workloads/WSL/Lexer.js",
+  "workloads/WSL/LexerToken.js",
+  "workloads/WSL/LiteralTypeChecker.js",
+  "workloads/WSL/LogicalExpression.js",
+  "workloads/WSL/LogicalNot.js",
+  "workloads/WSL/LoopChecker.js",
+  "workloads/WSL/MakeArrayRefExpression.js",
+  "workloads/WSL/MakePtrExpression.js",
+  "workloads/WSL/NameContext.js",
+  "workloads/WSL/NameFinder.js",
+  "workloads/WSL/NameResolver.js",
+  "workloads/WSL/NativeFunc.js",
+  "workloads/WSL/NativeFuncInstance.js",
+  "workloads/WSL/NativeType.js",
+  "workloads/WSL/NativeTypeInstance.js",
+  "workloads/WSL/NormalUsePropertyResolver.js",
+  "workloads/WSL/NullLiteral.js",
+  "workloads/WSL/NullType.js",
+  "workloads/WSL/OriginKind.js",
+  "workloads/WSL/OverloadResolutionFailure.js",
+  "workloads/WSL/Parse.js",
+  "workloads/WSL/Prepare.js",
+  "workloads/WSL/Program.js",
+  "workloads/WSL/ProgramWithUnnecessaryThingsRemoved.js",
+  "workloads/WSL/PropertyResolver.js",
+  "workloads/WSL/Protocol.js",
+  "workloads/WSL/ProtocolDecl.js",
+  "workloads/WSL/ProtocolFuncDecl.js",
+  "workloads/WSL/ProtocolRef.js",
+  "workloads/WSL/PtrType.js",
+  "workloads/WSL/ReadModifyWriteExpression.js",
+  "workloads/WSL/RecursionChecker.js",
+  "workloads/WSL/RecursiveTypeChecker.js",
+  "workloads/WSL/ResolveNames.js",
+  "workloads/WSL/ResolveOverloadImpl.js",
+  "workloads/WSL/ResolveProperties.js",
+  "workloads/WSL/ResolveTypeDefs.js",
+  "workloads/WSL/Return.js",
+  "workloads/WSL/ReturnChecker.js",
+  "workloads/WSL/ReturnException.js",
+  "workloads/WSL/StandardLibrary.js",
+  "workloads/WSL/StatementCloner.js",
+  "workloads/WSL/StructLayoutBuilder.js",
+  "workloads/WSL/StructType.js",
+  "workloads/WSL/Substitution.js",
+  "workloads/WSL/SwitchCase.js",
+  "workloads/WSL/SwitchStatement.js",
+  "workloads/WSL/SynthesizeEnumFunctions.js",
+  "workloads/WSL/SynthesizeStructAccessors.js",
+  "workloads/WSL/TrapStatement.js",
+  "workloads/WSL/TypeDef.js",
+  "workloads/WSL/TypeDefResolver.js",
+  "workloads/WSL/TypeOrVariableRef.js",
+  "workloads/WSL/TypeParameterRewriter.js",
+  "workloads/WSL/TypeRef.js",
+  "workloads/WSL/TypeVariable.js",
+  "workloads/WSL/TypeVariableTracker.js",
+  "workloads/WSL/TypedValue.js",
+  "workloads/WSL/UintLiteral.js",
+  "workloads/WSL/UintLiteralType.js",
+  "workloads/WSL/UnificationContext.js",
+  "workloads/WSL/UnreachableCodeChecker.js",
+  "workloads/WSL/VariableDecl.js",
+  "workloads/WSL/VariableRef.js",
+  "workloads/WSL/VisitingSet.js",
+  "workloads/WSL/WSyntaxError.js",
+  "workloads/WSL/WTrapError.js",
+  "workloads/WSL/WTypeError.js",
+  "workloads/WSL/WhileLoop.js",
+  "workloads/WSL/WrapChecker.js",
+  "workloads/WSL/Test.js",
+];
+
+const JETSTREAM_JS_WORKLOADS = [
+  {
+    name: "cdjs",
+    files: [
+      "workloads/cdjs/constants.js",
+      "workloads/cdjs/util.js",
+      "workloads/cdjs/red_black_tree.js",
+      "workloads/cdjs/call_sign.js",
+      "workloads/cdjs/vector_2d.js",
+      "workloads/cdjs/vector_3d.js",
+      "workloads/cdjs/motion.js",
+      "workloads/cdjs/reduce_collision_set.js",
+      "workloads/cdjs/simulator.js",
+      "workloads/cdjs/collision.js",
+      "workloads/cdjs/collision_detector.js",
+      "workloads/cdjs/benchmark.js",
+    ],
+  },
+  {
+    name: "hash-map",
+    files: ["workloads/hash-map/hash-map.js"],
+  },
+  {
+    name: "raytrace-public-class-fields",
+    files: ["workloads/raytrace-public-class-fields/raytrace-public-class-fields.js"],
+  },
+  {
+    name: "raytrace-private-class-fields",
+    files: ["workloads/raytrace-private-class-fields/raytrace-private-class-fields.js"],
+  },
+  {
+    name: "FlightPlanner",
+    files: [
+      "workloads/RexBench/FlightPlanner/airways.js",
+      "workloads/RexBench/FlightPlanner/waypoints.js.z",
+      "workloads/RexBench/FlightPlanner/flight_planner.js",
+      "workloads/RexBench/FlightPlanner/expectations.js",
+      "workloads/RexBench/FlightPlanner/benchmark.js",
+    ],
+  },
+  {
+    name: "OfflineAssembler",
+    files: [
+      "workloads/RexBench/OfflineAssembler/registers.js",
+      "workloads/RexBench/OfflineAssembler/instructions.js",
+      "workloads/RexBench/OfflineAssembler/ast.js",
+      "workloads/RexBench/OfflineAssembler/parser.js",
+      "workloads/RexBench/OfflineAssembler/file.js",
+      "workloads/RexBench/OfflineAssembler/LowLevelInterpreter.js",
+      "workloads/RexBench/OfflineAssembler/LowLevelInterpreter32_64.js",
+      "workloads/RexBench/OfflineAssembler/LowLevelInterpreter64.js",
+      "workloads/RexBench/OfflineAssembler/InitBytecodes.js",
+      "workloads/RexBench/OfflineAssembler/expected.js",
+      "workloads/RexBench/OfflineAssembler/benchmark.js",
+    ],
+  },
+  {
+    name: "UniPoker",
+    files: [
+      "workloads/RexBench/UniPoker/poker.js",
+      "workloads/RexBench/UniPoker/expected.js",
+      "workloads/RexBench/UniPoker/benchmark.js",
+    ],
+    deterministicRandom: true,
+    exposeBrowserTest: true,
+  },
+  {
+    name: "validatorjs",
+    files: [
+      "workloads/validatorjs/dist/bundle.es6.min.js",
+      "workloads/validatorjs/benchmark.js",
+    ],
+  },
+  {
+    name: "js-tokens",
+    files: ["workloads/js-tokens/js-tokens.js"],
+  },
+  {
+    name: "lazy-collections",
+    files: ["workloads/lazy-collections/lazy-collections.js"],
+  },
+  {
+    name: "sync-fs",
+    files: ["workloads/sync-fs/sync-file-system.js"],
+    deterministicRandom: true,
+  },
+  {
+    name: "async-fs",
+    files: ["workloads/async-fs/async-file-system.js"],
+    deterministicRandom: true,
+    asyncRun: true,
+  },
+  {
+    name: "doxbee-promise",
+    files: ["workloads/doxbee-promise/doxbee-promise.js"],
+    asyncRun: true,
+  },
+  {
+    name: "doxbee-async",
+    files: ["workloads/doxbee-async/doxbee-async.js"],
+    asyncRun: true,
+  },
+  {
+    name: "json-stringify-inspector",
+    files: [
+      "workloads/SeaMonster/inspector-json-payload.js.z",
+      "workloads/SeaMonster/json-stringify-inspector.js",
+    ],
+  },
+  {
+    name: "json-parse-inspector",
+    files: [
+      "workloads/SeaMonster/inspector-json-payload.js.z",
+      "workloads/SeaMonster/json-parse-inspector.js",
+    ],
+  },
+  {
+    name: "proxy-mobx",
+    files: [
+      "workloads/proxy/common.js",
+      "workloads/proxy/mobx-bundle.js",
+      "workloads/proxy/mobx-benchmark.js",
+    ],
+    asyncRun: true,
+  },
+  {
+    name: "proxy-vue",
+    files: [
+      "workloads/proxy/common.js",
+      "workloads/proxy/vue-bundle.js",
+      "workloads/proxy/vue-benchmark.js",
+    ],
+    asyncRun: true,
+  },
+  {
+    name: "bigint-noble-ed25519",
+    files: [
+      "workloads/bigint/web-crypto-sham.js",
+      "workloads/bigint/noble-ed25519-bundle.js",
+      "workloads/bigint/noble-benchmark.js",
+    ],
+    deterministicRandom: true,
+    asyncRun: true,
+    warmups: 1,
+    iterations: 5,
+  },
+  {
+    name: "threejs",
+    files: [
+      "workloads/threejs/three.js",
+      "workloads/threejs/benchmark.js",
+    ],
+    deterministicRandom: true,
+  },
+  {
+    name: "first-inspector-code-load",
+    files: ["workloads/code-load/code-first-load.js"],
+    preload: {
+      inspectorPayloadBlob: "workloads/code-load/inspector-payload-minified.js",
+    },
+    asyncInit: true,
+  },
+  {
+    name: "multi-inspector-code-load",
+    files: ["workloads/code-load/code-multi-load.js"],
+    preload: {
+      inspectorPayloadBlob: "workloads/code-load/inspector-payload-minified.js",
+    },
+    asyncInit: true,
+  },
+  {
+    name: "prismjs-startup-es6",
+    files: [
+      "utils/StartupBenchmark.js",
+      "workloads/prismjs/benchmark.js",
+    ],
+    preload: {
+      BUNDLE: "workloads/prismjs/dist/bundle.es6.min.js",
+      SAMPLE_CPP: "workloads/prismjs/data/sample.cpp",
+      SAMPLE_CSS: "workloads/prismjs/data/sample.css",
+      SAMPLE_HTML: "workloads/prismjs/data/sample.html",
+      SAMPLE_JS: "workloads/prismjs/data/sample.js",
+      SAMPLE_JSON: "workloads/prismjs/data/sample.json",
+      SAMPLE_MD: "workloads/prismjs/data/sample.md",
+      SAMPLE_PY: "workloads/prismjs/data/sample.py",
+      SAMPLE_SQL: "workloads/prismjs/data/sample.sql",
+      SAMPLE_TS: "workloads/prismjs/data/sample.ts",
+    },
+    asyncInit: true,
+  },
+  {
+    name: "mobx-startup",
+    files: [
+      "utils/StartupBenchmark.js",
+      "workloads/mobx-startup/benchmark.js",
+    ],
+    preload: {
+      BUNDLE: "workloads/mobx-startup/dist/bundle.es6.min.js",
+    },
+    asyncInit: true,
+  },
+  {
+    name: "web-ssr",
+    files: [
+      "utils/StartupBenchmark.js",
+      "workloads/web-ssr/benchmark.js",
+    ],
+    preload: {
+      BUNDLE: "workloads/web-ssr/dist/bundle.min.js",
+    },
+    asyncInit: true,
+    warmups: 1,
+    iterations: 5,
+  },
+  {
+    name: "jsdom-d3-startup",
+    files: [
+      "utils/StartupBenchmark.js",
+      "workloads/jsdom-d3-startup/benchmark.js",
+    ],
+    preload: {
+      BUNDLE: "workloads/jsdom-d3-startup/dist/bundle.min.js",
+      US_DATA: "workloads/jsdom-d3-startup/data/counties-albers-10m.json",
+      AIRPORTS: "workloads/jsdom-d3-startup/data/airports.csv",
+    },
+    asyncInit: true,
+    warmups: 1,
+    iterations: 3,
+  },
+  {
+    name: "typescript-lib",
+    files: [
+      "workloads/typescript-lib/src/mock/sys.js",
+      "workloads/typescript-lib/dist/bundle.js",
+      "workloads/typescript-lib/benchmark.js",
+    ],
+    preload: {
+      tsconfig: "workloads/typescript-lib/src/gen/immer-tiny/tsconfig.json",
+      files: "workloads/typescript-lib/src/gen/immer-tiny/files.json",
+    },
+    asyncInit: true,
+    warmups: 0,
+    iterations: 1,
+  },
+  {
+    name: "WSL",
+    files: WSL_FILES,
+    customRunner: "wsl",
+    warmups: 0,
+    iterations: 1,
+  },
+];
+
 function runJetStreamSuite(suiteKey, title, workloads, defaultWarmups, defaultIters, opts, engines, workDir) {
   const dir = join(cacheDir, "jetstream");
-  const warmups = opts.warmups ?? defaultWarmups;
-  const iterations = opts.iterations ?? defaultIters;
+  const isJs3Suite = suiteKey === "jetstream-js";
+  const suiteWarmups = opts.warmups ?? defaultWarmups;
+  const suiteIterations = opts.iterations ?? defaultIters;
   const selected = workloads.filter((w) => !opts.filter || w.name.toLowerCase().includes(opts.filter));
 
   const results = [];
   for (const w of selected) {
+    const warmups = opts.warmups ?? w.warmups ?? defaultWarmups;
+    const iterations = opts.iterations ?? w.iterations ?? defaultIters;
+    const totalIters = warmups + iterations;
+
     const parts = [NOW_SHIM];
-    if (w.preload) {
+    if (isJs3Suite) {
+      parts.push(JS3_ENV_SHIM);
+    }
+    if (w.deterministicRandom) {
+      parts.push(DETERMINISTIC_RANDOM_SHIM);
+    }
+    if (w.preload || w.exposeBrowserTest) {
       const preloadKeys = {};
       const preloadData = {};
-      for (const [k, relPath] of Object.entries(w.preload)) {
-        preloadKeys[k] = k;
-        preloadData[k] = readFileSync(join(dir, relPath), "utf8");
+      if (w.preload) {
+        for (const [k, relPath] of Object.entries(w.preload)) {
+          preloadKeys[k] = k;
+          preloadData[k] = readJetStreamFile(dir, relPath);
+        }
       }
       parts.push(
         [
           "var JetStream = {",
+          "  isInBrowser: false,",
+          "  isD8: false,",
           `  preload: ${JSON.stringify(preloadKeys)},`,
           `  _blobs: ${JSON.stringify(preloadData)},`,
           "  getString: function(key) { return Promise.resolve(this._blobs[key]); }",
@@ -511,9 +1030,29 @@ function runJetStreamSuite(suiteKey, title, workloads, defaultWarmups, defaultIt
       );
     }
     for (const relPath of w.files) {
-      parts.push(readFileSync(join(dir, relPath), "utf8"));
+      parts.push(readJetStreamFile(dir, relPath));
     }
-    parts.push(`
+
+    const benchArgs = JSON.stringify({ ...(w.args || {}), iterationCount: totalIters });
+    if (w.customRunner === "wsl") {
+      parts.push(`
+(function() {
+  var bench = new Benchmark(${benchArgs});
+  bench.buildStdlib();
+  for (var w = 0; w < ${warmups}; w++) bench.run();
+  var times = [];
+  for (var i = 0; i < ${iterations}; i++) {
+    var t0 = __now();
+    bench.run();
+    var t1 = __now();
+    times.push(t1 - t0);
+  }
+  __log("JS_TIMES " + JSON.stringify(times));
+})();
+`);
+    } else if (!isJs3Suite) {
+      // Preserve exact SunSpider / ARES-6 runner loop.
+      parts.push(`
 (function() {
   var bench = new Benchmark();
   function measure() {
@@ -537,16 +1076,81 @@ function runJetStreamSuite(suiteKey, title, workloads, defaultWarmups, defaultIt
   }
 })();
 `);
+    } else if (w.asyncInit || w.asyncRun) {
+      parts.push(`
+(async function() {
+  var bench = new Benchmark(${benchArgs});
+  if (typeof bench.init === "function") await bench.init();
+  for (var iter = 0; iter < ${warmups}; iter++) {
+    if (typeof bench.prepareForNextIteration === "function") await bench.prepareForNextIteration();
+    ${w.deterministicRandom ? "Math.random.__resetSeed();" : ""}
+    var wr = bench.runIteration(iter);
+    if (wr && typeof wr.then === "function") await wr;
+  }
+  var times = [];
+  for (var iter = ${warmups}; iter < ${totalIters}; iter++) {
+    if (typeof bench.prepareForNextIteration === "function") await bench.prepareForNextIteration();
+    ${w.deterministicRandom ? "Math.random.__resetSeed();" : ""}
+    var t0 = __now();
+    var mr = bench.runIteration(iter);
+    if (mr && typeof mr.then === "function") await mr;
+    var t1 = __now();
+    times.push(t1 - t0);
+  }
+  if (typeof bench.validate === "function") bench.validate(${totalIters});
+  __log("JS_TIMES " + JSON.stringify(times));
+})().catch(function(e) {
+  __log("JS_ERROR " + (e && e.stack ? e.stack : String(e)));
+  throw e;
+});
+`);
+    } else {
+      parts.push(`
+(function() {
+  var bench = new Benchmark(${benchArgs});
+  for (var iter = 0; iter < ${warmups}; iter++) {
+    if (typeof bench.prepareForNextIteration === "function") bench.prepareForNextIteration();
+    ${w.deterministicRandom ? "Math.random.__resetSeed();" : ""}
+    bench.runIteration(iter);
+  }
+  var times = [];
+  for (var iter = ${warmups}; iter < ${totalIters}; iter++) {
+    if (typeof bench.prepareForNextIteration === "function") bench.prepareForNextIteration();
+    ${w.deterministicRandom ? "Math.random.__resetSeed();" : ""}
+    var t0 = __now();
+    bench.runIteration(iter);
+    var t1 = __now();
+    times.push(t1 - t0);
+  }
+  if (typeof bench.validate === "function") bench.validate(${totalIters});
+  __log("JS_TIMES " + JSON.stringify(times));
+})();
+`);
+    }
 
     const scriptPath = join(workDir, `${suiteKey}-${w.name}.js`);
     writeFileSync(scriptPath, parts.join("\n;\n"));
 
-    const row = { name: w.name, bloodjs: null, d8: null, ratio: null, bloodjsError: null, d8Error: null };
+    const row = {
+      name: w.name,
+      warmups,
+      iterations,
+      bloodjs: null,
+      d8: null,
+      ratio: null,
+      bloodjsError: null,
+      d8Error: null,
+    };
     for (const eng of engines) {
       console.error(`[${suiteKey}] ${w.name} (${eng.id})...`);
       const out = runEngine(eng.bin, eng.args, scriptPath, opts.timeoutMs);
       if (!out.ok) {
         row[`${eng.id}Error`] = out.error;
+        continue;
+      }
+      const errLine = out.stdout.split("\n").find((l) => l.startsWith("JS_ERROR "));
+      if (errLine) {
+        row[`${eng.id}Error`] = errLine.slice("JS_ERROR ".length);
         continue;
       }
       const line = out.stdout.split("\n").find((l) => l.startsWith("JS_TIMES "));
@@ -556,8 +1160,9 @@ function runJetStreamSuite(suiteKey, title, workloads, defaultWarmups, defaultIt
       }
       const samples = JSON.parse(line.slice("JS_TIMES ".length));
       row[eng.id] = median(samples);
-      if (opts.jitStats && eng.id === "bloodjs" && out.stderr.trim()) {
-        row.jitStats = out.stderr.trim();
+      if ((opts.jitStats || opts.jitExplain) && eng.id === "bloodjs" && out.stderr.trim()) {
+        if (opts.jitStats) row.jitStats = out.stderr.trim();
+        if (opts.jitExplain) row.jitExplain = out.stderr.trim();
       }
     }
     if (row.bloodjs != null && row.d8 != null && row.d8 > 0) {
@@ -585,8 +1190,15 @@ function runJetStreamSuite(suiteKey, title, workloads, defaultWarmups, defaultIt
   const headers = hasD8
     ? ["Workload", "BloodJS (ms)", "d8 (ms)", "BloodJS / d8 (lower=faster)"]
     : ["Workload", "BloodJS (ms)"];
+  const hasOverrides = selected.some(
+    (w) => (w.warmups != null && w.warmups !== suiteWarmups) || (w.iterations != null && w.iterations !== suiteIterations),
+  );
+  const iterNote =
+    opts.warmups == null && opts.iterations == null && hasOverrides
+      ? `${suiteWarmups}w + ${suiteIterations}i default`
+      : `${suiteWarmups}w + ${suiteIterations}i`;
   printMarkdownTable(
-    `${title} (median ms/iter, ${warmups}w + ${iterations}i, lower is better)`,
+    `${title} (median ms/iter, ${iterNote}, lower is better)`,
     headers,
     tableRows,
     new Set([1, 2, 3]),
@@ -600,8 +1212,8 @@ function runJetStreamSuite(suiteKey, title, workloads, defaultWarmups, defaultIt
   return {
     metric: "ms",
     higherIsBetter: false,
-    warmups,
-    iterations,
+    warmups: suiteWarmups,
+    iterations: suiteIterations,
     results,
     geomean: { bloodjs: bGeo, d8: dGeo, ratio: rGeo },
   };
@@ -751,7 +1363,11 @@ const engines = [
   {
     id: "bloodjs",
     bin: opts.bloodjs,
-    args: [...BLOODJS_FLAGS, ...(opts.jitStats ? ["--jit-stats"] : [])],
+    args: [
+      ...BLOODJS_FLAGS,
+      ...(opts.jitStats ? ["--jit-stats"] : []),
+      ...(opts.jitExplain ? ["--jit-explain"] : []),
+    ],
   },
 ];
 if (d8Info.path) {
@@ -802,6 +1418,18 @@ try {
   }
   if (opts.suites.includes("kraken")) {
     summary.suites.kraken = runKraken(opts, engines, workDir);
+  }
+  if (opts.suites.includes("jetstream-js")) {
+    summary.suites["jetstream-js"] = runJetStreamSuite(
+      "jetstream-js",
+      "JetStream 3 — Pure-JS",
+      JETSTREAM_JS_WORKLOADS,
+      3,
+      10,
+      opts,
+      engines,
+      workDir,
+    );
   }
 } finally {
   rmSync(workDir, { recursive: true, force: true });
