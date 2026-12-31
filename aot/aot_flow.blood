@@ -121,6 +121,13 @@ priv fn flow_statement(mut g: ScalarEmitter, ast: Ast, facts: AotScan, sid: u32,
         .DoWhile { body, cond } if g.fresh => flow_do(mut g, ast, facts, cond, body, depth)?,
         .For { init_stmt, cond, update, body } => {
             if g.dict.loops.contains(sid) { return dictionary_loop(mut g, ast, facts, sid, body, depth)? }
+            if unroll_plan(g, ast, facts, init_stmt, cond, update, body) is .Some(plan) {
+                let was_ready = g.ready.contains(plan.iv)
+                let _ = g.ready.insert(plan.iv)
+                let jammed = jam_plan(g, ast, facts, cond, update, body).is_some()
+                if !was_ready { let _ = g.ready.remove(plan.iv) }
+                if !jammed { return unroll_emit(mut g, ast, facts, plan, depth)? }
+            }
             if init_stmt != NO_NODE { let _ = flow_statement(mut g, ast, facts, init_stmt, depth + 1)? }
             lane_ahead(mut g, ast, facts, sid, body)?
             flow_repeat(mut g, ast, facts, cond, update, body, depth)?
@@ -184,6 +191,11 @@ priv fn flow_text_exit_restore(mut text: TextScan, mut exit: FlowExit) {
 }
 
 priv fn flow_branch(mut g: ScalarEmitter, ast: Ast, facts: AotScan, cond: u32, cons: u32, alt: u32, depth: u64) -> bool fails { JsError } {
+    if !g.unroll_consts.is_empty() && unroll_const_bool(g, ast, facts, cond, 0) is .Some(val) {
+        return if val { flow_statement(mut g, ast, facts, cons, depth + 1)? }
+            else if alt != NO_NODE { flow_statement(mut g, ast, facts, alt, depth + 1)? }
+            else { true }
+    }
     let holds = flow_condition(mut g, ast, facts, cond, 0)?
     let (then_nn, else_nn) = text_condition_nonnull(g, ast, facts, cond, 0)
     let before = g.ready.clone()
@@ -497,7 +509,8 @@ priv fn flow_effect(mut g: ScalarEmitter, ast: Ast, facts: AotScan, id: u32, dep
         }
         let value = if g.dense.whole.arrays.contains(b) { whole_expr(mut g, ast, facts, right, depth + 1)? }
             else { scalar_expr(mut g, ast, facts, right, depth + 1)? }
-        g.source.push("    a$b.push($value)\n")
+        let stored = if g.dense.whole.bytes.contains(b) { "${value}.to_u8()" } else { value }
+        g.source.push("    a$b.push($stored)\n")
         return
     }
     if depth < 48 && ast.exprs[id.to_u64()] is .Comma { left, right } {
@@ -596,6 +609,9 @@ priv fn text_pred_flag_arg(mut g: ScalarEmitter, ast: Ast, facts: AotScan, id: u
 // Only the truth of a condition is observable here.
 priv fn flow_condition(mut g: ScalarEmitter, ast: Ast, facts: AotScan, id: u32, depth: u64) -> str fails { JsError } {
     if depth >= 48 || id == NO_NODE { fail aot_err("missing or too deep scalar condition") }
+    if !g.unroll_consts.is_empty() && unroll_const_bool(g, ast, facts, id, 0) is .Some(val) {
+        return if val { "true" } else { "false" }
+    }
     if g.caught.name_tests.lookup(id) is .Some(result) { return if result { "true" } else { "false" } }
     if g.queue.active && record_condition(mut g, ast, facts, id, depth)? { return "truth$id" }
     if g.search.accesses.contains(id) { return search_key(mut g, ast, facts, id, depth)? }
@@ -767,6 +783,9 @@ priv fn flow_symbol(op: BinOp) -> str fails { JsError } {
 // `cond ? cons : alt` of two Numbers.
 priv fn flow_choice(mut g: ScalarEmitter, ast: Ast, facts: AotScan, id: u32, depth: u64) -> str fails { JsError } {
     let .Cond { cond, cons, alt } = ast.exprs[id.to_u64()] else { fail aot_err("expected scalar choice") }
+    if !g.unroll_consts.is_empty() && unroll_const_bool(g, ast, facts, cond, 0) is .Some(val) {
+        return scalar_expr(mut g, ast, facts, if val { cons } else { alt }, depth + 1)?
+    }
     let holds = flow_condition(mut g, ast, facts, cond, depth + 1)?
     let (then_nn, else_nn) = text_condition_nonnull(g, ast, facts, cond, 0)
     let before = g.ready.clone()
@@ -898,7 +917,8 @@ priv fn flow_store(mut g: ScalarEmitter, facts: AotScan, target: u32, value: str
         return
     }
     if g.dense.accesses.lookup(target) is .Some(b) {
-        g.source.push("    a$b[key$target] = $value\n")
+        let stored = if g.dense.whole.bytes.contains(b) { "${value}.to_u8()" } else { value }
+        g.source.push("    a$b[key$target] = $stored\n")
         return
     }
     let .Some(b) = facts.uses.lookup(target) else { fail aot_err("unknown scalar binding") }
@@ -1533,4 +1553,353 @@ priv fn guard_try_loop(mut g: ScalarEmitter, ast: Ast, facts: AotScan, cond: u32
         }
     }
     g.source.push("    }\n")
+}
+
+// Unrolling for small fixed-step constant-trip counted `for` loops (1..=4 trips,
+// optionally nesting one inner unrollable loop such as a 3x3 stencil). While
+// emitting each step, the induction variable is bound in `g.unroll_consts` so
+// pure branches and index offsets fold away; after the final step the counter is
+// updated to the exact post-loop value.
+
+priv const UNROLL_MAX_TRIPS: u64 = 4
+priv const UNROLL_MAX_NODES: u64 = 48
+priv const UNROLL_MAX_NESTED_NODES: u64 = 96
+priv const UNROLL_INT_LIMIT: i64 = 1048576
+
+@derive(Copy)
+priv struct UnrollPlan {
+    iv: u64
+    declare_let: bool
+    start: i64
+    step: i64
+    trips: u64
+    end_val: i64
+    body: u32
+    nodes: u64
+}
+
+priv fn unroll_i64_lit(v: i64) -> str {
+    if v < 0 { "(${v}i64)" } else { "${v}i64" }
+}
+
+priv fn unroll_plain(g: ScalarEmitter) -> bool {
+    g.fresh && !g.text.active && !g.dict.active && !g.queue.active && !g.recursion.active
+        && !g.caught.active && g.search.steps.is_empty() && g.phase.is_none()
+        && g.jam_iv == std.u64.MAX
+}
+
+priv fn unroll_int_literal(ast: Ast, id: u32) -> Option<i64> {
+    if id == NO_NODE { return .None }
+    match ast.exprs[id.to_u64()] {
+        .Int { val } => {
+            let v = val.to_i64()
+            if v >= -UNROLL_INT_LIMIT && v <= UNROLL_INT_LIMIT { .Some(v) } else { .None }
+        },
+        .Num { val } => {
+            if val.to_bits() != 0x8000000000000000u64 && val.abs() <= UNROLL_INT_LIMIT.to_f64() && val.trunc() == val {
+                .Some(val.to_i64())
+            } else { .None }
+        },
+        .Unary { op: .Pos, arg } => unroll_int_literal(ast, arg),
+        .Unary { op: .Neg, arg } => {
+            if unroll_int_literal(ast, arg) is .Some(v) && v != 0 { .Some(-v) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn unroll_step(ast: Ast, facts: AotScan, update: u32, iv: u64) -> Option<i64> {
+    if update == NO_NODE { return .None }
+    match ast.exprs[update.to_u64()] {
+        .Update { is_inc, arg, .. } => if facts.uses.lookup(arg) == .Some(iv) { .Some(if is_inc { 1i64 } else { -1i64 }) } else { .None },
+        .Assign { op: .AddAssign, left, right } if facts.uses.lookup(left) == .Some(iv) => {
+            if unroll_int_literal(ast, right) is .Some(s) && (s == 1 || s == -1) { .Some(s) } else { .None }
+        },
+        .Assign { op: .SubAssign, left, right } if facts.uses.lookup(left) == .Some(iv) => {
+            if unroll_int_literal(ast, right) is .Some(s) && (s == 1 || s == -1) { .Some(-s) } else { .None }
+        },
+        .Assign { op: .Assign, left, right } if facts.uses.lookup(left) == .Some(iv) => {
+            match ast.exprs[right.to_u64()] {
+                .Binary { op: .Add, left: a, right: b } => {
+                    if facts.uses.lookup(a) == .Some(iv) && unroll_int_literal(ast, b) == .Some(1) { .Some(1i64) }
+                    else if facts.uses.lookup(b) == .Some(iv) && unroll_int_literal(ast, a) == .Some(1) { .Some(1i64) }
+                    else { .None }
+                },
+                .Binary { op: .Sub, left: a, right: b } => {
+                    if facts.uses.lookup(a) == .Some(iv) && unroll_int_literal(ast, b) == .Some(1) { .Some(-1i64) }
+                    else { .None }
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn unroll_iv_ok(g: ScalarEmitter, facts: AotScan, iv: u64) -> bool {
+    g.dense.whole.vars.contains(iv) && !facts.bindings[iv].captured
+        && !g.counters.contains(iv) && !g.dense.mod_counters.contains(iv)
+        && !g.dense.lengths.contains(iv) && !g.dense.params.contains(iv)
+        && !g.records.contains(iv) && !g.dense.grids.contains(iv)
+        && !g.unroll_consts.contains(iv)
+}
+
+priv fn unroll_plan(g: ScalarEmitter, ast: Ast, facts: AotScan, init_stmt: u32, cond: u32, update: u32, body: u32) -> Option<UnrollPlan> {
+    if !unroll_plain(g) { return .None }
+    let forbidden: Set<u64> = Set.new()
+    for b in g.unroll_consts.keys_view() { let _ = forbidden.insert(b) }
+    let nest_depth: u64 = if g.unroll_consts.is_empty() { 0u64 } else { 1u64 }
+    unroll_plan_nested(g, ast, facts, init_stmt, cond, update, body, nest_depth, forbidden)
+}
+
+priv fn unroll_plan_nested(
+    g: ScalarEmitter, ast: Ast, facts: AotScan,
+    init_stmt: u32, cond: u32, update: u32, body: u32,
+    nest_depth: u64, forbidden: Set<u64>,
+) -> Option<UnrollPlan> {
+    if init_stmt == NO_NODE || cond == NO_NODE || update == NO_NODE || body == NO_NODE { return .None }
+    if g.dense.phases.contains(body) { return .None }
+    let (iv, start, declare_let) = match ast.stmts[init_stmt.to_u64()] {
+        .VarDecl { kind, items, .. } if (kind is .Var | .Let) && items.len() == 1 && items[0].init != NO_NODE => {
+            let .Some(ids) = facts.declarations.get_view(init_stmt) else { return .None }
+            let .Some(v) = unroll_int_literal(ast, items[0].init) else { return .None }
+            if kind == .Var && !g.open.contains(ids[0]) { return .None }
+            (ids[0], v, kind == .Let)
+        },
+        .ExprStmt { expr } => {
+            let .Assign { op: .Assign, left, right } = ast.exprs[expr.to_u64()] else { return .None }
+            let .Some(b) = facts.uses.lookup(left) else { return .None }
+            if !g.open.contains(b) { return .None }
+            let .Some(v) = unroll_int_literal(ast, right) else { return .None }
+            (b, v, false)
+        },
+        _ => return .None,
+    }
+    if forbidden.contains(iv) || !unroll_iv_ok(g, facts, iv) { return .None }
+    let .Some(step) = unroll_step(ast, facts, update, iv) else { return .None }
+    let .Binary { op, left, right } = ast.exprs[cond.to_u64()] else { return .None }
+    if facts.uses.lookup(left) != .Some(iv) { return .None }
+    let .Some(limit) = unroll_int_literal(ast, right) else { return .None }
+    let (trips_i64, end_val) = if step == 1 {
+        match op {
+            .Lt | .Ne | .StrictNe => (limit - start, limit),
+            .Le => (limit - start + 1, limit + 1),
+            _ => return .None,
+        }
+    } else {
+        match op {
+            .Gt | .Ne | .StrictNe => (start - limit, limit),
+            .Ge => (start - limit + 1, limit - 1),
+            _ => return .None,
+        }
+    }
+    if trips_i64 < 1 || trips_i64.to_u64() > UNROLL_MAX_TRIPS { return .None }
+    let next_forbidden = forbidden.clone()
+    let _ = next_forbidden.insert(iv)
+    let .Some(nodes) = unroll_check_body(g, ast, facts, body, nest_depth, next_forbidden) else { return .None }
+    .Some(UnrollPlan { iv, declare_let, start, step, trips: trips_i64.to_u64(), end_val, body, nodes })
+}
+
+priv fn unroll_check_body(
+    g: ScalarEmitter, ast: Ast, facts: AotScan, body: u32,
+    nest_depth: u64, forbidden: Set<u64>,
+) -> Option<u64> {
+    let todo: Vec<Part> = [own_stmt(body)]
+    let nodes: u64 = 0
+    let has_inner = false
+    let max_nodes = if nest_depth == 0 { UNROLL_MAX_NESTED_NODES } else { UNROLL_MAX_NODES }
+    while todo.try_pop() is .Some(at) {
+        nodes += 1
+        if nodes > max_nodes { return .None }
+        if at.is_stmt {
+            if g.host_effects.stderr.contains(at.id) { return .None }
+            match ast.stmts[at.id.to_u64()] {
+                .Empty | .Block { .. } | .ExprStmt { .. } | .If { .. } => {},
+                .VarDecl { kind, items, .. } => {
+                    if kind != .Var { return .None }
+                    let .Some(ids) = facts.declarations.get_view(at.id) else { return .None }
+                    for i in 0..items.len() {
+                        if forbidden.contains(ids[i]) && items[i].init != NO_NODE { return .None }
+                        if g.dense.lengths.contains(ids[i]) || g.records.contains(ids[i]) || g.factories.locals.contains(ids[i]) {
+                            return .None
+                        }
+                    }
+                },
+                .For { init_stmt, cond, update, body: inner_body } => {
+                    if nest_depth != 0 { return .None }
+                    let .Some(inner) = unroll_plan_nested(g, ast, facts, init_stmt, cond, update, inner_body, nest_depth + 1, forbidden) else {
+                        return .None
+                    }
+                    has_inner = true
+                    nodes += inner.nodes
+                    if nodes > UNROLL_MAX_NESTED_NODES { return .None }
+                    continue
+                },
+                _ => return .None,
+            }
+        } else {
+            if g.host_effects.clocks.contains(at.id) { return .None }
+            if g.dense.transfer != NO_NODE && at.id == g.dense.transfer { return .None }
+            if g.dense.rows.contains(at.id) || g.dense.fills.contains(at.id) { return .None }
+            match ast.exprs[at.id.to_u64()] {
+                .Assign { left, .. } | .Update { arg: left, .. } => {
+                    if facts.uses.lookup(left) is .Some(b) && forbidden.contains(b) { return .None }
+                },
+                .Call { .. } => {
+                    if helper_math_unbound(ast, facts, at.id).is_none() && callback_push(ast, at.id).is_none() {
+                        return .None
+                    }
+                },
+                .FuncExpr { .. } | .ArrayLit { .. } | .ObjectLit { .. } => return .None,
+                _ => {},
+            }
+        }
+        push_below(ast, at, mut todo)
+    }
+    if !has_inner && nodes > UNROLL_MAX_NODES { return .None }
+    .Some(nodes)
+}
+
+priv fn unroll_const_i64(g: ScalarEmitter, ast: Ast, facts: AotScan, id: u32, depth: u64) -> Option<i64> {
+    if id == NO_NODE || depth >= 16 { return .None }
+    match ast.exprs[id.to_u64()] {
+        .Int { val } => .Some(val.to_i64()),
+        .Num { val } => if val.abs() <= SPAN_LIMIT.to_f64() && val.trunc() == val { .Some(val.to_i64()) } else { .None },
+        .Ident { .. } => {
+            let .Some(b) = facts.uses.lookup(id) else { return .None }
+            if g.unroll_consts.lookup(b) is .Some(c) { return .Some(c) }
+            if g.ready.contains(b) && g.dense.constants.lookup(b) is .Some(n) { return .Some(n.to_i64()) }
+            .None
+        },
+        .Unary { op: .Pos, arg } => unroll_const_i64(g, ast, facts, arg, depth + 1),
+        .Unary { op: .Neg, arg } => {
+            if unroll_const_i64(g, ast, facts, arg, depth + 1) is .Some(v) && v > -SPAN_LIMIT { .Some(-v) } else { .None }
+        },
+        .Binary { op, left, right } if op is .Add | .Sub | .Mul => {
+            let .Some(a) = unroll_const_i64(g, ast, facts, left, depth + 1) else { return .None }
+            let .Some(b) = unroll_const_i64(g, ast, facts, right, depth + 1) else { return .None }
+            if span_binary(op, .Some(Span { lo: a, hi: a }), .Some(Span { lo: b, hi: b })) is .Some(r) && r.lo == r.hi {
+                .Some(r.lo)
+            } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn unroll_const_bool(g: ScalarEmitter, ast: Ast, facts: AotScan, id: u32, depth: u64) -> Option<bool> {
+    if id == NO_NODE || depth >= 16 { return .None }
+    match ast.exprs[id.to_u64()] {
+        .Bool { val } => .Some(val),
+        .Unary { op: .Not, arg } => {
+            if unroll_const_bool(g, ast, facts, arg, depth + 1) is .Some(v) { .Some(!v) } else { .None }
+        },
+        .Binary { op: .And, left, right } => {
+            let .Some(a) = unroll_const_bool(g, ast, facts, left, depth + 1) else { return .None }
+            if !a { return .Some(false) }
+            unroll_const_bool(g, ast, facts, right, depth + 1)
+        },
+        .Binary { op: .Or, left, right } => {
+            let .Some(a) = unroll_const_bool(g, ast, facts, left, depth + 1) else { return .None }
+            if a { return .Some(true) }
+            unroll_const_bool(g, ast, facts, right, depth + 1)
+        },
+        .Binary { op, left, right } if op is .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .StrictEq | .StrictNe => {
+            let .Some(a) = unroll_const_i64(g, ast, facts, left, depth + 1) else { return .None }
+            let .Some(b) = unroll_const_i64(g, ast, facts, right, depth + 1) else { return .None }
+            .Some(match op {
+                .Lt => a < b,
+                .Le => a <= b,
+                .Gt => a > b,
+                .Ge => a >= b,
+                .Eq | .StrictEq => a == b,
+                _ => a != b,
+            })
+        },
+        _ => {
+            if unroll_const_i64(g, ast, facts, id, depth) is .Some(v) { .Some(v != 0) } else { .None }
+        },
+    }
+}
+
+priv fn unroll_span(g: ScalarEmitter, ast: Ast, facts: AotScan, id: u32, depth: u64) -> Option<Span> {
+    if id == NO_NODE || depth >= 16 { return whole_span(g.dense.whole, id) }
+    if ast.exprs[id.to_u64()] is .Ident { .. } && facts.uses.lookup(id) is .Some(b) {
+        if g.unroll_consts.lookup(b) is .Some(c) { return .Some(Span { lo: c, hi: c }) }
+        if g.ready.contains(b) && g.dense.constants.lookup(b) is .Some(n) {
+            let v = n.to_i64()
+            return .Some(Span { lo: v, hi: v })
+        }
+        return whole_span(g.dense.whole, id)
+    }
+    let refined: Option<Span> = match ast.exprs[id.to_u64()] {
+        .Int { val } => .Some(Span { lo: val.to_i64(), hi: val.to_i64() }),
+        .Num { val } => {
+            if val.abs() <= SPAN_LIMIT.to_f64() && val.trunc() == val {
+                let v = val.to_i64()
+                .Some(Span { lo: v, hi: v })
+            } else { .None }
+        },
+        .Unary { op: .Pos, arg } => unroll_span(g, ast, facts, arg, depth + 1),
+        .Unary { op: .Neg, arg } => {
+            if unroll_span(g, ast, facts, arg, depth + 1) is .Some(v) && span_known(v) {
+                .Some(Span { lo: -v.hi, hi: -v.lo })
+            } else { .None }
+        },
+        .Binary { op, left, right } if op is .Add | .Sub | .Mul | .Mod => {
+            let a = unroll_span(g, ast, facts, left, depth + 1)
+            let b = unroll_span(g, ast, facts, right, depth + 1)
+            if span_binary(op, a, b) is .Some(r) && span_known(r) { .Some(r) } else { .None }
+        },
+        _ => .None,
+    }
+    let base = whole_span(g.dense.whole, id)
+    if refined is .Some(r) && span_known(r) {
+        if base is .Some(w) && span_known(w) {
+            let lo = std.num.max(r.lo, w.lo)
+            let hi = std.num.min(r.hi, w.hi)
+            if lo <= hi { return .Some(Span { lo, hi }) }
+            return .Some(w)
+        }
+        return .Some(r)
+    }
+    base
+}
+
+priv fn unroll_emit(mut g: ScalarEmitter, ast: Ast, facts: AotScan, plan: UnrollPlan, depth: u64) -> bool fails { JsError } {
+    let iv = plan.iv
+    let was_open = g.open.contains(iv)
+    let before_ready = g.ready.clone()
+    if plan.declare_let {
+        g.source.push("    let v$iv: i64 = ${unroll_i64_lit(plan.start)}\n")
+        let _ = g.open.insert(iv)
+    } else {
+        g.source.push("    v$iv = ${unroll_i64_lit(plan.start)}\n")
+    }
+    let _ = g.ready.insert(iv)
+    let body_entry_ready = g.ready.clone()
+    let prev_const = g.unroll_consts.lookup(iv)
+    let cur = plan.start
+    for k in 0..plan.trips {
+        if k > 0 { g.source.push("    v$iv = ${unroll_i64_lit(cur)}\n") }
+        g.ready = body_entry_ready.clone()
+        g.unroll_consts.insert(iv, cur)
+        g.source.push("    {\n")
+        let falls = flow_statement(mut g, ast, facts, plan.body, depth + 1)?
+        g.source.push("    }\n")
+        if !falls { fail aot_err("unreachable unrolled loop body") }
+        cur += plan.step
+    }
+    if prev_const is .Some(old) {
+        g.unroll_consts.insert(iv, old)
+    } else {
+        let _ = g.unroll_consts.remove(iv)
+    }
+    g.source.push("    v$iv = ${unroll_i64_lit(plan.end_val)}\n")
+    g.ready = if plan.declare_let {
+        if !was_open { let _ = g.open.remove(iv) }
+        before_ready
+    } else {
+        body_entry_ready
+    }
+    true
 }
