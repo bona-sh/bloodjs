@@ -1,0 +1,1112 @@
+namespace bloodjs_jit
+
+// Four turns of an outer loop at once, for x86-64.
+//
+// A loop whose body is one inner loop and then one store, such as a product of matrices, does the same work in each of
+// its turns. Here the inner loop runs once for four of them, with one number of a W for each. Every sum is still added
+// up in its own order, so the results are the same to the last bit; turns of one sum are never put together.
+//
+// What is the same in all four stays a scalar, with its branches. What counts along with the outer loop is a scalar for
+// the first of the four and the others are 1, 2 and 3 more. The rest is a W. A check on a W does not leave at once: what
+// it found is gathered in one more W, which is looked at behind the inner loop. Nothing is stored before that, so when a
+// check fails, the old loop does these four turns from their beginning, and also what is left at the end.
+
+const W_SAME: u8 = 0u8  // one value for all four
+const W_LINE: u8 = 1u8  // one more in each
+const W_MANY: u8 = 2u8  // four values
+const W_STEPS: u8 = 3u8 // the outer step counter plus something that is the same in all four
+const W_BAD: u8 = 4u8
+
+const W_JUMP: u8 = 0u8
+const W_CHECK: u8 = 1u8 // leaves for a cold end
+const W_FORK: u8 = 2u8  // two ways that meet again
+const W_LATCH: u8 = 3u8
+
+/// One block of the only way through a loop.
+struct WStep {
+    blk: u32
+    how: u8
+    pass: u32          // where it goes on
+    arm1: Vec<u32>     // the blocks from s1 and s2 of a fork to where they meet
+    arm2: Vec<u32>
+}
+
+struct Widen {
+    kind: Vec<u8>
+    deep: Vec<bool>       // not the same in all turns of the inner loop
+    o_iv: u32
+    i_head: u32
+    ranges: Vec<(u32, i64, i64)>
+    seen: Vec<bool>
+    work: u64             // how many instructions on a W there will be
+    one: Map<u32, u32>    // the scalar, for the first of the four
+    many: Map<u32, u32>
+    consts: Vec<(i64, u32, u32)>
+    runs: Vec<(u32, u32, u32)> // counters of the inner loop that also have a W: that phi and what it goes up by
+    first: u32            // blocks of the new code
+    setup: u32
+    head: u32
+    i_new: u32
+    cur: u32
+    wrong: u32            // the W of all failed checks so far
+}
+
+priv fn Ir.leaves(f: Ir, b: u32) -> bool { f.blks[b.to_u64()].cold && f.blks[b.to_u64()].t == .Ret }
+
+priv fn Ir.no_effects(f: Ir, b: u32) -> bool {
+    for v in f.blks[b.to_u64()].ins { if f.at(v).op is .Store | .Fill | .Call | .Ask | .Trap | .ParI | .ParF { return false } }
+    true
+}
+
+/// The blocks from `start` on to the first with two ways in, and that one.
+priv fn Ir.wide_arm(f: Ir, inside: Vec<bool>, from: u32, start: u32) -> (Vec<u32>, u32) {
+    let list: Vec<u32> = []
+    let prev: u32 = from
+    let cur: u32 = start
+    while list.len() < 8u64 {
+        let b: view Blk = f.blks[cur.to_u64()]
+        if b.preds.len() == 2u64 { return (move list, cur) }
+        if b.preds.len() != 1u64 || b.preds[0] != prev || !b.phis.is_empty() || !f.no_effects(cur) { break }
+        list.push(cur)
+        let next: u32 = f.wide_next(inside, cur)
+        if next == NONE { break }
+        prev = cur
+        cur = next
+    }
+    ([], NONE)
+}
+
+/// Where a block goes on inside of a loop, or NONE if there is not one such place, or if it leaves for a warm one.
+priv fn Ir.wide_next(f: Ir, inside: Vec<bool>, u: u32) -> u32 {
+    let b: view Blk = f.blks[u.to_u64()]
+    if b.t == .Jump { return if inside[b.s1.to_u64()] { b.s1 } else { NONE } }
+    if !(b.t is .BrI | .BrF) || b.bit != NONE || b.s1 == b.s2 || inside[b.s1.to_u64()] == inside[b.s2.to_u64()] { return NONE }
+    let (pass, out): (u32, u32) = if inside[b.s1.to_u64()] { (b.s1, b.s2) } else { (b.s2, b.s1) }
+    if f.leaves(out) { pass } else { NONE }
+}
+
+/// The way through the inner loop, or nothing if there is more than one.
+priv fn Ir.wide_steps(f: Ir, inside: Vec<bool>, head: u32, back: u32, size: u64) -> Vec<WStep> {
+    let list: Vec<WStep> = []
+    let count: u64 = 0u64
+    let cur: u32 = head
+    let from: u32 = NONE  // the only way in, or NONE where two ways meet
+    while count < size {
+        let b: view Blk = f.blks[cur.to_u64()]
+        if from != NONE && (b.preds.len() != 1u64 || b.preds[0] != from || !b.phis.is_empty()) || !f.no_effects(cur) { return [] }
+        count += 1u64
+        if cur == back {
+            list.push(WStep { blk: cur, how: W_LATCH, pass: NONE, arm1: [], arm2: [] })
+            return if count == size { move list } else { [] }
+        }
+        let next: u32 = f.wide_next(inside, cur)
+        if next != NONE {
+            list.push(WStep { blk: cur, how: if b.t == .Jump { W_JUMP } else { W_CHECK }, pass: next, arm1: [], arm2: [] })
+            from = cur
+            cur = next
+            continue
+        }
+        if !(b.t is .BrI | .BrF) || b.bit != NONE || b.s1 == b.s2 || !inside[b.s1.to_u64()] || !inside[b.s2.to_u64()] { return [] }
+        let (arm1, m1) = f.wide_arm(inside, cur, b.s1)
+        let (arm2, m2) = f.wide_arm(inside, cur, b.s2)
+        if m1 == NONE || m1 != m2 || m1 == head || arm1.is_empty() && arm2.is_empty() { return [] }
+        count += arm1.len() + arm2.len()
+        list.push(WStep { blk: cur, how: W_FORK, pass: m1, arm1: move arm1, arm2: move arm2 })
+        from = NONE
+        cur = m1
+    }
+    []
+}
+
+/// The address of a load that reads one element after the other in the four turns: the list and the index.
+priv fn Widen.line(w: Widen, f: Ir, x: Ins) -> (u32, u32) {
+    if x.op != .Load || x.imm != 0i64 || x.cc != MK_I64 && x.cc != MK_F64 { return (NONE, NONE) }
+    let (base, idx): (u32, u32) = ir_elem_load_base(f, x)
+    if base == NONE || w.kind[base.to_u64()] != W_SAME || w.kind[idx.to_u64()] != W_LINE { return (NONE, NONE) }
+    (base, idx)
+}
+
+priv fn Widen.kind_of(w: Widen, f: Ir, x: Ins) -> u8 {
+    if x.op is .Call | .Ask { return W_BAD }
+    let (lines, steps, many): (u64, u64, u64) = (0u64, 0u64, 0u64)
+    for o in [x.a, x.b, x.c, x.d] {
+        if o == NONE { continue }
+        match w.kind[o.to_u64()] {
+            W_SAME => {},
+            W_LINE => lines += 1u64,
+            W_STEPS => steps += 1u64,
+            W_MANY => many += 1u64,
+            _ => return W_BAD,
+        }
+    }
+    let first: u8 = if x.a == NONE { W_SAME } else { w.kind[x.a.to_u64()] }
+    let sum: bool = x.ty == .I && (x.op == .Add || x.op == .Sub && first != W_SAME) && lines + steps == 1u64 && many == 0u64
+    if steps > 0u64 { return if sum { W_STEPS } else { W_BAD } }
+    if x.op == .Load && lines + many > 0u64 { return if w.line(f, x).0 != NONE { W_MANY } else { W_BAD } }
+    if many > 0u64 { return W_MANY }
+    if lines > 0u64 { if sum { W_LINE } else { W_MANY } } else { W_SAME }
+}
+
+priv fn wide_join(a: u8, b: u8) -> u8 { if a == b { a } else if a >= W_STEPS || b >= W_STEPS { W_BAD } else { W_MANY } }
+
+/// Between which numbers an integer is. Everything where nothing is known.
+priv fn Widen.range(w: Widen, f: Ir, v: u32, depth: u32) -> (i64, i64) {
+    let all: (i64, i64) = (std.i64.MIN, std.i64.MAX)
+    let x: Ins = f.at(v)
+    for r in w.ranges { if r.0 == v { return (r.1, r.2) } }
+    if x.ty != .I || depth == 0u32 { return all }
+    match x.op {
+        .ConstI => return (x.imm, x.imm),
+        .Sxtw | .ToI32 | .SelToI32 => return (-2147483648i64, 2147483647i64),
+        .Uxtw => return (0i64, 0xFFFF_FFFFi64),
+        .SetI | .SetF => return (0i64, 1i64),
+        .And => return if f.is_const_i(x.b) && f.at(x.b).imm >= 0i64 { (0i64, f.at(x.b).imm) } else { all },
+        .Load => return match x.cc {
+            MK_I32 => (-2147483648i64, 2147483647i64),
+            MK_U32 => (0i64, 0xFFFF_FFFFi64),
+            MK_U16 => (0i64, 65535i64),
+            MK_U8 => (0i64, 255i64),
+            _ => all,
+        },
+        .Add | .Sub | .Mul | .Asr | .Lsr => {},
+        _ => return all,
+    }
+    let (la, ha) = w.range(f, x.a, depth - 1u32)
+    if x.op is .Asr | .Lsr {
+        if !f.is_const_i(x.b) || f.at(x.b).imm < 1i64 || f.at(x.b).imm > 63i64 || la < 0i64 && x.op == .Lsr { return all }
+        return (la >> f.at(x.b).imm, ha >> f.at(x.b).imm)
+    }
+    let (lb, hb) = w.range(f, x.b, depth - 1u32)
+    let most: i64 = if x.op == .Mul { 0x8000_0001i64 } else { 0x2000_0000_0000_0000i64 }
+    if !within(la, most) || !within(ha, most) || !within(lb, most) || !within(hb, most) { return all }
+    if x.op == .Add { return (la + lb, ha + hb) }
+    if x.op == .Sub { return (la - hb, ha - lb) }
+    let (p, q, r, s) = (la * lb, la * hb, ha * lb, ha * hb)
+    (std.num.min(std.num.min(p, q), std.num.min(r, s)), std.num.max(std.num.max(p, q), std.num.max(r, s)))
+}
+
+/// A factor whose low 32 bits are all that counts, without what only extends it.
+priv fn Widen.factor(w: Widen, f: Ir, v: u32) -> u32 {
+    let x: Ins = f.at(v)
+    if x.op == .Sxtw && w.kind[x.a.to_u64()] == W_MANY { return x.a }
+    let (lo, hi) = w.range(f, v, 6u32)
+    if lo >= -2147483648i64 && hi <= 2147483647i64 { v } else { NONE }
+}
+
+/// A phi of the inner loop that goes up by the same constant in each turn: what that is.
+priv fn Widen.run_by(w: Widen, f: Ir, v: u32) -> u32 {
+    let x: Ins = f.at(v)
+    if x.op != .Phi || x.ty != .I || x.blk != w.i_head { return NONE }
+    let y: Ins = f.at(f.args[x.c.to_u64()][1])
+    if y.op == .Add && y.a == v && f.is_const_i(y.b) { y.b } else { NONE }
+}
+
+/// `v < k ? the number with these bits : an integer in the low half, whose tag is `tag``, where two ways meet.
+@derive(Copy)
+struct WBox { box: u32, least: i64, tag: i64, phi: u32 }
+
+priv fn Ir.wide_box(f: Ir, s: WStep) -> Option<WBox> {
+    let b: view Blk = f.blks[s.blk.to_u64()]
+    if s.how != W_FORK || b.t != .BrI || !(b.cc is CC_LO | CC_HS) || !f.is_const_i(b.b) || f.blks[s.pass.to_u64()].phis.len() != 1u64 { return .None }
+    let (num, int): (view Vec<u32>, view Vec<u32>) = if b.cc == CC_LO { (s.arm1, s.arm2) } else { (s.arm2, s.arm1) }
+    if num.len() != 1u64 || int.len() != 2u64 || f.blks[num[0].to_u64()].t != .Jump || f.blks[int[1].to_u64()].t != .Jump || f.at(b.b).imm == 0i64 { return .None }
+    let c: view Blk = f.blks[int[0].to_u64()]
+    if c.t != .BrI || !f.is_const_i(c.b) || !(c.cc == CC_EQ && c.s1 == int[1] || c.cc == CC_NE && c.s2 == int[1]) { return .None }
+    let up: Ins = f.at(c.a)
+    let phi: u32 = f.blks[s.pass.to_u64()].phis[0]
+    let args: view Vec<u32> = f.args[f.at(phi).c.to_u64()]
+    let k: u64 = if f.blks[s.pass.to_u64()].preds[0] == num[0] { 0u64 } else { 1u64 }
+    let (n, i): (Ins, Ins) = (f.at(args[k]), f.at(args[1u64 - k]))
+    let tag: i64 = f.at(c.b).imm
+    if up.op != .Lsr || up.a != b.a || !f.is_const_i(up.b) || f.at(up.b).imm != 32i64 || tag < 0i64 || tag > 0xFFFF_FFFFi64 { return .None }
+    if n.op != .Bitcast || n.ty != .F || n.a != b.a || i.op != .I2F || i.ty != .F || i.imm != 0i64 || f.at(i.a).op != .Sxtw || f.at(i.a).a != b.a { return .None }
+    .Some(WBox { box: b.a, least: f.at(b.b).imm, tag, phi })
+}
+
+/// What a check on a W wants to be 0 in the upper half of each number: `a`, and a tag that it has there or NONE.
+priv fn Widen.late(w: Widen, f: Ir, b: Blk, pass: u32) -> (u32, i64) {
+    if b.t != .BrI || !(b.cc == CC_EQ && pass == b.s1 || b.cc == CC_NE && pass == b.s2) { return (NONE, 0i64) }
+    for (p, q) in [(b.a, b.b), (b.b, b.a)] {
+        let x: Ins = f.at(p)
+        if w.kind[p.to_u64()] != W_MANY { continue }
+        // Is it an integer of 32 bits
+        if x.op == .Sxtw && x.a == q { return (q, -1i64) }
+        if x.op == .Lsr && f.is_const_i(x.b) && f.at(x.b).imm == 32i64 && f.is_const_i(q) && f.at(q).imm >= 0i64 && f.at(q).imm <= 0xFFFF_FFFFi64 {
+            return (x.a, f.at(q).imm)
+        }
+    }
+    (NONE, 0i64)
+}
+
+/// A check `SelI(CC_EQ, v, 0, o, 0) >= 0` that catches `-0` from multiplying by zero.
+priv fn Widen.neg_zero(w: Widen, f: Ir, b: Blk, pass: u32) -> (u32, u32) {
+    if b.t != .BrI || !(b.cc == CC_GE && pass == b.s1 || b.cc == CC_LT && pass == b.s2) { return (NONE, NONE) }
+    if !f.is_const_i(b.b) || f.at(b.b).imm != 0i64 || w.kind[b.a.to_u64()] != W_MANY { return (NONE, NONE) }
+    let s: Ins = f.at(b.a)
+    if s.op != .SelI || s.cc != CC_EQ || !f.is_const_i(s.b) || f.at(s.b).imm != 0i64 || !f.is_const_i(s.d) || f.at(s.d).imm != 0i64 { return (NONE, NONE) }
+    (s.a, s.c)
+}
+
+/// `a + 3 < length` for a check `a < length` without signs.
+priv fn Widen.bound(w: Widen, f: Ir, b: Blk, pass: u32) -> (u32, u32) {
+    if b.t != .BrI { return (NONE, NONE) }
+    let cc: u32 = if pass == b.s1 { b.cc } else { b.cc ^ 1u32 }
+    let (i, n): (u32, u32) = if cc == CC_LO { (b.a, b.b) } else if cc == COND_HI { (b.b, b.a) } else { return (NONE, NONE) }
+    if w.kind[i.to_u64()] != W_LINE || w.kind[n.to_u64()] != W_SAME { return (NONE, NONE) }
+    // None of the four is negative, or the last could pass for all
+    if i != w.o_iv {
+        let (lo, hi) = w.range(f, i, 6u32)
+        if lo < 0i64 || hi > 0x2000_0000_0000_0000i64 { return (NONE, NONE) }
+    }
+    (i, n)
+}
+
+/// Whether `v` can be had as a W. This and `wide` go through the same cases.
+priv fn Widen.can(mut w: Widen, f: Ir, v: u32) -> bool {
+    let x: Ins = f.at(v)
+    let kind: u8 = w.kind[v.to_u64()]
+    if kind >= W_STEPS || !(x.ty is .I | .F) { return false }
+    if w.seen[v.to_u64()] || kind == W_SAME { return true }
+    w.seen[v.to_u64()] = true
+    w.work += 1u64
+    if v == w.o_iv || x.op == .Phi { return true }
+    if kind == W_LINE { return w.can(f, x.a) && w.can(f, x.b) }
+    let shift: bool = x.b != NONE && f.is_const_i(x.b) && f.at(x.b).imm >= 0i64 && f.at(x.b).imm < 64i64
+    match x.op {
+        .Load => true,
+        .FAdd | .FSub | .FMul | .FDiv => x.ty == .F && w.can(f, x.a) && w.can(f, x.b),
+        .FSqrt | .FNeg | .FAbs => x.ty == .F && w.can(f, x.a),
+        .Bitcast | .Sxtw | .Uxtw | .Neg | .Not => w.can(f, x.a),
+        .I2F => {
+            let (lo, hi) = w.range(f, x.a, 6u32)
+            let small: bool = x.cc > 0u32 || within(lo, 1i64 << 51i64) && within(hi, 1i64 << 51i64)
+            x.imm == 0i64 && small && w.can(f, x.a)
+        },
+        .Add | .Sub | .And | .Or | .Xor => w.can(f, x.a) && w.can(f, x.b),
+        .AddSh => x.imm >= 0i64 && x.imm < 64i64 && w.can(f, x.a) && w.can(f, x.b),
+        .Lsl | .Lsr | .Asr => shift && w.can(f, x.a),
+        .Mul => {
+            let (p, q): (u32, u32) = (w.factor(f, x.a), w.factor(f, x.b))
+            p != NONE && q != NONE && w.can(f, p) && w.can(f, q)
+        },
+        _ => false,
+    }
+}
+
+priv fn Widen.place(w: Widen, v: u32) -> u32 { if w.deep[v.to_u64()] { w.cur } else { w.head } }
+
+priv fn Widen.const_w(mut w: Widen, mut f: Ir, imm: i64, step: u32) -> u32 fails { bloodjs.JsError } {
+    for c in w.consts { if c.0 == imm && c.1 == step { return c.2 } }
+    let id: u32 = f.append(w.first, Ins { imm, cc: step, ..ins(.ConstV, .W) })?
+    w.consts.push((imm, step, id))
+    id
+}
+
+/// The value of the first of the four turns.
+priv fn Widen.scalar(mut w: Widen, mut f: Ir, v: u32) -> u32 fails { bloodjs.JsError } {
+    if v == NONE { return NONE }
+    if w.one.lookup(v) is .Some(r) { return r }
+    if w.kind[v.to_u64()] != W_LINE { return v }
+    let x: Ins = f.at(v)
+    x.a = w.scalar(mut f, x.a)?
+    x.b = w.scalar(mut f, x.b)?
+    let r: u32 = f.append(w.place(v), x)?
+    w.one.insert(v, r)
+    r
+}
+
+/// All four values.
+priv fn Widen.wide(mut w: Widen, mut f: Ir, v: u32) -> u32 fails { bloodjs.JsError } {
+    if w.many.lookup(v) is .Some(r) { return r }
+    let x: Ins = f.at(v)
+    let kind: u8 = w.kind[v.to_u64()]
+    if x.op is .ConstI | .ConstF { return w.const_w(mut f, x.imm, 0u32)? }
+    let at: u32 = w.place(v)
+    let y: Ins = ins(x.op, .W)
+    if kind == W_SAME {
+        let by: u32 = w.run_by(f, v)
+        if by != NONE {
+            // It goes up beside the scalar
+            let from: u32 = w.wide(mut f, f.args[x.c.to_u64()][0])?
+            let r: u32 = f.phi(w.i_new, .W, [from, from])?
+            w.many.insert(v, r)
+            w.runs.push((v, r, by))
+            return r
+        }
+        y.op = .VDup
+        y.a = w.scalar(mut f, v)?
+        let r: u32 = f.append(if w.deep[v.to_u64()] { w.cur } else { w.setup }, y)?
+        w.many.insert(v, r)
+        return r
+    }
+    if v == w.o_iv || kind == W_LINE && x.op == .Phi {
+        y.op = .VDup
+        y.a = w.scalar(mut f, v)?
+        let first: u32 = f.append(at, y)?
+        let up: u32 = w.const_w(mut f, 0i64, 1u32)?
+        let r: u32 = f.append(at, Ins { a: first, b: up, ..ins(.Add, .W) })?
+        w.many.insert(v, r)
+        return r
+    }
+    match x.op {
+        .Load => {
+            y.cc = MK_W
+            y.alias_set = x.alias_set
+            let (base, idx): (u32, u32) = w.line(f, x)
+            let p: Ins = ins(.AddSh, .I)
+            p.a = w.scalar(mut f, base)?
+            p.b = w.scalar(mut f, idx)?
+            p.imm = 3i64
+            y.a = f.append(at, p)?
+        },
+        .FAdd | .FSub | .FMul | .FDiv | .Add | .Sub | .And | .Or | .Xor => {
+            y.a = w.wide(mut f, x.a)?
+            y.b = w.wide(mut f, x.b)?
+        },
+        .FSqrt | .FNeg | .FAbs | .I2F => y.a = w.wide(mut f, x.a)?,
+        .Bitcast => {
+            let r: u32 = w.wide(mut f, x.a)?
+            w.many.insert(v, r)
+            return r
+        },
+        .Uxtw => {
+            y.op = .And
+            y.a = w.wide(mut f, x.a)?
+            y.b = w.const_w(mut f, 0xFFFF_FFFFi64, 0u32)?
+        },
+        .Sxtw => {
+            // The low half without a sign, with bit 31 the other way round, less that bit
+            let a: u32 = w.wide(mut f, x.a)?
+            let half: u32 = w.const_w(mut f, 0xFFFF_FFFFi64, 0u32)?
+            let bit: u32 = w.const_w(mut f, 0x8000_0000i64, 0u32)?
+            let low: u32 = f.append(at, Ins { a, b: half, ..ins(.And, .W) })?
+            y.op = .Sub
+            y.a = f.append(at, Ins { a: low, b: bit, ..ins(.Xor, .W) })?
+            y.b = bit
+        },
+        .Neg => {
+            y.op = .Sub
+            y.a = w.const_w(mut f, 0i64, 0u32)?
+            y.b = w.wide(mut f, x.a)?
+        },
+        .Not => {
+            y.op = .Xor
+            y.a = w.wide(mut f, x.a)?
+            y.b = w.const_w(mut f, -1i64, 0u32)?
+        },
+        .AddSh => {
+            y.op = .Add
+            y.a = w.wide(mut f, x.a)?
+            let b: u32 = w.wide(mut f, x.b)?
+            y.b = f.append(at, Ins { a: b, imm: x.imm, ..ins(.Lsl, .W) })?
+        },
+        .Lsl | .Lsr => {
+            y.a = w.wide(mut f, x.a)?
+            y.imm = f.at(x.b).imm
+        },
+        .Asr => {
+            y.op = .Lsr
+            y.imm = f.at(x.b).imm
+            y.a = w.wide(mut f, x.a)?
+            if w.range(f, x.a, 6u32).0 < 0i64 {
+                // Counted from the least number there is
+                let least: u32 = w.const_w(mut f, std.i64.MIN, 0u32)?
+                y.a = f.append(at, Ins { a: y.a, b: least, ..ins(.Xor, .W) })?
+                let up: u32 = f.append(at, y)?
+                y = ins(.Sub, .W)
+                y.a = up
+                y.b = w.const_w(mut f, (0x8000_0000_0000_0000u64 >> f.at(x.b).imm.to_u64()).to_i64(), 0u32)?
+            }
+        },
+        .Mul => {
+            y.a = w.wide(mut f, w.factor(f, x.a))?
+            y.b = w.wide(mut f, w.factor(f, x.b))?
+        },
+        _ => fail bloodjs.js_compile_err("JIT: a value of four turns has no instruction"),
+    }
+    let r: u32 = f.append(at, y)?
+    w.many.insert(v, r)
+    r
+}
+
+/// Remember which of the four have a bit in the upper half of `v`.
+priv fn Widen.gather(mut w: Widen, mut f: Ir, v: u32) fails { bloodjs.JsError } {
+    w.wrong = f.append(w.cur, Ins { a: w.wrong, b: v, ..ins(.Or, .W) })?
+}
+
+/// End `from` with the branch of block `b`, on scalars, and go on in a new block; the other way is `bail`.
+priv fn Widen.guard(mut w: Widen, mut f: Ir, b: u32, pass: u32, from: u32, bail: u32) -> u32 fails { bloodjs.JsError } {
+    let old: Blk = f.blks[b.to_u64()].clone()
+    let (x, y): (u32, u32) = (w.scalar(mut f, old.a)?, w.scalar(mut f, old.b)?)
+    f.end_guard(from, old.t, old.cc, x, y, pass == old.s1, bail)
+}
+
+/// End block `from` with a branch to a new block of the same loop, when that is what the condition says, or to `bail`.
+priv fn Ir.end_guard(mut f: Ir, from: u32, t: Term, cc: u32, a: u32, b: u32, holds: bool, bail: u32) -> u32 {
+    let next: u32 = f.wide_blk(from)
+    f.blks[next.to_u64()].preds.push(from)
+    f.blks[bail.to_u64()].preds.push(from)
+    let u: u64 = from.to_u64()
+    f.blks[u].t = t
+    f.blks[u].cc = cc
+    f.blks[u].a = a
+    f.blks[u].b = b
+    f.blks[u].s1 = if holds { next } else { bail }
+    f.blks[u].s2 = if holds { bail } else { next }
+    next
+}
+
+/// A new block in the same loop as `like`.
+priv fn Ir.wide_blk(mut f: Ir, like: u32) -> u32 {
+    let r: u32 = f.new_blk()
+    f.blks[r.to_u64()].loop_id = f.blks[like.to_u64()].loop_id
+    f.blks[r.to_u64()].depth = f.blks[like.to_u64()].depth
+    r
+}
+
+priv fn Ir.wide_jump(mut f: Ir, from: u32, to: u32) {
+    f.blks[from.to_u64()].t = .Jump
+    f.blks[from.to_u64()].s1 = to
+    f.blks[to.to_u64()].preds.push(from)
+}
+
+/// Copy the scalars of block `b` that `want` has into block `to`.
+priv fn Widen.bring(mut w: Widen, mut f: Ir, b: u32, to: u32, want: Vec<bool>) fails { bloodjs.JsError } {
+    for v in f.blks[b.to_u64()].ins.clone() {
+        let x: Ins = f.at(v)
+        if x.op == .Nop || !want[v.to_u64()] || w.one.contains(v) { continue }
+        x.a = w.scalar(mut f, x.a)?
+        x.b = w.scalar(mut f, x.b)?
+        x.c = w.scalar(mut f, x.c)?
+        x.d = w.scalar(mut f, x.d)?
+        w.one.insert(v, f.append(to, x)?)
+    }
+}
+
+/// Run four turns of outer loops at once where that gives the same results.
+pub fn Ir.widen_outer_loops(mut f: Ir) -> bool fails { bloodjs.JsError } {
+    let old_blks: u64 = f.blks.len()
+    if !f.x64 || old_blks < 6u64 || f.ins.len() + 1024u64 >= IR_MAX_INS { return false }
+    let deepest: u32 = 0u32
+    for b in f.blks { if !b.cold { deepest = std.num.max(deepest, b.depth) } }
+    if deepest < 2u32 { return false }
+    let idom: Vec<u32> = f.dominators()
+    let done: bool = false
+    for bi in 1u64..old_blks {
+        if idom[bi] == NONE || f.blks[bi].cold || f.blks[bi].depth == 0u32 || f.blks[bi].depth >= deepest { continue }
+        if f.ins.len() + 1024u64 >= IR_MAX_INS { break }
+        if f.widen_loop(idom, bi.to_u32())? {
+            done = true
+            idom = f.dominators()
+        }
+    }
+    done
+}
+
+priv fn Ir.widen_loop(mut f: Ir, idom: Vec<u32>, o_head: u32) -> bool fails { bloodjs.JsError } {
+    let bi: u64 = o_head.to_u64()
+    // The outer loop: `iv` goes up by 1 from a constant to a limit that is known to be above it
+    if f.blks[bi].preds.len() != 2u64 || f.blks[bi].phis.is_empty() || f.blks[bi].phis.len() > 2u64 { return false }
+    let (o_pre, o_back): (u32, u32) = (f.blks[bi].preds[0], f.blks[bi].preds[1])
+    if o_pre == o_head || o_back == o_head || o_pre == o_back || dom_by(idom, o_head, o_pre) || !dom_by(idom, o_head, o_back) { return false }
+    let pt: Term = f.blks[o_pre.to_u64()].t
+    if pt != .Jump && (!(pt is .BrI | .BrF) || f.blks[o_pre.to_u64()].s1 == f.blks[o_pre.to_u64()].s2) { return false }
+    let latch: Blk = f.blks[o_back.to_u64()].clone()
+    if latch.t != .BrI || latch.bit != NONE || latch.s1 == latch.s2 || latch.s1 != o_head && latch.s2 != o_head { return false }
+    let o_exit: u32 = if latch.s1 == o_head { latch.s2 } else { latch.s1 }
+    let eb: view Blk = f.blks[o_exit.to_u64()]
+    if eb.cold { return false }
+    let (o_next, limit): (u32, u32) = match if latch.s1 == o_head { latch.cc } else { latch.cc ^ 1u32 } {
+        CC_LT => (latch.a, latch.b),
+        CC_GT => (latch.b, latch.a),
+        _ => return false,
+    }
+    let (o_in, o_list) = collect_natural_loop(f, idom, o_head, o_back, 96u64)
+    if o_list.is_empty() || o_in[f.at(limit).blk.to_u64()] || !dom_by(idom, f.at(limit).blk, o_pre) { return false }
+    let (o_iv, o_init, o_step, step_init, step_back): (u32, u32, u32, u32, u32) = (NONE, NONE, NONE, NONE, NONE)
+    for p in f.blks[bi].phis {
+        let args: view Vec<u32> = f.args[f.at(p).c.to_u64()]
+        if o_iv == NONE && args[1] == o_next && ir_is_add_one(f, o_next, p) { o_iv = p; o_init = args[0] }
+        else if o_step == NONE && f.at(p).ty == .I { o_step = p; step_init = args[0]; step_back = args[1] }
+        else { return false }
+    }
+    if o_iv == NONE || !f.is_const_i(o_init) || step_back == o_next { return false }
+    let start: i64 = f.at(o_init).imm
+    if start < 0i64 || !dom_proves_lt(f, idom, o_pre, start, limit) { return false }
+    if f.is_const_i(limit) && f.at(limit).imm - start < 4i64 { return false }
+
+    // Up to the only inner loop, through it, and from there to the end
+    let before: Vec<u32> = []
+    let cur: u32 = o_head
+    while true {
+        if before.len() > 48u64 || cur == o_back || !f.no_effects(cur) { return false }
+        before.push(cur)
+        let next: u32 = f.wide_next(o_in, cur)
+        if next == NONE { return false }
+        let nb: view Blk = f.blks[next.to_u64()]
+        if nb.preds.len() == 2u64 && nb.preds[0] == cur { cur = next; break }
+        if nb.preds.len() != 1u64 || !nb.phis.is_empty() { return false }
+        cur = next
+    }
+    let i_head: u32 = cur
+    let i_pre: u32 = before[before.len() - 1u64]
+    let i_back: u32 = f.blks[i_head.to_u64()].preds[1]
+    if i_head == o_head || !dom_by(idom, i_head, i_back) { return false }
+    let (i_in, i_list) = collect_natural_loop(f, idom, i_head, i_back, 48u64)
+    let ib: Blk = f.blks[i_back.to_u64()].clone()
+    if i_list.is_empty() || !(ib.t is .BrI | .BrF) || ib.bit != NONE || ib.s1 == ib.s2 || ib.s1 != i_head && ib.s2 != i_head { return false }
+    let steps: Vec<WStep> = f.wide_steps(i_in, i_head, i_back, i_list.len())
+    if steps.is_empty() { return false }
+    let after: Vec<u32> = []
+    let from: u32 = i_back
+    cur = if ib.s1 == i_head { ib.s2 } else { ib.s1 }
+    let store: u32 = NONE
+    while true {
+        let b: view Blk = f.blks[cur.to_u64()]
+        if after.len() > 32u64 || !o_in[cur.to_u64()] || i_in[cur.to_u64()] || b.preds.len() != 1u64 || b.preds[0] != from || !b.phis.is_empty() { return false }
+        for v in b.ins {
+            let op: JOp = f.at(v).op
+            if op is .Fill | .Call | .Ask | .Trap | .ParI | .ParF || op == .Store && store != NONE { return false }
+            if op == .Store { store = v }
+        }
+        after.push(cur)
+        if cur == o_back { break }
+        from = cur
+        cur = f.wide_next(o_in, cur)
+        if cur == NONE { return false }
+    }
+    if store == NONE || before.len() + i_list.len() + after.len() != o_list.len() { return false }
+
+    // What is the same in the four turns
+    let n: u64 = f.ins.len()
+    let w: Widen = Widen {
+        kind: std.Vec.filled(n, W_SAME), deep: std.Vec.filled(n, false), o_iv, i_head, ranges: [], seen: std.Vec.filled(n, false), work: 0u64,
+        one: Map.new(), many: Map.new(), consts: [], runs: [], first: 0u32, setup: 0u32, head: 0u32, i_new: 0u32, cur: 0u32, wrong: NONE,
+    }
+    w.kind[o_iv.to_u64()] = W_LINE
+    if o_step != NONE { w.kind[o_step.to_u64()] = W_STEPS }
+    let lim_hi: i64 = w.range(f, limit, 6u32).1
+    if lim_hi > std.i64.MIN { w.ranges.push((o_iv, start, lim_hi - 1i64)) }
+    for u in before {
+        for v in f.blks[u.to_u64()].ins { w.kind[v.to_u64()] = w.kind_of(f, f.at(v)) }
+        for o in [f.blks[u.to_u64()].a, f.blks[u.to_u64()].b] { if o != NONE && w.kind[o.to_u64()] != W_SAME { return false } }
+    }
+    let i_phis: Vec<u32> = f.blks[i_head.to_u64()].phis.clone()
+    for p in i_phis { w.kind[p.to_u64()] = w.kind[f.args[f.at(p).c.to_u64()][0].to_u64()] }
+    let again: bool = true
+    while again {
+        again = false
+        for s in steps {
+            for v in f.blks[s.blk.to_u64()].ins { w.kind[v.to_u64()] = w.kind_of(f, f.at(v)) }
+            if s.how != W_FORK { continue }
+            for arm in [s.arm1.clone(), s.arm2.clone()] { for u in arm { for v in f.blks[u.to_u64()].ins { w.kind[v.to_u64()] = w.kind_of(f, f.at(v)) } } }
+            for p in f.blks[s.pass.to_u64()].phis {
+                let args: view Vec<u32> = f.args[f.at(p).c.to_u64()]
+                w.kind[p.to_u64()] = if w.kind[f.blks[s.blk.to_u64()].a.to_u64()] == W_SAME { wide_join(w.kind[args[0].to_u64()], w.kind[args[1].to_u64()]) } else { W_MANY }
+            }
+        }
+        for p in i_phis {
+            let k: u8 = wide_join(w.kind[p.to_u64()], w.kind[f.args[f.at(p).c.to_u64()][1].to_u64()])
+            if k != w.kind[p.to_u64()] { w.kind[p.to_u64()] = k; again = true }
+        }
+    }
+    let sums: bool = false
+    for p in i_phis {
+        match w.kind[p.to_u64()] {
+            W_BAD => return false,
+            W_MANY => { if !(f.at(p).ty is .I | .F) { return false }; sums = true },
+            _ => {},
+        }
+    }
+    if !sums || w.kind[ib.a.to_u64()] != W_SAME || w.kind[ib.b.to_u64()] != W_SAME { return false }
+
+    // How far the counters of the inner loop go
+    for p in i_phis {
+        if w.kind[p.to_u64()] != W_SAME || w.run_by(f, p) == NONE || f.at(w.run_by(f, p)).imm != 1i64 || ib.t != .BrI { continue }
+        let next: u32 = f.args[f.at(p).c.to_u64()][1]
+        let cc: u32 = if ib.s1 == i_head { ib.cc } else { ib.cc ^ 1u32 }
+        let end: u32 = if cc == CC_LT && ib.a == next { ib.b } else if cc == CC_GT && ib.b == next { ib.a } else { continue }
+        let (lo, hi) = w.range(f, f.args[f.at(p).c.to_u64()][0], 6u32)
+        let end_hi: i64 = w.range(f, end, 6u32).1
+        if end_hi > std.i64.MIN && hi < std.i64.MAX && end_hi < std.i64.MAX {
+            w.ranges.push((p, lo, std.num.max(hi, end_hi - 1i64)))
+        }
+    }
+
+    // Checks and loads that begin the inner loop and do not change in it are done in front of both loops. They come
+    // before anything else, so each runs exactly where it did in the first turn; loads from the state or from a record
+    // already known to be valid before the inner loop may also move there.
+    let proven_recs: Vec<u32> = []
+    let proven_tags: Vec<(u32, i64)> = []
+    let d_cur: u32 = i_pre
+    let d_child: u32 = i_head
+    while d_cur != NONE {
+        let du: u64 = d_cur.to_u64()
+        let db: view Blk = f.blks[du]
+        for v in db.ins {
+            let x: Ins = f.at(v)
+            if x.op == .Load && x.c == NONE && is_header(x.alias_set) && x.alias_set != 1u16
+                && x.imm >= RECORD_START && x.imm < 24i64 && f.is_fixed_rec_ptr(x.a) {
+                if !proven_recs.contains(x.a) { proven_recs.push(x.a) }
+            }
+        }
+        if db.t == .BrI && db.bit == NONE && db.s1 != db.s2 && (db.s1 == d_child || db.s2 == d_child) {
+            let other: u32 = if db.s1 == d_child { db.s2 } else { db.s1 }
+            let only_arm: bool = (f.blks[d_child.to_u64()].preds.len() == 1u64 && f.blks[d_child.to_u64()].preds[0] == d_cur)
+                || (other != NONE && f.blks[other.to_u64()].cold && f.blks[other.to_u64()].t == .Ret)
+            if only_arm {
+                let (gbox, gtag) = f.tag_guard_box(du, d_child)
+                if gbox != NONE { proven_tags.push((gbox, gtag)) }
+            }
+        }
+        if d_cur == 0u32 { break }
+        d_child = d_cur
+        d_cur = idom[du]
+    }
+    let same: Vec<bool> = std.Vec.filled(n, false)
+    let lifted: Vec<bool> = std.Vec.filled(n, false)
+    let lift_check: Vec<bool> = std.Vec.filled(steps.len(), false)
+    let checks: bool = false
+    let ahead: bool = true
+    for p in i_phis { w.deep[p.to_u64()] = true }
+    for k in 0u64..steps.len() {
+        let s: view WStep = steps[k]
+        let b: view Blk = f.blks[s.blk.to_u64()]
+        for v in b.ins {
+            let x: Ins = f.at(v)
+            let kind: u8 = w.kind[v.to_u64()]
+            let safe_load: bool = false
+            if x.op == .Load && kind == W_SAME {
+                if ahead {
+                    safe_load = true
+                } else if x.c == NONE && x.a != NONE && f.at(x.a).op == .ParI && f.at(x.a).imm == 0i64 && (x.alias_set & MEM_VALUE) == 0u16 {
+                    safe_load = true
+                } else if x.c == NONE && is_header(x.alias_set) && x.imm >= RECORD_START && x.imm < 24i64 {
+                    if proven_recs.contains(x.a) || f.is_known_arr_rec(x.a) {
+                        safe_load = true
+                    } else {
+                        let (rbox, rtag) = f.box_of_rec(x.a)
+                        if rbox != NONE {
+                            for (gb, gt) in proven_tags {
+                                if gb == rbox && gt == rtag { safe_load = true; break }
+                            }
+                        }
+                    }
+                }
+            }
+            w.deep[v.to_u64()] = ir_ins_uses_any(f, x, w.deep) || kind == W_STEPS || x.op is .Load | .Rem && !safe_load
+            if kind != W_SAME && kind != W_STEPS { continue }
+            same[v.to_u64()] = true
+            lifted[v.to_u64()] = !w.deep[v.to_u64()]
+            if lifted[v.to_u64()] && x.op == .Load && x.c == NONE && is_header(x.alias_set) && x.imm >= RECORD_START && x.imm < 24i64 && f.is_fixed_rec_ptr(x.a) {
+                if !proven_recs.contains(x.a) { proven_recs.push(x.a) }
+            }
+        }
+        if s.how is W_JUMP | W_LATCH { continue }
+        let flat: bool = w.kind[b.a.to_u64()] == W_SAME && w.kind[b.b.to_u64()] == W_SAME
+        if s.how == W_CHECK {
+            if flat {
+                if b.t == .BrI && (b.cc == CC_EQ && s.pass == b.s1 || b.cc == CC_NE && s.pass == b.s2) {
+                    for (p, q) in [(b.a, b.b), (b.b, b.a)] {
+                        if f.at(p).op == .Sxtw && f.at(p).a == q {
+                            let (lo, hi) = w.range(f, q, 6u32)
+                            w.ranges.push((q, std.num.max(lo, -2147483648i64), std.num.min(hi, 2147483647i64)))
+                        }
+                    }
+                }
+                lift_check[k] = ahead && !w.deep[b.a.to_u64()] && !w.deep[b.b.to_u64()]
+                if lift_check[k] {
+                    let (gbox, gtag) = f.tag_guard_box(s.blk.to_u64(), s.pass)
+                    if gbox != NONE { proven_tags.push((gbox, gtag)) }
+                } else {
+                    ahead = false
+                }
+                continue
+            }
+            ahead = false
+            if w.bound(f, b, s.pass).0 != NONE { continue }
+            let (v, tag) = w.late(f, b, s.pass)
+            if v != NONE {
+                if !w.can(f, v) { return false }
+                if tag < 0i64 {
+                    let (lo, hi) = w.range(f, v, 6u32)
+                    w.ranges.push((v, std.num.max(lo, -2147483648i64), std.num.min(hi, 2147483647i64)))
+                }
+                checks = true
+                continue
+            }
+            let (nz_v, nz_o) = w.neg_zero(f, b, s.pass)
+            if nz_v == NONE || !w.can(f, nz_v) || !w.can(f, nz_o) { return false }
+            checks = true
+            continue
+        }
+        ahead = false
+        for p in f.blks[s.pass.to_u64()].phis { w.deep[p.to_u64()] = true }
+        if !flat {
+            let .Some(x) = f.wide_box(s) else { return false }
+            if !w.can(f, x.box) { return false }
+            checks = true
+            continue
+        }
+        for arm in [s.arm1.clone(), s.arm2.clone()] {
+            for u in arm {
+                for v in f.blks[u.to_u64()].ins {
+                    if w.kind[v.to_u64()] != W_SAME { return false }
+                    w.deep[v.to_u64()] = true
+                    same[v.to_u64()] = true
+                }
+                for o in [f.blks[u.to_u64()].a, f.blks[u.to_u64()].b] { if o != NONE && w.kind[o.to_u64()] != W_SAME { return false } }
+            }
+        }
+        for p in f.blks[s.pass.to_u64()].phis { if w.kind[p.to_u64()] != W_SAME { return false } }
+    }
+    for p in i_phis { if w.kind[p.to_u64()] == W_MANY && (!w.can(f, f.args[f.at(p).c.to_u64()][0]) || !w.can(f, f.args[f.at(p).c.to_u64()][1])) { return false } }
+
+    // Behind the inner loop: one element of a list that has no other name here
+    let j_dep: Vec<bool> = std.Vec.filled(n, false)
+    let step_dep: Vec<bool> = std.Vec.filled(n, false)
+    let in_dep: Vec<bool> = std.Vec.filled(n, false)
+    for v in 0u64..n {
+        in_dep[v] = i_in[f.ins[v].blk.to_u64()]
+        j_dep[v] = w.kind[v] == W_LINE || w.kind[v] == W_MANY
+        step_dep[v] = w.kind[v] == W_STEPS
+    }
+    let before_in: Vec<bool> = std.Vec.filled(f.blks.len(), false)
+    for u in before { before_in[u.to_u64()] = true }
+    let ends: Vec<u32> = [] // values from before or inside the inner loop that are needed behind it as W
+    for u in after {
+        for v in f.blks[u.to_u64()].ins {
+            let x: Ins = f.at(v)
+            for o in [x.a, x.b, x.c, x.d] {
+                if o != NONE && o != o_iv && o != o_next && j_dep[o.to_u64()] && (i_in[f.at(o).blk.to_u64()] || before_in[f.at(o).blk.to_u64()]) && !ends.contains(o) {
+                    ends.push(o)
+                }
+            }
+            let k: u8 = w.kind_of(f, x)
+            if k == W_BAD { return false }
+            w.kind[v.to_u64()] = k
+            j_dep[v.to_u64()] = ir_ins_uses_any(f, x, j_dep)
+            in_dep[v.to_u64()] = ir_ins_uses_any(f, x, in_dep)
+            step_dep[v.to_u64()] = k == W_STEPS
+        }
+    }
+    for v in ends { if !w.can(f, v) { return false } }
+    if step_back != NONE && w.kind[step_back.to_u64()] != W_STEPS || w.work < 4u64 { return false }
+    let sx: Ins = f.at(store)
+    let (out, out_i): (u32, u32) = ir_elem_load_base(f, sx)
+    if out == NONE || out_i != o_iv || sx.alias_set != MEM_VALUE || sx.imm != 0i64 || !(sx.cc is MK_I64 | MK_F64) || j_dep[out.to_u64()] || in_dep[out.to_u64()] || step_dep[out.to_u64()] { return false }
+    let (len, len_blk): (u32, u32) = (NONE, NONE)
+    for u in after {
+        let b: view Blk = f.blks[u.to_u64()]
+        if u == o_back || b.t == .Jump { continue }
+        let free: bool = for o in [b.a, b.b] { if j_dep[o.to_u64()] || in_dep[o.to_u64()] || step_dep[o.to_u64()] { break false } } else { true }
+        if free { continue }
+        let (i, l): (u32, u32) = w.bound(f, b, f.wide_next(o_in, u))
+        if i != o_iv || len != NONE || in_dep[l.to_u64()] { return false }
+        len = l
+        len_blk = u
+    }
+    // A number could also go to a typed array, which may share its memory with another one. Lists of values never do
+    if sx.cc == MK_F64 && !ir_arr_len_for_elems(f, out, len) { return false }
+    if post_block_size(f, idom, o_head, i_pre, i_head, o_back, after, len_blk, o_in, j_dep, in_dep, step_dep, store) == std.u64.MAX { return false }
+    // The other lists that are read. A turn may only see what the ones before it stored if that is in none of them
+    let others: Vec<u32> = []
+    for u in o_list {
+        for v in f.blks[u.to_u64()].ins {
+            let x: Ins = f.at(v)
+            if x.op != .Load || x.alias_set & MEM_VALUE == 0u16 { continue }
+            let (base, idx): (u32, u32) = ir_elem_load_base(f, x)
+            if base == NONE || step_dep[base.to_u64()] || j_dep[base.to_u64()] { return false }
+            // At or behind the element that its own turn stores
+            if x.imm == 0i64 && x.cc == MK_I64 && (idx == o_iv || f.at(idx).op == .Add && f.at(idx).a == o_iv && f.is_const_i(f.at(idx).b) && f.at(f.at(idx).b).imm >= 0i64) { continue }
+            if i_in[f.at(base).blk.to_u64()] && !lifted[base.to_u64()] || in_dep[base.to_u64()] && !lifted[base.to_u64()] { return false }
+            if !others.contains(base) { others.push(base) }
+        }
+    }
+    let o_exits: Vec<bool> = std.Vec.filled(f.blks.len(), false)
+    for u in o_list { for s in [f.blks[u.to_u64()].s1, f.blks[u.to_u64()].s2] { if s != NONE && !o_in[s.to_u64()] && s != o_exit { o_exits[s.to_u64()] = true } } }
+    let (ext_ok, ext_vals): (bool, Vec<u32>) = values_after(f, o_in, o_exits, o_next, step_back)
+    if !ext_ok { return false }
+
+    // From here on nothing is refused
+    let old_blks: u64 = f.blks.len()
+    let early: u32 = f.wide_blk(o_pre)
+    let late: u32 = f.wide_blk(o_pre)
+    f.blks[early.to_u64()].cold = true
+    f.blks[late.to_u64()].cold = true
+    w.first = f.wide_blk(o_pre)
+    if f.blks[o_pre.to_u64()].s1 == o_head { f.blks[o_pre.to_u64()].s1 = w.first } else { f.blks[o_pre.to_u64()].s2 = w.first }
+    f.blks[w.first.to_u64()].preds.push(o_pre)
+    let three: u32 = f.append(w.first, Ins { imm: 3i64, ..ins(.ConstI, .I) })?
+    let zero: u32 = f.append(w.first, ins(.ConstI, .I))?
+    let last: u32 = f.append(w.first, Ins { a: limit, b: three, ..ins(.Sub, .I) })?
+    w.setup = f.end_guard(w.first, .BrI, CC_LT, o_init, last, true, early)
+    let plain: Vec<bool> = std.Vec.filled(n, false)
+    for v in 0u64..n { plain[v] = w.kind[v] == W_SAME }
+    for u in before {
+        w.bring(mut f, u, w.setup, plain)?
+        if f.blks[u.to_u64()].t != .Jump { w.setup = w.guard(mut f, u, f.wide_next(o_in, u), w.setup, early)? }
+    }
+    for k in 0u64..steps.len() {
+        w.bring(mut f, steps[k].blk, w.setup, lifted)?
+        if lift_check[k] { w.setup = w.guard(mut f, steps[k].blk, steps[k].pass, w.setup, early)? }
+    }
+    let free: Vec<bool> = std.Vec.filled(n, false)
+    for u in after { for v in f.blks[u.to_u64()].ins { free[v.to_u64()] = v != store && !j_dep[v.to_u64()] && !in_dep[v.to_u64()] && !step_dep[v.to_u64()] } }
+    for u in after {
+        w.bring(mut f, u, w.setup, free)?
+        if u == len_blk { w.setup = f.end_guard(w.setup, .BrI, CC_LS, limit, w.scalar(mut f, len)?, true, early) }
+        else if u != o_back && f.blks[u.to_u64()].t != .Jump { w.setup = w.guard(mut f, u, f.wide_next(o_in, u), w.setup, early)? }
+    }
+    let to: u32 = w.scalar(mut f, out)?
+    for b in others { w.setup = f.end_guard(w.setup, .BrI, CC_NE, to, w.scalar(mut f, b)?, true, early) }
+
+    w.head = f.wide_blk(o_head)
+    f.wide_jump(w.setup, w.head)
+    f.blks[w.head.to_u64()].preds.push(NONE)
+    let iv: u32 = f.phi(w.head, .I, [o_init, o_init])?
+    let count: u32 = if o_step != NONE { f.phi(w.head, .I, [step_init, step_init])? } else { NONE }
+    w.one.insert(o_iv, iv)
+    if o_step != NONE { w.one.insert(o_step, count) }
+    for u in before { w.bring(mut f, u, w.head, step_dep)? }
+
+    // The inner loop
+    w.i_new = f.wide_blk(i_head)
+    f.wide_jump(w.head, w.i_new)
+    f.blks[w.i_new.to_u64()].preds.push(NONE)
+    w.cur = w.i_new
+    for p in i_phis {
+        let x: Ins = f.at(p)
+        let first: u32 = f.args[x.c.to_u64()][0]
+        if w.kind[p.to_u64()] == W_MANY {
+            let v: u32 = w.wide(mut f, first)?
+            w.many.insert(p, f.phi(w.i_new, .W, [v, v])?)
+        } else {
+            let v: u32 = w.scalar(mut f, first)?
+            w.one.insert(p, f.phi(w.i_new, x.ty, [v, v])?)
+        }
+    }
+    let all_well: u32 = NONE
+    if checks {
+        let none: u32 = w.const_w(mut f, 0i64, 0u32)?
+        all_well = f.phi(w.i_new, .W, [none, none])?
+        w.wrong = all_well
+    }
+    for k in 0u64..steps.len() {
+        let s: view WStep = steps[k]
+        w.bring(mut f, s.blk, w.cur, same)?
+        if s.how is W_JUMP | W_LATCH || lift_check[k] { continue }
+        let b: Blk = f.blks[s.blk.to_u64()].clone()
+        let flat: bool = w.kind[b.a.to_u64()] == W_SAME && w.kind[b.b.to_u64()] == W_SAME
+        if s.how == W_CHECK {
+            if flat { w.cur = w.guard(mut f, s.blk, s.pass, w.cur, late)?; continue }
+            let (i, l): (u32, u32) = w.bound(f, b, s.pass)
+            if i != NONE {
+                let end: u32 = f.append(w.cur, Ins { a: w.scalar(mut f, i)?, b: three, ..ins(.Add, .I) })?
+                w.cur = f.end_guard(w.cur, .BrI, CC_LO, end, w.scalar(mut f, l)?, true, late)
+                continue
+            }
+            let (v, tag): (u32, i64) = w.late(f, b, s.pass)
+            if v != NONE {
+                let a: u32 = w.wide(mut f, v)?
+                let odd: Ins = ins(if tag < 0i64 { .Add } else { .Xor }, .W)
+                odd.a = a
+                odd.b = w.const_w(mut f, if tag < 0i64 { 0x8000_0000i64 } else { (tag.to_u64() << 32u64).to_i64() }, 0u32)?
+                let bad: u32 = f.append(w.cur, odd)?
+                w.gather(mut f, bad)?
+                continue
+            }
+            let (nz_v, nz_o): (u32, u32) = w.neg_zero(f, b, s.pass)
+            let z: u32 = w.const_w(mut f, 0i64, 0u32)?
+            let eq0: u32 = f.append(w.cur, Ins { a: w.wide(mut f, nz_v)?, b: z, cc: CC_EQ, ..ins(.SetI, .W) })?
+            let neg: u32 = f.append(w.cur, Ins { a: z, b: w.wide(mut f, nz_o)?, cc: CC_GT, ..ins(.SetI, .W) })?
+            let bad: u32 = f.append(w.cur, Ins { a: eq0, b: neg, ..ins(.And, .W) })?
+            w.gather(mut f, bad)?
+            continue
+        }
+        if !flat {
+            let .Some(x) = f.wide_box(s) else { return false }
+            let a: u32 = w.wide(mut f, x.box)?
+            let least: u32 = w.const_w(mut f, std.i64.MIN, 0u32)?
+            let up: u32 = f.append(w.cur, Ins { a, b: least, ..ins(.Xor, .W) })?
+            let under: u32 = w.const_w(mut f, (x.least.to_u64() ^ 0x8000_0000_0000_0000u64).to_i64() - 1i64, 0u32)?
+            let int: u32 = f.append(w.cur, Ins { a: up, b: under, cc: CC_GT, ..ins(.SetI, .W) })?
+            let tag: u32 = w.const_w(mut f, (x.tag.to_u64() << 32u64).to_i64(), 0u32)?
+            let odd: u32 = f.append(w.cur, Ins { a, b: tag, ..ins(.Xor, .W) })?
+            let bad: u32 = f.append(w.cur, Ins { a: odd, b: int, ..ins(.And, .W) })?
+            w.gather(mut f, bad)?
+            let half: u32 = w.const_w(mut f, 0xFFFF_FFFFi64, 0u32)?
+            let bit: u32 = w.const_w(mut f, 0x8000_0000i64, 0u32)?
+            let low: u32 = f.append(w.cur, Ins { a, b: half, ..ins(.And, .W) })?
+            let turned: u32 = f.append(w.cur, Ins { a: low, b: bit, ..ins(.Xor, .W) })?
+            let signed: u32 = f.append(w.cur, Ins { a: turned, b: bit, ..ins(.Sub, .W) })?
+            let num: u32 = f.append(w.cur, Ins { a: signed, ..ins(.I2F, .W) })?
+            w.many.insert(x.phi, f.append(w.cur, Ins { a: int, b: num, c: a, ..ins(.VSel, .W) })?)
+            continue
+        }
+        // Both ways as they are, where they meet again
+        let meet: u32 = f.wide_blk(s.blk)
+        let ways: [u32; 2] = [NONE; 2]
+        let lasts: [u32; 2] = [NONE; 2]
+        let (a1, a2): (Vec<u32>, Vec<u32>) = (s.arm1.clone(), s.arm2.clone())
+        for side in 0u64..2u64 {
+            let arm: view Vec<u32> = if side == 0u64 { a1 } else { a2 }
+            if arm.is_empty() { ways[side] = meet; lasts[side] = w.cur; continue }
+            let at: u32 = f.wide_blk(s.blk)
+            f.blks[at.to_u64()].preds.push(w.cur)
+            ways[side] = at
+            for u in arm {
+                w.bring(mut f, u, at, same)?
+                if f.blks[u.to_u64()].t != .Jump { at = w.guard(mut f, u, f.wide_next(i_in, u), at, late)? }
+            }
+            f.blks[at.to_u64()].t = .Jump
+            f.blks[at.to_u64()].s1 = meet
+            lasts[side] = at
+        }
+        let cu: u64 = w.cur.to_u64()
+        let (x, y): (u32, u32) = (w.scalar(mut f, b.a)?, w.scalar(mut f, b.b)?)
+        f.blks[cu].t = b.t
+        f.blks[cu].cc = b.cc
+        f.blks[cu].a = x
+        f.blks[cu].b = y
+        f.blks[cu].s1 = ways[0]
+        f.blks[cu].s2 = ways[1]
+        f.blks[meet.to_u64()].preds = [lasts[0], lasts[1]]
+        // In the order of the ways, which need not be the old one
+        let end1: u32 = if a1.is_empty() { s.blk } else { a1[a1.len() - 1u64] }
+        let turned: bool = f.blks[s.pass.to_u64()].preds[0] != end1
+        for p in f.blks[s.pass.to_u64()].phis.clone() {
+            let args: Vec<u32> = f.args[f.at(p).c.to_u64()].clone()
+            let (p1, p2): (u32, u32) = (w.scalar(mut f, args[if turned { 1u64 } else { 0u64 }])?, w.scalar(mut f, args[if turned { 0u64 } else { 1u64 }])?)
+            w.one.insert(p, f.phi(meet, f.at(p).ty, [p1, p2])?)
+        }
+        w.cur = meet
+    }
+    for p in i_phis {
+        let next: u32 = f.args[f.at(p).c.to_u64()][1]
+        let many: bool = w.kind[p.to_u64()] == W_MANY
+        let v: u32 = if many { w.wide(mut f, next)? } else { w.scalar(mut f, next)? }
+        let q: u32 = (if many { w.many.lookup(p) } else { w.one.lookup(p) }) ?? NONE
+        f.args[f.at(q).c.to_u64()][1] = v
+    }
+    for v in ends { let _ = w.wide(mut f, v)? }
+    if checks { f.args[f.at(all_well).c.to_u64()][1] = w.wrong }
+    let r: u64 = 0u64
+    while r < w.runs.len() {
+        let (_, q, by): (u32, u32, u32) = w.runs[r]
+        let k: u32 = w.const_w(mut f, f.at(by).imm, 0u32)?
+        f.args[f.at(q).c.to_u64()][1] = f.append(w.cur, Ins { a: q, b: k, ..ins(.Add, .W) })?
+        r += 1u64
+    }
+    let i_last: u32 = w.cur
+    let tail: u32 = f.wide_blk(o_head)
+    let (la, lb): (u32, u32) = (w.scalar(mut f, ib.a)?, w.scalar(mut f, ib.b)?)
+    let lu: u64 = i_last.to_u64()
+    f.blks[lu].t = ib.t
+    f.blks[lu].cc = ib.cc
+    f.blks[lu].a = la
+    f.blks[lu].b = lb
+    f.blks[lu].s1 = if ib.s1 == i_head { w.i_new } else { tail }
+    f.blks[lu].s2 = if ib.s1 == i_head { tail } else { w.i_new }
+    f.blks[w.i_new.to_u64()].preds[1] = i_last
+    f.blks[tail.to_u64()].preds.push(i_last)
+    if checks {
+        let odd: u32 = f.append(tail, Ins { a: w.wrong, imm: -4294967296i64, ..ins(.VAny, .I) })?
+        tail = f.end_guard(tail, .BrI, CC_EQ, odd, zero, true, late)
+    }
+
+    // One after the other: what the inner loop left for this turn, and its store
+    w.cur = tail
+    let next: u32 = iv
+    for turn in 0u64..4u64 {
+        let m: Map<u32, u32> = Map.new()
+        let mine: u32 = next
+        next = f.append(tail, Ins { a: iv, b: f.append(tail, Ins { imm: turn.to_i64() + 1i64, ..ins(.ConstI, .I) })?, ..ins(.Add, .I) })?
+        m.insert(o_iv, mine)
+        m.insert(o_next, next)
+        for v in ends {
+            let all: u32 = w.wide(mut f, v)?
+            let ty: Ty = f.at(v).ty
+            m.insert(v, f.append(tail, Ins { a: all, imm: turn.to_i64(), ..ins(if ty == .F { .VLane } else { .VLaneI }, ty) })?)
+        }
+        for u in after {
+            for v in f.blks[u.to_u64()].ins.clone() {
+                let x: Ins = f.at(v)
+                if x.op == .Nop || v == o_next || step_dep[v.to_u64()] || !j_dep[v.to_u64()] && !in_dep[v.to_u64()] && v != store { continue }
+                for o in [x.a, x.b, x.c, x.d] { if o != NONE && !m.contains(o) { m.insert(o, w.scalar(mut f, o)?) } }
+                m.insert(v, ir_clone_ins(mut f, tail, x, m)?)
+            }
+        }
+    }
+    // Each of the four turns adds the same to the step counter
+    let counted: u32 = NONE
+    if o_step != NONE {
+        for u in after { w.bring(mut f, u, tail, step_dep)? }
+        let one: u32 = f.append(tail, Ins { a: w.scalar(mut f, step_back)?, b: count, ..ins(.Sub, .I) })?
+        let two: u32 = f.append(w.first, Ins { imm: 2i64, ..ins(.ConstI, .I) })?
+        let all: u32 = f.append(tail, Ins { a: one, b: two, ..ins(.Lsl, .I) })?
+        counted = f.append(tail, Ins { a: count, b: all, ..ins(.Add, .I) })?
+        f.args[f.at(count).c.to_u64()][1] = counted
+    }
+    f.args[f.at(iv).c.to_u64()][1] = next
+    f.blks[w.head.to_u64()].preds[1] = tail
+    let rest: u32 = f.wide_blk(o_pre)
+    let again_old: u32 = f.wide_blk(o_pre)
+    f.blks[tail.to_u64()].t = .BrI
+    f.blks[tail.to_u64()].cc = CC_LT
+    f.blks[tail.to_u64()].a = next
+    f.blks[tail.to_u64()].b = last
+    f.blks[tail.to_u64()].s1 = w.head
+    f.blks[tail.to_u64()].s2 = rest
+    f.blks[rest.to_u64()].preds.push(tail)
+    f.blks[rest.to_u64()].t = .BrI
+    f.blks[rest.to_u64()].cc = CC_LT
+    f.blks[rest.to_u64()].a = next
+    f.blks[rest.to_u64()].b = limit
+    f.blks[rest.to_u64()].s1 = again_old
+    let join_exit: u32 = o_exit
+    if f.blks[o_exit.to_u64()].preds.len() != 1u64 || !f.blks[o_exit.to_u64()].phis.is_empty() {
+        join_exit = f.wide_blk(o_pre)
+        if f.blks[o_back.to_u64()].s1 == o_exit { f.blks[o_back.to_u64()].s1 = join_exit } else { f.blks[o_back.to_u64()].s2 = join_exit }
+        f.blks[join_exit.to_u64()].preds.push(o_back)
+        f.blks[join_exit.to_u64()].t = .Jump
+        f.blks[join_exit.to_u64()].s1 = o_exit
+        for k in 0u64..f.blks[o_exit.to_u64()].preds.len() {
+            if f.blks[o_exit.to_u64()].preds[k] == o_back { f.blks[o_exit.to_u64()].preds[k] = join_exit }
+        }
+    }
+    f.blks[rest.to_u64()].s2 = join_exit
+    f.blks[again_old.to_u64()].preds.push(rest)
+    f.wide_jump(early, again_old)
+    let from_iv: Vec<u32> = [next, o_init]
+    let from_step: Vec<u32> = [counted, step_init]
+    if f.blks[late.to_u64()].preds.is_empty() {
+        f.blks[late.to_u64()].t = .Halt
+    } else {
+        f.wide_jump(late, again_old)
+        from_iv.push(iv)
+        from_step.push(count)
+    }
+    f.blks[again_old.to_u64()].t = .Jump
+    f.blks[again_old.to_u64()].s1 = o_head
+    f.blks[bi].preds[0] = again_old
+    f.args[f.at(o_iv).c.to_u64()][0] = f.phi(again_old, .I, move from_iv)?
+    if o_step != NONE { f.args[f.at(o_step).c.to_u64()][0] = f.phi(again_old, .I, move from_step)? }
+    // The old loop only has what is left, so its values come last for a register
+    let calm: u32 = f.blks[o_pre.to_u64()].depth
+    for u in o_list { f.blks[u.to_u64()].depth = std.num.min(f.blks[u.to_u64()].depth, calm) }
+    f.blks[join_exit.to_u64()].preds.push(rest)
+    for v in ext_vals {
+        let p: u32 = f.phi(join_exit, f.at(v).ty, [v, if v == o_next { next } else { counted }])?
+        for u in 0u64..old_blks {
+            if o_in[u] || o_exits[u] { continue }
+            for q in f.blks[u].phis.clone() {
+                if q == p { continue }
+                let args: u64 = f.at(q).c.to_u64()
+                for k in 0u64..f.args[args].len() { if f.args[args][k] == v { f.args[args][k] = p } }
+            }
+            ir_replace_val_in_blk(mut f, u, v, p)
+        }
+    }
+    true
+}
