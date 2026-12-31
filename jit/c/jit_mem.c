@@ -610,8 +610,8 @@ int32_t bjs_jit_trace(void) { return getenv("JIT_TRACE") != NULL; }
 // Where these lists are, in one go: asked for each time a unit is entered.
 void bjs_jit_addrs(uint64_t *to, size_t n, uint64_t *cells, size_t a, uint8_t *marks, size_t b, uint64_t *objs, size_t c, uint64_t *arrs, size_t d,
                    uint64_t *clos, size_t e, uint32_t *shapes, size_t f, uint8_t *interned, size_t g, uint32_t *u16, size_t h,
-                   uint64_t *slot0, size_t s0n, uint64_t *slot1, size_t s1n) {
-    (void)n; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)s0n; (void)s1n;
+                   uint64_t *slot0, size_t s0n, uint64_t *slot1, size_t s1n, uint64_t *slot_ext, size_t sen) {
+    (void)n; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)s0n; (void)s1n; (void)sen;
     to[4] = (uint64_t)(uintptr_t)cells;
     to[7] = (uint64_t)(uintptr_t)marks;
     to[5] = (uint64_t)(uintptr_t)objs;
@@ -620,6 +620,7 @@ void bjs_jit_addrs(uint64_t *to, size_t n, uint64_t *cells, size_t a, uint8_t *m
     to[3910] = (uint64_t)(uintptr_t)shapes & ~7ULL;
     to[9] = (uint64_t)(uintptr_t)interned;
     to[3894] = (uint64_t)(uintptr_t)u16;
+    to[3875] = (uint64_t)(uintptr_t)slot_ext;
     to[3878] = (uint64_t)(uintptr_t)slot0;
     to[3879] = (uint64_t)(uintptr_t)slot1;
 }
@@ -799,9 +800,14 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_ST_EPOCH          8
 #define BJS_ST_INTERNED       9
 #define BJS_ST_TAV            12
+#define BJS_ST_SLOT_EXT       3875
 #define BJS_ST_SLOT0          3878
 #define BJS_ST_SLOT1          3879
 #define BJS_ST_SPILLS         3880
+#define BJS_OBJ_INLINE        6ULL
+#define BJS_OBJ_EXT_SLOTS     4ULL
+#define BJS_OBJ_BITS_COUNT    7ULL
+#define BJS_OBJ_BITS_PROTO    8u
 #define BJS_ST_DIRTY_BUF      3890
 #define BJS_ST_STR_TAB        3892
 #define BJS_ST_STR_TAB_N      3893
@@ -1504,21 +1510,25 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
     // shape or missing line table). Never turn that into a JS miss.
     if (slot == UINT64_MAX) return BJS_VAL_TDZ;
     if (slot < UINT64_MAX - 1) {
-        uint64_t icnt = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & 3ULL;
-        if (slot < 2ULL) {
+        uint64_t icnt = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & BJS_OBJ_BITS_COUNT;
+        if (slot < BJS_OBJ_INLINE) {
             if (slot >= icnt) return BJS_VAL_TDZ;
             // A property set to undefined is still present.
             if (has) return BJS_VAL_TRUE;
-            const uint64_t *col = (const uint64_t *)(uintptr_t)st[slot == 0ULL ? BJS_ST_SLOT0 : BJS_ST_SLOT1];
-            return col[oid];
+            if (slot < 2ULL) {
+                const uint64_t *col = (const uint64_t *)(uintptr_t)st[slot == 0ULL ? BJS_ST_SLOT0 : BJS_ST_SLOT1];
+                return col[oid];
+            }
+            const uint64_t *ext = (const uint64_t *)(uintptr_t)st[BJS_ST_SLOT_EXT];
+            return ext[oid * BJS_OBJ_EXT_SLOTS + (slot - 2ULL)];
         }
         uint32_t spill = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SPILL]);
         if (spill == UINT32_MAX || st[BJS_ST_SPILLS] == 0) return BJS_VAL_TDZ;
         uintptr_t sp = (uintptr_t)st[BJS_ST_SPILLS] + (uintptr_t)((uint64_t)spill * st[BJS_ST_LAY_SPILL_SIZE]);
-        if (slot - 2ULL >= *(const uint64_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_LEN])) return BJS_VAL_TDZ;
+        if (slot - BJS_OBJ_INLINE >= *(const uint64_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_LEN])) return BJS_VAL_TDZ;
         if (has) return BJS_VAL_TRUE;
         const uint64_t *buf = *(const uint64_t *const *)(sp + (intptr_t)st[BJS_ST_LAY_SP_PTR]);
-        return buf[slot - 2ULL];
+        return buf[slot - BJS_OBJ_INLINE];
     }
     uint64_t proof = st[BJS_ST_MISSING + ((kid + 1) & 1023)];
     if ((uint32_t)proof != kid + 1 ||
@@ -1548,7 +1558,7 @@ static uint64_t bjs_jit_loop_names(uint64_t st_ptr, uint64_t obj_val) {
     uint64_t root = *(const uint32_t *)top;
     // Object.prototype can have a prototype itself
     if (root != UINT32_MAX && *(const uint32_t *)(top - (intptr_t)st[BJS_ST_LAY_O_SHAPE] + (intptr_t)st[BJS_ST_LAY_O_PROTO]) != UINT32_MAX) return BJS_VAL_TDZ;
-    uint64_t len = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & 3ULL;
+    uint64_t len = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & BJS_OBJ_BITS_COUNT;
     uint32_t spill = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SPILL]);
     if (spill != UINT32_MAX) {
         if (st[BJS_ST_SPILLS] == 0) return BJS_VAL_TDZ;
@@ -1584,25 +1594,30 @@ static uint64_t bjs_jit_date_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key
     const uint32_t *s_keys = *(const uint32_t *const *)(sh + (intptr_t)st[BJS_ST_LAY_S_KEYS]);
     uint64_t ms_val;
     if (s_len == 1ULL && s_keys != NULL && s_keys[0] == wk_date) {
-        uint64_t icnt = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & 3ULL;
+        uint64_t icnt = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & BJS_OBJ_BITS_COUNT;
         if (icnt < 1ULL) return BJS_VAL_TDZ;
         ms_val = ((const uint64_t *)(uintptr_t)st[BJS_ST_SLOT0])[oid];
     } else {
         if (bjs_find_shape_slot(st, sh, key_id) != UINT64_MAX - 1) return BJS_VAL_TDZ;
         uint64_t dslot = bjs_find_shape_slot(st, sh, wk_date);
         if (dslot >= UINT64_MAX - 1) return BJS_VAL_TDZ;
-        if (dslot < 2ULL) {
-            uint64_t icnt = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & 3ULL;
+        if (dslot < BJS_OBJ_INLINE) {
+            uint64_t icnt = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & BJS_OBJ_BITS_COUNT;
             if (dslot >= icnt) return BJS_VAL_TDZ;
-            const uint64_t *col = (const uint64_t *)(uintptr_t)st[dslot == 0ULL ? BJS_ST_SLOT0 : BJS_ST_SLOT1];
-            ms_val = col[oid];
+            if (dslot < 2ULL) {
+                const uint64_t *col = (const uint64_t *)(uintptr_t)st[dslot == 0ULL ? BJS_ST_SLOT0 : BJS_ST_SLOT1];
+                ms_val = col[oid];
+            } else {
+                const uint64_t *ext = (const uint64_t *)(uintptr_t)st[BJS_ST_SLOT_EXT];
+                ms_val = ext[oid * BJS_OBJ_EXT_SLOTS + (dslot - 2ULL)];
+            }
         } else {
             uint32_t spill = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SPILL]);
             if (spill == UINT32_MAX || st[BJS_ST_SPILLS] == 0) return BJS_VAL_TDZ;
             uintptr_t sp = (uintptr_t)st[BJS_ST_SPILLS] + (uintptr_t)((uint64_t)spill * st[BJS_ST_LAY_SPILL_SIZE]);
-            if (dslot - 2ULL >= *(const uint64_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_LEN])) return BJS_VAL_TDZ;
+            if (dslot - BJS_OBJ_INLINE >= *(const uint64_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_LEN])) return BJS_VAL_TDZ;
             const uint64_t *buf = *(const uint64_t *const *)(sp + (intptr_t)st[BJS_ST_LAY_SP_PTR]);
-            ms_val = buf[dslot - 2ULL];
+            ms_val = buf[dslot - BJS_OBJ_INLINE];
         }
     }
     double t;
@@ -1703,7 +1718,7 @@ static uint64_t bjs_jit_date_set_time(uint64_t st_ptr, uint64_t obj_val, uint64_
     uint64_t s_len = *(const uint64_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEN]);
     const uint32_t *s_keys = *(const uint32_t *const *)(sh + (intptr_t)st[BJS_ST_LAY_S_KEYS]);
     if (s_len != 1ULL || s_keys == NULL || s_keys[0] != wk_date) return BJS_VAL_TDZ;
-    uint64_t icnt = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & 3ULL;
+    uint64_t icnt = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & BJS_OBJ_BITS_COUNT;
     if (icnt < 1ULL) return BJS_VAL_TDZ;
     double t;
     if (val < BJS_TAG_BASE) {
@@ -1742,7 +1757,7 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
     if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEVEL]) != 0 || *(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return BJS_VAL_TDZ;
     uint8_t *bits_p = (uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]);
     uint8_t bits = *bits_p;
-    uint64_t icnt = bits & 3ULL;
+    uint64_t icnt = bits & BJS_OBJ_BITS_COUNT;
     uint32_t spill = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SPILL]);
     uintptr_t sp = 0;
     uint64_t sp_len = 0;
@@ -1767,9 +1782,9 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
         if ((uint32_t)proof != kid + 1 || !next || next >= st[BJS_ST_SHAPES_N] ||
             *(const uint32_t *)(uintptr_t)st[BJS_ST_ROOT] != (proof >> 32) ||
             *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_PROTO]) != UINT32_MAX ||
-            (bits & 4u) != 0u)
+            (bits & BJS_OBJ_BITS_PROTO) != 0u)
             return BJS_VAL_TDZ;
-        if (len >= 2ULL && (sp == 0 || sp_len >= *(const uint64_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_CAP])))
+        if (len >= BJS_OBJ_INLINE && (sp == 0 || sp_len >= *(const uint64_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_CAP])))
             return BJS_VAL_TDZ;
         for (int i = 0; i < 5; i++) if (st[BJS_ST_CTORS + i] == obj_val) return BJS_VAL_TDZ;
         uint64_t room = st[BJS_ST_MAP_ORDER + 11];
@@ -1790,16 +1805,18 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
         ((uint64_t *)(uintptr_t)st[BJS_ST_SLOT0])[oid] = val;
     } else if (slot == 1ULL) {
         ((uint64_t *)(uintptr_t)st[BJS_ST_SLOT1])[oid] = val;
+    } else if (slot < BJS_OBJ_INLINE) {
+        ((uint64_t *)(uintptr_t)st[BJS_ST_SLOT_EXT])[oid * BJS_OBJ_EXT_SLOTS + (slot - 2ULL)] = val;
     } else {
         uint64_t *buf = *(uint64_t **)(sp + (intptr_t)st[BJS_ST_LAY_SP_PTR]);
-        buf[slot - 2ULL] = val;
+        buf[slot - BJS_OBJ_INLINE] = val;
     }
     if (next) {
         // objs_at uses the address of charged[0] as the object base.
         *(uint64_t *)obj += 8;
         st[BJS_ST_GROWN] += 8;
         *(uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]) = next;
-        if (slot < 2ULL) {
+        if (slot < BJS_OBJ_INLINE) {
             *bits_p = (uint8_t)(bits + 1u);
         } else {
             *(uint64_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_LEN]) = sp_len + 1ULL;
@@ -1823,20 +1840,25 @@ uint64_t bjs_jit_ctor_proto(uint64_t st_ptr, uint64_t fn_val) {
     uintptr_t sh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)sid * st[BJS_ST_LAY_SH_SIZE]);
     if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return 0xFFFFFFFFULL;
     uint64_t slot = bjs_find_shape_slot(st, sh, st[BJS_ST_WK_PROTOTYPE]);
-    uint64_t icnt = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & 3ULL;
+    uint64_t icnt = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & BJS_OBJ_BITS_COUNT;
     uint64_t p;
-    if (slot < 2ULL) {
+    if (slot < BJS_OBJ_INLINE) {
         if (slot >= icnt) return 0xFFFFFFFFULL;
-        const uint64_t *col = (const uint64_t *)(uintptr_t)st[slot == 0ULL ? BJS_ST_SLOT0 : BJS_ST_SLOT1];
-        p = col[props];
+        if (slot < 2ULL) {
+            const uint64_t *col = (const uint64_t *)(uintptr_t)st[slot == 0ULL ? BJS_ST_SLOT0 : BJS_ST_SLOT1];
+            p = col[props];
+        } else {
+            const uint64_t *ext = (const uint64_t *)(uintptr_t)st[BJS_ST_SLOT_EXT];
+            p = ext[(uint64_t)props * BJS_OBJ_EXT_SLOTS + (slot - 2ULL)];
+        }
     } else {
         if (slot == UINT64_MAX) return 0xFFFFFFFFULL;
         uint32_t spill = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SPILL]);
         if (spill == UINT32_MAX || st[BJS_ST_SPILLS] == 0) return 0xFFFFFFFFULL;
         uintptr_t sp = (uintptr_t)st[BJS_ST_SPILLS] + (uintptr_t)((uint64_t)spill * st[BJS_ST_LAY_SPILL_SIZE]);
-        if (slot - 2ULL >= *(const uint64_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_LEN])) return 0xFFFFFFFFULL;
+        if (slot - BJS_OBJ_INLINE >= *(const uint64_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_LEN])) return 0xFFFFFFFFULL;
         const uint64_t *buf = *(const uint64_t *const *)(sp + (intptr_t)st[BJS_ST_LAY_SP_PTR]);
-        p = buf[slot - 2ULL];
+        p = buf[slot - BJS_OBJ_INLINE];
     }
     if ((p >> 32) != (BJS_TAG_OBJ >> 32)) return 0xFFFFFFFFULL;
     // Match short_instance_chain (src/props.blood): the new receiver's
