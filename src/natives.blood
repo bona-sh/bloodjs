@@ -3156,6 +3156,7 @@ priv fn vm_regex_take(mut vm: Vm, pat: str, flags: str) -> Regex fails { JsError
     let slot: u64 = regex_cached(vm, pat, flags)
     if slot < REGEX_CACHE && std.mem.take(mut vm.regex_cache[slot]) is .Some(re) {
         vm.regex_cache_bytes = if vm.regex_cache_bytes >= re.compiled_bytes { vm.regex_cache_bytes - re.compiled_bytes } else { 0u64 }
+        vm.regex_cache_gen[slot] = 0u64
         return checked_program(mut vm, move re)?
     }
     vm_regex_compile(mut vm, pat, flags)?
@@ -3178,9 +3179,10 @@ priv fn vm_regex_take_rid(mut vm: Vm, rid: u64) -> Regex fails { JsError } {
     }
     // Look up a literal directly. Only a miss needs owned copies across
     // the mutable call to the compiler.
-    let slot: u64 = regex_cached(vm, vm.regexes[rid].pattern, vm.regexes[rid].flags)
+    let slot: u64 = regex_cache_hit(mut vm, rid)
     if slot < REGEX_CACHE && std.mem.take(mut vm.regex_cache[slot]) is .Some(re) {
         vm.regex_cache_bytes = if vm.regex_cache_bytes >= re.compiled_bytes { vm.regex_cache_bytes - re.compiled_bytes } else { 0u64 }
+        vm.regex_cache_gen[slot] = 0u64
         return checked_program(mut vm, move re)?
     }
     vm_regex_compile(mut vm, vm.regexes[rid].pattern.clone(), vm.regexes[rid].flags.clone())?
@@ -3218,7 +3220,10 @@ priv fn vm_regex_keep(mut vm: Vm, move prog: Regex) {
     let base_bytes: u64 = if vm.regex_cache_bytes >= old_bytes { vm.regex_cache_bytes - old_bytes } else { 0u64 }
     if base_bytes + prog.compiled_bytes > cap_bytes { return }
     vm.regex_cache_bytes = base_bytes + prog.compiled_bytes
+    let gen: u64 = vm.regex_cache_epoch
+    vm.regex_cache_epoch = gen + 1u64
     vm.regex_cache[slot] = .Some(move prog)
+    vm.regex_cache_gen[slot] = gen
 }
 
 /// Raw JS value of `lastIndex` on regex `v` (side slot if non-u32 was stored, else `vm.regexes[rid].last_index`).
@@ -3561,16 +3566,28 @@ priv fn known_groups(vm: Vm, m: ReMatch) -> u32 {
     shape
 }
 
-/// Look up the compiled program for `rid` in `vm.regex_cache` without stealing it from the cache.
-priv fn regex_cache_hit(mut vm: Vm, rid: u64) -> u64 {
+/// Cold cache lookup when `cache_slot`/`cache_gen` is missing or stale.
+@cold
+priv fn regex_cache_miss(mut vm: Vm, rid: u64) -> u64 {
     if vm.regex_cache.is_empty() { return REGEX_CACHE }
-    let cached: u64 = vm.regexes[rid].cache_slot.to_u64()
-    if cached < vm.regex_cache.len() {
-        if vm.regex_cache[cached] is .Some(re) && re.pattern == vm.regexes[rid].pattern && re.flags == vm.regexes[rid].flags { return cached }
-    }
     let slot: u64 = regex_cached(vm, vm.regexes[rid].pattern, vm.regexes[rid].flags)
-    if slot < REGEX_CACHE { vm.regexes[rid].cache_slot = slot.to_u8() }
+    if slot < REGEX_CACHE {
+        vm.regexes[rid].cache_slot = slot.to_u8()
+        vm.regexes[rid].cache_gen = vm.regex_cache_gen[slot]
+    }
     slot
+}
+
+/// Look up the compiled program for `rid` in `vm.regex_cache` without stealing it from the cache.
+/// Trusts the cached slot via its monotonic generation counter, avoiding pattern/flags string compares on hits.
+@inline(always)
+priv fn regex_cache_hit(mut vm: Vm, rid: u64) -> u64 {
+    let cached: u64 = vm.regexes[rid].cache_slot.to_u64()
+    if cached < REGEX_CACHE {
+        let gen: u64 = vm.regexes[rid].cache_gen
+        if gen != 0u64 && vm.regex_cache_gen[cached] == gen { return cached }
+    }
+    regex_cache_miss(mut vm, rid)
 }
 
 /// Materialize any deferred length-only `exec` match captures before a unit exit, GC, or full read.
@@ -3583,8 +3600,7 @@ pub fn Vm.materialize_match(mut vm: Vm) {
     let sid: u64 = as_id(vm.lazy_match.subject).to_u64()
     let n: u64 = vm.lazy_match.count.to_u64()
     for i in 0u64..n {
-        let item: u64 = vm.arrays[ai].elems[i]
-        let si: u64 = as_id(item).to_u64()
+        let si: u64 = vm.lazy_match.sids[i].to_u64()
         let a: u64 = vm.lazy_match.starts[i]
         let b: u64 = vm.lazy_match.ends[i]
         if si < vm.str_has_num.len() && vm.str_has_num[si] { clear_long_num(mut vm, si) }
@@ -3606,7 +3622,26 @@ pub fn Vm.materialize_match(mut vm: Vm) {
 }
 
 /// Fast direct entry for `ASK_MATCH` from the JIT driver.
+/// Handles steady-state unmetered `exec` reuse without `Result<..., JsError>` sret overhead.
 pub fn Vm.jit_match(mut vm: Vm, recv: u64, key: u32, text: u64, last: u64, len_only: bool = false) -> u64 {
+    if last != VAL_UNDEFINED && key == vm.wk.exec_re && is_regex(recv) && is_str(text)
+        && !vm.gc_stress && !vm.fn_objs.known_changed && !vm.fn_objs.any_native_gone
+        && !has_side_props(vm, recv) && vm.step_budget == 0u64 && vm.deadline_ns == 0u64
+        && vm.interrupt_fn.is_none() {
+        let rid: u64 = as_id(recv).to_u64()
+        let sid: u64 = as_id(text).to_u64()
+        if vm.str_u16[sid].to_u64() == vm.strings[sid].len() {
+            let has_prog: bool = vm.regexes[rid].prog.is_some()
+            let slot: u64 = if has_prog { REGEX_CACHE } else { regex_cache_hit(mut vm, rid) }
+            if has_prog || slot < REGEX_CACHE {
+                let (done, val): (bool, u64) = exec_again_fast(mut vm, rid, slot, sid, text, last, len_only)
+                if done {
+                    if val == VAL_TDZ && vm.lazy_match.arr != VAL_UNDEFINED { vm.materialize_match() }
+                    return val
+                }
+            }
+        }
+    }
     let r: u64 = jit_answer(try regexp_in_loop(mut vm, recv, key, text, last, len_only))
     if r == VAL_TDZ && vm.lazy_match.arr != VAL_UNDEFINED { vm.materialize_match() }
     r
@@ -3624,11 +3659,20 @@ priv fn regexp_in_loop(mut vm: Vm, recv: u64, key: u32, text: u64, last: u64 = V
     }
     let rid: u64 = as_id(recv).to_u64()
     let sid: u64 = as_id(text).to_u64()
-    if vm.jit_step_limit() != 0u64 && (vm.strings[sid].len() >= JIT_JOIN_BYTES || vm.regexes[rid].prog.is_none() || jit_limit_tripped(vm)) {
+    let tlen: u64 = vm.strings[sid].len()
+    if vm.str_u16[sid].to_u64() != tlen {
         if vm.lazy_match.arr != VAL_UNDEFINED { vm.materialize_match() }
         return VAL_TDZ
     }
-    let slot: u64 = if vm.regexes[rid].prog.is_some() || vm.jit_step_limit() != 0u64 { REGEX_CACHE } else { regex_cache_hit(mut vm, rid) }
+    let step_lim: u64 = vm.jit_step_limit()
+    let has_prog: bool = vm.regexes[rid].prog.is_some()
+    if step_lim != 0u64 {
+        if tlen >= JIT_JOIN_BYTES || !has_prog || jit_limit_tripped(vm) {
+            if vm.lazy_match.arr != VAL_UNDEFINED { vm.materialize_match() }
+            return VAL_TDZ
+        }
+    }
+    let slot: u64 = if has_prog || step_lim != 0u64 { REGEX_CACHE } else { regex_cache_hit(mut vm, rid) }
     let (stack, need_bytes): (u64, u64) = if vm.regexes[rid].prog is .Some(re) {
         (re.stack_bytes, vm.regexes[rid].pattern.len() * RE_NODE_BYTES)
     } else if slot < REGEX_CACHE && vm.regex_cache[slot] is .Some(re) {
@@ -3636,18 +3680,9 @@ priv fn regexp_in_loop(mut vm: Vm, recv: u64, key: u32, text: u64, last: u64 = V
     } else {
         (regex_stack(vm.regexes[rid].pattern), vm.regexes[rid].pattern.len() * RE_NODE_BYTES)
     }
-    if vm.str_u16[sid].to_u64() != vm.strings[sid].len() || !vm.has_room(need_bytes)
-        || vm.native_used + stack > vm.native_stack {
+    if !vm.has_room(need_bytes) || vm.native_used + stack > vm.native_stack {
         if vm.lazy_match.arr != VAL_UNDEFINED { vm.materialize_match() }
         return VAL_TDZ
-    }
-    if last != VAL_UNDEFINED && key == vm.wk.exec_re && vm.jit_step_limit() == 0u64 {
-        let can_refill: bool = if vm.regexes[rid].prog is .Some(re) {
-            re.num_groups.to_u64() < EXEC_REFILL_GROUPS && re.group_names.is_empty() && !re.has_indices
-        } else if slot < REGEX_CACHE && vm.regex_cache[slot] is .Some(re) {
-            re.num_groups.to_u64() < EXEC_REFILL_GROUPS && re.group_names.is_empty() && !re.has_indices
-        } else { false }
-        if can_refill { return exec_again(mut vm, rid, slot, text, last, len_only)? }
     }
     if vm.lazy_match.arr != VAL_UNDEFINED { vm.materialize_match() }
     let before: u32 = vm.regexes[rid].last_index
@@ -3659,7 +3694,7 @@ priv fn regexp_in_loop(mut vm: Vm, recv: u64, key: u32, text: u64, last: u64 = V
         let free: u64 = if vm.memory_limit == 0u64 { RE_MAX_STACKS } else { vm.memory_limit - vm.memory_used }
         let lim: ReLimits = jit_regex_limits(vm, free)
         let result: Option<ReMatch> = regex_exec_metered(re, vm.strings[sid], start, mut lim, false)?
-        if vm.jit_step_limit() != 0u64 && jit_limit_tripped(vm) { return VAL_TDZ }
+        if step_lim != 0u64 && jit_limit_tripped(vm) { return VAL_TDZ }
         if tracked { vm.regexes[rid].last_index = if result is .Some(hit) { hit.end.to_u32() } else { 0u32 } }
         move result
     } else if slot < REGEX_CACHE && vm.regex_cache[slot] is .Some(re) {
@@ -3679,93 +3714,157 @@ priv fn regexp_in_loop(mut vm: Vm, recv: u64, key: u32, text: u64, last: u64 = V
     value
 }
 
-/// `exec` of a compiled pattern with few groups and no names, when nothing can reach its result `last` any more.
-/// It takes as many steps as the general way.
-priv fn exec_again(mut vm: Vm, rid: u64, slot: u64, text: u64, last: u64, len_only: bool = false) -> u64 fails { JsError } {
-    let before: u32 = vm.regexes[rid].last_index
-    let sid: u64 = as_id(text).to_u64()
-    let free: u64 = if vm.memory_limit == 0u64 { RE_MAX_STACKS } else { vm.memory_limit - vm.memory_used }
-    let lim: ReLimits = jit_regex_limits(vm, free)
-    let groups: [Option<(u64, u64)>; 16] = [.None; 16]
-    let tracked: bool = false
-    let n: u64 = 0u64
-    let found: Option<(u64, u64)> = if slot < REGEX_CACHE {
-        let .Some(re) = vm.regex_cache[slot] else { return VAL_TDZ }
-        tracked = re.global || re.sticky
-        n = re.num_groups.to_u64() + 1u64
-        regex_test_ascii(re, vm.strings[sid], if tracked { before.to_u64() } else { 0u64 }, mut lim, mut groups, false)?
-    } else {
-        let .Some(re) = vm.regexes[rid].prog else { return VAL_TDZ }
-        tracked = re.global || re.sticky
-        n = re.num_groups.to_u64() + 1u64
-        regex_test_ascii(re, vm.strings[sid], if tracked { before.to_u64() } else { 0u64 }, mut lim, mut groups, false)?
-    }
-    let .Some((start, end)) = found else {
-        if vm.lazy_match.arr != VAL_UNDEFINED { vm.materialize_match() }
-        if tracked { vm.regexes[rid].last_index = 0u32 }
-        return VAL_NULL
-    }
+/// Publish a hit from `exec_again_fast` into `last` (lazy or eager) or a fresh `match_in_loop` array.
+@inline(always)
+priv fn finish_exec_again(mut vm: Vm, rid: u64, text: u64, last: u64, len_only: bool, start: u64, end: u64, tracked: bool, groups: [Option<(u64, u64)>]) -> (bool, u64) {
     let value: u64 = last
-    let filled: bool = if len_only { match_again_lazy(mut vm, groups[0u64..n], start, text, last) } else { false }
+    let filled: bool = if len_only { match_again_lazy(mut vm, groups, start, text, last) } else { false }
     if !filled {
         if vm.lazy_match.arr != VAL_UNDEFINED { vm.materialize_match() }
-        if !match_again(mut vm, groups[0u64..n], start, text, last) {
+        if !match_again(mut vm, groups, start, text, last) {
+            let n: u64 = groups.len()
             let all: Vec<Option<(u64, u64)>> = Vec.with_capacity(n)
             for i in 0u64..n { all.push(groups[i]) }
-            value = match_in_loop(mut vm, ReMatch { start, end, groups: move all, named_groups: [], has_indices: false }, text)?
-            if value == VAL_TDZ { return VAL_TDZ }
+            let made: Result<u64, JsError> = try match_in_loop(mut vm, ReMatch { start, end, groups: move all, named_groups: [], has_indices: false }, text)
+            let .Ok(v) = made else { return (true, VAL_TDZ) }
+            value = v
+            if value == VAL_TDZ { return (true, VAL_TDZ) }
         }
     }
     if tracked { vm.regexes[rid].last_index = end.to_u32() }
-    note_match_slice(mut vm, vm.regexes[rid].ctx, text, groups[0u64..n])
-    value
+    note_match_slice(mut vm, vm.regexes[rid].ctx, text, groups)
+    (true, value)
 }
 
-/// Update only `str_u16` lengths and memory accounting for a non-escaping length-only `exec` match array.
-/// Actual string bytes and match metadata are materialized on demand via `Vm.materialize_match`.
-priv fn match_again_lazy(mut vm: Vm, groups: [Option<(u64, u64)>], start: u64, text: u64, last: u64) -> bool {
-    let n: u64 = groups.len()
-    let sid: u64 = as_id(text).to_u64()
-    if vm.lazy_match.arr == last && vm.lazy_match.count.to_u64() == n {
-        let ai: u64 = as_id(last).to_u64()
-        let cost: u64 = 0u64
-        let gone: u64 = 0u64
-        let same_subj: bool = vm.lazy_match.subject == text
-        for i in 0u64..n {
-            let .Some((a, b)) = groups[i] else { return false }
-            if b - a >= 128u64 { return false }
-            if !same_subj && as_id(vm.arrays[ai].elems[i]).to_u64() == sid { return false }
-            cost += b - a
-            gone += vm.lazy_match.ends[i] - vm.lazy_match.starts[i]
+/// Wide-capture (`4 < n <= EXEC_REFILL_GROUPS`) fallback for `exec_again_fast`.
+@cold
+priv fn exec_again_wide(mut vm: Vm, rid: u64, slot: u64, sid: u64, text: u64, last: u64, len_only: bool) -> (bool, u64) {
+    let before: u32 = vm.regexes[rid].last_index
+    let free: u64 = if vm.memory_limit == 0u64 { RE_MAX_STACKS } else if vm.memory_used >= vm.memory_limit { 0u64 } else { vm.memory_limit - vm.memory_used }
+    let lim: ReLimits = ReLimits.of(10_000_000u64, free)
+    lim.deadline_ns = vm.deadline_ns
+    lim.clock = wall_clock_ns
+    let groups: [Option<(u64, u64)>; 16] = [.None; 16]
+    let (status, start, end, tracked, n): (u8, u64, u64, bool, u64) = if slot < REGEX_CACHE {
+        if vm.regex_cache[slot] is .Some(re) {
+            let n_g: u64 = re.num_groups.to_u64() + 1u64
+            if n_g > EXEC_REFILL_GROUPS || !re.group_names.is_empty() || re.has_indices {
+                (0u8, 0u64, 0u64, false, 0u64)
+            } else if vm.native_used + re.stack_bytes > vm.native_stack
+                || !vm.has_room(std.num.max(re.pattern.len() * RE_NODE_BYTES, re.compiled_bytes)) {
+                (1u8, 0u64, 0u64, false, 0u64)
+            } else {
+                let tr: bool = re.global || re.sticky
+                match try regex_test_ascii(re, vm.strings[sid], if tr { before.to_u64() } else { 0u64 }, mut lim, mut groups, false) {
+                    .Ok(.Some((s, e))) => (3u8, s, e, tr, n_g),
+                    .Ok(.None) => (2u8, 0u64, 0u64, tr, n_g),
+                    .Err(_) => (1u8, 0u64, 0u64, false, 0u64),
+                }
+            }
+        } else { (1u8, 0u64, 0u64, false, 0u64) }
+    } else if vm.regexes[rid].prog is .Some(re) {
+        let n_g: u64 = re.num_groups.to_u64() + 1u64
+        if n_g > EXEC_REFILL_GROUPS || !re.group_names.is_empty() || re.has_indices {
+            (0u8, 0u64, 0u64, false, 0u64)
+        } else if vm.native_used + re.stack_bytes > vm.native_stack
+            || !vm.has_room(std.num.max(re.pattern.len() * RE_NODE_BYTES, re.compiled_bytes)) {
+            (1u8, 0u64, 0u64, false, 0u64)
+        } else {
+            let tr: bool = re.global || re.sticky
+            match try regex_test_ascii(re, vm.strings[sid], if tr { before.to_u64() } else { 0u64 }, mut lim, mut groups, false) {
+                .Ok(.Some((s, e))) => (3u8, s, e, tr, n_g),
+                .Ok(.None) => (2u8, 0u64, 0u64, tr, n_g),
+                .Err(_) => (1u8, 0u64, 0u64, false, 0u64),
+            }
         }
-        if !vm.has_room(cost) { return false }
-        release_mem(mut vm, gone)
-        vm.memory_used += cost
-        for i in 0u64..n {
-            let .Some((a, b)) = groups[i] else { return false }
-            let si: u64 = as_id(vm.arrays[ai].elems[i]).to_u64()
-            vm.str_u16[si] = (b - a).to_u32()
-            vm.lazy_match.starts[i] = a
-            vm.lazy_match.ends[i] = b
-        }
-        vm.lazy_match.subject = text
-        vm.lazy_match.start = start
-        return true
+    } else { (1u8, 0u64, 0u64, false, 0u64) }
+    if status == 0u8 { return (false, VAL_TDZ) }
+    if status == 1u8 { return (true, VAL_TDZ) }
+    if status == 2u8 {
+        if vm.lazy_match.arr != VAL_UNDEFINED { vm.materialize_match() }
+        if tracked { vm.regexes[rid].last_index = 0u32 }
+        return (true, VAL_NULL)
     }
+    finish_exec_again(mut vm, rid, text, last, len_only, start, end, tracked, groups[0u64..n])
+}
+
+/// Non-failing `exec` reuse for compiled patterns with <= 3 capture groups (96B stack buffer);
+/// delegates 4..15 groups to `exec_again_wide` and returns `(false, VAL_TDZ)` when the general path is needed.
+priv fn exec_again_fast(mut vm: Vm, rid: u64, slot: u64, sid: u64, text: u64, last: u64, len_only: bool) -> (bool, u64) {
+    let before: u32 = vm.regexes[rid].last_index
+    let free: u64 = if vm.memory_limit == 0u64 { RE_MAX_STACKS } else if vm.memory_used >= vm.memory_limit { 0u64 } else { vm.memory_limit - vm.memory_used }
+    let lim: ReLimits = ReLimits.of(10_000_000u64, free)
+    lim.deadline_ns = vm.deadline_ns
+    lim.clock = wall_clock_ns
+    let groups: [Option<(u64, u64)>; 4] = [.None; 4]
+    let (status, start, end, tracked, n): (u8, u64, u64, bool, u64) = if slot < REGEX_CACHE {
+        if vm.regex_cache[slot] is .Some(re) {
+            let n_g: u64 = re.num_groups.to_u64() + 1u64
+            if n_g > EXEC_REFILL_GROUPS || !re.group_names.is_empty() || re.has_indices {
+                (0u8, 0u64, 0u64, false, 0u64)
+            } else if n_g > 4u64 {
+                (4u8, 0u64, 0u64, false, 0u64)
+            } else if vm.native_used + re.stack_bytes > vm.native_stack
+                || !vm.has_room(std.num.max(re.pattern.len() * RE_NODE_BYTES, re.compiled_bytes)) {
+                (1u8, 0u64, 0u64, false, 0u64)
+            } else {
+                let tr: bool = re.global || re.sticky
+                match try regex_test_ascii(re, vm.strings[sid], if tr { before.to_u64() } else { 0u64 }, mut lim, mut groups, false) {
+                    .Ok(.Some((s, e))) => (3u8, s, e, tr, n_g),
+                    .Ok(.None) => (2u8, 0u64, 0u64, tr, n_g),
+                    .Err(_) => (1u8, 0u64, 0u64, false, 0u64),
+                }
+            }
+        } else { (1u8, 0u64, 0u64, false, 0u64) }
+    } else if vm.regexes[rid].prog is .Some(re) {
+        let n_g: u64 = re.num_groups.to_u64() + 1u64
+        if n_g > EXEC_REFILL_GROUPS || !re.group_names.is_empty() || re.has_indices {
+            (0u8, 0u64, 0u64, false, 0u64)
+        } else if n_g > 4u64 {
+            (4u8, 0u64, 0u64, false, 0u64)
+        } else if vm.native_used + re.stack_bytes > vm.native_stack
+            || !vm.has_room(std.num.max(re.pattern.len() * RE_NODE_BYTES, re.compiled_bytes)) {
+            (1u8, 0u64, 0u64, false, 0u64)
+        } else {
+            let tr: bool = re.global || re.sticky
+            match try regex_test_ascii(re, vm.strings[sid], if tr { before.to_u64() } else { 0u64 }, mut lim, mut groups, false) {
+                .Ok(.Some((s, e))) => (3u8, s, e, tr, n_g),
+                .Ok(.None) => (2u8, 0u64, 0u64, tr, n_g),
+                .Err(_) => (1u8, 0u64, 0u64, false, 0u64),
+            }
+        }
+    } else { (1u8, 0u64, 0u64, false, 0u64) }
+    if status == 4u8 { return exec_again_wide(mut vm, rid, slot, sid, text, last, len_only) }
+    if status == 0u8 { return (false, VAL_TDZ) }
+    if status == 1u8 { return (true, VAL_TDZ) }
+    if status == 2u8 {
+        if vm.lazy_match.arr != VAL_UNDEFINED { vm.materialize_match() }
+        if tracked { vm.regexes[rid].last_index = 0u32 }
+        return (true, VAL_NULL)
+    }
+    finish_exec_again(mut vm, rid, text, last, len_only, start, end, tracked, groups[0u64..n])
+}
+
+/// First-time setup for a deferred length-only `exec` match array.
+priv fn match_again_lazy_init(mut vm: Vm, groups: [Option<(u64, u64)>], start: u64, text: u64, last: u64) -> bool {
+    let n: u64 = groups.len()
+    for i in 0u64..n { if groups[i].is_none() { return false } }
     if vm.lazy_match.arr != VAL_UNDEFINED { vm.materialize_match() }
     if !is_arr(last) || vm.re_match_shape == NO_PID { return false }
     let ai: u64 = as_id(last).to_u64()
     if ai >= vm.arrays.len() || !vm.arrays[ai].alive || vm.arrays[ai].level != OPEN || vm.arrays[ai].props_oid == NO_PID || vm.arrays[ai].elems.len() != n { return false }
     let oi: u64 = vm.arrays[ai].props_oid.to_u64()
     if vm.objects[oi].shape_id != vm.re_match_shape || vm.slot_count(oi) != 3u64 { return false }
+    let sid32: u32 = as_id(text)
     let cost: u64 = 0u64
     let gone: u64 = 0u64
     for i in 0u64..n {
         let .Some((a, b)) = groups[i] else { return false }
         let had: u64 = vm.arrays[ai].elems[i]
         if !is_str(had) || b - a >= 128u64 { return false }
-        let si: u64 = as_id(had).to_u64()
-        if si == sid || vm.str_is_interned[si] || vm.str_is_key[si] { return false }
+        let si32: u32 = as_id(had)
+        let si: u64 = si32.to_u64()
+        if si32 == sid32 || vm.str_is_interned[si] || vm.str_is_key[si] { return false }
         cost += b - a
         gone += vm.strings[si].len()
     }
@@ -3773,17 +3872,105 @@ priv fn match_again_lazy(mut vm: Vm, groups: [Option<(u64, u64)>], start: u64, t
     release_mem(mut vm, gone)
     vm.memory_used += cost
     for i in 0u64..n {
-        let .Some((a, b)) = groups[i] else { return false }
-        let si: u64 = as_id(vm.arrays[ai].elems[i]).to_u64()
-        vm.str_u16[si] = (b - a).to_u32()
-        vm.lazy_match.starts[i] = a
-        vm.lazy_match.ends[i] = b
+        if groups[i] is .Some((a, b)) {
+            let si32: u32 = as_id(vm.arrays[ai].elems[i])
+            vm.lazy_match.sids[i] = si32
+            vm.lazy_match.starts[i] = a
+            vm.lazy_match.ends[i] = b
+            vm.str_u16[si32.to_u64()] = (b - a).to_u32()
+        }
     }
     vm.lazy_match.arr = last
     vm.lazy_match.subject = text
     vm.lazy_match.start = start
+    vm.lazy_match.total_bytes = cost
     vm.lazy_match.count = n.to_u8()
     true
+}
+
+/// Update only `str_u16` lengths and memory accounting for a non-escaping length-only `exec` match array.
+/// Actual string bytes and match metadata are materialized on demand via `Vm.materialize_match`.
+@inline(always)
+priv fn match_again_lazy(mut vm: Vm, groups: [Option<(u64, u64)>], start: u64, text: u64, last: u64) -> bool {
+    let n: u64 = groups.len()
+    if vm.lazy_match.arr == last && vm.lazy_match.count.to_u64() == n {
+        if vm.lazy_match.subject != text {
+            let sid32: u32 = as_id(text)
+            for i in 0u64..n { if vm.lazy_match.sids[i] == sid32 { return false } }
+        }
+        if n == 3u64 {
+            let .Some((a0, b0)) = groups[0] else { return false }
+            let .Some((a1, b1)) = groups[1] else { return false }
+            let .Some((a2, b2)) = groups[2] else { return false }
+            let l0: u64 = b0 - a0
+            let l1: u64 = b1 - a1
+            let l2: u64 = b2 - a2
+            if (l0 | l1 | l2) >= 128u64 { return false }
+            let cost: u64 = l0 + l1 + l2
+            if !vm.has_room(cost) { return false }
+            release_mem(mut vm, vm.lazy_match.total_bytes)
+            vm.memory_used += cost
+            vm.lazy_match.total_bytes = cost
+            vm.lazy_match.subject = text
+            vm.lazy_match.start = start
+            vm.lazy_match.starts[0] = a0; vm.lazy_match.ends[0] = b0; vm.str_u16[vm.lazy_match.sids[0].to_u64()] = l0.to_u32()
+            vm.lazy_match.starts[1] = a1; vm.lazy_match.ends[1] = b1; vm.str_u16[vm.lazy_match.sids[1].to_u64()] = l1.to_u32()
+            vm.lazy_match.starts[2] = a2; vm.lazy_match.ends[2] = b2; vm.str_u16[vm.lazy_match.sids[2].to_u64()] = l2.to_u32()
+            return true
+        }
+        if n == 2u64 {
+            let .Some((a0, b0)) = groups[0] else { return false }
+            let .Some((a1, b1)) = groups[1] else { return false }
+            let l0: u64 = b0 - a0
+            let l1: u64 = b1 - a1
+            if (l0 | l1) >= 128u64 { return false }
+            let cost: u64 = l0 + l1
+            if !vm.has_room(cost) { return false }
+            release_mem(mut vm, vm.lazy_match.total_bytes)
+            vm.memory_used += cost
+            vm.lazy_match.total_bytes = cost
+            vm.lazy_match.subject = text
+            vm.lazy_match.start = start
+            vm.lazy_match.starts[0] = a0; vm.lazy_match.ends[0] = b0; vm.str_u16[vm.lazy_match.sids[0].to_u64()] = l0.to_u32()
+            vm.lazy_match.starts[1] = a1; vm.lazy_match.ends[1] = b1; vm.str_u16[vm.lazy_match.sids[1].to_u64()] = l1.to_u32()
+            return true
+        }
+        if n == 1u64 {
+            let .Some((a0, b0)) = groups[0] else { return false }
+            let l0: u64 = b0 - a0
+            if l0 >= 128u64 { return false }
+            if !vm.has_room(l0) { return false }
+            release_mem(mut vm, vm.lazy_match.total_bytes)
+            vm.memory_used += l0
+            vm.lazy_match.total_bytes = l0
+            vm.lazy_match.subject = text
+            vm.lazy_match.start = start
+            vm.lazy_match.starts[0] = a0; vm.lazy_match.ends[0] = b0; vm.str_u16[vm.lazy_match.sids[0].to_u64()] = l0.to_u32()
+            return true
+        }
+        let cost: u64 = 0u64
+        for i in 0u64..n {
+            let .Some((a, b)) = groups[i] else { return false }
+            let len: u64 = b - a
+            if len >= 128u64 { return false }
+            cost += len
+        }
+        if !vm.has_room(cost) { return false }
+        release_mem(mut vm, vm.lazy_match.total_bytes)
+        vm.memory_used += cost
+        vm.lazy_match.total_bytes = cost
+        vm.lazy_match.subject = text
+        vm.lazy_match.start = start
+        for i in 0u64..n {
+            if groups[i] is .Some((a, b)) {
+                vm.lazy_match.starts[i] = a
+                vm.lazy_match.ends[i] = b
+                vm.str_u16[vm.lazy_match.sids[i].to_u64()] = (b - a).to_u32()
+            }
+        }
+        return true
+    }
+    match_again_lazy_init(mut vm, groups, start, text, last)
 }
 
 /// Turn `last`, a result of `match_in_loop` that nothing can reach any more, into the result for `groups`. Every object
@@ -3813,10 +4000,8 @@ priv fn match_again(mut vm: Vm, groups: [Option<(u64, u64)>], start: u64, text: 
     release_mem(mut vm, gone)
     vm.memory_used += cost
     for i in 0u64..n {
-        let item: u64 = VAL_UNDEFINED
         if groups[i] is .Some((a, b)) {
-            item = vm.arrays[ai].elems[i]
-            let si: u64 = as_id(item).to_u64()
+            let si: u64 = as_id(vm.arrays[ai].elems[i]).to_u64()
             if si < vm.str_has_num.len() && vm.str_has_num[si] { clear_long_num(mut vm, si) }
             if vm.text_position.sid == si { vm.text_position = TextPosition {} }
             if b - a <= INLINE_TEXT || vm.strings[si].len() >= 128u64 { vm.strings[si] = vm.strings[sid][a..b].clone() } else {
@@ -3828,8 +4013,9 @@ priv fn match_again(mut vm: Vm, groups: [Option<(u64, u64)>], start: u64, text: 
             }
             vm.str_u16[si] = (b - a).to_u32()
             note_str_moved(mut vm, si)
+        } else {
+            vm.arrays[ai].elems[i] = VAL_UNDEFINED
         }
-        vm.arrays[ai].elems[i] = item
     }
     vm.put_slot(oi, 0, val_f64(start.to_f64()))
     vm.put_slot(oi, 1, text)
@@ -3929,6 +4115,7 @@ priv fn recompile_regex(mut vm: Vm, recv: u64, args: [u64; 2]) -> u64 fails { Js
     vm.regexes[rid].prog = .None
     vm.regexes[rid].used = false
     vm.regexes[rid].cache_slot = 255u8
+    vm.regexes[rid].cache_gen = 0u64
     set_last_index(mut vm, rid.to_u32(), 0u32)?
     recv
 }
