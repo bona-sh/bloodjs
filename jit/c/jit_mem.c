@@ -103,6 +103,47 @@ void bjs_jit_free(uint64_t addr, uint64_t size) {
     }
 }
 
+// Allocate a CodeArea chunk: dual-mapped RW+RX memfd_create on Linux (zero mprotect per unit),
+// or MAP_JIT on macOS arm64. Writes the RW base (or 0 when not dual-mapped) to `out_rw[0]`.
+uint64_t bjs_jit_area_alloc(uint64_t size, uint64_t *out_rw, size_t out_len) {
+    if (out_rw != NULL && out_len > 0) out_rw[0] = 0;
+    if (size == 0 || size > (64ULL * 1024ULL * 1024ULL)) return 0;
+#if defined(__linux__)
+    int fd = memfd_create("bloodjs_jit_area", MFD_CLOEXEC);
+    if (fd >= 0) {
+        if (ftruncate(fd, (off_t)size) == 0) {
+            void *rx = mmap(NULL, (size_t)size, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+            void *rw = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            close(fd);
+            if (rx != MAP_FAILED && rw != MAP_FAILED) {
+                if (out_rw != NULL && out_len > 0) out_rw[0] = (uint64_t)(uintptr_t)rw;
+                return (uint64_t)(uintptr_t)rx;
+            }
+            if (rx != MAP_FAILED) munmap(rx, (size_t)size);
+            if (rw != MAP_FAILED) munmap(rw, (size_t)size);
+        } else {
+            close(fd);
+        }
+    }
+#endif
+    return bjs_jit_alloc(size);
+}
+
+int32_t bjs_jit_area_write(uint64_t rx_addr, uint64_t rw_addr, const uint8_t *src, size_t len, uint64_t alloc_size) {
+    if (rx_addr == 0 || src == NULL || len == 0 || len > alloc_size) return -1;
+    if (rw_addr != 0) {
+        memcpy((void *)(uintptr_t)rw_addr, src, len);
+        __builtin___clear_cache((char *)(uintptr_t)rx_addr, (char *)(uintptr_t)rx_addr + len);
+        return 0;
+    }
+    return bjs_jit_write_code(rx_addr, src, len, alloc_size);
+}
+
+void bjs_jit_area_free(uint64_t rx_addr, uint64_t rw_addr, uint64_t size) {
+    if (rx_addr != 0 && size > 0) munmap((void *)(uintptr_t)rx_addr, (size_t)size);
+    if (rw_addr != 0 && size > 0) munmap((void *)(uintptr_t)rw_addr, (size_t)size);
+}
+
 // ---------------------------------------------------------------------------
 // Bump-allocated CodeSlab pool with W^X hardening:
 // - macOS arm64: shared 256 KiB MAP_JIT slab + pthread_jit_write_protect_np().
@@ -2621,6 +2662,11 @@ uint64_t bjs_jit_job_bytes(uint64_t job) { return ((jit_job *)(uintptr_t)job)->l
 int32_t bjs_jit_job_code(uint64_t job, uint64_t to, uint64_t size) {
     jit_job *j = (jit_job *)(uintptr_t)job;
     return bjs_jit_write_code(to, (const uint8_t *)j->code, j->len * 4, size);
+}
+
+int32_t bjs_jit_job_code_area(uint64_t job, uint64_t rx_addr, uint64_t rw_addr, uint64_t size) {
+    jit_job *j = (jit_job *)(uintptr_t)job;
+    return bjs_jit_area_write(rx_addr, rw_addr, (const uint8_t *)j->code, j->len * 4, size);
 }
 
 // The job is not needed any more, done or not.
