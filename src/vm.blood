@@ -5764,16 +5764,52 @@ priv fn op_get_elem_other(vm: Vm, tf: [f32], arr_v: u64, key: u64, off: u32) -> 
     op_get_elem_slow(vm, arr_v, idx_v, off)
 }
 
-/// Property `key` of `obj_v` when the inline cache missed: `(CHAIN_DATA, val)`, `(CHAIN_GETTER, getter_fn)`,
-/// or `(CHAIN_NONE, 0)` when the general code must handle it.
+/// `prop_in_loop` ran a getter in-loop; the caller must charge one step if metered.
+priv const PROP_CALLED: u8 = 8u8
+priv const PROP_CAN_CALL: u64 = 1u64 << 32u64
+priv const PROP_ALLOW_LEAF: u64 = 1u64 << 33u64
+
+/// Run a JS getter `fn_v` on `this_val` without leaving the interpreter loop, or return `VAL_TDZ`.
+/// Matches `OP_CALL_METHOD`: tries `call_field_method` on objects, and `leaf_in_loop` when
+/// `hot_limit == 0` so JIT profiling still sees hot getters.
 @inline(never)
-priv fn prop_in_loop(mut vm: Vm, cur_proto: u64, ins: u64, obj_v: u64, key: u32) -> (u8, u64) {
+priv fn call_getter_in_loop(mut vm: Vm, protos: [RuntimeProto], fn_v: u64, this_val: u64, hot_limit: u32) -> u64 {
+    let cid: u64 = as_id(fn_v).to_u64()
+    if is_obj(this_val) {
+        let r: u64 = call_field_method(mut vm, protos, cid, as_id(this_val).to_u64(), [])
+        if r != VAL_TDZ { return r }
+    }
+    if hot_limit == 0u32 {
+        return leaf_in_loop(mut vm, protos, cid, this_val, [])
+    }
+    VAL_TDZ
+}
+
+/// Property `key` of `obj_v` when the inline cache missed: `(CHAIN_DATA, val)`, `(PROP_CALLED, val)`
+/// after running a getter in-loop, `(CHAIN_GETTER, getter_fn)`, or `(CHAIN_NONE, 0)` when the
+/// general code must handle it. `meta` packs `cur_proto` in the low 32 bits with `PROP_CAN_CALL`
+/// and `PROP_ALLOW_LEAF` so all 5 parameters stay in integer registers on x86-64.
+@inline(never)
+priv fn prop_in_loop(mut vm: Vm, protos: [RuntimeProto], meta: u64, ins: u64, obj_v: u64) -> (u8, u64) {
+    let cur_proto: u64 = meta & 0xFFFF_FFFFu64
+    let key: u32 = protos[cur_proto].str_ids[dec_imm(ins).to_u64()]
     let id: u64 = as_id(obj_v).to_u64()
     if is_obj(obj_v) {
         let (hit, v) = chain_get(mut vm, id.to_u32(), key)
         if hit == CHAIN_DATA { own_ic(mut vm, cur_proto, dec_c(ins), id, key); return (CHAIN_DATA, v) }
         if hit == CHAIN_MISSING { return (CHAIN_DATA, VAL_UNDEFINED) }
-        if hit == CHAIN_GETTER && is_fn(v) && !is_native_fn(v) { return (CHAIN_GETTER, v) }
+        if hit == CHAIN_GETTER && is_fn(v) && !is_native_fn(v) {
+            if (meta & PROP_CAN_CALL) != 0u64 {
+                let cid: u64 = as_id(v).to_u64()
+                let r: u64 = call_field_method(mut vm, protos, cid, id, [])
+                if r != VAL_TDZ { return (PROP_CALLED, r) }
+                if (meta & PROP_ALLOW_LEAF) != 0u64 {
+                    let lr: u64 = leaf_in_loop(mut vm, protos, cid, obj_v, [])
+                    if lr != VAL_TDZ { return (PROP_CALLED, lr) }
+                }
+            }
+            return (CHAIN_GETTER, v)
+        }
     }
     if key == vm.wk.length {
         if is_arr(obj_v) && id < vm.arrays.len() && vm.arrays[id].alive { return (CHAIN_DATA, val_int(vm.arrays[id].elems.len().to_i32())) }
@@ -5782,7 +5818,13 @@ priv fn prop_in_loop(mut vm: Vm, cur_proto: u64, ins: u64, obj_v: u64, key: u32)
     if obj_v < TAG_STR { return (CHAIN_NONE, 0u64) }
     let (hit, v) = odd_get(mut vm, obj_v, key)
     if hit == CHAIN_DATA { return (CHAIN_DATA, v) }
-    if hit == CHAIN_GETTER && is_fn(v) && !is_native_fn(v) { return (CHAIN_GETTER, v) }
+    if hit == CHAIN_GETTER && is_fn(v) && !is_native_fn(v) {
+        if (meta & (PROP_CAN_CALL | PROP_ALLOW_LEAF)) == (PROP_CAN_CALL | PROP_ALLOW_LEAF) {
+            let lr: u64 = leaf_in_loop(mut vm, protos, as_id(v).to_u64(), obj_v, [])
+            if lr != VAL_TDZ { return (PROP_CALLED, lr) }
+        }
+        return (CHAIN_GETTER, v)
+    }
     (CHAIN_NONE, 0u64)
 }
 
@@ -8378,6 +8420,9 @@ priv fn vm_exec_frame(
     let code: [u64] = if hot_limit == 0u32 { protos[cur_proto].fast.view_of() } else { protos[cur_proto].ufast.view_of() }
     // How often this function runs and with what is only of use where machine code can come of it
     let hot: u32 = if protos[cur_proto].opt_flags & PFLAG_NO_UNIT == 0u8 { hot_limit } else { 0u32 }
+    let getter_flags: u64 = cur_proto
+        | (if inline_calls && next_base + 256u64 <= register_count { PROP_CAN_CALL } else { 0u64 })
+        | (if hot_limit == 0u32 { PROP_ALLOW_LEAF } else { 0u64 })
     let consts: [u64] = protos[cur_proto].consts.view_of()
     loop {
         if pc >= code.len() {
@@ -9919,6 +9964,14 @@ priv fn vm_exec_frame(
                             continue
                         }
                         if hit == CHAIN_GETTER && is_fn(v) && !is_native_fn(v) {
+                            if (budget == 0u64 || steps < budget) && next_base + 256u64 <= register_count {
+                                let r: u64 = call_getter_in_loop(mut vm, protos, v, obj_v, hot_limit)
+                                if r != VAL_TDZ {
+                                    if budget > 0u64 { steps += 1u64 }
+                                    regs[dst] = r
+                                    continue
+                                }
+                            }
                             act = ACT_CALL
                             call_ins = ins
                             call_fn = v
@@ -9938,6 +9991,14 @@ priv fn vm_exec_frame(
                     let (hit, v) = odd_get(mut vm, obj_v, protos[cur_proto].str_ids[dec_imm(ins).to_u64()])
                     if hit == CHAIN_DATA { regs[dst] = v; continue }
                     if hit == CHAIN_GETTER && is_fn(v) && !is_native_fn(v) {
+                        if (budget == 0u64 || steps < budget) && next_base + 256u64 <= register_count {
+                            let r: u64 = call_getter_in_loop(mut vm, protos, v, obj_v, hot_limit)
+                            if r != VAL_TDZ {
+                                if budget > 0u64 { steps += 1u64 }
+                                regs[dst] = r
+                                continue
+                            }
+                        }
                         act = ACT_CALL
                         call_ins = ins
                         call_fn = v
@@ -10246,8 +10307,9 @@ priv fn vm_exec_frame(
                 let next: u64 = code[pc]
                 let v: u64 = cached_prop(vm, cur_proto, ins, regs[dec_b(ins)])
                 if v == VAL_TDZ {
-                    let (hit, pv) = prop_in_loop(mut vm, cur_proto, ins, regs[dec_b(ins)], protos[cur_proto].str_ids[dec_imm(ins).to_u64()])
-                    if hit == CHAIN_DATA {
+                    let (hit, pv) = prop_in_loop(mut vm, protos, if budget == 0u64 || steps < budget { getter_flags } else { cur_proto }, ins, regs[dec_b(ins)])
+                    if hit == CHAIN_DATA || hit == PROP_CALLED {
+                        if hit == PROP_CALLED && budget > 0u64 { steps += 1u64 }
                         v = pv
                     } else if hit == CHAIN_GETTER && inline_calls {
                         act = ACT_CALL; call_ins = with_op(ins, OP_GET_PROP); call_fn = pv; call_this = regs[dec_b(ins)]; call_args = base; call_argc = 0u64
@@ -10264,8 +10326,9 @@ priv fn vm_exec_frame(
                 let next: u64 = code[pc]
                 let v: u64 = cached_prop(vm, cur_proto, ins, regs[dec_b(ins)])
                 if v == VAL_TDZ {
-                    let (hit, pv) = prop_in_loop(mut vm, cur_proto, ins, regs[dec_b(ins)], protos[cur_proto].str_ids[dec_imm(ins).to_u64()])
-                    if hit == CHAIN_DATA {
+                    let (hit, pv) = prop_in_loop(mut vm, protos, if budget == 0u64 || steps < budget { getter_flags } else { cur_proto }, ins, regs[dec_b(ins)])
+                    if hit == CHAIN_DATA || hit == PROP_CALLED {
+                        if hit == PROP_CALLED && budget > 0u64 { steps += 1u64 }
                         v = pv
                     } else if hit == CHAIN_GETTER && inline_calls {
                         act = ACT_CALL; call_ins = with_op(ins, OP_GET_PROP); call_fn = pv; call_this = regs[dec_b(ins)]; call_args = base; call_argc = 0u64
@@ -10282,8 +10345,9 @@ priv fn vm_exec_frame(
                 let next: u64 = code[pc]
                 let v: u64 = cached_prop(vm, cur_proto, ins, regs[dec_b(ins)])
                 if v == VAL_TDZ {
-                    let (hit, pv) = prop_in_loop(mut vm, cur_proto, ins, regs[dec_b(ins)], protos[cur_proto].str_ids[dec_imm(ins).to_u64()])
-                    if hit == CHAIN_DATA {
+                    let (hit, pv) = prop_in_loop(mut vm, protos, if budget == 0u64 || steps < budget { getter_flags } else { cur_proto }, ins, regs[dec_b(ins)])
+                    if hit == CHAIN_DATA || hit == PROP_CALLED {
+                        if hit == PROP_CALLED && budget > 0u64 { steps += 1u64 }
                         v = pv
                     } else if hit == CHAIN_GETTER && inline_calls {
                         act = ACT_CALL; call_ins = with_op(ins, OP_GET_PROP); call_fn = pv; call_this = regs[dec_b(ins)]; call_args = base; call_argc = 0u64
@@ -10300,8 +10364,9 @@ priv fn vm_exec_frame(
                 let next: u64 = code[pc]
                 let v: u64 = cached_prop(vm, cur_proto, ins, regs[dec_b(ins)])
                 if v == VAL_TDZ {
-                    let (hit, pv) = prop_in_loop(mut vm, cur_proto, ins, regs[dec_b(ins)], protos[cur_proto].str_ids[dec_imm(ins).to_u64()])
-                    if hit == CHAIN_DATA {
+                    let (hit, pv) = prop_in_loop(mut vm, protos, if budget == 0u64 || steps < budget { getter_flags } else { cur_proto }, ins, regs[dec_b(ins)])
+                    if hit == CHAIN_DATA || hit == PROP_CALLED {
+                        if hit == PROP_CALLED && budget > 0u64 { steps += 1u64 }
                         v = pv
                     } else if hit == CHAIN_GETTER && inline_calls {
                         act = ACT_CALL; call_ins = with_op(ins, OP_GET_PROP); call_fn = pv; call_this = regs[dec_b(ins)]; call_args = base; call_argc = 0u64
@@ -10318,8 +10383,9 @@ priv fn vm_exec_frame(
                 let next: u64 = code[pc]
                 let v: u64 = cached_prop(vm, cur_proto, ins, regs[dec_b(ins)])
                 if v == VAL_TDZ {
-                    let (hit, pv) = prop_in_loop(mut vm, cur_proto, ins, regs[dec_b(ins)], protos[cur_proto].str_ids[dec_imm(ins).to_u64()])
-                    if hit == CHAIN_DATA {
+                    let (hit, pv) = prop_in_loop(mut vm, protos, if budget == 0u64 || steps < budget { getter_flags } else { cur_proto }, ins, regs[dec_b(ins)])
+                    if hit == CHAIN_DATA || hit == PROP_CALLED {
+                        if hit == PROP_CALLED && budget > 0u64 { steps += 1u64 }
                         v = pv
                     } else if hit == CHAIN_GETTER && inline_calls {
                         act = ACT_CALL; call_ins = with_op(ins, OP_GET_PROP); call_fn = pv; call_this = regs[dec_b(ins)]; call_args = base; call_argc = 0u64
@@ -10340,8 +10406,9 @@ priv fn vm_exec_frame(
                 let next: u64 = code[pc]
                 let v: u64 = cached_prop(vm, cur_proto, ins, regs[dec_b(ins)])
                 if v == VAL_TDZ {
-                    let (hit, pv) = prop_in_loop(mut vm, cur_proto, ins, regs[dec_b(ins)], protos[cur_proto].str_ids[dec_imm(ins).to_u64()])
-                    if hit == CHAIN_DATA {
+                    let (hit, pv) = prop_in_loop(mut vm, protos, if budget == 0u64 || steps < budget { getter_flags } else { cur_proto }, ins, regs[dec_b(ins)])
+                    if hit == CHAIN_DATA || hit == PROP_CALLED {
+                        if hit == PROP_CALLED && budget > 0u64 { steps += 1u64 }
                         v = pv
                     } else if hit == CHAIN_GETTER && inline_calls {
                         act = ACT_CALL; call_ins = with_op(ins, OP_GET_PROP); call_fn = pv; call_this = regs[dec_b(ins)]; call_args = base; call_argc = 0u64
@@ -10362,8 +10429,9 @@ priv fn vm_exec_frame(
                 let next: u64 = code[pc]
                 let v: u64 = cached_prop(vm, cur_proto, ins, regs[dec_b(ins)])
                 if v == VAL_TDZ {
-                    let (hit, pv) = prop_in_loop(mut vm, cur_proto, ins, regs[dec_b(ins)], protos[cur_proto].str_ids[dec_imm(ins).to_u64()])
-                    if hit == CHAIN_DATA {
+                    let (hit, pv) = prop_in_loop(mut vm, protos, if budget == 0u64 || steps < budget { getter_flags } else { cur_proto }, ins, regs[dec_b(ins)])
+                    if hit == CHAIN_DATA || hit == PROP_CALLED {
+                        if hit == PROP_CALLED && budget > 0u64 { steps += 1u64 }
                         v = pv
                     } else if hit == CHAIN_GETTER && inline_calls {
                         act = ACT_CALL; call_ins = with_op(ins, OP_GET_PROP); call_fn = pv; call_this = regs[dec_b(ins)]; call_args = base; call_argc = 0u64
