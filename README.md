@@ -6,7 +6,7 @@
 
 **A fast, embeddable JavaScript engine — an alternative to V8 and QuickJS with a resumable sandbox, a native JIT for ARM64 and x86-64, and an ahead-of-time compiler.**
 
-BloodJS passes **99.5% of Test262** (filtered; **94.5%** language & built-ins, **87.9%** all 50,572 files) — ahead of QuickJS-NG on all three sets — and on average faster than QuickJS-NG in interpreter mode and than V8 with its native JIT:
+BloodJS passes **99.5% of Test262** (filtered; **94.5%** language & built-ins, **87.9%** all 50,572 files) — ahead of QuickJS-NG on all three sets. On average it is faster than QuickJS-NG in interpreter mode and faster than V8 with its native JIT:
 
 | Tier | Baseline | Result (Linux x86-64, 28 ordinary programs) |
 |---|---|---|
