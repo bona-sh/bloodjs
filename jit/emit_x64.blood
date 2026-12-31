@@ -11,6 +11,9 @@ const XL_FP: u32 = 32u32 // the place of xmm0, see `loc_of`
 
 /// Bytes above the stack pointer for parts of an instruction; the slots follow, but for those of code that asks the VM.
 const X_SPARE: u32 = 16u32
+/// Bitmask of x86-64 allocatable caller-saved registers: GPRs (rax, rcx, rdx, rsi, rdi, r8, r9) in bits 0..15,
+/// and XMM0..XMM13 in bits 16..29.
+const X_CALLER_SAVE_MASK: u64 = 0x3FFF_03C7u64
 
 @derive(Copy, Eq)
 enum XWhy {
@@ -41,6 +44,9 @@ pub struct X64Gen {
     saves: Vec<u32>
     slot_off: Vec<i64>
     use_cnt: Vec<u32>
+    cold_save_mask: Vec<u64> // per-instruction live caller-saved reg mask for cold Call/Ask
+    fp_width: [u32; 14]      // max byte width (8, 16, 32) allocated to xmm0..xmm13
+    cold_off: i64            // offset from `base` for cold-call caller-save spill area
     ymm_hi: [u32; 16] // SSA value currently live in upper 128 bits of ymm[r], or NONE
     gpr_val: [u32; 16] // SSA value currently live in GPR r, or NONE
     frame: u32
@@ -1357,6 +1363,72 @@ priv fn X64Gen.can_elide_addsh(mut e: X64Gen, f: Ir, al: Alloc, ins: Vec<u32>, k
     false
 }
 
+/// Fold a single-use scalar `Load` at `ins[k]` directly into the immediately following ALU/FP op at `ins[k + 1]`.
+priv fn X64Gen.try_fold_load_op(mut e: X64Gen, f: Ir, al: Alloc, ins: Vec<u32>, k: u64) -> bool fails { bloodjs.JsError } {
+    let v0: u32 = ins[k]
+    let v1: u32 = ins[k + 1u64]
+    let x0: Ins = f.at(v0)
+    if x0.op != .Load || e.use_cnt[v0.to_u64()] != 1u32 { return false }
+    if al.reg[v1.to_u64()] == NONE && al.slot[v1.to_u64()] == NONE { return false }
+    let x1: Ins = f.at(v1)
+    if (x0.cc == MK_F64 && x1.ty == .F) || (x0.cc == MK_F32 && x1.ty == .S) {
+        let alu_op: u32 = match x1.op {
+            .FAdd => A_ADD,
+            .FSub => A_SUB,
+            .FMul => A_MUL,
+            .FDiv => A_DIV,
+            _ => return false,
+        }
+        let comm: bool = x1.op == .FAdd || x1.op == .FMul
+        let other: u32 = if x1.b == v0 && x1.a != v0 { x1.a } else if comm && x1.a == v0 && x1.b != v0 { x1.b } else { return false }
+        let _ = loc_of(f, al, v1)?
+        let to: u32 = al.reg[v1.to_u64()]
+        let spilled: bool = to == NONE
+        if spilled { to = XF0 }
+        let a0: u32 = loc_of(f, al, x0.a)?
+        let c0: u32 = if x0.c == NONE { NONE } else { loc_of(f, al, x0.c)? }
+        let m: Rm = e.addr(f, al, x0, a0, c0)
+        let other_loc: u32 = loc_of(f, al, other)?
+        let r: u32 = e.reg_f(f, other_loc, 0u32, x1.ty)
+        e.a.vex(width(x1.ty) | alu_op, to, r, m)
+        if spilled {
+            e.move1(f, Move { to: LOC_SLOT + al.slot[v1.to_u64()], from: XL_FP + to, ty: x1.ty })
+            e.wrote_val(LOC_SLOT + al.slot[v1.to_u64()], v1)
+        } else {
+            e.wrote_val(XL_FP + to, v1)
+        }
+        return true
+    }
+    if x0.cc == MK_I64 && x1.ty == .I {
+        let alu_n: u32 = match x1.op {
+            .Add => 0u32,
+            .Or => 1u32,
+            .And => 4u32,
+            .Sub => 5u32,
+            .Xor => 6u32,
+            .Mul => 99u32,
+            _ => return false,
+        }
+        let comm: bool = x1.op != .Sub
+        let other: u32 = if x1.b == v0 && x1.a != v0 { x1.a } else if comm && x1.a == v0 && x1.b != v0 { x1.b } else { return false }
+        let to: u32 = al.reg[v1.to_u64()]
+        if to == NONE { return false }
+        let other_loc: u32 = loc_of(f, al, other)?
+        if !in_reg(other_loc) { return false }
+        let a0: u32 = loc_of(f, al, x0.a)?
+        let c0: u32 = if x0.c == NONE { NONE } else { loc_of(f, al, x0.c)? }
+        if !in_reg(a0) || (c0 != NONE && !in_reg(c0)) { return false }
+        let m: Rm = e.addr(f, al, x0, a0, c0)
+        if to != other_loc && (to == m.r || to == m.x) { return false }
+        if to != other_loc { e.a.op(O_MOV, to, rm_reg(other_loc)) }
+        if alu_n == 99u32 { e.a.op(O_IMUL, to, m) } else { e.a.op(OW | (8u32 * alu_n + 3u32), to, m) }
+        e.cmp_a = NONE
+        e.wrote_val(to, v1)
+        return true
+    }
+    false
+}
+
 /// Try to fuse `ins[k]` and `ins[k + 1]` into a single 256-bit AVX2 `ymm` operation.
 /// Returns `true` when both instructions were emitted.
 priv fn X64Gen.try_fuse_pair(mut e: X64Gen, f: Ir, al: Alloc, ins: Vec<u32>, k: u64) -> bool fails { bloodjs.JsError } {
@@ -1603,8 +1675,52 @@ priv fn X64Gen.recur(mut e: X64Gen) {
     }
 }
 
+/// Save or restore the caller-saved registers live across a cold Call/Ask using the frame's cold-save area.
+priv fn X64Gen.cold_regs(mut e: X64Gen, mask: u64, save: bool) {
+    if mask == 0u64 { return }
+    let off: i64 = e.cold_off
+    let add: u32 = if save { V_STORE } else { 0u32 }
+    for i in 0u32..14u32 {
+        if (mask & (1u64 << (16u64 + i.to_u64()))) == 0u64 { continue }
+        let w: u32 = e.fp_width[i.to_u64()]
+        if w == 32u32 {
+            e.a.vex256(V_MOVUPS + add, i, 0u32, rm_mem(e.base, off))
+            off += 32i64
+        } else if w == 16u32 {
+            e.a.vex(V_MOVUPS + add, i, 0u32, rm_mem(e.base, off))
+            off += 16i64
+        } else {
+            e.a.vex(V_MOVSD + add, i, 0u32, rm_mem(e.base, off))
+            off += 8i64
+        }
+    }
+    let ints: [u32; 7] = [RAX, RCX, RDX, RSI, RDI, R8, R9]
+    for r in ints {
+        if (mask & (1u64 << r.to_u64())) == 0u64 { continue }
+        e.a.op(if save { O_PUT } else { O_MOV }, r, rm_mem(e.base, off))
+        off += 8i64
+    }
+}
+
+priv fn cold_save_bytes(mask: u64, fp_width: [u32; 14]) -> i64 {
+    if mask == 0u64 { return 0i64 }
+    let bytes: i64 = 0i64
+    for i in 0u32..14u32 {
+        if (mask & (1u64 << (16u64 + i.to_u64()))) == 0u64 { continue }
+        let w: u32 = fp_width[i.to_u64()]
+        bytes += if w == 32u32 { 32i64 } else if w == 16u32 { 16i64 } else { 8i64 }
+    }
+    let ints: [u32; 7] = [RAX, RCX, RDX, RSI, RDI, R8, R9]
+    for r in ints {
+        if (mask & (1u64 << r.to_u64())) != 0u64 { bytes += 8i64 }
+    }
+    bytes
+}
+
 /// `second` is what a call of the unit to itself gives beside the status `v`: the result.
 priv fn X64Gen.helper(mut e: X64Gen, f: Ir, al: Alloc, v: u32, x: Ins, second: u32 = NONE) fails { bloodjs.JsError } {
+    let save: u64 = e.cold_save_mask[v.to_u64()]
+    e.cold_regs(save, true)
     let ms: Vec<Move> = []
     let words: [u32; 6] = [RDI, RSI, RDX, RCX, R8, R9]
     let n: u64 = 0u64
@@ -1639,15 +1755,17 @@ priv fn X64Gen.helper(mut e: X64Gen, f: Ir, al: Alloc, v: u32, x: Ins, second: u
         for p in [(v, RAX), (second, RDX)] {
             if al.reg[p.0.to_u64()] != NONE || al.slot[p.0.to_u64()] != NONE { out.push(Move { to: loc_of(f, al, p.0)?, from: p.1, ty: .I }) }
         }
-        return e.moves(f, out)
+        e.moves(f, out)
+    } else if !(whole && al.reg[v.to_u64()] == NONE && al.slot[v.to_u64()] == NONE) {
+        e.move1(f, Move { to: loc_of(f, al, v)?, from: if whole { RAX } else { XL_FP }, ty: x.ty })
     }
-    // Nobody may look at what an integer helper gives
-    if whole && al.reg[v.to_u64()] == NONE && al.slot[v.to_u64()] == NONE { return }
-    e.move1(f, Move { to: loc_of(f, al, v)?, from: if whole { RAX } else { XL_FP }, ty: x.ty })
+    e.cold_regs(save, false)
 }
 
 /// Leave for the VM, with the instruction after it as the place to go on at: see jit_mem.c.
 priv fn X64Gen.ask(mut e: X64Gen, f: Ir, al: Alloc, v: u32, x: Ins) fails { bloodjs.JsError } {
+    let save: u64 = e.cold_save_mask[v.to_u64()]
+    e.cold_regs(save, true)
     e.moves(f, [Move { to: RDI, from: loc_of(f, al, f.args[x.c.to_u64()][0])?, ty: .I }])
     if e.used_ymm { e.a.vzeroupper() }
     let back: u64 = e.a.new_label()
@@ -1659,6 +1777,7 @@ priv fn X64Gen.ask(mut e: X64Gen, f: Ir, al: Alloc, v: u32, x: Ins) fails { bloo
     e.mask_a = NONE
     e.clear_regs()
     if al.reg[v.to_u64()] != NONE || al.slot[v.to_u64()] != NONE { e.move1(f, Move { to: loc_of(f, al, v)?, from: RAX, ty: .I }) }
+    e.cold_regs(save, false)
 }
 
 priv fn X64Gen.epilogue(mut e: X64Gen) {
@@ -1818,11 +1937,52 @@ priv fn emit_x64_body(move a: X64Asm, f: Ir, al: Alloc, helpers: Vec<u64>, sub_l
             has_scalar = true
         }
     }
-    if asks && off > 8000i64 { fail bloodjs.js_compile_err("JIT: the module needs too many registers") }
+    // Compute per-instruction caller-saved register masks live across cold-block Call/Ask instructions.
+    let reg_live: Vec<u64> = compute_reg_live_in(f, al)
+    let fp_width: [u32; 14] = [0u32; 14]
+    for v in 0u64..f.ins.len() {
+        let r: u32 = al.reg[v]
+        if r != NONE && r < 14u32 && is_fp(f.ins[v].ty) {
+            let w: u32 = if f.ins[v].ty == .W { 32u32 } else if f.ins[v].ty == .V { 16u32 } else { 8u32 }
+            if w > fp_width[r.to_u64()] { fp_width[r.to_u64()] = w }
+        }
+    }
+    let cold_save_mask: Vec<u64> = std.Vec.filled(f.ins.len(), 0u64)
+    let max_cold_save: i64 = 0i64
+    for bi in 0u64..f.blks.len() {
+        if !f.blks[bi].cold { continue }
+        let b: u32 = bi.to_u32()
+        let blk: view Blk = f.blks[bi]
+        let live: u64 = 0u64
+        for s in [blk.s1, blk.s2] {
+            if s != NONE { live |= edge_reg_live(f, al, reg_live, b, s) }
+        }
+        live |= reg_mask_of(al, f, blk.a) | reg_mask_of(al, f, blk.b)
+        let k: u64 = blk.ins.len()
+        while k > 0u64 {
+            k -= 1u64
+            let v: u32 = blk.ins[k]
+            let x: Ins = f.at(v)
+            live &= ~reg_mask_of(al, f, v)
+            if x.op == .Call || x.op == .Ask {
+                let save: u64 = live & X_CALLER_SAVE_MASK
+                cold_save_mask[v.to_u64()] = save
+                let bytes: i64 = cold_save_bytes(save, fp_width)
+                if bytes > max_cold_save { max_cold_save = bytes }
+                for a in f.args[x.c.to_u64()] { live |= reg_mask_of(al, f, a) }
+            } else {
+                live |= reg_mask_of(al, f, x.a) | reg_mask_of(al, f, x.b) | reg_mask_of(al, f, x.c) | reg_mask_of(al, f, x.d)
+            }
+        }
+    }
     // Keep 8 bytes of slack above the last scalar slot so 128-bit scalar blends never read past frame.
-    let min_frame: u32 = (off + (if has_scalar { 8i64 } else { 0i64 })).to_u32()
+    let slack_off: i64 = off + (if has_scalar { 8i64 } else { 0i64 })
+    let cold_off: i64 = if max_cold_save > 0i64 { (slack_off + 15i64) & ~15i64 } else { slack_off }
+    let total_off: i64 = cold_off + max_cold_save
+    if asks && total_off > 8000i64 { fail bloodjs.js_compile_err("JIT: the module needs too many registers") }
+    let min_frame: u32 = total_off.to_u32()
     let use_cnt: Vec<u32> = count_uses(f)
-    let e: X64Gen = X64Gen { a: move a, helpers: helpers.clone(), sub_labels: sub_labels.clone(), slow: [], labels: [], saves: [], slot_off, use_cnt, ymm_hi: [NONE; 16], gpr_val: [NONE; 16], frame: 0u32, base: if asks { X_OWN } else { RSP }, entry: if sub_entry == std.u64.MAX { 0u64 } else { sub_entry }, used_ymm, cmp_int: false, cmp_a: NONE, cmp_b: NONE, mask_cc: 0u32, mask_a: NONE, mask_b: NONE }
+    let e: X64Gen = X64Gen { a: move a, helpers: helpers.clone(), sub_labels: sub_labels.clone(), slow: [], labels: [], saves: [], slot_off, use_cnt, cold_save_mask, fp_width, cold_off, ymm_hi: [NONE; 16], gpr_val: [NONE; 16], frame: 0u32, base: if asks { X_OWN } else { RSP }, entry: if sub_entry == std.u64.MAX { 0u64 } else { sub_entry }, used_ymm, cmp_int: false, cmp_a: NONE, cmp_b: NONE, mask_cc: 0u32, mask_a: NONE, mask_b: NONE }
     for _ in 0u64..f.blks.len() { e.labels.push(e.a.new_label()) }
     for r in 0u32..16u32 { if callee_saved(r, false, true) && (!asks || r != X_OWN) && al.used[r.to_u64()] { e.saves.push(r) } }
     // Calls need a stack pointer that is a multiple of 16; the return address and each register take 8.
@@ -1889,7 +2049,6 @@ priv fn emit_x64_body(move a: X64Asm, f: Ir, al: Alloc, helpers: Vec<u64>, sub_l
     for _ in 0u64..f.blks.len() { place.push(std.u64.MAX) }
     for i in 0u64..al.order.len() { place[al.order[i].to_u64()] = i }
     let (goes, order) = block_order(f, al)?
-    let reg_live: Vec<u64> = compute_reg_live_in(f, al)
     let cold_stubs: Vec<(u64, Vec<Move>, u64)> = []
     for oi in 0u64..order.len() {
         let b: u32 = order[oi]
@@ -1925,6 +2084,10 @@ priv fn emit_x64_body(move a: X64Asm, f: Ir, al: Alloc, helpers: Vec<u64>, sub_l
                 continue
             }
             if k + 1u64 < bins.len() && e.try_fuse_pair(f, al, bins, k)? {
+                k += 2u64
+                continue
+            }
+            if k + 1u64 < bins.len() && e.try_fold_load_op(f, al, bins, k)? {
                 k += 2u64
                 continue
             }
