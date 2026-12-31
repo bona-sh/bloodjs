@@ -119,6 +119,12 @@ function parseArgs(argv) {
     if (opts.warmups == null) opts.warmups = 0;
     if (opts.iterations == null) opts.iterations = 1;
   }
+  for (const key of ["warmups", "iterations", "passes", "timeoutMs"]) {
+    const n = opts[key];
+    if (n != null && (!Number.isSafeInteger(n) || n < (key === "warmups" ? 0 : 1))) {
+      throw new Error(`Invalid ${key}: ${n}`);
+    }
+  }
 
   const valid = new Set([
     "octane",
@@ -292,7 +298,8 @@ function runEngine(bin, args, scriptPath, timeoutMs) {
     const lines = ((res.stderr || "") + "\n" + (res.stdout || "")).trim().split("\n").filter(Boolean);
     const summary =
       lines.length <= 5 ? lines.join(" | ") : [...lines.slice(0, 2), "...", ...lines.slice(-2)].join(" | ");
-    return { ok: false, error: `exit ${res.status}: ${summary}`, stdout: res.stdout || "", stderr: res.stderr || "" };
+    const reason = res.signal ? `signal ${res.signal}` : `exit ${res.status}`;
+    return { ok: false, error: `${reason}: ${summary}`, stdout: res.stdout || "", stderr: res.stderr || "" };
   }
   return { ok: true, stdout: res.stdout || "", stderr: res.stderr || "" };
 }
@@ -318,8 +325,94 @@ function fmtNum(v, digits = 2) {
   return Number.isFinite(v) ? v.toFixed(digits) : "-";
 }
 
-function fmtRatio(v) {
-  return Number.isFinite(v) ? `${v.toFixed(2)}x` : "-";
+function fmtSpeed(v) {
+  return Number.isFinite(v) ? `${v.toFixed(1)}%` : "-";
+}
+
+function captureDiagnostics(row, opts, stderr) {
+  if (!stderr?.trim()) return;
+  if (opts.jitStats) row.jitStats = stderr.trim();
+  if (opts.jitExplain) row.jitExplain = stderr.trim();
+}
+
+function measureIterations(suite, name, warmups, iterations, scriptPath, engines, opts) {
+  const row = { name, warmups, iterations, bloodjs: null, d8: null, bloodjsError: null, d8Error: null };
+  for (const eng of engines) {
+    console.error(`[${suite}] ${name} (${eng.id})...`);
+    const out = runEngine(eng.bin, eng.args, scriptPath, opts.timeoutMs);
+    if (eng.id === "bloodjs") captureDiagnostics(row, opts, out.stderr);
+    if (!out.ok) {
+      row[`${eng.id}Error`] = out.error;
+      continue;
+    }
+    const lines = out.stdout.split("\n");
+    const error = lines.find((l) => l.startsWith("JS_ERROR "));
+    const times = lines.find((l) => l.startsWith("JS_TIMES "));
+    if (error || !times) {
+      row[`${eng.id}Error`] = error?.slice("JS_ERROR ".length) || "missing JS_TIMES output";
+      continue;
+    }
+    let samples;
+    try {
+      samples = JSON.parse(times.slice("JS_TIMES ".length));
+    } catch {
+      row[`${eng.id}Error`] = "malformed JS_TIMES output";
+      continue;
+    }
+    if (!Array.isArray(samples) || samples.length !== iterations ||
+        !samples.every((x) => Number.isFinite(x) && x >= 0) || median(samples) <= 0) {
+      row[`${eng.id}Error`] = `invalid JS_TIMES: expected ${iterations} samples with positive median`;
+      continue;
+    }
+    row[`${eng.id}Samples`] = samples;
+    row[eng.id] = median(samples);
+  }
+  return row;
+}
+
+// Keep the original raw ratio for JSON consumers. Speed always uses the same
+// direction, and every aggregate compares exactly the same set of workloads.
+function reportSuite(key, title, engines, suite) {
+  const { results, higherIsBetter, total } = suite;
+  const hasD8 = engines.some((e) => e.id === "d8");
+  const digits = higherIsBetter ? 0 : 2;
+  const speed = (ratio) => ratio > 0 ? (higherIsBetter ? 100 * ratio : 100 / ratio) : null;
+  for (const row of results) {
+    row.ratio = hasD8 && !row.bloodjsError && !row.d8Error && row.bloodjs > 0 && row.d8 > 0
+      ? row.bloodjs / row.d8 : null;
+    row.speedPercent = speed(row.ratio);
+  }
+  const complete = results.filter((r) => hasD8 ? r.ratio != null : !r.bloodjsError && r.bloodjs > 0);
+  const ratio = geomean(complete.map((r) => r.ratio));
+  const mean = {
+    count: complete.length,
+    bloodjs: geomean(complete.map((r) => r.bloodjs)),
+    d8: geomean(complete.map((r) => r.d8)),
+    ratio,
+    speedPercent: speed(ratio),
+  };
+  const headers = higherIsBetter ? ["Subtest", "BloodJS Score"] : ["Workload", "BloodJS (ms)"];
+  if (hasD8) headers.push(higherIsBetter ? "d8 Score" : "d8 (ms)", "Speed (d8 = 100%)");
+  const rows = results.map((r) => [
+    r.name, r.bloodjs != null ? fmtNum(r.bloodjs, digits) : "ERR",
+    ...(hasD8 ? [r.d8 != null ? fmtNum(r.d8, digits) : "ERR", fmtSpeed(r.speedPercent)] : []),
+  ]);
+  function aggregate(label, values) {
+    const cells = [label, fmtNum(values.bloodjs, digits)];
+    if (hasD8) cells.push(fmtNum(values.d8, digits), fmtSpeed(values.speedPercent));
+    rows.push(cells.map((cell) => `**${cell}**`));
+  }
+  if (total && mean.count === results.length && results.length) {
+    total.speedPercent = speed(total.ratio);
+    aggregate("Total", total);
+  }
+  aggregate(`Geomean (${mean.count}/${results.length})`, mean);
+  printMarkdownTable(title, headers, rows, new Set([1, 2, 3]));
+  for (const row of results) {
+    if (row.bloodjsError) console.error(`[${key}] BloodJS error on ${row.name}: ${row.bloodjsError}`);
+    if (row.d8Error) console.error(`[${key}] d8 error on ${row.name}: ${row.d8Error}`);
+  }
+  return { ...suite, geomean: mean };
 }
 
 function printMarkdownTable(title, headers, rows, alignRightCols) {
@@ -510,8 +603,12 @@ BenchmarkSuite.RunSuites({
       const errors = new Map();
       if (out.ok) {
         for (const line of out.stdout.split("\n")) {
-          const rm = line.match(/^OCTANE_RESULT\s+(\S+)\s+([\d.]+)/);
-          if (rm) scores.set(rm[1], Number(rm[2]));
+          const rm = line.match(/^OCTANE_RESULT\s+(\S+)\s+(\S+)\s*$/);
+          if (rm) {
+            const score = Number(rm[2]);
+            if (Number.isFinite(score) && score > 0) scores.set(rm[1], score);
+            else errors.set(rm[1], `invalid score: ${rm[2]}`);
+          }
           const em = line.match(/^OCTANE_ERROR\s+(\S+)\s+(.+)/);
           if (em) errors.set(em[1], em[2]);
         }
@@ -522,43 +619,19 @@ BenchmarkSuite.RunSuites({
     for (const name of group.names) {
       const bEng = perEngine.bloodjs;
       const dEng = perEngine.d8;
-      const bScore = bEng?.scores.get(name) ?? null;
-      const dScore = dEng?.scores.get(name) ?? null;
+      const bScore = bEng.errors.has(name) ? null : bEng.scores.get(name) ?? null;
+      const dScore = dEng?.errors.has(name) ? null : dEng?.scores.get(name) ?? null;
       const bErr = bEng && !bScore ? bEng.errors.get(name) || bEng.error || "missing score" : null;
       const dErr = dEng && !dScore ? dEng.errors.get(name) || dEng.error || "missing score" : null;
-      const ratio = bScore && dScore ? bScore / dScore : null;
-      results.push({ name, bloodjs: bScore, d8: dScore, ratio, bloodjsError: bErr, d8Error: dErr });
+      const row = { name, bloodjs: bScore, d8: dScore, bloodjsError: bErr, d8Error: dErr };
+      captureDiagnostics(row, opts, bEng.stderr);
+      results.push(row);
     }
   }
 
-  const bGeo = geomean(results.map((r) => r.bloodjs));
-  const dGeo = geomean(results.map((r) => r.d8));
-  const rGeo = geomean(results.map((r) => r.ratio));
-
-  const tableRows = results.map((r) => [
-    r.name,
-    r.bloodjs != null ? fmtNum(r.bloodjs, 0) : `ERR`,
-    ...(engines.some((e) => e.id === "d8")
-      ? [r.d8 != null ? fmtNum(r.d8, 0) : `ERR`, fmtRatio(r.ratio)]
-      : []),
-  ]);
-  tableRows.push([
-    "**Geomean**",
-    `**${fmtNum(bGeo, 0)}**`,
-    ...(engines.some((e) => e.id === "d8") ? [`**${fmtNum(dGeo, 0)}**`, `**${fmtRatio(rGeo)}**`] : []),
-  ]);
-
-  const headers = engines.some((e) => e.id === "d8")
-    ? ["Subtest", "BloodJS Score", "d8 Score", "BloodJS / d8 (higher=faster)"]
-    : ["Subtest", "BloodJS Score"];
-  printMarkdownTable("Octane 2.0 (score, higher is better)", headers, tableRows, new Set([1, 2, 3]));
-
-  for (const r of results) {
-    if (r.bloodjsError) console.error(`[octane] BloodJS error on ${r.name}: ${r.bloodjsError}`);
-    if (r.d8Error) console.error(`[octane] d8 error on ${r.name}: ${r.d8Error}`);
-  }
-
-  return { metric: "score", higherIsBetter: true, results, geomean: { bloodjs: bGeo, d8: dGeo, ratio: rGeo } };
+  return reportSuite("octane", "Octane 2.0 (score, higher is better)", engines, {
+    metric: "score", higherIsBetter: true, results,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1196,65 +1269,9 @@ function runJetStreamSuite(suiteKey, title, workloads, defaultWarmups, defaultIt
     const scriptPath = join(workDir, `${suiteKey}-${w.name}.js`);
     writeFileSync(scriptPath, parts.join("\n;\n"));
 
-    const row = {
-      name: w.name,
-      warmups,
-      iterations,
-      bloodjs: null,
-      d8: null,
-      ratio: null,
-      bloodjsError: null,
-      d8Error: null,
-    };
-    for (const eng of engines) {
-      console.error(`[${suiteKey}] ${w.name} (${eng.id})...`);
-      const out = runEngine(eng.bin, eng.args, scriptPath, opts.timeoutMs);
-      if (!out.ok) {
-        row[`${eng.id}Error`] = out.error;
-        continue;
-      }
-      const errLine = out.stdout.split("\n").find((l) => l.startsWith("JS_ERROR "));
-      if (errLine) {
-        row[`${eng.id}Error`] = errLine.slice("JS_ERROR ".length);
-        continue;
-      }
-      const line = out.stdout.split("\n").find((l) => l.startsWith("JS_TIMES "));
-      if (!line) {
-        row[`${eng.id}Error`] = "missing JS_TIMES output";
-        continue;
-      }
-      const samples = JSON.parse(line.slice("JS_TIMES ".length));
-      row[eng.id] = median(samples);
-      if ((opts.jitStats || opts.jitExplain) && eng.id === "bloodjs" && out.stderr.trim()) {
-        if (opts.jitStats) row.jitStats = out.stderr.trim();
-        if (opts.jitExplain) row.jitExplain = out.stderr.trim();
-      }
-    }
-    if (row.bloodjs != null && row.d8 != null && row.d8 > 0) {
-      row.ratio = row.bloodjs / row.d8;
-    }
-    results.push(row);
+    results.push(measureIterations(suiteKey, w.name, warmups, iterations, scriptPath, engines, opts));
   }
 
-  const bGeo = geomean(results.map((r) => r.bloodjs));
-  const dGeo = geomean(results.map((r) => r.d8));
-  const rGeo = geomean(results.map((r) => r.ratio));
-  const hasD8 = engines.some((e) => e.id === "d8");
-
-  const tableRows = results.map((r) => [
-    r.name,
-    r.bloodjs != null ? fmtNum(r.bloodjs, 2) : "ERR",
-    ...(hasD8 ? [r.d8 != null ? fmtNum(r.d8, 2) : "ERR", fmtRatio(r.ratio)] : []),
-  ]);
-  tableRows.push([
-    "**Geomean**",
-    `**${fmtNum(bGeo, 2)}**`,
-    ...(hasD8 ? [`**${fmtNum(dGeo, 2)}**`, `**${fmtRatio(rGeo)}**`] : []),
-  ]);
-
-  const headers = hasD8
-    ? ["Workload", "BloodJS (ms)", "d8 (ms)", "BloodJS / d8 (lower=faster)"]
-    : ["Workload", "BloodJS (ms)"];
   const hasOverrides = selected.some(
     (w) => (w.warmups != null && w.warmups !== suiteWarmups) || (w.iterations != null && w.iterations !== suiteIterations),
   );
@@ -1262,26 +1279,13 @@ function runJetStreamSuite(suiteKey, title, workloads, defaultWarmups, defaultIt
     opts.warmups == null && opts.iterations == null && hasOverrides
       ? `${suiteWarmups}w + ${suiteIterations}i default`
       : `${suiteWarmups}w + ${suiteIterations}i`;
-  printMarkdownTable(
-    `${title} (median ms/iter, ${iterNote}, lower is better)`,
-    headers,
-    tableRows,
-    new Set([1, 2, 3]),
-  );
-
-  for (const r of results) {
-    if (r.bloodjsError) console.error(`[${suiteKey}] BloodJS error on ${r.name}: ${r.bloodjsError}`);
-    if (r.d8Error) console.error(`[${suiteKey}] d8 error on ${r.name}: ${r.d8Error}`);
-  }
-
-  return {
+  return reportSuite(suiteKey, `${title} (median ms/iter, ${iterNote}, lower is better)`, engines, {
     metric: "ms",
     higherIsBetter: false,
     warmups: suiteWarmups,
     iterations: suiteIterations,
     results,
-    geomean: { bloodjs: bGeo, d8: dGeo, ratio: rGeo },
-  };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1324,6 +1328,7 @@ function runKraken(opts, engines, workDir) {
         if (entry[`${eng.id}Error`]) continue;
         console.error(`[kraken] pass ${pass + 1}/${opts.passes} ${name} (${eng.id})...`);
         const out = runEngine(eng.bin, eng.args, scripts.get(name), opts.timeoutMs);
+        if (eng.id === "bloodjs") captureDiagnostics(entry, opts, out.stderr);
         if (!out.ok) {
           entry[`${eng.id}Error`] = out.error;
           continue;
@@ -1333,83 +1338,39 @@ function runKraken(opts, engines, workDir) {
           entry[`${eng.id}Error`] = "missing KRAKEN_MS output";
           continue;
         }
-        entry[eng.id].push(Number(line.slice("KRAKEN_MS ".length)));
-        if (opts.jitStats && eng.id === "bloodjs" && out.stderr.trim()) {
-          entry.jitStats = out.stderr.trim();
-        }
+        const value = Number(line.slice("KRAKEN_MS ".length));
+        if (Number.isFinite(value) && value > 0) entry[eng.id].push(value);
+        else entry[`${eng.id}Error`] = "invalid KRAKEN_MS output";
       }
     }
   }
 
   const results = selected.map((name) => {
     const e = samplesByName.get(name);
-    const bMs = e.bloodjs.length ? median(e.bloodjs) : null;
-    const dMs = e.d8.length ? median(e.d8) : null;
-    const ratio = bMs != null && dMs != null && dMs > 0 ? bMs / dMs : null;
     return {
       name,
-      bloodjs: bMs,
-      d8: dMs,
-      ratio,
+      bloodjs: e.bloodjs.length === opts.passes ? median(e.bloodjs) : null,
+      d8: e.d8.length === opts.passes ? median(e.d8) : null,
       bloodjsSamples: e.bloodjs,
       d8Samples: e.d8,
       bloodjsError: e.bloodjsError,
       d8Error: e.d8Error,
       ...(e.jitStats ? { jitStats: e.jitStats } : {}),
+      ...(e.jitExplain ? { jitExplain: e.jitExplain } : {}),
     };
   });
 
-  const bGeo = geomean(results.map((r) => r.bloodjs));
-  const dGeo = geomean(results.map((r) => r.d8));
-  const rGeo = geomean(results.map((r) => r.ratio));
-  const bTotal = results.every((r) => r.bloodjs != null)
-    ? results.reduce((s, r) => s + r.bloodjs, 0)
-    : null;
-  const dTotal = results.every((r) => r.d8 != null) ? results.reduce((s, r) => s + r.d8, 0) : null;
-  const totalRatio = bTotal != null && dTotal != null && dTotal > 0 ? bTotal / dTotal : null;
-  const hasD8 = engines.some((e) => e.id === "d8");
-
-  const tableRows = results.map((r) => [
-    r.name,
-    r.bloodjs != null ? fmtNum(r.bloodjs, 2) : "ERR",
-    ...(hasD8 ? [r.d8 != null ? fmtNum(r.d8, 2) : "ERR", fmtRatio(r.ratio)] : []),
-  ]);
-  if (bTotal != null || dTotal != null) {
-    tableRows.push([
-      "**Total**",
-      `**${fmtNum(bTotal, 2)}**`,
-      ...(hasD8 ? [`**${fmtNum(dTotal, 2)}**`, `**${fmtRatio(totalRatio)}**`] : []),
-    ]);
-  }
-  tableRows.push([
-    "**Geomean**",
-    `**${fmtNum(bGeo, 2)}**`,
-    ...(hasD8 ? [`**${fmtNum(dGeo, 2)}**`, `**${fmtRatio(rGeo)}**`] : []),
-  ]);
-
-  const headers = hasD8
-    ? ["Workload", "BloodJS (ms)", "d8 (ms)", "BloodJS / d8 (lower=faster)"]
-    : ["Workload", "BloodJS (ms)"];
-  printMarkdownTable(
-    `Kraken 1.1 (median ms over ${opts.passes} passes, lower is better)`,
-    headers,
-    tableRows,
-    new Set([1, 2, 3]),
-  );
-
-  for (const r of results) {
-    if (r.bloodjsError) console.error(`[kraken] BloodJS error on ${r.name}: ${r.bloodjsError}`);
-    if (r.d8Error) console.error(`[kraken] d8 error on ${r.name}: ${r.d8Error}`);
-  }
-
-  return {
+  const sum = (id) => results.length && results.every((r) => r[id] != null)
+    ? results.reduce((s, r) => s + r[id], 0) : null;
+  const bloodjs = sum("bloodjs");
+  const d8 = sum("d8");
+  return reportSuite("kraken", `Kraken 1.1 (median ms over ${opts.passes} passes, lower is better)`, engines, {
     metric: "ms",
     higherIsBetter: false,
     passes: opts.passes,
     results,
-    total: { bloodjs: bTotal, d8: dTotal, ratio: totalRatio },
-    geomean: { bloodjs: bGeo, d8: dGeo, ratio: rGeo },
-  };
+    total: { bloodjs, d8, ratio: bloodjs && d8 ? bloodjs / d8 : null },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1551,84 +1512,20 @@ function runWebTooling(opts, engines, workDir) {
     const scriptPath = join(workDir, `web-tooling-${name}.js`);
     writeFileSync(scriptPath, scriptSrc);
 
-    const row = {
-      name,
-      warmups,
-      iterations,
-      bloodjs: null,
-      d8: null,
-      bloodjsRunsPerSec: null,
-      d8RunsPerSec: null,
-      ratio: null,
-      bloodjsError: null,
-      d8Error: null,
-    };
-    for (const eng of engines) {
-      console.error(`[web-tooling] ${name} (${eng.id})...`);
-      const out = runEngine(eng.bin, eng.args, scriptPath, opts.timeoutMs);
-      if (!out.ok) {
-        row[`${eng.id}Error`] = out.error;
-        continue;
-      }
-      const line = out.stdout.split("\n").find((l) => l.startsWith("JS_TIMES "));
-      if (!line) {
-        row[`${eng.id}Error`] = "missing JS_TIMES output";
-        continue;
-      }
-      const samples = JSON.parse(line.slice("JS_TIMES ".length));
-      const med = median(samples);
-      row[eng.id] = med;
-      row[`${eng.id}RunsPerSec`] = med > 0 ? 1000 / med : null;
-      if ((opts.jitStats || opts.jitExplain) && eng.id === "bloodjs" && out.stderr.trim()) {
-        if (opts.jitStats) row.jitStats = out.stderr.trim();
-        if (opts.jitExplain) row.jitExplain = out.stderr.trim();
-      }
-    }
-    if (row.bloodjs != null && row.d8 != null && row.d8 > 0) {
-      row.ratio = row.bloodjs / row.d8;
-    }
+    const row = measureIterations("web-tooling", name, warmups, iterations, scriptPath, engines, opts);
+    row.bloodjsRunsPerSec = row.bloodjs > 0 ? 1000 / row.bloodjs : null;
+    row.d8RunsPerSec = row.d8 > 0 ? 1000 / row.d8 : null;
     results.push(row);
   }
 
-  const bGeo = geomean(results.map((r) => r.bloodjs));
-  const dGeo = geomean(results.map((r) => r.d8));
-  const rGeo = geomean(results.map((r) => r.ratio));
-  const hasD8 = engines.some((e) => e.id === "d8");
-
-  const tableRows = results.map((r) => [
-    r.name,
-    r.bloodjs != null ? fmtNum(r.bloodjs, 2) : "ERR",
-    ...(hasD8 ? [r.d8 != null ? fmtNum(r.d8, 2) : "ERR", fmtRatio(r.ratio)] : []),
-  ]);
-  tableRows.push([
-    "**Geomean**",
-    `**${fmtNum(bGeo, 2)}**`,
-    ...(hasD8 ? [`**${fmtNum(dGeo, 2)}**`, `**${fmtRatio(rGeo)}**`] : []),
-  ]);
-
-  const headers = hasD8
-    ? ["Workload", "BloodJS (ms)", "d8 (ms)", "BloodJS / d8 (lower=faster)"]
-    : ["Workload", "BloodJS (ms)"];
-  printMarkdownTable(
-    `V8 Web Tooling Benchmark (median ms/iter, ${warmups}w + ${iterations}i, lower is better)`,
-    headers,
-    tableRows,
-    new Set([1, 2, 3]),
-  );
-
-  for (const r of results) {
-    if (r.bloodjsError) console.error(`[web-tooling] BloodJS error on ${r.name}: ${r.bloodjsError}`);
-    if (r.d8Error) console.error(`[web-tooling] d8 error on ${r.name}: ${r.d8Error}`);
-  }
-
-  return {
+  const title = `V8 Web Tooling Benchmark (median ms/iter, ${warmups}w + ${iterations}i, lower is better)`;
+  return reportSuite("web-tooling", title, engines, {
     metric: "ms",
     higherIsBetter: false,
     warmups,
     iterations,
     results,
-    geomean: { bloodjs: bGeo, d8: dGeo, ratio: rGeo },
-  };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1784,80 +1681,17 @@ function runReactApps(opts, engines, workDir) {
     const scriptPath = join(workDir, `react-apps-${w.name}.js`);
     writeFileSync(scriptPath, scriptSrc);
 
-    const row = {
-      name: w.name,
-      warmups,
-      iterations,
-      bloodjs: null,
-      d8: null,
-      ratio: null,
-      bloodjsError: null,
-      d8Error: null,
-    };
-    for (const eng of engines) {
-      console.error(`[react-apps] ${w.name} (${eng.id})...`);
-      const out = runEngine(eng.bin, eng.args, scriptPath, opts.timeoutMs);
-      if (!out.ok) {
-        row[`${eng.id}Error`] = out.error;
-        continue;
-      }
-      const line = out.stdout.split("\n").find((l) => l.startsWith("JS_TIMES "));
-      if (!line) {
-        row[`${eng.id}Error`] = "missing JS_TIMES output";
-        continue;
-      }
-      const samples = JSON.parse(line.slice("JS_TIMES ".length));
-      row[eng.id] = median(samples);
-      if ((opts.jitStats || opts.jitExplain) && eng.id === "bloodjs" && out.stderr.trim()) {
-        if (opts.jitStats) row.jitStats = out.stderr.trim();
-        if (opts.jitExplain) row.jitExplain = out.stderr.trim();
-      }
-    }
-    if (row.bloodjs != null && row.d8 != null && row.d8 > 0) {
-      row.ratio = row.bloodjs / row.d8;
-    }
-    results.push(row);
+    results.push(measureIterations("react-apps", w.name, warmups, iterations, scriptPath, engines, opts));
   }
 
-  const bGeo = geomean(results.map((r) => r.bloodjs));
-  const dGeo = geomean(results.map((r) => r.d8));
-  const rGeo = geomean(results.map((r) => r.ratio));
-  const hasD8 = engines.some((e) => e.id === "d8");
-
-  const tableRows = results.map((r) => [
-    r.name,
-    r.bloodjs != null ? fmtNum(r.bloodjs, 2) : "ERR",
-    ...(hasD8 ? [r.d8 != null ? fmtNum(r.d8, 2) : "ERR", fmtRatio(r.ratio)] : []),
-  ]);
-  tableRows.push([
-    "**Geomean**",
-    `**${fmtNum(bGeo, 2)}**`,
-    ...(hasD8 ? [`**${fmtNum(dGeo, 2)}**`, `**${fmtRatio(rGeo)}**`] : []),
-  ]);
-
-  const headers = hasD8
-    ? ["Workload", "BloodJS (ms)", "d8 (ms)", "BloodJS / d8 (lower=faster)"]
-    : ["Workload", "BloodJS (ms)"];
-  printMarkdownTable(
-    `React & JS App Frameworks (median ms/iter, ${warmups}w + ${iterations}i, lower is better)`,
-    headers,
-    tableRows,
-    new Set([1, 2, 3]),
-  );
-
-  for (const r of results) {
-    if (r.bloodjsError) console.error(`[react-apps] BloodJS error on ${r.name}: ${r.bloodjsError}`);
-    if (r.d8Error) console.error(`[react-apps] d8 error on ${r.name}: ${r.d8Error}`);
-  }
-
-  return {
+  const title = `React & JS App Frameworks (median ms/iter, ${warmups}w + ${iterations}i, lower is better)`;
+  return reportSuite("react-apps", title, engines, {
     metric: "ms",
     higherIsBetter: false,
     warmups,
     iterations,
     results,
-    geomean: { bloodjs: bGeo, d8: dGeo, ratio: rGeo },
-  };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1895,7 +1729,9 @@ const workDir = mkdtempSync(join(tmpdir(), "bloodjs-std-bench-"));
 const summary = {
   timestamp: new Date().toISOString(),
   platform: `${process.platform}-${process.arch}`,
-  bloodjsFlags: BLOODJS_FLAGS,
+  node: process.version,
+  bloodjsFlags: engines[0].args,
+  smoke: opts.smoke,
   d8: d8Info.version ? { version: d8Info.version } : null,
   revisions: revs,
   suites: {},
@@ -1960,19 +1796,14 @@ if (opts.jsonOut) {
   console.error(`[json] Wrote ${opts.jsonOut}`);
 }
 
-if (opts.smoke) {
-  let total = 0;
-  let failed = 0;
-  for (const suiteData of Object.values(summary.suites)) {
-    for (const r of suiteData.results) {
-      total++;
-      if (r.bloodjsError || r.bloodjs == null) failed++;
-    }
-  }
-  if (failed > 0) {
-    console.error(`\n[smoke] FAIL: ${failed}/${total} workloads failed`);
-    process.exitCode = 1;
-  } else {
-    console.log(`\n[smoke] PASS: ${total}/${total} workloads passed`);
-  }
+const selected = Object.values(summary.suites);
+const total = selected.reduce((n, s) => n + s.results.length, 0);
+const complete = selected.reduce((n, s) => n + s.geomean.count, 0);
+const mode = opts.smoke ? "smoke" : "bench";
+if (!total || complete !== total) {
+  const reason = total ? `${total - complete}/${total} workloads failed` : "no matching workloads";
+  console.error(`\n[${mode}] FAIL: ${reason}`);
+  process.exitCode = 1;
+} else {
+  console.log(`\n[${mode}] PASS: ${complete}/${total} workloads passed`);
 }
