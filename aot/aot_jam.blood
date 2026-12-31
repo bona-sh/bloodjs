@@ -1,0 +1,518 @@
+namespace bloodjs
+
+// Unroll-and-jam an outer counted loop by 4 when it accumulates row-local values in an inner loop and writes
+// them to arrays that the loop never reads. Each of the 4 rows keeps its own floating-point addition order, so
+// the bits match JavaScript while exposing 4 independent lanes (e.g. AVX2 `vdivpd`/`vaddpd`).
+//
+// Soundness relies on:
+// - `R` (arrays read in the outer loop) and `W` (arrays written in the suffix) being disjoint; in `aot_dense`
+//   and `aot_helper`, distinct array bindings never alias.
+// - The inner loop header being independent of the outer counter `iv` and all row-local variables.
+// - No control flow, array writes, or impure calls in the prefix, inner body, or suffix.
+// - Every row-local variable written in the inner body or suffix being unconditionally initialized in the prefix.
+
+priv const JAM_LANES: u64 = 4
+priv const JAM_SAFE_INT: i64 = 9007199254740988i64
+
+priv struct JamPlan {
+    iv: u64
+    limit: u32
+    limit_whole: bool
+    prefix: Vec<u32>
+    inner_init: u32
+    inner_cond: u32
+    inner_update: u32
+    inner_body: u32
+    suffix: Vec<u32>
+    locals: Vec<u64>
+}
+
+priv fn jam_var(g: ScalarEmitter, b: u64) -> str {
+    if g.jam_locals.contains(b) { "jam_${b}_${g.jam_lane}" } else { "v$b" }
+}
+
+priv fn jam_read_whole(g: ScalarEmitter, b: u64) -> str {
+    if b == g.jam_iv { "(v$b.wrapping_add(${g.jam_lane}i64))" } else { jam_var(g, b) }
+}
+
+priv fn jam_step_one(ast: Ast, facts: AotScan, update: u32, iv: u64) -> bool {
+    if update == NO_NODE { return false }
+    match ast.exprs[update.to_u64()] {
+        .Update { is_inc: true, arg, .. } => facts.uses.lookup(arg) == .Some(iv),
+        .Assign { op: .AddAssign, left, right } =>
+            facts.uses.lookup(left) == .Some(iv) && flow_literal(ast, right) == .Some(1.0),
+        .Assign { op: .Assign, left, right } if facts.uses.lookup(left) == .Some(iv) => {
+            if ast.exprs[right.to_u64()] is .Binary { op: .Add, left: a, right: b } {
+                (facts.uses.lookup(a) == .Some(iv) && flow_literal(ast, b) == .Some(1.0))
+                    || (facts.uses.lookup(b) == .Some(iv) && flow_literal(ast, a) == .Some(1.0))
+            } else { false }
+        },
+        _ => false,
+    }
+}
+
+priv fn jam_scalar_local(g: ScalarEmitter, facts: AotScan, b: u64) -> bool {
+    !facts.bindings[b].captured && !g.counters.contains(b) && !g.dense.mod_counters.contains(b)
+        && !g.dense.lengths.contains(b) && !g.dense.params.contains(b) && !g.records.contains(b)
+        && !g.dense.grids.contains(b)
+}
+
+priv fn jam_pure_callee(g: ScalarEmitter, ast: Ast, facts: AotScan, f: u64, depth: u64) -> bool {
+    if depth > 8 || f >= facts.functions.len() { return false }
+    if f < g.dense.formals.len() {
+        for p in g.dense.formals[f] {
+            if g.dense.params.contains(p) { return false }
+        }
+    }
+    let body = facts.functions[f].body
+    if body == NO_NODE { return false }
+    let todo: Vec<Part> = [own_stmt(body)]
+    while todo.try_pop() is .Some(at) {
+        if at.is_stmt {
+            match ast.stmts[at.id.to_u64()] {
+                .Block { .. } | .Empty | .ExprStmt { .. } | .Return { .. } | .VarDecl { .. } | .If { .. } => {},
+                _ => return false,
+            }
+        } else {
+            if g.dense.targets.contains(at.id) || g.dense.appends.contains(at.id) { return false }
+            match ast.exprs[at.id.to_u64()] {
+                .ArrayLit { .. } | .ObjectLit { .. } | .Index { .. } => return false,
+                .Call { .. } => {
+                    if helper_math_unbound(ast, facts, at.id).is_some() {
+                        // pure Math helper
+                    } else if g.calls.lookup(at.id) is .Some(callee) {
+                        if !jam_pure_callee(g, ast, facts, callee, depth + 1) { return false }
+                    } else {
+                        return false
+                    }
+                },
+                _ => {},
+            }
+        }
+        push_below(ast, at, mut todo)
+    }
+    true
+}
+
+priv fn jam_check_expr(
+    g: ScalarEmitter, ast: Ast, facts: AotScan, root: u32,
+    allowed_writes: Set<u64>, allow_array_writes: bool,
+    forbid_reads: Set<u64>,
+    mut reads: Set<u64>, mut writes: Set<u64>,
+) -> bool {
+    if root == NO_NODE { return true }
+    let todo: Vec<Part> = [own_expr(root)]
+    while todo.try_pop() is .Some(at) {
+        if at.is_stmt { return false }
+        let id = at.id
+        if g.dense.appends.contains(id) { return false }
+        match ast.exprs[id.to_u64()] {
+            .Ident { .. } => {
+                if facts.uses.lookup(id) is .Some(b) && forbid_reads.contains(b) { return false }
+            },
+            .Index { .. } => {
+                let .Some(arr) = g.dense.accesses.lookup(id) else { return false }
+                if g.dense.targets.contains(id) {
+                    if !allow_array_writes { return false }
+                    let _ = writes.insert(arr)
+                } else {
+                    let _ = reads.insert(arr)
+                }
+            },
+            .Member { prop: "length", optional: false, .. } => {
+                if g.dense.accesses.lookup(id) is .Some(arr) { let _ = reads.insert(arr) }
+            },
+            .Assign { op, left, .. } => {
+                if ast.exprs[left.to_u64()] is .Index { .. } {
+                    let .Some(arr) = g.dense.accesses.lookup(left) else { return false }
+                    if !allow_array_writes { return false }
+                    let _ = writes.insert(arr)
+                    if op != .Assign { let _ = reads.insert(arr) }
+                } else if facts.uses.lookup(left) is .Some(b) {
+                    if !allowed_writes.contains(b) { return false }
+                } else {
+                    return false
+                }
+            },
+            .Update { arg, .. } => {
+                if ast.exprs[arg.to_u64()] is .Index { .. } {
+                    let .Some(arr) = g.dense.accesses.lookup(arg) else { return false }
+                    if !allow_array_writes { return false }
+                    let _ = writes.insert(arr)
+                    let _ = reads.insert(arr)
+                } else if facts.uses.lookup(arg) is .Some(b) {
+                    if !allowed_writes.contains(b) { return false }
+                } else {
+                    return false
+                }
+            },
+            .Call { .. } => {
+                if helper_math_unbound(ast, facts, id).is_some() {
+                    // pure Math helper
+                } else if g.calls.lookup(id) is .Some(callee) {
+                    if !jam_pure_callee(g, ast, facts, callee, 0) { return false }
+                } else {
+                    return false
+                }
+            },
+            .ArrayLit { .. } | .ObjectLit { .. } => return false,
+            _ => {},
+        }
+        push_below(ast, at, mut todo)
+    }
+    true
+}
+
+priv fn jam_check_stmt_list(
+    g: ScalarEmitter, ast: Ast, facts: AotScan, stmts: [u32],
+    mut allowed_writes: Set<u64>, allow_array_writes: bool,
+    forbid_reads: Set<u64>,
+    mut reads: Set<u64>, mut writes: Set<u64>,
+) -> bool {
+    for sid in stmts {
+        match ast.stmts[sid.to_u64()] {
+            .Empty => {},
+            .Block { stmts: inner } => {
+                if !jam_check_stmt_list(g, ast, facts, inner, mut allowed_writes, allow_array_writes, forbid_reads, mut reads, mut writes) {
+                    return false
+                }
+            },
+            .ExprStmt { expr } => {
+                if !jam_check_expr(g, ast, facts, expr, allowed_writes, allow_array_writes, forbid_reads, mut reads, mut writes) {
+                    return false
+                }
+            },
+            .VarDecl { kind, items, .. } => {
+                if kind == .Var { return false }
+                let .Some(ids) = facts.declarations.get_view(sid) else { return false }
+                for i in 0..items.len() {
+                    if items[i].init == NO_NODE { return false }
+                    if !jam_check_expr(g, ast, facts, items[i].init, allowed_writes, allow_array_writes, forbid_reads, mut reads, mut writes) {
+                        return false
+                    }
+                    if !jam_scalar_local(g, facts, ids[i]) { return false }
+                    let _ = allowed_writes.insert(ids[i])
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn jam_collect_expr_writes(ast: Ast, facts: AotScan, root: u32, mut out: Set<u64>) -> bool {
+    if root == NO_NODE { return true }
+    let todo: Vec<Part> = [own_expr(root)]
+    while todo.try_pop() is .Some(at) {
+        if at.is_stmt { return false }
+        match ast.exprs[at.id.to_u64()] {
+            .Assign { left, .. } => {
+                let .Some(b) = facts.uses.lookup(left) else { return false }
+                let _ = out.insert(b)
+            },
+            .Update { arg, .. } => {
+                let .Some(b) = facts.uses.lookup(arg) else { return false }
+                let _ = out.insert(b)
+            },
+            _ => {},
+        }
+        push_below(ast, at, mut todo)
+    }
+    true
+}
+
+priv fn jam_plan(g: ScalarEmitter, ast: Ast, facts: AotScan, cond: u32, update: u32, body: u32) -> Option<JamPlan> {
+    if !phase_plain(g) || g.jam_iv != std.u64.MAX || cond == NO_NODE || update == NO_NODE || body == NO_NODE { return .None }
+    let .Binary { op: .Lt, left, right: limit } = ast.exprs[cond.to_u64()] else { return .None }
+    let .Some(iv) = facts.uses.lookup(left) else { return .None }
+    if !g.dense.whole.vars.contains(iv) || !g.ready.contains(iv) || !jam_scalar_local(g, facts, iv) { return .None }
+    if !jam_step_one(ast, facts, update, iv) { return .None }
+
+    let limit_binding = std.u64.MAX
+    let reads: Set<u64> = Set.new()
+    if flow_literal(ast, limit).is_some() {
+        // numeric literal limit
+    } else if ast.exprs[limit.to_u64()] is .Ident { .. } {
+        let .Some(lb) = facts.uses.lookup(limit) else { return .None }
+        if lb == iv || !g.ready.contains(lb) || g.counters.contains(lb) || g.dense.mod_counters.contains(lb)
+            || g.dense.lengths.contains(lb) || g.dense.params.contains(lb) || g.records.contains(lb)
+            || g.dense.grids.contains(lb) { return .None }
+        limit_binding = lb
+    } else if ast.exprs[limit.to_u64()] is .Member { prop: "length", optional: false, .. }
+        && g.dense.accesses.lookup(limit) is .Some(arr) {
+        let _ = reads.insert(arr)
+    } else {
+        return .None
+    }
+
+    let .Block { stmts } = ast.stmts[body.to_u64()] else { return .None }
+    let prefix: Vec<u32> = []
+    let suffix: Vec<u32> = []
+    let inner_init = NO_NODE
+    let inner_cond = NO_NODE
+    let inner_update = NO_NODE
+    let inner_body = NO_NODE
+    let found_inner = false
+    for sid in stmts {
+        if ast.stmts[sid.to_u64()] is .For { init_stmt, cond: jc, update: ju, body: jb } {
+            if found_inner || init_stmt == NO_NODE || jc == NO_NODE { return .None }
+            found_inner = true
+            inner_init = init_stmt
+            inner_cond = jc
+            inner_update = ju
+            inner_body = jb
+        } else if !found_inner {
+            prefix.push(sid)
+        } else {
+            suffix.push(sid)
+        }
+    }
+    if !found_inner || suffix.is_empty() { return .None }
+
+    // First collect all prefix targets and all inner-header writes so we can reject
+    // any loop-carried read (read before write in prefix, prefix reading j_writes,
+    // or inner_init reading j_writes before initializing it).
+    let locals: Vec<u64> = []
+    let local_set: Set<u64> = Set.new()
+    for sid in prefix {
+        match ast.stmts[sid.to_u64()] {
+            .Empty => {},
+            .VarDecl { items, .. } => {
+                let .Some(ids) = facts.declarations.get_view(sid) else { return .None }
+                for i in 0..items.len() {
+                    if items[i].init == NO_NODE { return .None }
+                    let b = ids[i]
+                    if b == iv || b == limit_binding || !jam_scalar_local(g, facts, b) { return .None }
+                    if local_set.insert(b) { locals.push(b) }
+                }
+            },
+            .ExprStmt { expr } => {
+                let .Assign { op: .Assign, left: lhs, .. } = ast.exprs[expr.to_u64()] else { return .None }
+                let .Some(b) = facts.uses.lookup(lhs) else { return .None }
+                if b == iv || b == limit_binding || !jam_scalar_local(g, facts, b) { return .None }
+                if local_set.insert(b) { locals.push(b) }
+            },
+            _ => return .None,
+        }
+    }
+    if locals.is_empty() { return .None }
+
+    let j_writes: Set<u64> = Set.new()
+    match ast.stmts[inner_init.to_u64()] {
+        .VarDecl { items, .. } => {
+            let .Some(ids) = facts.declarations.get_view(inner_init) else { return .None }
+            for i in 0..items.len() {
+                if items[i].init == NO_NODE { return .None }
+                let b = ids[i]
+                if b == iv || b == limit_binding || local_set.contains(b) || !jam_scalar_local(g, facts, b) { return .None }
+                let _ = j_writes.insert(b)
+            }
+        },
+        .ExprStmt { expr } => {
+            let .Assign { op: .Assign, left: lhs, .. } = ast.exprs[expr.to_u64()] else { return .None }
+            let .Some(b) = facts.uses.lookup(lhs) else { return .None }
+            if b == iv || b == limit_binding || local_set.contains(b) || !jam_scalar_local(g, facts, b) { return .None }
+            let _ = j_writes.insert(b)
+        },
+        _ => return .None,
+    }
+    if !jam_collect_expr_writes(ast, facts, inner_cond, mut j_writes) { return .None }
+    if !jam_collect_expr_writes(ast, facts, inner_update, mut j_writes) { return .None }
+    for b in j_writes.items_view() {
+        if b == iv || b == limit_binding || local_set.contains(b) || !jam_scalar_local(g, facts, b) { return .None }
+    }
+
+    // Validate prefix RHS expressions: forbid reading any uninitialized prefix local or any j_writes binding.
+    let writes: Set<u64> = Set.new()
+    let no_forbid: Set<u64> = Set.new()
+    let prefix_forbid = local_set.clone()
+    for b in j_writes.items_view() { let _ = prefix_forbid.insert(b) }
+    let prefix_written: Set<u64> = Set.new()
+    for sid in prefix {
+        match ast.stmts[sid.to_u64()] {
+            .Empty => {},
+            .VarDecl { items, .. } => {
+                let .Some(ids) = facts.declarations.get_view(sid) else { return .None }
+                for i in 0..items.len() {
+                    if !jam_check_expr(g, ast, facts, items[i].init, prefix_written, false, prefix_forbid, mut reads, mut writes) {
+                        return .None
+                    }
+                    let _ = prefix_forbid.remove(ids[i])
+                    let _ = prefix_written.insert(ids[i])
+                }
+            },
+            .ExprStmt { expr } => {
+                let .Assign { op: .Assign, left: lhs, right: rhs } = ast.exprs[expr.to_u64()] else { return .None }
+                let .Some(b) = facts.uses.lookup(lhs) else { return .None }
+                if !jam_check_expr(g, ast, facts, rhs, prefix_written, false, prefix_forbid, mut reads, mut writes) {
+                    return .None
+                }
+                let _ = prefix_forbid.remove(b)
+                let _ = prefix_written.insert(b)
+            },
+            _ => return .None,
+        }
+    }
+
+    // Inner loop header: inner_init must initialize every binding in j_writes without reading
+    // iv, any row-local, or any not-yet-initialized j_writes binding.
+    let header_forbid = local_set.clone()
+    let _ = header_forbid.insert(iv)
+    let j_init_forbid = header_forbid.clone()
+    for b in j_writes.items_view() { let _ = j_init_forbid.insert(b) }
+    let j_uninit = j_writes.clone()
+    let no_writes: Set<u64> = Set.new()
+    match ast.stmts[inner_init.to_u64()] {
+        .VarDecl { items, .. } => {
+            let .Some(ids) = facts.declarations.get_view(inner_init) else { return .None }
+            for i in 0..items.len() {
+                if !jam_check_expr(g, ast, facts, items[i].init, no_writes, false, j_init_forbid, mut reads, mut writes) {
+                    return .None
+                }
+                let _ = j_init_forbid.remove(ids[i])
+                let _ = j_uninit.remove(ids[i])
+            }
+        },
+        .ExprStmt { expr } => {
+            let .Assign { op: .Assign, left: lhs, right: rhs } = ast.exprs[expr.to_u64()] else { return .None }
+            let .Some(b) = facts.uses.lookup(lhs) else { return .None }
+            if !jam_check_expr(g, ast, facts, rhs, no_writes, false, j_init_forbid, mut reads, mut writes) {
+                return .None
+            }
+            let _ = j_init_forbid.remove(b)
+            let _ = j_uninit.remove(b)
+        },
+        _ => return .None,
+    }
+    if !j_uninit.is_empty() { return .None }
+    if !jam_check_expr(g, ast, facts, inner_cond, j_writes, false, header_forbid, mut reads, mut writes) { return .None }
+    if !jam_check_expr(g, ast, facts, inner_update, j_writes, false, header_forbid, mut reads, mut writes) { return .None }
+
+    // Inner loop body: writes only row-locals (or block-scoped let/const), reads arrays in `reads`.
+    let inner_allowed = local_set.clone()
+    if !jam_check_stmt_list(g, ast, facts, [inner_body], mut inner_allowed, false, no_forbid, mut reads, mut writes) {
+        return .None
+    }
+
+    // Suffix: writes arrays in `writes` and/or row-locals.
+    let suffix_allowed = local_set.clone()
+    if !jam_check_stmt_list(g, ast, facts, suffix, mut suffix_allowed, true, no_forbid, mut reads, mut writes) {
+        return .None
+    }
+
+    if writes.is_empty() { return .None }
+    for arr in writes.items_view() {
+        if reads.contains(arr) { return .None }
+    }
+
+    .Some(JamPlan {
+        iv,
+        limit,
+        limit_whole: g.dense.whole.exprs.contains(limit),
+        prefix,
+        inner_init,
+        inner_cond,
+        inner_update,
+        inner_body,
+        suffix,
+        locals,
+    })
+}
+
+priv fn jam_emit(mut g: ScalarEmitter, ast: Ast, facts: AotScan, plan: JamPlan, depth: u64) fails { JsError } {
+    let saved_ready = g.ready.clone()
+    let saved_open = g.open.clone()
+    let iv = plan.iv
+
+    g.source.push("    while true {\n")
+    if plan.limit_whole {
+        let lim = whole_expr(mut g, ast, facts, plan.limit, 0)?
+        g.source.push("    if !(v$iv >= -${JAM_SAFE_INT}i64 && v$iv <= ${JAM_SAFE_INT}i64 && v$iv.wrapping_add(3i64) < $lim) { break }\n")
+    } else {
+        let lim = scalar_expr(mut g, ast, facts, plan.limit, 0)?
+        g.source.push("    if !(v$iv >= -${JAM_SAFE_INT}i64 && v$iv <= ${JAM_SAFE_INT}i64 && v$iv.wrapping_add(3i64).to_f64() < $lim) { break }\n")
+    }
+
+    for b in plan.locals {
+        let is_whole = g.dense.whole.vars.contains(b)
+        let ty = if is_whole { "i64" } else { "f64" }
+        let zero = if is_whole { "0i64" } else { "0.0" }
+        for lane in 0..JAM_LANES {
+            g.source.push("    let jam_${b}_${lane}: $ty = $zero\n")
+        }
+    }
+
+    g.jam_iv = iv
+    g.jam_locals.clear()
+    for b in plan.locals { let _ = g.jam_locals.insert(b) }
+
+    let after_prefix_ready = saved_ready.clone()
+    let after_prefix_open = saved_open.clone()
+    for lane in 0..JAM_LANES {
+        g.jam_lane = lane
+        g.ready = saved_ready.clone()
+        g.open = saved_open.clone()
+        g.source.push("    {\n")
+        let _ = flow_block(mut g, ast, facts, plan.prefix, depth + 1)?
+        g.source.push("    }\n")
+        if lane == 0 {
+            after_prefix_ready = g.ready.clone()
+            after_prefix_open = g.open.clone()
+        }
+    }
+
+    // Inner loop header runs once per 4-row chunk.
+    g.jam_iv = std.u64.MAX
+    g.ready = after_prefix_ready.clone()
+    g.open = after_prefix_open.clone()
+    if plan.inner_init != NO_NODE {
+        let _ = flow_statement(mut g, ast, facts, plan.inner_init, depth + 1)?
+    }
+    let inner_ready = g.ready.clone()
+    let inner_open = g.open.clone()
+    g.source.push("    while true {\n")
+    let holds = flow_condition(mut g, ast, facts, plan.inner_cond, 0)?
+    g.source.push("    if !$holds { break }\n")
+    let body_ready = g.ready.clone()
+    let body_open = g.open.clone()
+
+    g.jam_iv = iv
+    for lane in 0..JAM_LANES {
+        g.jam_lane = lane
+        g.ready = body_ready.clone()
+        g.open = body_open.clone()
+        g.source.push("    {\n")
+        let _ = flow_statement(mut g, ast, facts, plan.inner_body, depth + 2)?
+        g.source.push("    }\n")
+    }
+    g.jam_iv = std.u64.MAX
+    g.ready = body_ready.clone()
+    g.open = body_open.clone()
+    if plan.inner_update != NO_NODE {
+        flow_effect(mut g, ast, facts, plan.inner_update, 0)?
+    }
+    g.source.push("    }\n")
+
+    // Suffix runs in lane order so stores to `writes` observe JS order.
+    g.jam_iv = iv
+    for lane in 0..JAM_LANES {
+        g.jam_lane = lane
+        g.ready = inner_ready.clone()
+        g.open = inner_open.clone()
+        g.source.push("    {\n")
+        let _ = flow_block(mut g, ast, facts, plan.suffix, depth + 1)?
+        g.source.push("    }\n")
+    }
+    g.jam_iv = std.u64.MAX
+    g.jam_locals.clear()
+
+    // Hoisted `var` row-locals keep the value from the last lane of the chunk.
+    for b in plan.locals {
+        if saved_open.contains(b) { g.source.push("    v$b = jam_${b}_3\n") }
+    }
+    g.source.push("    v$iv = v$iv.wrapping_add(4i64)\n")
+    g.source.push("    }\n")
+
+    g.ready = move saved_ready
+    g.open = move saved_open
+}
