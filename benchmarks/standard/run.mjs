@@ -572,14 +572,12 @@ BenchmarkSuite.config.doDeterministic = ${opts.smoke ? "false" : "undefined"};
 ${
   opts.smoke
     ? `
-BenchmarkSuite.prototype.RunSingleBenchmark = function(benchmark, data) {
+BenchmarkSuite.prototype.RunSingleBenchmark = function(benchmark) {
   var t0 = Date.now();
   benchmark.run();
   var elapsed = Math.max(1, Date.now() - t0);
-  if (data == null) {
-    return { runs: 1, elapsed: elapsed };
-  }
-  this.NotifyStep(new BenchmarkResult(benchmark, elapsed * 1000, 0));
+  var rms = benchmark.rmsResult != null ? benchmark.rmsResult() : 0;
+  this.NotifyStep(new BenchmarkResult(benchmark, elapsed * 1000, rms));
   return null;
 };
 `

@@ -46,6 +46,14 @@ node benchmarks/standard/run.mjs --suite all --smoke
 
 External repositories and npm bundles are cached under `.cache/standard-benchmarks/` (gitignored).
 
+### Reading a run
+
+**100% means the same speed as V8.** For Octane, divide the BloodJS score by the d8 score and multiply by 100. For elapsed time, divide d8 time by BloodJS time and multiply by 100. For example, 20 ms in BloodJS and 10 ms in d8 gives 50%. The JSON `speedPercent` field uses this convention. The original `ratio` field always holds the raw BloodJS value divided by the d8 value.
+
+Each geometric mean includes only workloads with valid results on both engines. Its `count` and the number of `results` give the coverage. In a BloodJS-only run, the mean includes all successful BloodJS results and both comparison fields are `null`. A partial mean describes only the completed subset. Compare revisions over the same workloads with matching settings and hardware. Kraken requires every pass for each workload and reports a complete total only when all workloads finish.
+
+The runner saves the requested JSON before exiting with status 1 for missing scores, invalid samples, failed processes, timeouts or an empty selection. Individual rows retain error messages, timing samples and any requested JIT diagnostics. Use `--smoke` for correctness checks and run without diagnostics for timing.
+
 ### Options
 
 - `--suite octane|sunspider|ares6|kraken|jetstream-js|web-tooling|react-apps|all` — suite(s) to run (comma-separated supported; default `all`)

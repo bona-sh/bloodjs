@@ -7,7 +7,7 @@ import { test } from "node:test";
 
 // Exercise the public CLI offline. The fake engines implement only the result
 // protocol; no network, real benchmark checkout or particular CPU is required.
-function run(t, args, engine) {
+function run(t, args, engine, octaneBase = "") {
   const dir = mkdtempSync(join(tmpdir(), "bloodjs-std-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const runner = join(dir, "benchmarks/standard/run.mjs");
@@ -15,7 +15,7 @@ function run(t, args, engine) {
   copyFileSync(new URL("./run.mjs", import.meta.url), runner);
   const cache = join(dir, ".cache/standard-benchmarks");
   for (const [file, content = ""] of [
-    ["octane/base.js"], ["octane/splay.js"],
+    ["octane/base.js", octaneBase], ["octane/splay.js"],
     ["kraken/kraken-1.1/LIST", "fast\nslow\n"],
     ["kraken/kraken-1.1/fast-data.js"], ["kraken/kraken-1.1/fast.js"],
     ["kraken/kraken-1.1/slow-data.js"], ["kraken/kraken-1.1/slow.js"],
@@ -52,6 +52,30 @@ test("Octane reports speed from scores and retains explanations for both subtest
   assert.deepEqual(results.map((x) => x.speedPercent), [200, 50]);
   assert.equal(geomean.speedPercent, 100);
   for (const row of results) assert.equal(row.jitExplain, "diagnostic for Splay");
+});
+
+test("Octane smoke runs each benchmark once and records its latency result", (t) => {
+  const r = run(t, ["--suite", "octane", "--filter", "splay", "--smoke"],
+    `require(file);`, `
+    function BenchmarkResult(benchmark, usec, latency) { this.latency = latency; }
+    function BenchmarkSuite() {}
+    BenchmarkSuite.config = {};
+    BenchmarkSuite.RunSuites = function (runner) {
+      let runs = 0;
+      const benchmark = { run() { ++runs; }, rmsResult() { return 42; } };
+      const suite = new BenchmarkSuite();
+      suite.NotifyStep = function (result) {
+        runner.NotifyResult("Splay", 100);
+        // Octane omits the second score if a benchmark reported zero latency.
+        if (result.latency) runner.NotifyResult("SplayLatency", result.latency);
+      };
+      let data;
+      do { data = suite.RunSingleBenchmark(benchmark, data); } while (data);
+      if (runs !== 1) throw Error("expected one iteration, got " + runs);
+    };
+  `);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.suites.octane.results.map(row => row.bloodjs), [100, 42]);
 });
 
 test("elapsed times invert for speed and incomplete passes never enter either mean", (t) => {
