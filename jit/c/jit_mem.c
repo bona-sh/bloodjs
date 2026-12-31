@@ -1134,7 +1134,7 @@ static uint64_t bjs_jit_compare(uint64_t state, uint64_t a, uint64_t b, uint64_t
         if (bx) y = (int32_t)b;
         else memcpy(&y, &b, sizeof y);
         // Signed zeros compare equal, and all three tests reject NaN.
-        int yes = mode == 0 ? x == y : mode == 1 ? x < y : x <= y;
+        int yes = (mode == 0 || mode == 3) ? x == y : mode == 1 ? x < y : x <= y;
         return yes ? BJS_VAL_TRUE : BJS_VAL_FALSE;
     }
     if ((a >> 32) == (BJS_TAG_STR >> 32) && (b >> 32) == (BJS_TAG_STR >> 32)) {
@@ -1144,10 +1144,21 @@ static uint64_t bjs_jit_compare(uint64_t state, uint64_t a, uint64_t b, uint64_t
             ((uint64_t *)(uintptr_t)state)[BJS_ST_TAV] = 0;
             return BJS_VAL_TDZ;
         }
-        int yes = mode == 0 ? cmp == 0 : mode == 1 ? cmp < 0 : cmp <= 0;
+        int yes = (mode == 0 || mode == 3) ? cmp == 0 : mode == 1 ? cmp < 0 : cmp <= 0;
         return yes ? BJS_VAL_TRUE : BJS_VAL_FALSE;
     }
-    if (mode != 0) return BJS_VAL_TDZ;
+    if (mode == 3) {
+        int a_nullish = (a & ~1ULL) == BJS_TAG_PRIM;
+        int b_nullish = (b & ~1ULL) == BJS_TAG_PRIM;
+        if (a_nullish || b_nullish) return (a_nullish && b_nullish) ? BJS_VAL_TRUE : BJS_VAL_FALSE;
+        return BJS_VAL_TDZ;
+    }
+    if (mode != 0) {
+        if ((a == BJS_VAL_UNDEFINED && b < BJS_TAG_OBJ) || (b == BJS_VAL_UNDEFINED && a < BJS_TAG_OBJ)) {
+            return BJS_VAL_FALSE;
+        }
+        return BJS_VAL_TDZ;
+    }
     if (a == b) return BJS_VAL_TRUE;
     if (a >= BJS_TAG_BIG && b >= BJS_TAG_BIG) return BJS_VAL_TDZ;
     return BJS_VAL_FALSE;
@@ -2008,12 +2019,16 @@ uint64_t bjs_jit_job_new(const uint64_t *words, size_t n) {
     pthread_mutex_lock(&jobs_lock);
     if (jobs_thread == 0) {
         pthread_attr_t how;
-        pthread_t t;
         pthread_attr_init(&how);
         pthread_attr_setstacksize(&how, 8 << 20);
         pthread_attr_setdetachstate(&how, PTHREAD_CREATE_DETACHED);
-        jobs_thread = pthread_create(&t, &how, jobs_run, NULL) == 0 ? 1 : 2;
+        int started = 0;
+        for (int ti = 0; ti < 4; ti++) {
+            pthread_t t;
+            if (pthread_create(&t, &how, jobs_run, NULL) == 0) started++;
+        }
         pthread_attr_destroy(&how);
+        jobs_thread = started > 0 ? 1 : 2;
     }
     j->alone = jobs_thread != 1;
     if (!j->alone) {
