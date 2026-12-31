@@ -37,7 +37,12 @@ struct BaselineX64 {
     uses_pools: bool
     uses_typeof: bool
     uses_closures: bool
+    direct_leaf: bool
+    direct_entry_off: u32
+    reg_entry_off: u32
+    has_backedge: bool
     global_epoch: u64
+    layout_epoch: u64
     pool_ids: Vec<u64>
     global_slots: Vec<(u32, u32)>
 }
@@ -115,6 +120,118 @@ priv struct BxGen {
     uses_calls: bool
     uses_pools: bool
     uses_closures: bool
+    direct_leaf_only: bool
+}
+
+/// Strictly pure read-only opcodes allowed to execute inside a direct-callable leaf baseline function.
+/// Native helpers may consult or update JIT caches, but must never re-enter JS, trigger GC,
+/// or mutate script state. On a direct miss the caller discards the registers and retries the call.
+priv fn bx_is_pure_leaf_op(op: u8) -> bool {
+    match op {
+        bloodjs.OP_MOVE | bloodjs.OP_LOAD_K | bloodjs.OP_LOAD_INT | bloodjs.OP_LOAD_PRIM
+        | bloodjs.OP_LOAD_STR | bloodjs.OP_LOAD_GLOBAL | bloodjs.OP_TYPEOF | bloodjs.OP_LOAD_THIS
+        | bloodjs.OP_GET_UPVAL | bloodjs.OP_GET_CELL
+        | bloodjs.OP_ADD | bloodjs.OP_SUB | bloodjs.OP_MUL | bloodjs.OP_DIV | bloodjs.OP_MOD
+        | bloodjs.OP_ADD_I32 | bloodjs.OP_SUB_I32 | bloodjs.OP_MUL_I32
+        | bloodjs.OP_ADD_RK | bloodjs.OP_SUB_RK | bloodjs.OP_MUL_RK | bloodjs.OP_DIV_RK
+        | bloodjs.OP_SUB_KR | bloodjs.OP_DIV_KR | bloodjs.OP_INC_REG | bloodjs.OP_DEC_REG
+        | bloodjs.OP_NEG | bloodjs.OP_POS
+        | bloodjs.OP_FMADD | bloodjs.OP_FMADD_L | bloodjs.OP_FMADD_K | bloodjs.OP_FMSUB_K
+        | bloodjs.OP_FMADD_RK | bloodjs.OP_FMA_RKK
+        | bloodjs.OP_MATH_SQRT | bloodjs.OP_MATH_ABS | bloodjs.OP_MATH_FLOOR
+        | bloodjs.OP_MATH_CEIL | bloodjs.OP_MATH_MIN | bloodjs.OP_MATH_MAX
+        | bloodjs.OP_BIT_AND | bloodjs.OP_BIT_OR | bloodjs.OP_BIT_XOR | bloodjs.OP_BIT_NOT
+        | bloodjs.OP_BIT_AND_I32 | bloodjs.OP_SHL | bloodjs.OP_SHR | bloodjs.OP_USHR
+        | bloodjs.OP_USHR_I32 | bloodjs.OP_NOT
+        | bloodjs.OP_LT | bloodjs.OP_LE | bloodjs.OP_GT | bloodjs.OP_GE
+        | bloodjs.OP_SEQ | bloodjs.OP_SNE | bloodjs.OP_EQ | bloodjs.OP_NE
+        | bloodjs.OP_JMP | bloodjs.OP_JMP_FALSE | bloodjs.OP_JMP_TRUE | bloodjs.OP_JMP_NULLISH
+        | bloodjs.OP_JMP_LT | bloodjs.OP_JMP_GE | bloodjs.OP_JMP_LE | bloodjs.OP_JMP_GT
+        | bloodjs.OP_JMP_SEQ | bloodjs.OP_JMP_SNE | bloodjs.OP_JMP_SEQ_K | bloodjs.OP_JMP_SNE_K
+        | bloodjs.OP_JMP_LT_K | bloodjs.OP_JMP_GE_K | bloodjs.OP_JMP_LE_K | bloodjs.OP_JMP_GT_K
+        | bloodjs.OP_JMP_NLE_K | bloodjs.OP_JMP_NGE_K
+        | bloodjs.OP_FOR_LT_INC | bloodjs.OP_FOR_LE_INC | bloodjs.OP_FOR_LT_INC_K | bloodjs.OP_FOR_LE_INC_K
+        | bloodjs.OP_GET_PROP | bloodjs.OP_GET_ELEM | bloodjs.OP_GET_ELEM_OFF
+        | bloodjs.OP_GET_UPVAL_ELEM | bloodjs.OP_GET_ELEM_ADD_TO
+        | bloodjs.OP_RET | bloodjs.OP_RET_UNDEF => true,
+        _ => false,
+    }
+}
+
+/// Opcodes whose presence anywhere in a prototype disqualifies it from the direct-callable leaf class.
+priv fn bx_is_disallowed_leaf_op(op: u8) -> bool {
+    match op {
+        bloodjs.OP_SET_PROP | bloodjs.OP_SET_ELEM | bloodjs.OP_SET_ELEM_OFF
+        | bloodjs.OP_SET_UPVAL | bloodjs.OP_SET_UPVAL_ELEM | bloodjs.OP_SET_CELL
+        | bloodjs.OP_STORE_GLOBAL | bloodjs.OP_SET_SLOT | bloodjs.OP_SET_SUPER
+        | bloodjs.OP_DEF_ELEM | bloodjs.OP_DELETE_PROP | bloodjs.OP_DELETE_ELEM
+        | bloodjs.OP_NEW_OBJ | bloodjs.OP_NEW_OBJ_LIT | bloodjs.OP_NEW_ARR
+        | bloodjs.OP_NEW_CONST_ARR | bloodjs.OP_NEW_CELL | bloodjs.OP_NEW_SCOPE
+        | bloodjs.OP_NEW_REGEX | bloodjs.OP_CLOSURE | bloodjs.OP_NEW_CALL | bloodjs.OP_NEW_SPREAD
+        | bloodjs.OP_TRY_PUSH | bloodjs.OP_TRY_POP | bloodjs.OP_AWAIT | bloodjs.OP_YIELD
+        | bloodjs.OP_FOR_OF_STEP | bloodjs.OP_ITER_LIST | bloodjs.OP_ITER_STEP
+        | bloodjs.OP_ITER_CLOSE | bloodjs.OP_NOP => true,
+        _ => false,
+    }
+}
+
+/// Classify whether `proto` belongs to the limited eligible class of direct-callable pure-leaf
+/// baseline functions:
+/// - Ordinary sync non-generator function without rest/captured params and `max_regs <= DIRECT_MAX_REGS`
+/// - Zero mutating/allocating/exception-handler/NOP opcodes anywhere in the body
+/// - At least one `OP_RET` / `OP_RET_UNDEF` reachable from `pc == 0` exclusively via pure read-only opcodes
+///   (cold slow-path calls or unsupported opcodes become `X_MISFIT` bails before any observable effect)
+fn bx_is_direct_leaf_proto(proto: bloodjs.RuntimeProto) -> bool {
+    let code_len: u64 = proto.code.len()
+    if proto.is_async || proto.gen != bloodjs.GEN_NONE || proto.later != 0u32
+        || proto.has_rest || !proto.captured_params.is_empty()
+        || proto.max_regs == 0u8 || proto.max_regs > DIRECT_MAX_REGS
+        || proto.param_count > proto.max_regs
+        || code_len == 0u64 || code_len > 2048u64 {
+        return false
+    }
+    let upv_len: u64 = proto.upvals.len()
+    let has_backedge: bool = false
+    let has_call: bool = false
+    for pc in 0u64..code_len {
+        let ins: u64 = proto.code[pc]
+        let op: u8 = bloodjs.dec_op(ins)
+        if bx_is_disallowed_leaf_op(op) { return false }
+        if bloodjs.is_jump(op) && bloodjs.dec_imm(ins).to_u64() <= pc { has_backedge = true }
+        if op == bloodjs.OP_CALL || op == bloodjs.OP_CALL_UV1 || op == bloodjs.OP_CALL_METHOD
+            || op == bloodjs.OP_CALL_SPREAD || op == bloodjs.OP_CALL_METHOD_SPREAD {
+            has_call = true
+        }
+        if (op == bloodjs.OP_GET_UPVAL || op == bloodjs.OP_GET_UPVAL_ELEM) && bloodjs.dec_b(ins) >= upv_len {
+            return false
+        }
+    }
+    // Loopy callers (e.g. `for (...) fn(i)`) must never be classified as direct leaves;
+    // only straight-line predicates (like `isIdentifierStart`) may carry cold slow-path calls.
+    if has_backedge && has_call { return false }
+    if !bx_is_pure_leaf_op(bloodjs.dec_op(proto.code[0])) { return false }
+    let seen: Vec<bool> = std.Vec.filled(code_len, false)
+    let work: Vec<u64> = [0u64]
+    seen[0] = true
+    while !work.is_empty() {
+        let pc: u64 = work.pop() catch { NotFound { .. } => break }
+        let ins: u64 = proto.code[pc]
+        let op: u8 = bloodjs.dec_op(ins)
+        if !bx_is_pure_leaf_op(op) { continue }
+        if op == bloodjs.OP_RET || op == bloodjs.OP_RET_UNDEF { return true }
+        if op == bloodjs.OP_JMP {
+            let tgt: u64 = bloodjs.dec_imm(ins).to_u64()
+            if tgt < code_len && !seen[tgt] { seen[tgt] = true; work.push(tgt) }
+            continue
+        }
+        if bloodjs.is_jump(op) {
+            let tgt: u64 = bloodjs.dec_imm(ins).to_u64()
+            if tgt < code_len && !seen[tgt] { seen[tgt] = true; work.push(tgt) }
+        }
+        let next: u64 = pc + 1u64
+        if next < code_len && !seen[next] { seen[next] = true; work.push(next) }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -766,6 +883,14 @@ priv fn bx_emit_insn(mut g: BxGen, proto: bloodjs.RuntimeProto, ins: u64) {
     let rc: u64 = bloodjs.dec_c(ins)
     let imm: u32 = bloodjs.dec_imm(ins)
     let imm_u64: u64 = imm.to_u64()
+
+    // Direct-leaf mode: any non-pure opcode (e.g. cold slow-path call) bails immediately
+    // before any observable effect can occur.
+    if g.direct_leaf_only && !bx_is_pure_leaf_op(op) {
+        let bail: u64 = bx_bail_lbl(mut g)
+        g.x.jmp(bail)
+        return
+    }
 
     match op {
         // charge_runs inserts these steps in long straight-line code.
@@ -2282,16 +2407,28 @@ priv fn bx_emit_insn(mut g: BxGen, proto: bloodjs.RuntimeProto, ins: u64) {
 
         // --- Returns ---
         bloodjs.OP_RET => {
-            bx_load_reg(mut g, RAX, ra)
-            g.x.op(O_PUT, RAX, rm_mem(BX_ST, ST_RET))
-            g.x.mov_imm(RAX, g.cur_pc.to_i64())
-            g.x.jmp(g.epilogue_lbl)
+            if g.direct_leaf_only {
+                bx_load_reg(mut g, RDX, ra)
+                g.x.mov_imm(RAX, g.cur_pc.to_i64())
+                g.x.jmp(g.epilogue_lbl)
+            } else {
+                bx_load_reg(mut g, RAX, ra)
+                g.x.op(O_PUT, RAX, rm_mem(BX_ST, ST_RET))
+                g.x.mov_imm(RAX, g.cur_pc.to_i64())
+                g.x.jmp(g.epilogue_lbl)
+            }
         },
         bloodjs.OP_RET_UNDEF => {
-            g.x.mov_imm(RAX, bloodjs.VAL_UNDEFINED.to_i64())
-            g.x.op(O_PUT, RAX, rm_mem(BX_ST, ST_RET))
-            g.x.mov_imm(RAX, g.cur_pc.to_i64())
-            g.x.jmp(g.epilogue_lbl)
+            if g.direct_leaf_only {
+                g.x.mov_imm(RDX, bloodjs.VAL_UNDEFINED.to_i64())
+                g.x.mov_imm(RAX, g.cur_pc.to_i64())
+                g.x.jmp(g.epilogue_lbl)
+            } else {
+                g.x.mov_imm(RAX, bloodjs.VAL_UNDEFINED.to_i64())
+                g.x.op(O_PUT, RAX, rm_mem(BX_ST, ST_RET))
+                g.x.mov_imm(RAX, g.cur_pc.to_i64())
+                g.x.jmp(g.epilogue_lbl)
+            }
         },
 
         // --- Any other opcode: clean zero-metadata bailout at current pc ---
@@ -2308,10 +2445,12 @@ fn compile_baseline_x64(mut vm: bloodjs.Vm, pid: u64, lay: Lay, wk_length: u32, 
     if !lay.x64 || vm.protos[pid].later != 0u32 || vm.protos[pid].gen != 0u8 || code_len == 0u64 || code_len > 32768u64 || vm.protos[pid].max_regs == 0u8 {
         return .None
     }
+    let direct_leaf: bool = bx_is_direct_leaf_proto(vm.protos[pid])
     let has_backedge: bool = false
     let uses_props: bool = false
     let uses_str_cmp: bool = false
     let uses_typeof: bool = false
+    let uses_upvals: bool = false
     let pics: Map<u64, Vec<(u32, u32)>> = Map.new()
     let method_pics: Map<u64, Vec<BxMethodPic>> = Map.new()
     let global_pcs: Map<u64, u32> = Map.new()
@@ -2322,6 +2461,7 @@ fn compile_baseline_x64(mut vm: bloodjs.Vm, pid: u64, lay: Lay, wk_length: u32, 
         let ins: u64 = vm.protos[pid].code[pc]
         let op: u8 = bloodjs.dec_op(ins)
         if bloodjs.is_jump(op) && bloodjs.dec_imm(ins).to_u64() <= pc { has_backedge = true }
+        if op == bloodjs.OP_GET_UPVAL || op == bloodjs.OP_GET_UPVAL_ELEM { uses_upvals = true }
         if op == bloodjs.OP_CLOSURE {
             let child: u64 = bloodjs.dec_imm(ins).to_u64()
             if child < vm.protos.len() && vm.protos[child].upvals.len() <= 4u64 {
@@ -2403,10 +2543,16 @@ fn compile_baseline_x64(mut vm: bloodjs.Vm, pid: u64, lay: Lay, wk_length: u32, 
     }
     // Avoid reserving a pool per prototype for one-shot setup closures.
     if !has_backedge { closure_ups.clear() }
-    // Compile loopy functions or substantial straight-line bodies (>= 20 bytecodes,
-    // matching `try_run_baseline`'s retention floor) that amortize VM-to-native crossing overhead.
-    if !has_backedge && code_len < 20u64 {
+    // Compile loopy functions, substantial straight-line bodies (>= 20 bytecodes,
+    // matching `try_run_baseline`'s retention floor), or direct-callable pure leaves
+    // (which amortize native-to-native ST_CODE_TAB calls even for small helpers).
+    if !has_backedge && code_len < 20u64 && !direct_leaf {
         return .None
+    }
+    if direct_leaf {
+        method_pics.clear()
+        valid_tpl.clear()
+        closure_ups.clear()
     }
     let typeof_names: Vec<u64> = []
     if uses_typeof {
@@ -2443,8 +2589,19 @@ fn compile_baseline_x64(mut vm: bloodjs.Vm, pid: u64, lay: Lay, wk_length: u32, 
     let bail_epilogue_lbl: u64 = x.new_label()
     let budget_epilogue_lbl: u64 = x.new_label()
     let unwind_epilogue_lbl: u64 = x.new_label()
+    let direct_entry_lbl: u64 = x.new_label()
+    let reg_entry_lbl: u64 = x.new_label()
+    let direct_misfit_lbl: u64 = x.new_label()
+    let pop_epilogue_lbl: u64 = x.new_label()
+    let p_param_count: u8 = vm.protos[pid].param_count
+    let p_max_regs: u8 = vm.protos[pid].max_regs
+    let want_reg_args: bool = direct_leaf
+        && (p_param_count == 1u8 || p_param_count == 2u8)
+        && code_len <= 128u64
+        && vm.protos[pid].upvals.is_empty()
+        && !proto_may_self(vm.protos[pid])
 
-    // Prologue: save 6 callee-saved regs + 24 bytes stack (16-byte aligned for C calls)
+    // VM-entry prologue (offset 0): save 6 callee-saved regs + 24 bytes stack (16-byte aligned for C calls)
     x.push(BX_UPV)
     x.push(BX_STEP)
     x.push(BX_ST)
@@ -2452,6 +2609,11 @@ fn compile_baseline_x64(mut vm: bloodjs.Vm, pid: u64, lay: Lay, wk_length: u32, 
     x.push(BX_TAGI)
     x.push(BX_THIS)
     x.op_i8(OW | 0x83u32, 5u32, rm_reg(RSP), 24i64) // sub rsp, 24
+    if direct_leaf {
+        // [RSP + 0] = 0 marks VM-entry mode (`call_i64_6`); 1 marks direct-call ST_CODE_TAB mode.
+        x.mov_imm(R11, 0i64)
+        x.op(O_PUT, R11, rm_mem(RSP, 0i64))
+    }
 
     // SysV AMD64 args: RDI=st, RSI=regs, RDX=entry_off, RCX=this_val, R8=upvals_addr
     x.op(O_MOV, BX_ST, rm_reg(RDI))
@@ -2465,6 +2627,74 @@ fn compile_baseline_x64(mut vm: bloodjs.Vm, pid: u64, lay: Lay, wk_length: u32, 
     x.lea_label(R11, body_lbl)
     x.op(OW | 0x03u32, R11, rm_reg(RDX))
     x.jmp_rm(rm_reg(R11))
+
+    if direct_leaf {
+        if want_reg_args {
+            // Reg-arg direct entry (ST_CODE_TAB +16): formals arrive in XMM0 (and XMM1),
+            // while RSI still points to the caller-reserved `next_regs[0..max_regs]` window.
+            x.align(16u64)
+            x.bind(reg_entry_lbl)
+            x.vex(V_MOVQ_OUT, 0u32, 0u32, rm_reg(RAX))
+            x.op(O_PUT, RAX, rm_mem(RSI, 0i64))
+            if p_param_count == 2u8 {
+                x.vex(V_MOVQ_OUT, 1u32, 0u32, rm_reg(RAX))
+                x.op(O_PUT, RAX, rm_mem(RSI, 8i64))
+            }
+        } else {
+            x.align(16u64)
+        }
+        // Standard direct entry (ST_CODE_TAB +0):
+        // SysV AMD64 args: RDI=st, RSI=next_regs, RDX=depth+1, RCX=TAG_FN|cid, R8=this_val
+        x.bind(direct_entry_lbl)
+        x.push(BX_UPV)
+        x.push(BX_STEP)
+        x.push(BX_ST)
+        x.push(BX_REGS)
+        x.push(BX_TAGI)
+        x.push(BX_THIS)
+        x.op_i8(OW | 0x83u32, 5u32, rm_reg(RSP), 24i64) // sub rsp, 24
+        x.mov_imm(R11, 1i64)
+        x.op(O_PUT, R11, rm_mem(RSP, 0i64)) // mode = 1 (direct-leaf ABI)
+        x.op(O_MOV, BX_ST, rm_reg(RDI))
+        x.op(O_MOV, BX_REGS, rm_reg(RSI))
+        x.op(O_MOV, BX_THIS, rm_reg(R8))
+        x.mov_imm(BX_TAGI, bloodjs.TAG_INT.to_i64())
+        x.op(O_MOV, BX_STEP, rm_mem(BX_ST, ST_STEPS))
+        // Enforce step budget / deadline before executing any body instruction.
+        x.op(OW | 0x3Bu32, BX_STEP, rm_mem(BX_ST, ST_BUDGET))
+        x.jcc(X_A, direct_misfit_lbl)
+        if uses_upvals {
+            // Load BX_UPV = closures[(u32)RCX].upvals.ptr
+            x.op(O_MOV32, RAX, rm_reg(RCX))
+            x.op_i32(O_IMUL_IMM, RAX, rm_reg(RAX), lay.clo_size.to_i64())
+            x.op(OW | 0x03u32, RAX, rm_mem(BX_ST, ST_CLOSURES))
+            x.op(O_MOV, BX_UPV, rm_mem(RAX, lay.c_upvals))
+            x.op(O_TEST, BX_UPV, rm_reg(BX_UPV))
+            x.jcc(X_E, direct_misfit_lbl)
+        } else {
+            x.mov_imm(BX_UPV, 0i64)
+        }
+        // Initialize non-parameter JS registers `param_count..max_regs` to VAL_UNDEFINED.
+        let init_from: u64 = std.num.min(p_param_count.to_u64(), p_max_regs.to_u64())
+        let init_to: u64 = p_max_regs.to_u64()
+        if init_from < init_to {
+            x.mov_imm(RAX, bloodjs.VAL_UNDEFINED.to_i64())
+            if init_to - init_from <= 8u64 {
+                for r in init_from..init_to {
+                    x.op(O_PUT, RAX, rm_mem(BX_REGS, (r * 8u64).to_i64()))
+                }
+            } else {
+                let init_loop: u64 = x.new_label()
+                x.mov_imm(R10, init_from.to_i64())
+                x.bind(init_loop)
+                x.op(O_PUT, RAX, rm_index(BX_REGS, R10, 3u32))
+                x.op_i8(OW | 0x83u32, 0u32, rm_reg(R10), 1i64)
+                x.op_i32(OW | 0x81u32, 7u32, rm_reg(R10), init_to.to_i64())
+                x.jcc(X_B, init_loop)
+            }
+        }
+        // Fall straight through to `body_lbl` (`pc == 0`)!
+    }
 
     x.bind(body_lbl)
 
@@ -2498,6 +2728,7 @@ fn compile_baseline_x64(mut vm: bloodjs.Vm, pid: u64, lay: Lay, wk_length: u32, 
         uses_calls: false,
         uses_pools: false,
         uses_closures: false,
+        direct_leaf_only: direct_leaf,
     }
 
     let proto: view bloodjs.RuntimeProto = vm.protos[pid]
@@ -2556,35 +2787,87 @@ fn compile_baseline_x64(mut vm: bloodjs.Vm, pid: u64, lay: Lay, wk_length: u32, 
         g.x.jmp(g.unwind_epilogue_lbl)
     }
 
-    if !g.unwind_stubs.is_empty() {
-        g.x.bind(g.unwind_epilogue_lbl)
-        g.x.mov_imm(R11, (BL_X64_UNWIND.to_u64() << 32u64).to_i64())
-        g.x.op(OW | 0x0Bu32, RAX, rm_reg(R11))
-        g.x.jmp(g.epilogue_lbl)
-    }
-    if !g.budget_stubs.is_empty() {
-        g.x.bind(g.budget_epilogue_lbl)
-        g.x.mov_imm(R11, (BL_X64_BUDGET.to_u64() << 32u64).to_i64())
-        g.x.op(OW | 0x0Bu32, RAX, rm_reg(R11))
-        g.x.jmp(g.epilogue_lbl)
-    }
-    if !g.bail_stubs.is_empty() {
-        g.x.bind(g.bail_epilogue_lbl)
-        g.x.mov_imm(R11, (BL_X64_BAIL.to_u64() << 32u64).to_i64())
-        g.x.op(OW | 0x0Bu32, RAX, rm_reg(R11))
-    }
+    if direct_leaf {
+        // Direct-leaf mode epilogues:
+        // - Normal return (`epilogue_lbl`): commit BX_STEP; in direct mode return (RAX=0, RDX=ret_val)
+        //   without touching ST_RET; in VM mode store RDX to ST_RET and return RAX=(0<<32)|cur_pc.
+        // - Bail / budget (`bail_epilogue_lbl`, `budget_epilogue_lbl`): in direct mode jump to
+        //   `direct_misfit_lbl` which returns (RAX=X_MISFIT, RDX=0) WITHOUT committing ST_STEPS
+        //   so zero observable effect occurs before deopt.
+        if !g.budget_stubs.is_empty() {
+            g.x.bind(g.budget_epilogue_lbl)
+            g.x.op(O_MOV, R11, rm_mem(RSP, 0i64))
+            g.x.op(O_TEST, R11, rm_reg(R11))
+            g.x.jcc(X_NE, direct_misfit_lbl)
+            g.x.mov_imm(R11, (BL_X64_BUDGET.to_u64() << 32u64).to_i64())
+            g.x.op(OW | 0x0Bu32, RAX, rm_reg(R11))
+            g.x.op(O_PUT, BX_STEP, rm_mem(BX_ST, ST_STEPS))
+            g.x.jmp(pop_epilogue_lbl)
+        }
+        if !g.bail_stubs.is_empty() {
+            g.x.bind(g.bail_epilogue_lbl)
+            g.x.op(O_MOV, R11, rm_mem(RSP, 0i64))
+            g.x.op(O_TEST, R11, rm_reg(R11))
+            g.x.jcc(X_NE, direct_misfit_lbl)
+            g.x.mov_imm(R11, (BL_X64_BAIL.to_u64() << 32u64).to_i64())
+            g.x.op(OW | 0x0Bu32, RAX, rm_reg(R11))
+            g.x.op(O_PUT, BX_STEP, rm_mem(BX_ST, ST_STEPS))
+            g.x.jmp(pop_epilogue_lbl)
+        }
+        g.x.bind(g.epilogue_lbl)
+        g.x.op(O_PUT, BX_STEP, rm_mem(BX_ST, ST_STEPS))
+        let direct_ret_lbl: u64 = g.x.new_label()
+        g.x.op(O_MOV, R11, rm_mem(RSP, 0i64))
+        g.x.op(O_TEST, R11, rm_reg(R11))
+        g.x.jcc(X_NE, direct_ret_lbl)
+        g.x.op(O_PUT, RDX, rm_mem(BX_ST, ST_RET))
+        g.x.jmp(pop_epilogue_lbl)
+        g.x.bind(direct_ret_lbl)
+        g.x.mov_imm(RAX, 0i64)
+        g.x.jmp(pop_epilogue_lbl)
+        g.x.bind(direct_misfit_lbl)
+        g.x.mov_imm(RAX, X_MISFIT.to_i64())
+        g.x.mov_imm(RDX, 0i64)
+        g.x.bind(pop_epilogue_lbl)
+        g.x.op_i8(OW | 0x83u32, 0u32, rm_reg(RSP), 24i64) // add rsp, 24
+        g.x.pop(BX_THIS)
+        g.x.pop(BX_TAGI)
+        g.x.pop(BX_REGS)
+        g.x.pop(BX_ST)
+        g.x.pop(BX_STEP)
+        g.x.pop(BX_UPV)
+        g.x.ret()
+    } else {
+        if !g.unwind_stubs.is_empty() {
+            g.x.bind(g.unwind_epilogue_lbl)
+            g.x.mov_imm(R11, (BL_X64_UNWIND.to_u64() << 32u64).to_i64())
+            g.x.op(OW | 0x0Bu32, RAX, rm_reg(R11))
+            g.x.jmp(g.epilogue_lbl)
+        }
+        if !g.budget_stubs.is_empty() {
+            g.x.bind(g.budget_epilogue_lbl)
+            g.x.mov_imm(R11, (BL_X64_BUDGET.to_u64() << 32u64).to_i64())
+            g.x.op(OW | 0x0Bu32, RAX, rm_reg(R11))
+            g.x.jmp(g.epilogue_lbl)
+        }
+        if !g.bail_stubs.is_empty() {
+            g.x.bind(g.bail_epilogue_lbl)
+            g.x.mov_imm(R11, (BL_X64_BAIL.to_u64() << 32u64).to_i64())
+            g.x.op(OW | 0x0Bu32, RAX, rm_reg(R11))
+        }
 
-    // Shared epilogue: write updated step counter to [R12 + ST_STEPS], restore regs, ret
-    g.x.bind(g.epilogue_lbl)
-    g.x.op(O_PUT, BX_STEP, rm_mem(BX_ST, ST_STEPS))
-    g.x.op_i8(OW | 0x83u32, 0u32, rm_reg(RSP), 24i64) // add rsp, 24
-    g.x.pop(BX_THIS)
-    g.x.pop(BX_TAGI)
-    g.x.pop(BX_REGS)
-    g.x.pop(BX_ST)
-    g.x.pop(BX_STEP)
-    g.x.pop(BX_UPV)
-    g.x.ret()
+        // Shared epilogue: write updated step counter to [R12 + ST_STEPS], restore regs, ret
+        g.x.bind(g.epilogue_lbl)
+        g.x.op(O_PUT, BX_STEP, rm_mem(BX_ST, ST_STEPS))
+        g.x.op_i8(OW | 0x83u32, 0u32, rm_reg(RSP), 24i64) // add rsp, 24
+        g.x.pop(BX_THIS)
+        g.x.pop(BX_TAGI)
+        g.x.pop(BX_REGS)
+        g.x.pop(BX_ST)
+        g.x.pop(BX_STEP)
+        g.x.pop(BX_UPV)
+        g.x.ret()
+    }
 
     if (try g.x.finish()) is .Err(_) {
         return .None
@@ -2594,6 +2877,8 @@ fn compile_baseline_x64(mut vm: bloodjs.Vm, pid: u64, lay: Lay, wk_length: u32, 
     for pc in 0u64..code_len {
         pc_offs.push((g.x.label_pos(g.pc_labels[pc]) - body_pos).to_u32())
     }
+    let direct_entry_off: u32 = if direct_leaf { g.x.label_pos(direct_entry_lbl).to_u32() } else { std.u32.MAX }
+    let reg_entry_off: u32 = if direct_leaf && want_reg_args { g.x.label_pos(reg_entry_lbl).to_u32() } else { std.u32.MAX }
     let .Ok(code) = try publish_code(g.x.code) else { return .None }
     .Some(BaselineX64 {
         code,
@@ -2606,7 +2891,12 @@ fn compile_baseline_x64(mut vm: bloodjs.Vm, pid: u64, lay: Lay, wk_length: u32, 
         uses_pools: g.uses_pools,
         uses_typeof,
         uses_closures: g.uses_closures,
+        direct_leaf,
+        direct_entry_off,
+        reg_entry_off,
+        has_backedge,
         global_epoch: vm.global_epoch,
+        layout_epoch: vm.layout_epoch,
         pool_ids: move g.pool_ids,
         global_slots: move global_slots,
     })
