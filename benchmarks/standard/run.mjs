@@ -367,6 +367,11 @@ if (typeof console.assert !== "function") {
     if (!cond) throw new Error("Assertion failed: " + (msg || ""));
   };
 }
+if (typeof globalThis.setTimeout !== "function") {
+  var __nextTimerId = 1;
+  globalThis.setTimeout = function(fn) { return __nextTimerId++; };
+  globalThis.clearTimeout = function() {};
+}
 `;
 
 const DETERMINISTIC_RANDOM_SHIM = `
