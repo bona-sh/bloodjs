@@ -1347,6 +1347,9 @@ pub const ASK_NEW_DATE: u64 = 41u64  // new Date() with 0 arguments when no step
 pub const ASK_TYPED_OWN: u64 = 38u64 // is method `b` of the typed array `a` the one that all have, and are its elements there?
 pub const ASK_ARGS: u64 = 39u64      // materialize an OBJ_ARGUMENTS from a raw rest array
 pub const ASK_CONCAT: u64 = 40u64    // fused N-way concatenation of primitive strings and numbers
+pub const ASK_PROMISE_RESOLVE: u64 = 42u64 // Promise.resolve(args[0]) when receiver is %Promise%
+pub const ASK_PROMISE_THEN: u64 = 43u64    // promise.then / promise.catch on a native promise
+pub const ASK_ASYNC_RESOLVE: u64 = 44u64   // fresh fulfilled promise for an inlined async leaf return
 pub const ASK_ARRAY_ITER: u64 = 34u64      // an array can have extra keys and keep its iterator
 pub const ASK_REPLACE_BYTES: u64 = 33u64   // straight-line literal replacements
 pub const ASK_REST: u64 = 32u64     // tail of a plain array destructuring pattern
@@ -1611,6 +1614,9 @@ pub fn Vm.jit_ask(mut vm: Vm, what: u64, a: u64, b: u64, args: [u64]) -> u64 {
         ASK_SPLIT => jit_split(mut vm, a, args[0]),
         ASK_MATCH => vm.jit_match(a, b.to_u32(), args[0], if args.len() > 1u64 { args[1] } else { VAL_UNDEFINED }, false),
         ASK_SET => jit_answer(try packed_set(mut vm, a)),
+        ASK_PROMISE_RESOLVE => promise_resolve_in_loop(mut vm, a, if args.len() > 0u64 { args[0] } else { VAL_UNDEFINED }),
+        ASK_PROMISE_THEN => promise_then_in_loop(mut vm, a, b.to_u32(), args).0,
+        ASK_ASYNC_RESOLVE => async_resolve_in_loop(mut vm, a),
         ASK_STRING | ASK_FORMAT | ASK_JOIN => jit_format(mut vm, what, a, b.to_u32(), args),
         ASK_METHOD => {
             let key: u32 = b.to_u32()
@@ -2759,6 +2765,132 @@ pub fn Vm.jit_exhausted(mut vm: Vm, cursor: JitCursor, gen: u64) {
     let fi: u64 = vm.frames.len() - 1u64
     pop_iter_handler(mut vm, fi)
     vm.frames[fi].pc += 1u64
+}
+
+/// Pop `count` try-catch handlers belonging to frame `fi` when a JIT unit exited after `OP_TRY_POP`.
+pub fn Vm.jit_pop_tries(mut vm: Vm, fi: u64, count: u32) {
+    if count > 0u32 { pop_handlers(mut vm, fi, count - 1u32) }
+}
+
+/// Fast-path `OP_AWAIT` suspension directly from a JIT `X_AWAIT` exit, avoiding a round-trip
+/// through `vm_exec_core`. Returns `(true, result)` when suspended (`result` is `.Some(promise)`
+/// if `vm.frames.len() == depth`, else `.None` after writing the caller's `ret_reg`), or
+/// `(false, .None)` after rewinding `vm.frames[fi].pc` to `OP_AWAIT` when the full interpreter
+/// path is needed (thenables, foreign promises, promise hooks, debugger, or limits).
+pub fn Vm.jit_suspend_await(mut vm: Vm, depth: u64, av: u64, next_pc: u64, dst_reg: u8) -> (bool, Option<u64>) {
+    let fi: u64 = vm.frames.len() - 1u64
+    let cur_fr: CallFrame = vm.frames[fi]
+    if cur_fr.async_pid == NO_PID || vm.no_fast_paths || vm.gc_stress || vm.has_promise_hooks
+        || vm.debug.asks || vm.own_queues || !vm.vm_contexts.is_empty() || vm.fn_objs.known_changed
+        || vm.own_loop_len > 0u8 || !vm.modules.is_empty() {
+        vm.frames[fi].pc = next_pc - 1u64
+        return (false, .None)
+    }
+    // Check step/deadline/interrupt budget conservatively before mutating state
+    if vm.step_budget > 0u64 && vm.steps_used + 1u64 > vm.step_budget {
+        vm.frames[fi].pc = next_pc - 1u64
+        return (false, .None)
+    }
+    if vm.deadline_ns > 0u64 || vm.interrupt_fn.is_some() {
+        vm.frames[fi].pc = next_pc - 1u64
+        return (false, .None)
+    }
+    if is_promise(av) {
+        if own_props(vm, av) != NO_PID || names_changed(vm, vm.wk.constructor) {
+            vm.frames[fi].pc = next_pc - 1u64
+            return (false, .None)
+        }
+        let pi: u64 = as_id(av).to_u64()
+        if pi >= vm.promises.len() || !vm.promises[pi].alive || vm.promises[pi].state == PROMISE_REJECTED {
+            vm.frames[fi].pc = next_pc - 1u64
+            return (false, .None)
+        }
+    } else if is_object_value(av) && !promise_no_then_fast(vm, av) {
+        vm.frames[fi].pc = next_pc - 1u64
+        return (false, .None)
+    }
+    let max_r: u64 = cur_fr.max_regs.to_u64()
+    let bytes: u64 = cont_bytes(max_r)
+    if gc_wanted(vm) || !vm.has_room(bytes) {
+        vm.frames[fi].pc = next_pc - 1u64
+        return (false, .None)
+    }
+    if vm.step_budget > 0u64 { vm.steps_used += 1u64 }
+    vm.jit_descs_dirty = true
+    vm.memory_used = sat_add_u64(vm.memory_used, bytes)
+    let cont_id: u32 = alloc_cont_slot(mut vm, max_r)
+    let ci: u64 = cont_id.to_u64()
+    let src: [u64] = vm.regs.view_of()[cur_fr.base..cur_fr.base + max_r]
+    let saved_regs: Vec<u64> = std.mem.take(mut vm.async_conts[ci].saved_regs)
+    saved_regs.clear()
+    if saved_regs.cap() < max_r { saved_regs.reserve(max_r) }
+    for v in src { saved_regs.push(v) }
+    vm.async_conts[ci].saved_regs = move saved_regs
+    if cur_fr.try_base < vm.tries.len() {
+        vm.async_conts[ci].saved_tries.clear()
+        for i in cur_fr.try_base..vm.tries.len() { vm.async_conts[ci].saved_tries.push(vm.tries[i]) }
+        vm.tries.truncate(cur_fr.try_base)
+    } else if !vm.async_conts[ci].saved_tries.is_empty() {
+        vm.async_conts[ci].saved_tries.clear()
+    }
+    vm.frames.truncate(fi)
+    vm.async_conts[ci].kind = CONT_AWAIT
+    vm.async_conts[ci].owner = NO_PID
+    vm.async_conts[ci].frame = CallFrame { base: 0u64, pc: next_pc, ret_reg: 0u8, has_ret: false, try_base: 0u64, is_ctor: false, ..cur_fr }
+    vm.async_conts[ci].dst_reg = dst_reg
+    vm.async_conts[ci].promise_id = cur_fr.async_pid
+    vm.async_conts[ci].cont_data = vm.continuation_data
+    vm.async_conts[ci].alive = true
+    let task: Microtask = Microtask {
+        kind: 1u8,
+        promise_id: NO_PID,
+        fn_val: VAL_UNDEFINED,
+        arg_val: av,
+        child_pid: NO_PID,
+        cont_id,
+        is_reject: false,
+        is_finally: false,
+        cont_data: vm.continuation_data,
+    }
+    let pending: bool = false
+    if is_promise(av) {
+        let pi: u64 = as_id(av).to_u64()
+        if vm.promises[pi].state == PROMISE_PENDING {
+            vm.promises[pi].waiters.push(cont_id)
+            gc_redo_promise(mut vm, pi)
+            pending = true
+        } else {
+            task.promise_id = as_id(av)
+            task.arg_val = vm.promises[pi].value
+        }
+    }
+    if !pending { vm.microtasks.push(task) }
+    let left: u64 = val_promise(cur_fr.async_pid)
+    if vm.frames.len() == depth { return (true, .Some(left)) }
+    if cur_fr.has_ret { vm.regs[vm.frames[vm.frames.len() - 1u64].base + cur_fr.ret_reg.to_u64()] = left }
+    (true, .None)
+}
+
+/// True when `v` is an object value with no own or inherited `then` property.
+pub fn Vm.jit_no_then_obj(vm: Vm, v: u64) -> bool { promise_no_then_fast(vm, v) }
+
+/// True when `then` was added to a built-in prototype or promise hooks / async debugger are active.
+pub fn Vm.jit_then_changed(vm: Vm) -> bool {
+    names_changed(vm, vm.wk.then_fn) || root_has(vm, vm.wk.then_fn) || vm.has_promise_hooks || vm.debug.asks
+}
+
+/// True when `Driver.exec` can enter a compiled unit directly at the top frame without
+/// round-tripping through `vm_exec_core` first.
+pub fn Vm.jit_can_enter_direct(vm: Vm, depth: u64) -> bool {
+    vm.frames.len() == depth + 1u64
+        && vm.pending_throw == VAL_TDZ
+        && vm.pending_init_pid == NO_PID
+        && vm.jit_threshold > 0u32
+        && !vm.jobs_asked
+        && !vm.debug.on
+        && !vm.watch.on
+        && !vm.prof.cpu_on
+        && !vm.frames[depth].is_ctor
 }
 
 /// For tests (`--jit-fail-guard`): in each unit the guard with number `at` fails once, on its pass number `pass`,
