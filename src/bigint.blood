@@ -25,6 +25,545 @@ priv struct Big {
 priv const MAX_BIG_BITS: u64 = 1_048_576u64
 priv const SMALL_BIG_LIMIT: u64 = 0x4000_0000_0000u64   // 2^46
 priv const BIG_BYTES: u64 = 48u64
+/// Stack-buffered 64-bit limb capacity (16 x u64 = 1024 bits; covers Ed25519/256..1024-bit math with 0 temp heap Vecs).
+priv const STACK_U64: u64 = 16u64
+priv const STACK_U32: u64 = 32u64
+
+// ---------------------------------------------------------------------------
+// 64-bit limb arithmetic (Knuth Algorithm D + Moller-Granlund 2-by-1 division)
+// ---------------------------------------------------------------------------
+
+/// 128-by-64 division `(u1 * 2^64 + u0) / d` for normalized `d >= 2^63` and `u1 < d`.
+/// Returns `(quotient, remainder)`.
+@inline(always)
+@overflow(wrap)
+priv fn div_2by1_u64(u1: u64, u0: u64, d: u64) -> (u64, u64) {
+    let d1: u64 = d >> 32
+    let d0: u64 = d & 0xFFFF_FFFFu64
+    let un1: u64 = u0 >> 32
+    let un0: u64 = u0 & 0xFFFF_FFFFu64
+
+    let q1: u64 = u1 / d1
+    let rhat: u64 = u1 - q1 * d1
+    while q1 >= 0x1_0000_0000u64 || q1 * d0 > (rhat << 32) + un1 {
+        q1 -= 1u64
+        rhat += d1
+        if q1 < 0x1_0000_0000u64 && rhat >= 0x1_0000_0000u64 { break }
+    }
+    let un21: u64 = (u1 << 32) + un1 - q1 * d
+
+    let q0: u64 = un21 / d1
+    rhat = un21 - q0 * d1
+    while q0 >= 0x1_0000_0000u64 || q0 * d0 > (rhat << 32) + un0 {
+        q0 -= 1u64
+        rhat += d1
+        if q0 < 0x1_0000_0000u64 && rhat >= 0x1_0000_0000u64 { break }
+    }
+    let rem: u64 = (un21 << 32) + un0 - q0 * d
+    ((q1 << 32) | q0, rem)
+}
+
+/// Precomputed reciprocal `floor((2^128 - 1) / d) - 2^64` for normalized `d >= 2^63`.
+@inline(always)
+@overflow(wrap)
+priv fn reciprocal_word(d: u64) -> u64 {
+    let (v, _) = div_2by1_u64(0xFFFF_FFFF_FFFF_FFFFu64 - d, 0xFFFF_FFFF_FFFF_FFFFu64, d)
+    v
+}
+
+/// Moller-Granlund Algorithm 4: exact `(u1 * 2^64 + u0) / d` using precomputed `v = reciprocal_word(d)`.
+/// Requires `d >= 2^63` and `u1 < d`. Zero hardware divisions.
+@inline(always)
+@overflow(wrap)
+priv fn div_2by1_preinv(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    let w: std.u64.Wide = v.mul_wide(u1)
+    let q0: u64 = w.lo + u0
+    let c: u64 = if q0 < w.lo { 1u64 } else { 0u64 }
+    let q1: u64 = w.hi + u1 + c + 1u64
+    let r: u64 = u0 - q1 * d
+    if r > q0 {
+        q1 -= 1u64
+        r += d
+    }
+    if r >= d {
+        q1 += 1u64
+        r -= d
+    }
+    (q1, r)
+}
+
+/// Exact 128-bit multiply-accumulate: `x * y + acc + carry` (never overflows 128 bits).
+@inline(always)
+@overflow(wrap)
+priv fn mac_u64(acc: u64, x: u64, y: u64, carry: u64) -> (u64, u64) {
+    let w: std.u64.Wide = x.mul_wide(y)
+    let lo1: u64 = w.lo + acc
+    let hi1: u64 = w.hi + (if lo1 < w.lo { 1u64 } else { 0u64 })
+    let lo2: u64 = lo1 + carry
+    let hi2: u64 = hi1 + (if lo2 < lo1 { 1u64 } else { 0u64 })
+    (lo2, hi2)
+}
+
+@inline(always)
+priv fn u64_trim(buf: [u64], len: u64) -> u64 {
+    let n: u64 = len
+    while n > 0u64 && buf[n - 1u64] == 0u64 { n -= 1u64 }
+    n
+}
+
+@inline(always)
+priv fn u64_cmp(a: [u64], b: [u64]) -> i32 {
+    if a.len() != b.len() { return if a.len() < b.len() { -1i32 } else { 1i32 } }
+    let i: u64 = a.len()
+    while i > 0u64 {
+        i -= 1u64
+        if a[i] != b[i] { return if a[i] < b[i] { -1i32 } else { 1i32 } }
+    }
+    0i32
+}
+
+@inline(always)
+priv fn u64_bits(m: [u64]) -> u64 {
+    if m.len() == 0u64 { return 0u64 }
+    m.len() * 64u64 - std.u64.leading_zeros(m[m.len() - 1u64])
+}
+
+@inline(always)
+priv fn u64_mag_u32_len(m: [u64]) -> u64 {
+    let n: u64 = m.len()
+    if n == 0u64 { return 0u64 }
+    if (m[n - 1u64] >> 32) != 0u64 { n * 2u64 } else { n * 2u64 - 1u64 }
+}
+
+@overflow(wrap)
+priv fn u64_add(a: [u64], b: [u64], mut out: [u64]) -> u64 {
+    let hi: [u64] = if a.len() >= b.len() { a } else { b }
+    let lo: [u64] = if a.len() >= b.len() { b } else { a }
+    let n: u64 = hi.len()
+    let m: u64 = lo.len()
+    let carry: u64 = 0u64
+    for i in 0u64..m {
+        let x: u64 = hi[i]
+        let s1: u64 = x + lo[i]
+        let c1: u64 = if s1 < x { 1u64 } else { 0u64 }
+        let s2: u64 = s1 + carry
+        let c2: u64 = if s2 < s1 { 1u64 } else { 0u64 }
+        out[i] = s2
+        carry = c1 + c2
+    }
+    for i in m..n {
+        let x: u64 = hi[i]
+        let s: u64 = x + carry
+        out[i] = s
+        carry = if s < x { 1u64 } else { 0u64 }
+    }
+    if carry != 0u64 {
+        out[n] = carry
+        return n + 1u64
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn u64_add_one(mut out: [u64], len: u64) -> u64 {
+    for i in 0u64..len {
+        let s: u64 = out[i] + 1u64
+        out[i] = s
+        if s != 0u64 { return len }
+    }
+    out[len] = 1u64
+    len + 1u64
+}
+
+/// `a - b` for `a >= b`.
+@overflow(wrap)
+priv fn u64_sub(a: [u64], b: [u64], mut out: [u64]) -> u64 {
+    let n: u64 = a.len()
+    let m: u64 = b.len()
+    let borrow: u64 = 0u64
+    for i in 0u64..m {
+        let x: u64 = a[i]
+        let y: u64 = b[i]
+        let d1: u64 = x - y
+        let b1: u64 = if x < y { 1u64 } else { 0u64 }
+        let d2: u64 = d1 - borrow
+        let b2: u64 = if d1 < borrow { 1u64 } else { 0u64 }
+        out[i] = d2
+        borrow = b1 + b2
+    }
+    for i in m..n {
+        let x: u64 = a[i]
+        out[i] = x - borrow
+        borrow = if x < borrow { 1u64 } else { 0u64 }
+    }
+    u64_trim(out, n)
+}
+
+@overflow(wrap)
+priv fn u64_mul(a: [u64], b: [u64], mut out: [u64]) -> u64 {
+    let la: u64 = a.len()
+    let lb: u64 = b.len()
+    if la == 0u64 || lb == 0u64 { return 0u64 }
+    let total: u64 = la + lb
+    for i in 0u64..total { out[i] = 0u64 }
+    for i in 0u64..la {
+        let x: u64 = a[i]
+        if x == 0u64 { continue }
+        let carry: u64 = 0u64
+        for j in 0u64..lb {
+            let (lo, hi) = mac_u64(out[i + j], x, b[j], carry)
+            out[i + j] = lo
+            carry = hi
+        }
+        out[i + lb] = carry
+    }
+    u64_trim(out, total)
+}
+
+/// Squaring `a * a` using symmetric off-diagonal products (~37% fewer multiplies for 4-limb Ed25519).
+@overflow(wrap)
+priv fn u64_sqr(a: [u64], mut out: [u64]) -> u64 {
+    let la: u64 = a.len()
+    if la == 0u64 { return 0u64 }
+    let total: u64 = la * 2u64
+    for i in 0u64..total { out[i] = 0u64 }
+    for i in 0u64..la {
+        let xi: u64 = a[i]
+        if xi == 0u64 { continue }
+        let carry: u64 = 0u64
+        for j in (i + 1u64)..la {
+            let (lo, hi) = mac_u64(out[i + j], xi, a[j], carry)
+            out[i + j] = lo
+            carry = hi
+        }
+        out[i + la] = carry
+    }
+    let sh_carry: u64 = 0u64
+    for k in 1u64..total {
+        let v: u64 = out[k]
+        out[k] = (v << 1) | sh_carry
+        sh_carry = v >> 63
+    }
+    let carry: u64 = 0u64
+    for i in 0u64..la {
+        let sq: std.u64.Wide = a[i].mul_wide(a[i])
+        let idx: u64 = i * 2u64
+        let s1: u64 = out[idx] + sq.lo
+        let c1: u64 = if s1 < out[idx] { 1u64 } else { 0u64 }
+        let s2: u64 = s1 + carry
+        let c2: u64 = if s2 < s1 { 1u64 } else { 0u64 }
+        out[idx] = s2
+        let c_lo: u64 = c1 + c2
+        let t1: u64 = out[idx + 1u64] + sq.hi
+        let d1: u64 = if t1 < out[idx + 1u64] { 1u64 } else { 0u64 }
+        let t2: u64 = t1 + c_lo
+        let d2: u64 = if t2 < t1 { 1u64 } else { 0u64 }
+        out[idx + 1u64] = t2
+        carry = d1 + d2
+    }
+    u64_trim(out, total)
+}
+
+@overflow(wrap)
+priv fn u64_shl(a: [u64], bits: u64, mut out: [u64]) -> u64 {
+    let la: u64 = a.len()
+    if la == 0u64 { return 0u64 }
+    let whole: u64 = bits >> 6
+    let part: u64 = bits & 63u64
+    for i in 0u64..whole { out[i] = 0u64 }
+    if part == 0u64 {
+        for i in 0u64..la { out[whole + i] = a[i] }
+        return whole + la
+    }
+    let rpart: u64 = 64u64 - part
+    let carry: u64 = 0u64
+    for i in 0u64..la {
+        let x: u64 = a[i]
+        out[whole + i] = (x << part) | carry
+        carry = x >> rpart
+    }
+    if carry != 0u64 {
+        out[whole + la] = carry
+        return whole + la + 1u64
+    }
+    whole + la
+}
+
+@overflow(wrap)
+priv fn u64_shr(a: [u64], bits: u64, mut out: [u64]) -> (u64, bool) {
+    let la: u64 = a.len()
+    let whole: u64 = bits >> 6
+    let part: u64 = bits & 63u64
+    if whole >= la { return (0u64, la > 0u64) }
+    let lost: bool = for i in 0u64..whole {
+        if a[i] != 0u64 { break true }
+    } else { false }
+    let n: u64 = la - whole
+    if part == 0u64 {
+        for i in 0u64..n { out[i] = a[whole + i] }
+        return (u64_trim(out, n), lost)
+    }
+    if (a[whole] & ((1u64 << part) - 1u64)) != 0u64 { lost = true }
+    let lpart: u64 = 64u64 - part
+    for i in 0u64..(n - 1u64) {
+        out[i] = (a[whole + i] >> part) | (a[whole + i + 1u64] << lpart)
+    }
+    out[n - 1u64] = a[la - 1u64] >> part
+    (u64_trim(out, n), lost)
+}
+
+/// Divide `a` by single nonzero 64-bit limb `d`. Returns `(qlen, remainder)`.
+@overflow(wrap)
+priv fn u64_div_1(a: [u64], d: u64, mut q: [u64], want_q: bool) -> (u64, u64) {
+    let la: u64 = a.len()
+    if la == 0u64 { return (0u64, 0u64) }
+    if la == 1u64 {
+        let qv: u64 = a[0] / d
+        let rv: u64 = a[0] % d
+        if want_q && qv != 0u64 { q[0] = qv; return (1u64, rv) }
+        return (0u64, rv)
+    }
+    if (d & (d - 1u64)) == 0u64 {
+        let rem: u64 = a[0] & (d - 1u64)
+        if !want_q { return (0u64, rem) }
+        let sh: u64 = std.u64.trailing_zeros(d)
+        if sh == 0u64 {
+            for i in 0u64..la { q[i] = a[i] }
+            return (la, 0u64)
+        }
+        let (qlen, _) = u64_shr(a, sh, mut q)
+        return (qlen, rem)
+    }
+    let shift: u64 = std.u64.leading_zeros(d)
+    let dn: u64 = d << shift
+    let inv: u64 = reciprocal_word(dn)
+    let rem: u64 = 0u64
+    if shift == 0u64 {
+        let i: u64 = la
+        while i > 0u64 {
+            i -= 1u64
+            let (qv, rv) = div_2by1_preinv(rem, a[i], dn, inv)
+            if want_q { q[i] = qv }
+            rem = rv
+        }
+    } else {
+        let rshift: u64 = 64u64 - shift
+        rem = a[la - 1u64] >> rshift
+        let i: u64 = la
+        while i > 0u64 {
+            i -= 1u64
+            let lo: u64 = (a[i] << shift) | (if i > 0u64 { a[i - 1u64] >> rshift } else { 0u64 })
+            let (qv, rv) = div_2by1_preinv(rem, lo, dn, inv)
+            if want_q { q[i] = qv }
+            rem = rv
+        }
+        rem = rem >> shift
+    }
+    let qlen: u64 = if want_q { u64_trim(q, la) } else { 0u64 }
+    (qlen, rem)
+}
+
+/// 64-bit Knuth Algorithm D (`la >= lb >= 2`, top limbs nonzero).
+/// Writes quotient into `q[0..qlen]` (if `want_q`) and remainder into `u[0..rlen]` (if `want_r`).
+/// Buffers must have `u.len() >= la + 1`, `v.len() >= lb`, and (if `want_q`) `q.len() >= la - lb + 1`.
+@overflow(wrap)
+priv fn u64_divmod_knuth(a: [u64], b: [u64], mut u: [u64], mut v: [u64], mut q: [u64], want_q: bool, want_r: bool) -> (u64, u64) {
+    let la: u64 = a.len()
+    let n: u64 = b.len()
+    let m: u64 = la - n
+    let shift: u64 = std.u64.leading_zeros(b[n - 1u64])
+    if shift == 0u64 {
+        for i in 0u64..n { v[i] = b[i] }
+        for i in 0u64..la { u[i] = a[i] }
+        u[la] = 0u64
+    } else {
+        let rshift: u64 = 64u64 - shift
+        let carry: u64 = 0u64
+        for i in 0u64..n {
+            let x: u64 = b[i]
+            v[i] = (x << shift) | carry
+            carry = x >> rshift
+        }
+        carry = 0u64
+        for i in 0u64..la {
+            let x: u64 = a[i]
+            u[i] = (x << shift) | carry
+            carry = x >> rshift
+        }
+        u[la] = carry
+    }
+    let vn1: u64 = v[n - 1u64]
+    let vn2: u64 = v[n - 2u64]
+    let inv: u64 = reciprocal_word(vn1)
+    let j: u64 = m + 1u64
+    while j > 0u64 {
+        j -= 1u64
+        let ujn: u64 = u[j + n]
+        let ujn1: u64 = u[j + n - 1u64]
+        let ujn2: u64 = u[j + n - 2u64]
+        let qhat: u64 = 0u64
+        let rhat: u64 = 0u64
+        let check_refine: bool = true
+        if ujn >= vn1 {
+            qhat = 0xFFFF_FFFF_FFFF_FFFFu64
+            rhat = ujn1 + vn1
+            if rhat < ujn1 { check_refine = false }
+        } else {
+            let (qh, rh) = div_2by1_preinv(ujn, ujn1, vn1, inv)
+            qhat = qh
+            rhat = rh
+        }
+        if check_refine {
+            let p: std.u64.Wide = qhat.mul_wide(vn2)
+            if p.hi > rhat || (p.hi == rhat && p.lo > ujn2) {
+                qhat -= 1u64
+                let nr: u64 = rhat + vn1
+                if nr >= rhat {
+                    rhat = nr
+                    let p2: std.u64.Wide = qhat.mul_wide(vn2)
+                    if p2.hi > rhat || (p2.hi == rhat && p2.lo > ujn2) {
+                        qhat -= 1u64
+                    }
+                }
+            }
+        }
+        if qhat == 0u64 {
+            if want_q { q[j] = 0u64 }
+            continue
+        }
+        let borrow: u64 = 0u64
+        for i in 0u64..n {
+            let prod: std.u64.Wide = qhat.mul_wide(v[i])
+            let sub_lo: u64 = prod.lo + borrow
+            let c1: u64 = if sub_lo < prod.lo { 1u64 } else { 0u64 }
+            let cur: u64 = u[j + i]
+            let c2: u64 = if cur < sub_lo { 1u64 } else { 0u64 }
+            u[j + i] = cur - sub_lo
+            borrow = prod.hi + c1 + c2
+        }
+        let last: u64 = u[j + n]
+        let short: bool = last < borrow
+        u[j + n] = last - borrow
+        if short {
+            // Knuth step D6: estimate was 1 too large; add back v
+            qhat -= 1u64
+            let carry: u64 = 0u64
+            for i in 0u64..n {
+                let ui: u64 = u[j + i]
+                let s1: u64 = ui + v[i]
+                let c1: u64 = if s1 < ui { 1u64 } else { 0u64 }
+                let s2: u64 = s1 + carry
+                let c2: u64 = if s2 < s1 { 1u64 } else { 0u64 }
+                u[j + i] = s2
+                carry = c1 + c2
+            }
+            u[j + n] = u[j + n] + carry
+        }
+        if want_q { q[j] = qhat }
+    }
+    let qlen: u64 = if want_q { u64_trim(q, m + 1u64) } else { 0u64 }
+    let rlen: u64 = 0u64
+    if want_r {
+        if shift != 0u64 {
+            let lshift: u64 = 64u64 - shift
+            for i in 0u64..(n - 1u64) {
+                u[i] = (u[i] >> shift) | (u[i + 1u64] << lshift)
+            }
+            u[n - 1u64] = u[n - 1u64] >> shift
+        }
+        rlen = u64_trim(u, n)
+    }
+    (qlen, rlen)
+}
+
+/// `&`, `|`, and `^` on infinite two's complement 64-bit limbs. `out.len() >= max(a.len(), b.len()) + 1`.
+@overflow(wrap)
+priv fn u64_bits_op(op: u8, an: bool, a: [u64], bn: bool, b: [u64], mut out: [u64]) -> (bool, u64) {
+    let la: u64 = a.len()
+    let lb: u64 = b.len()
+    if !an && !bn {
+        if op == OP_BIT_AND {
+            let n: u64 = if la < lb { la } else { lb }
+            for i in 0u64..n { out[i] = a[i] & b[i] }
+            return (false, u64_trim(out, n))
+        }
+        let n: u64 = if la > lb { la } else { lb }
+        for i in 0u64..n {
+            let x: u64 = if i < la { a[i] } else { 0u64 }
+            let y: u64 = if i < lb { b[i] } else { 0u64 }
+            out[i] = if op == OP_BIT_OR { x | y } else { x ^ y }
+        }
+        return (false, u64_trim(out, n))
+    }
+    let n: u64 = (if la > lb { la } else { lb }) + 1u64
+    let neg: bool = match op { OP_BIT_AND => an && bn, OP_BIT_OR => an || bn, _ => an != bn }
+    let ca: u64 = 1u64
+    let cb: u64 = 1u64
+    let co: u64 = 1u64
+    for i in 0u64..n {
+        let x: u64 = if i < la { a[i] } else { 0u64 }
+        let y: u64 = if i < lb { b[i] } else { 0u64 }
+        if an {
+            let nx: u64 = x ^ 0xFFFF_FFFF_FFFF_FFFFu64
+            let s: u64 = nx + ca
+            ca = if s < nx { 1u64 } else { 0u64 }
+            x = s
+        }
+        if bn {
+            let ny: u64 = y ^ 0xFFFF_FFFF_FFFF_FFFFu64
+            let s: u64 = ny + cb
+            cb = if s < ny { 1u64 } else { 0u64 }
+            y = s
+        }
+        let r: u64 = match op { OP_BIT_AND => x & y, OP_BIT_OR => x | y, _ => x ^ y }
+        if neg {
+            let nr: u64 = r ^ 0xFFFF_FFFF_FFFF_FFFFu64
+            let s: u64 = nr + co
+            co = if s < nr { 1u64 } else { 0u64 }
+            r = s
+        }
+        out[i] = r
+    }
+    let olen: u64 = u64_trim(out, n)
+    (neg && olen > 0u64, olen)
+}
+
+@inline(always)
+priv fn unpack_u32_to_u64(src: [u32], mut dst: [u64]) -> u64 {
+    let mlen: u64 = src.len()
+    let pairs: u64 = mlen >> 1
+    for i in 0u64..pairs {
+        dst[i] = src[i * 2u64].to_u64() | (src[i * 2u64 + 1u64].to_u64() << 32)
+    }
+    if (mlen & 1u64) != 0u64 {
+        dst[pairs] = src[mlen - 1u64].to_u64()
+        return pairs + 1u64
+    }
+    pairs
+}
+
+priv fn unpack_u32_to_u64_vec(src: [u32]) -> Vec<u64> {
+    let n: u64 = (src.len() + 1u64) >> 1
+    let dst: Vec<u64> = std.Vec.filled(n, 0u64)
+    let _ = unpack_u32_to_u64(src, mut dst.slice_mut(0u64, n))
+    dst
+}
+
+priv fn pack_u64_to_u32(src: [u64]) -> Vec<u32> {
+    let u32_len: u64 = u64_mag_u32_len(src)
+    if u32_len == 0u64 { return [] }
+    let mag: Vec<u32> = Vec.with_capacity(u32_len)
+    let full: u64 = u32_len >> 1
+    for i in 0u64..full {
+        let w: u64 = src[i]
+        mag.push((w & 0xFFFF_FFFFu64).to_u32())
+        mag.push((w >> 32).to_u32())
+    }
+    if (u32_len & 1u64) != 0u64 {
+        mag.push((src[full] & 0xFFFF_FFFFu64).to_u32())
+    }
+    mag
+}
 
 // ---------------------------------------------------------------------------
 // Magnitudes
@@ -91,21 +630,21 @@ priv fn mag_sub(a: [u32], b: [u32]) -> Vec<u32> {
 
 priv fn mag_mul(a: [u32], b: [u32]) -> Vec<u32> {
     if a.len() == 0u64 || b.len() == 0u64 { return [] }
-    let out: Vec<u32> = Vec.with_capacity(a.len() + b.len())
-    for _ in 0u64..a.len() + b.len() { out.push(0u32) }
-    for i in 0u64..a.len() {
-        let x: u64 = a[i].to_u64()
-        let carry: u64 = 0u64
-        for j in 0u64..b.len() {
-            // At most (2^32-1)^2 + 2(2^32-1), which is 2^64 - 1
-            let t: u64 = x * b[j].to_u64() + out[i + j].to_u64() + carry
-            out[i + j] = (t & 0xFFFF_FFFFu64).to_u32()
-            carry = t >> 32
-        }
-        out[i + b.len()] = carry.to_u32()
+    if a.len() <= STACK_U32 && b.len() <= STACK_U32 {
+        let abuf: [u64; 16] = [0u64; 16]
+        let bbuf: [u64; 16] = [0u64; 16]
+        let la: u64 = unpack_u32_to_u64(a, mut abuf)
+        let lb: u64 = unpack_u32_to_u64(b, mut bbuf)
+        let out: [u64; 32] = [0u64; 32]
+        let olen: u64 = u64_mul(abuf[0u64..la], bbuf[0u64..lb], mut out)
+        return pack_u64_to_u32(out[0u64..olen])
     }
-    mag_trim(mut out)
-    out
+    let av: Vec<u64> = unpack_u32_to_u64_vec(a)
+    let bv: Vec<u64> = unpack_u32_to_u64_vec(b)
+    let total: u64 = av.len() + bv.len()
+    let out: Vec<u64> = std.Vec.filled(total, 0u64)
+    let olen: u64 = u64_mul(av.view_of(), bv.view_of(), mut out.slice_mut(0u64, total))
+    pack_u64_to_u32(out.view_of()[0u64..olen])
 }
 
 /// Divides `m` by `d` in place and returns the remainder.
@@ -154,72 +693,45 @@ priv fn mag_shr(m: [u32], bits: u64) -> (Vec<u32>, bool) {
     (out, lost)
 }
 
-/// Quotient and remainder; `b` is not zero. Knuth, The Art of Computer Programming 4.3.1, algorithm D.
+/// Quotient and remainder; `b` is not zero. 64-bit Knuth Algorithm D with Moller-Granlund 2-by-1 division.
 priv fn mag_divmod(a: [u32], b: [u32]) -> (Vec<u32>, Vec<u32>) {
-    if mag_cmp(a, b) < 0i32 {
+    let c: i32 = mag_cmp(a, b)
+    if c < 0i32 {
         let r: Vec<u32> = Vec.with_capacity(a.len())
         for x in a { r.push(x) }
         return ([], r)
     }
-    if b.len() == 1u64 {
-        let q: Vec<u32> = Vec.with_capacity(a.len())
-        for x in a { q.push(x) }
-        let r: Vec<u32> = [mag_div_small(mut q, b[0])]
-        mag_trim(mut r)
-        return (q, r)
+    if c == 0i32 { return ([1u32], []) }
+    if a.len() <= STACK_U32 && b.len() <= STACK_U32 {
+        let abuf: [u64; 16] = [0u64; 16]
+        let bbuf: [u64; 16] = [0u64; 16]
+        let la: u64 = unpack_u32_to_u64(a, mut abuf)
+        let lb: u64 = unpack_u32_to_u64(b, mut bbuf)
+        let qbuf: [u64; 16] = [0u64; 16]
+        if lb == 1u64 {
+            let (qlen, rem) = u64_div_1(abuf[0u64..la], bbuf[0], mut qbuf, true)
+            return (pack_u64_to_u32(qbuf[0u64..qlen]), mag_of_u64(rem))
+        }
+        let ubuf: [u64; 17] = [0u64; 17]
+        let vbuf: [u64; 16] = [0u64; 16]
+        let (qlen, rlen) = u64_divmod_knuth(abuf[0u64..la], bbuf[0u64..lb], mut ubuf, mut vbuf, mut qbuf, true, true)
+        return (pack_u64_to_u32(qbuf[0u64..qlen]), pack_u64_to_u32(ubuf[0u64..rlen]))
     }
-    let n: u64 = b.len()
-    let shift: u64 = b[n - 1u64].leading_zeros().to_u64()
-    let v: Vec<u32> = mag_shl(b, shift)
-    let u: Vec<u32> = mag_shl(a, shift)
-    if u.len() == a.len() { u.push(0u32) }
-    let m: u64 = a.len() - n
-    let q: Vec<u32> = Vec.with_capacity(m + 1u64)
-    for _ in 0u64..m + 1u64 { q.push(0u32) }
-    let top: u64 = v[n - 1u64].to_u64()
-    let next: u64 = v[n - 2u64].to_u64()
-    let j: u64 = m + 1u64
-    while j > 0u64 {
-        j -= 1u64
-        let num: u64 = (u[j + n].to_u64() << 32) | u[j + n - 1u64].to_u64()
-        let qhat: u64 = num / top
-        let rhat: u64 = num % top
-        while qhat > 0xFFFF_FFFFu64 || qhat * next > ((rhat << 32) | u[j + n - 2u64].to_u64()) {
-            qhat -= 1u64
-            rhat += top
-            if rhat > 0xFFFF_FFFFu64 { break }
-        }
-        let carry: u64 = 0u64
-        let borrow: u64 = 0u64
-        for i in 0u64..n {
-            let p: u64 = qhat * v[i].to_u64() + carry
-            carry = p >> 32
-            let take: u64 = (p & 0xFFFF_FFFFu64) + borrow
-            let have: u64 = u[i + j].to_u64()
-            borrow = if have < take { 1u64 } else { 0u64 }
-            u[i + j] = ((have + (borrow << 32)) - take).to_u32()
-        }
-        let last: u64 = u[j + n].to_u64()
-        let take: u64 = carry + borrow
-        let short: bool = last < take
-        u[j + n] = (((last + (1u64 << 32)) - take) & 0xFFFF_FFFFu64).to_u32()
-        if short {
-            // The estimate was one too large
-            qhat -= 1u64
-            let c: u64 = 0u64
-            for i in 0u64..n {
-                let s: u64 = u[i + j].to_u64() + v[i].to_u64() + c
-                u[i + j] = (s & 0xFFFF_FFFFu64).to_u32()
-                c = s >> 32
-            }
-            u[j + n] = ((u[j + n].to_u64() + c) & 0xFFFF_FFFFu64).to_u32()
-        }
-        q[j] = qhat.to_u32()
+    let av: Vec<u64> = unpack_u32_to_u64_vec(a)
+    let bv: Vec<u64> = unpack_u32_to_u64_vec(b)
+    let la: u64 = av.len()
+    let lb: u64 = bv.len()
+    if lb == 1u64 {
+        let qv: Vec<u64> = std.Vec.filled(la, 0u64)
+        let (qlen, rem) = u64_div_1(av.view_of(), bv[0], mut qv.slice_mut(0u64, la), true)
+        return (pack_u64_to_u32(qv.view_of()[0u64..qlen]), mag_of_u64(rem))
     }
-    mag_trim(mut q)
-    mag_trim(mut u)
-    let (r, _) = mag_shr(u, shift)
-    (q, r)
+    let uv: Vec<u64> = std.Vec.filled(la + 1u64, 0u64)
+    let vv: Vec<u64> = std.Vec.filled(lb, 0u64)
+    let qn: u64 = la - lb + 1u64
+    let qv: Vec<u64> = std.Vec.filled(qn, 0u64)
+    let (qlen, rlen) = u64_divmod_knuth(av.view_of(), bv.view_of(), mut uv.slice_mut(0u64, la + 1u64), mut vv.slice_mut(0u64, lb), mut qv.slice_mut(0u64, qn), true, true)
+    (pack_u64_to_u32(qv.view_of()[0u64..qlen]), pack_u64_to_u32(uv.view_of()[0u64..rlen]))
 }
 
 /// The low `bits` bits.
@@ -334,33 +846,6 @@ priv fn big_add(a: Big, b: Big, flip: bool) -> Big {
     let bneg: bool = b.neg != flip
     if a.neg == bneg { return big_make(a.neg, mag_add(a.mag, b.mag)) }
     if mag_cmp(a.mag, b.mag) >= 0i32 { big_make(a.neg, mag_sub(a.mag, b.mag)) } else { big_make(bneg, mag_sub(b.mag, a.mag)) }
-}
-
-/// `&`, `|` and `^` on the infinite two's complement form.
-@overflow(wrap)
-priv fn big_bits_op(op: u8, a: Big, b: Big) -> Big {
-    let n: u64 = (if a.mag.len() > b.mag.len() { a.mag.len() } else { b.mag.len() }) + 1u64
-    let neg: bool = match op { OP_BIT_AND => a.neg && b.neg, OP_BIT_OR => a.neg || b.neg, _ => a.neg != b.neg }
-    let out: Vec<u32> = Vec.with_capacity(n)
-    let (ca, cb, co) = (1u64, 1u64, 1u64)
-    for i in 0u64..n {
-        let x: u32 = if i < a.mag.len() { a.mag[i] } else { 0u32 }
-        let y: u32 = if i < b.mag.len() { b.mag[i] } else { 0u32 }
-        if a.neg { let t: u64 = (~x).to_u64() + ca; x = (t & 0xFFFF_FFFFu64).to_u32(); ca = t >> 32 }
-        if b.neg { let t: u64 = (~y).to_u64() + cb; y = (t & 0xFFFF_FFFFu64).to_u32(); cb = t >> 32 }
-        let r: u32 = match op { OP_BIT_AND => x & y, OP_BIT_OR => x | y, _ => x ^ y }
-        if neg { let t: u64 = (~r).to_u64() + co; r = (t & 0xFFFF_FFFFu64).to_u32(); co = t >> 32 }
-        out.push(r)
-    }
-    mag_trim(mut out)
-    big_make(neg, out)
-}
-
-/// Rounds toward negative infinity.
-priv fn big_shr(a: Big, bits: u64) -> Big {
-    let (m, lost) = mag_shr(a.mag, bits)
-    if a.neg && lost { return big_make(true, mag_add(m, [1u32])) }
-    big_make(a.neg, m)
 }
 
 /// The nearest double, ties to even.
@@ -491,21 +976,97 @@ priv fn Vm.new_big(mut vm: Vm, move b: Big) -> u64 fails { JsError } {
     vm.add_big(JsBig { neg: b.neg, lo: 0u64, mag: b.mag, keyed: false, charged: cost, alive: true, mark: GC_NEW })?
 }
 
-priv fn Vm.add_big(mut vm: Vm, move b: JsBig) -> u64 fails { JsError } {
-    vm.charge_mem(b.charged)?
-    vm.allocs_since_gc += 1
+/// Allocate a BigInt from trimmed 64-bit limbs `src` with exact `MAX_BIG_BITS` and memory accounting.
+priv fn Vm.new_big_u64(mut vm: Vm, neg: bool, src: [u64]) -> u64 fails { JsError } {
+    let n: u64 = u64_trim(src, src.len())
+    if n == 0u64 { return val_big_small(false, 0u64) }
+    if n == 1u64 { return vm.new_big_word(neg, src[0])? }
+    let trimmed: [u64] = src[0u64..n]
+    if u64_bits(trimmed) > MAX_BIG_BITS { fail vm_throw_range_err(mut vm, "Maximum BigInt size exceeded") }
+    let mag: Vec<u32> = pack_u64_to_u32(trimmed)
+    let cost: u64 = BIG_BYTES + mag.len() * 4u64
+    vm.add_big(JsBig { neg, lo: 0u64, mag: move mag, keyed: false, charged: cost, alive: true, mark: GC_NEW })?
+}
+
+@inline(always)
+priv fn Vm.place_big(mut vm: Vm, move b: JsBig) -> u64 {
+    vm.jit_descs_dirty = true
+    vm.allocs_since_gc += 1u64
     if vm.free_bigs.len() > 0u64 {
         let last: u64 = vm.free_bigs.len() - 1u64
         let id: u32 = vm.free_bigs[last]
         vm.free_bigs.truncate(last)
-        vm.bigs[id.to_u64()] = b
-        vm.gc_young.push(TAG_BIG | id.to_u64())
-        return TAG_BIG | id.to_u64()
+        vm.bigs[id.to_u64()] = move b
+        let v: u64 = TAG_BIG | id.to_u64()
+        vm.gc_young.push(v)
+        return v
     }
-    vm.bigs.push(b)
+    vm.bigs.push(move b)
     let v: u64 = TAG_BIG | (vm.bigs.len() - 1u64)
     vm.gc_young.push(v)
     v
+}
+
+priv fn Vm.add_big(mut vm: Vm, move b: JsBig) -> u64 fails { JsError } {
+    vm.charge_mem(b.charged)?
+    vm.place_big(move b)
+}
+
+/// Non-failing in-loop allocation for a 64-bit word BigInt; returns `VAL_TDZ` when GC/limit must run.
+@inline(always)
+priv fn alloc_big_word_in_loop(mut vm: Vm, neg: bool, lo: u64) -> u64 {
+    if lo < SMALL_BIG_LIMIT { return val_big_small(neg, lo) }
+    if !vm.has_room(BIG_BYTES) { return VAL_TDZ }
+    vm.memory_used += BIG_BYTES
+    vm.place_big(JsBig { neg, lo, mag: [], keyed: false, charged: BIG_BYTES, alive: true, mark: GC_NEW })
+}
+
+/// Non-failing in-loop allocation from stack 64-bit limbs (`<= 2048` bits); returns `VAL_TDZ` when GC/limit must run.
+@inline(always)
+priv fn alloc_big_u64_in_loop(mut vm: Vm, neg: bool, src: [u64]) -> u64 {
+    let n: u64 = u64_trim(src, src.len())
+    if n == 0u64 { return val_big_small(false, 0u64) }
+    if n == 1u64 { return alloc_big_word_in_loop(mut vm, neg, src[0]) }
+    let trimmed: [u64] = src[0u64..n]
+    let u32_len: u64 = u64_mag_u32_len(trimmed)
+    let cost: u64 = BIG_BYTES + u32_len * 4u64
+    if !vm.has_room(cost) { return VAL_TDZ }
+    let mag: Vec<u32> = pack_u64_to_u32(trimmed)
+    vm.memory_used += cost
+    vm.place_big(JsBig { neg, lo: 0u64, mag: move mag, keyed: false, charged: cost, alive: true, mark: GC_NEW })
+}
+
+/// Unpack any BigInt `v` with `<= STACK_U32` `u32` limbs directly into stack `dst` (zero heap allocations).
+@inline(always)
+priv fn load_big_u64(vm: Vm, v: u64, mut dst: [u64]) -> (bool, u64) {
+    if !is_big_heap(v) {
+        let p: u64 = v & 0x7FFF_FFFF_FFFFu64
+        if p == 0u64 { return (false, 0u64) }
+        if p >= SMALL_BIG_LIMIT {
+            dst[0] = 0x8000_0000_0000u64 - p
+            return (true, 1u64)
+        }
+        dst[0] = p
+        return (false, 1u64)
+    }
+    let id: u64 = big_id(v)
+    let neg: bool = vm.bigs[id].neg
+    if vm.bigs[id].mag.is_empty() {
+        let lo: u64 = vm.bigs[id].lo
+        if lo == 0u64 { return (false, 0u64) }
+        dst[0] = lo
+        return (neg, 1u64)
+    }
+    (neg, unpack_u32_to_u64(vm.bigs[id].mag, mut dst))
+}
+
+/// Unpack any BigInt `v` into a `Vec<u64>` (used only when `> STACK_U32` `u32` limbs).
+priv fn load_big_u64_vec(vm: Vm, v: u64) -> (bool, Vec<u64>) {
+    if big_word(vm, v) is .Some((neg, lo)) {
+        return if lo == 0u64 { (false, []) } else { (neg, [lo]) }
+    }
+    let id: u64 = big_id(v)
+    (vm.bigs[id].neg, unpack_u32_to_u64_vec(vm.bigs[id].mag))
 }
 
 /// The BigInt written as `text` (as `BigInt(text)` reads it), if it is a number.
@@ -542,17 +1103,59 @@ priv fn big_text(mut vm: Vm, v: u64, radix: u32) -> str fails { JsError } {
 /// The text of `v` in a message. Node leaves out numbers this long too.
 priv fn big_shown(vm: Vm, v: u64) -> str { if big_limbs(vm, v) > 202u64 { "<a very large BigInt>" } else { big_to_text(vm, v, 10u32) } }
 
-priv fn big_eq(vm: Vm, a: u64, b: u64) -> bool { a == b || big_order(vm, a, b) == 0i32 }
+@inline(always)
+@overflow(wrap)
+priv fn small_big_i64(v: u64) -> i64 { ((v << 17).to_i64()) >> 17 }
+
+priv fn big_eq(vm: Vm, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    if !is_big_heap(a) || !is_big_heap(b) { return false }
+    let ia: u64 = big_id(a)
+    let ib: u64 = big_id(b)
+    if vm.bigs[ia].neg != vm.bigs[ib].neg { return false }
+    let la: u64 = vm.bigs[ia].mag.len()
+    if la != vm.bigs[ib].mag.len() { return false }
+    if la == 0u64 { return vm.bigs[ia].lo == vm.bigs[ib].lo }
+    let ma: [u32] = vm.bigs[ia].mag.view_of()
+    let mb: [u32] = vm.bigs[ib].mag.view_of()
+    for i in 0u64..la {
+        if ma[i] != mb[i] { return false }
+    }
+    true
+}
 
 /// -1, 0 or 1 for two BigInts.
+@inline(always)
 priv fn big_order(vm: Vm, a: u64, b: u64) -> i32 {
-    let neg: bool = big_is_neg(vm, a)
-    if neg != big_is_neg(vm, b) { return if neg { -1i32 } else { 1i32 } }
-    let c: i32 = match (big_word(vm, a), big_word(vm, b)) {
-        (.Some((_, x)), .Some((_, y))) => if x == y { 0i32 } else if x < y { -1i32 } else { 1i32 },
-        (.Some(_), .None) => -1i32,
-        (.None, .Some(_)) => 1i32,
-        (.None, .None) => mag_cmp(vm.bigs[big_id(a)].mag, vm.bigs[big_id(b)].mag),
+    if a == b { return 0i32 }
+    let ha: bool = is_big_heap(a)
+    let hb: bool = is_big_heap(b)
+    if !ha && !hb {
+        let sa: i64 = small_big_i64(a)
+        let sb: i64 = small_big_i64(b)
+        return if sa < sb { -1i32 } else { 1i32 }
+    }
+    if ha && !hb {
+        // Every heap BigInt has magnitude >= 2^46 > any inline small BigInt.
+        return if vm.bigs[big_id(a)].neg { -1i32 } else { 1i32 }
+    }
+    if !ha && hb {
+        return if vm.bigs[big_id(b)].neg { 1i32 } else { -1i32 }
+    }
+    let ia: u64 = big_id(a)
+    let ib: u64 = big_id(b)
+    let neg: bool = vm.bigs[ia].neg
+    if neg != vm.bigs[ib].neg { return if neg { -1i32 } else { 1i32 } }
+    let la: u64 = vm.bigs[ia].mag.len()
+    let lb: u64 = vm.bigs[ib].mag.len()
+    let c: i32 = if la != lb {
+        if la < lb { -1i32 } else { 1i32 }
+    } else if la == 0u64 {
+        let xa: u64 = vm.bigs[ia].lo
+        let xb: u64 = vm.bigs[ib].lo
+        if xa == xb { 0i32 } else if xa < xb { -1i32 } else { 1i32 }
+    } else {
+        mag_cmp(vm.bigs[ia].mag, vm.bigs[ib].mag)
     }
     if neg { -c } else { c }
 }
@@ -561,7 +1164,16 @@ priv fn big_order(vm: Vm, a: u64, b: u64) -> i32 {
 priv fn big_order_to(vm: Vm, v: u64, y: Big) -> i32 {
     let neg: bool = big_is_neg(vm, v)
     if neg != y.neg { return if neg { -1i32 } else { 1i32 } }
-    let c: i32 = if big_word(vm, v) is .Some((_, lo)) { mag_cmp(mag_of_u64(lo), y.mag) } else { mag_cmp(vm.bigs[big_id(v)].mag, y.mag) }
+    let c: i32 = if big_word(vm, v) is .Some((_, lo)) {
+        if y.mag.len() > 2u64 {
+            -1i32
+        } else {
+            let ylo: u64 = mag_low64(y.mag)
+            if lo == ylo { 0i32 } else if lo < ylo { -1i32 } else { 1i32 }
+        }
+    } else {
+        mag_cmp(vm.bigs[big_id(v)].mag, y.mag)
+    }
     if neg { -c } else { c }
 }
 
@@ -575,14 +1187,12 @@ priv fn big_compare_cost(vm: Vm, a: u64, b: u64) -> u64 {
     s.len() / 256u64 + (if read_big_text(js_trim_ws(s)) is .Some(t) { big_read_cost(t) } else { 0u64 })
 }
 
-/// -1, 0, 1, or 2 when unordered. At least one side is a BigInt; the other is any primitive or object text.
 @cold
-priv fn big_compare(vm: Vm, a: u64, b: u64) -> i32 {
+priv fn big_compare_mixed(vm: Vm, a: u64, b: u64) -> i32 {
     if !is_big(a) {
-        let c: i32 = big_compare(vm, b, a)
+        let c: i32 = big_compare_mixed(vm, b, a)
         return if c == 2i32 { c } else { -c }
     }
-    if is_big(b) { return big_order(vm, a, b) }
     if b >= TAG_STR {
         let .Some(y) = big_from_str(vm.val_to_str(b)) else { return 2i32 }
         return big_order_to(vm, a, y)
@@ -594,6 +1204,12 @@ priv fn big_compare(vm: Vm, a: u64, b: u64) -> i32 {
     let .Some(y) = big_from_f64(whole) else { return 2i32 }
     let c: i32 = big_order_to(vm, a, y)
     if c != 0i32 { c } else if f > whole { -1i32 } else if f < whole { 1i32 } else { 0i32 }
+}
+
+/// -1, 0, 1, or 2 when unordered. At least one side is a BigInt; the other is any primitive or object text.
+priv fn big_compare(vm: Vm, a: u64, b: u64) -> i32 {
+    if is_big(a) && is_big(b) { return big_order(vm, a, b) }
+    big_compare_mixed(vm, a, b)
 }
 
 /// ToBigInt of a primitive.
@@ -663,8 +1279,8 @@ priv fn big_binary(mut vm: Vm, op: u8, l: u64, r: u64) -> u64 fails { JsError } 
         if big_word_op(mut vm, op, an, a, bn, b)? is .Some(v) { return v }
     }
     if op == OP_USHR { fail vm_throw_type_err(mut vm, "BigInts have no unsigned right shift, use >> instead") }
-    let (la, lb) = (big_limbs(vm, l), big_limbs(vm, r))
-    charge_steps(mut vm, if op == OP_MUL || op == OP_DIV || op == OP_MOD { la * lb / 128u64 } else { (la + lb) / 128u64 })?
+    let (la_cost, lb_cost) = (big_limbs(vm, l), big_limbs(vm, r))
+    charge_steps(mut vm, if op == OP_MUL || op == OP_DIV || op == OP_MOD { la_cost * lb_cost / 128u64 } else { (la_cost + lb_cost) / 128u64 })?
     if op == OP_SHL || op == OP_SHR {
         let .Some((neg, by)) = big_word(vm, r) else {
             return if big_is_zero(l) { l } else { big_shift_out(mut vm, l, (op == OP_SHL) != vm.bigs[big_id(r)].neg)? }
@@ -672,25 +1288,213 @@ priv fn big_binary(mut vm: Vm, op: u8, l: u64, r: u64) -> u64 fails { JsError } 
         let left: bool = (op == OP_SHL) != neg
         if big_is_zero(l) || by == 0u64 { return l }
         if by > MAX_BIG_BITS { return big_shift_out(mut vm, l, left)? }
-        let a: Big = big_of(vm, l)
-        if !left { return vm.new_big(big_shr(a, by))? }
-        if mag_bits(a.mag) + by > MAX_BIG_BITS { fail vm_throw_range_err(mut vm, "Maximum BigInt size exceeded") }
+        let la32: u64 = if is_big_heap(l) { vm.bigs[big_id(l)].mag.len() } else { 0u64 }
+        if la32 <= STACK_U32 {
+            let abuf: [u64; 16] = [0u64; 16]
+            let (an, la) = load_big_u64(vm, l, mut abuf)
+            if !left {
+                if by >= la * 64u64 { return val_big_small(an, if an { 1u64 } else { 0u64 }) }
+                let out: [u64; 16] = [0u64; 16]
+                let (olen, lost) = u64_shr(abuf[0u64..la], by, mut out)
+                if an && lost { olen = u64_add_one(mut out, olen) }
+                return vm.new_big_u64(an, out[0u64..olen])?
+            }
+            let abits: u64 = u64_bits(abuf[0u64..la])
+            if abits + by > MAX_BIG_BITS { fail vm_throw_range_err(mut vm, "Maximum BigInt size exceeded") }
+            charge_steps(mut vm, by / 4096u64)?
+            if abits + by <= STACK_U64 * 64u64 {
+                let out: [u64; 16] = [0u64; 16]
+                let olen: u64 = u64_shl(abuf[0u64..la], by, mut out)
+                return vm.new_big_u64(an, out[0u64..olen])?
+            }
+            let out_len: u64 = la + (by >> 6) + 1u64
+            let out: Vec<u64> = std.Vec.filled(out_len, 0u64)
+            let olen: u64 = u64_shl(abuf[0u64..la], by, mut out.slice_mut(0u64, out_len))
+            return vm.new_big_u64(an, out.view_of()[0u64..olen])?
+        }
+        let (an, av) = load_big_u64_vec(vm, l)
+        if !left {
+            if by >= av.len() * 64u64 { return val_big_small(an, if an { 1u64 } else { 0u64 }) }
+            let out_len: u64 = av.len() - (by >> 6) + 1u64
+            let out: Vec<u64> = std.Vec.filled(out_len, 0u64)
+            let (olen, lost) = u64_shr(av.view_of(), by, mut out.slice_mut(0u64, out_len))
+            if an && lost { olen = u64_add_one(mut out.slice_mut(0u64, out_len), olen) }
+            return vm.new_big_u64(an, out.view_of()[0u64..olen])?
+        }
+        if u64_bits(av.view_of()) + by > MAX_BIG_BITS { fail vm_throw_range_err(mut vm, "Maximum BigInt size exceeded") }
         charge_steps(mut vm, by / 4096u64)?
-        return vm.new_big(big_make(a.neg, mag_shl(a.mag, by)))?
+        let out_len: u64 = av.len() + (by >> 6) + 1u64
+        let out: Vec<u64> = std.Vec.filled(out_len, 0u64)
+        let olen: u64 = u64_shl(av.view_of(), by, mut out.slice_mut(0u64, out_len))
+        return vm.new_big_u64(an, out.view_of()[0u64..olen])?
     }
-    let a: Big = big_of(vm, l)
-    let b: Big = big_of(vm, r)
-    if op == OP_POW { return big_pow(mut vm, a, b)? }
-    if (op == OP_DIV || op == OP_MOD) && b.mag.is_empty() { fail vm_throw_range_err(mut vm, "Division by zero") }
-    let out: Big = match op {
-        OP_ADD => big_add(a, b, false),
-        OP_SUB => big_add(a, b, true),
-        OP_MUL => big_make(a.neg != b.neg, mag_mul(a.mag, b.mag)),
-        OP_DIV => { let (q, _) = mag_divmod(a.mag, b.mag); big_make(a.neg != b.neg, q) },
-        OP_MOD => { let (_, m) = mag_divmod(a.mag, b.mag); big_make(a.neg, m) },
-        _ => big_bits_op(op, a, b),
+    if op == OP_POW { return big_pow(mut vm, l, r)? }
+    if (op == OP_DIV || op == OP_MOD) && big_is_zero(r) { fail vm_throw_range_err(mut vm, "Division by zero") }
+    let la32: u64 = if is_big_heap(l) { vm.bigs[big_id(l)].mag.len() } else { 0u64 }
+    let lb32: u64 = if is_big_heap(r) { vm.bigs[big_id(r)].mag.len() } else { 0u64 }
+    if la32 <= STACK_U32 && lb32 <= STACK_U32 {
+        return big_binary_stack(mut vm, op, l, r)?
     }
-    vm.new_big(out)?
+    big_binary_heap(mut vm, op, l, r)?
+}
+
+/// Stack-buffered 64-bit arithmetic for operands up to 1024 bits (zero temporary heap `Vec`s).
+priv fn big_binary_stack(mut vm: Vm, op: u8, l: u64, r: u64) -> u64 fails { JsError } {
+    let abuf: [u64; 16] = [0u64; 16]
+    let (an, la) = load_big_u64(vm, l, mut abuf)
+    if op == OP_MUL && l == r {
+        if la == 0u64 { return val_big_small(false, 0u64) }
+        let out: [u64; 32] = [0u64; 32]
+        let olen: u64 = u64_sqr(abuf[0u64..la], mut out)
+        return vm.new_big_u64(false, out[0u64..olen])?
+    }
+    let bbuf: [u64; 16] = [0u64; 16]
+    let (bn, lb) = load_big_u64(vm, r, mut bbuf)
+    let a: [u64] = abuf[0u64..la]
+    let b: [u64] = bbuf[0u64..lb]
+    match op {
+        OP_ADD | OP_SUB => {
+            let bneg: bool = bn != (op == OP_SUB)
+            let out: [u64; 17] = [0u64; 17]
+            if an == bneg {
+                let olen: u64 = u64_add(a, b, mut out)
+                return vm.new_big_u64(an, out[0u64..olen])?
+            }
+            let c: i32 = u64_cmp(a, b)
+            if c == 0i32 { return val_big_small(false, 0u64) }
+            if c > 0i32 {
+                let olen: u64 = u64_sub(a, b, mut out)
+                return vm.new_big_u64(an, out[0u64..olen])?
+            }
+            let olen: u64 = u64_sub(b, a, mut out)
+            vm.new_big_u64(bneg, out[0u64..olen])?
+        },
+        OP_MUL => {
+            if la == 0u64 || lb == 0u64 { return val_big_small(false, 0u64) }
+            let out: [u64; 32] = [0u64; 32]
+            let olen: u64 = u64_mul(a, b, mut out)
+            vm.new_big_u64(an != bn, out[0u64..olen])?
+        },
+        OP_MOD => {
+            if la == 0u64 { return val_big_small(false, 0u64) }
+            let c: i32 = u64_cmp(a, b)
+            if c < 0i32 { return l }
+            if c == 0i32 { return val_big_small(false, 0u64) }
+            if lb == 1u64 {
+                let dummy: [u64; 1] = [0u64; 1]
+                let (_, rem) = u64_div_1(a, b[0], mut dummy, false)
+                return vm.new_big_word(an, rem)?
+            }
+            let ubuf: [u64; 17] = [0u64; 17]
+            let vbuf: [u64; 16] = [0u64; 16]
+            let dummy: [u64; 1] = [0u64; 1]
+            let (_, rlen) = u64_divmod_knuth(a, b, mut ubuf, mut vbuf, mut dummy, false, true)
+            vm.new_big_u64(an, ubuf[0u64..rlen])?
+        },
+        OP_DIV => {
+            if la == 0u64 { return val_big_small(false, 0u64) }
+            let c: i32 = u64_cmp(a, b)
+            if c < 0i32 { return val_big_small(false, 0u64) }
+            if c == 0i32 { return val_big_small(an != bn, 1u64) }
+            let qbuf: [u64; 16] = [0u64; 16]
+            if lb == 1u64 {
+                let (qlen, _) = u64_div_1(a, b[0], mut qbuf, true)
+                return vm.new_big_u64(an != bn, qbuf[0u64..qlen])?
+            }
+            let ubuf: [u64; 17] = [0u64; 17]
+            let vbuf: [u64; 16] = [0u64; 16]
+            let (qlen, _) = u64_divmod_knuth(a, b, mut ubuf, mut vbuf, mut qbuf, true, false)
+            vm.new_big_u64(an != bn, qbuf[0u64..qlen])?
+        },
+        _ => {
+            let out: [u64; 17] = [0u64; 17]
+            let (rneg, olen) = u64_bits_op(op, an, a, bn, b, mut out)
+            vm.new_big_u64(rneg, out[0u64..olen])?
+        },
+    }
+}
+
+/// Arbitrary-precision 64-bit arithmetic for operands larger than 1024 bits.
+@cold
+priv fn big_binary_heap(mut vm: Vm, op: u8, l: u64, r: u64) -> u64 fails { JsError } {
+    let (an, av) = load_big_u64_vec(vm, l)
+    if op == OP_MUL && l == r {
+        if av.is_empty() { return val_big_small(false, 0u64) }
+        if u64_bits(av.view_of()) * 2u64 > MAX_BIG_BITS + 1u64 { fail vm_throw_range_err(mut vm, "Maximum BigInt size exceeded") }
+        let total: u64 = av.len() * 2u64
+        let out: Vec<u64> = std.Vec.filled(total, 0u64)
+        let olen: u64 = u64_sqr(av.view_of(), mut out.slice_mut(0u64, total))
+        return vm.new_big_u64(false, out.view_of()[0u64..olen])?
+    }
+    let (bn, bv) = load_big_u64_vec(vm, r)
+    let a: [u64] = av.view_of()
+    let b: [u64] = bv.view_of()
+    match op {
+        OP_ADD | OP_SUB => {
+            let bneg: bool = bn != (op == OP_SUB)
+            let cap: u64 = std.num.max(a.len(), b.len()) + 1u64
+            let out: Vec<u64> = std.Vec.filled(cap, 0u64)
+            if an == bneg {
+                let olen: u64 = u64_add(a, b, mut out.slice_mut(0u64, cap))
+                return vm.new_big_u64(an, out.view_of()[0u64..olen])?
+            }
+            let c: i32 = u64_cmp(a, b)
+            if c == 0i32 { return val_big_small(false, 0u64) }
+            if c > 0i32 {
+                let olen: u64 = u64_sub(a, b, mut out.slice_mut(0u64, cap))
+                return vm.new_big_u64(an, out.view_of()[0u64..olen])?
+            }
+            let olen: u64 = u64_sub(b, a, mut out.slice_mut(0u64, cap))
+            vm.new_big_u64(bneg, out.view_of()[0u64..olen])?
+        },
+        OP_MUL => {
+            if a.is_empty() || b.is_empty() { return val_big_small(false, 0u64) }
+            if u64_bits(a) + u64_bits(b) > MAX_BIG_BITS + 1u64 { fail vm_throw_range_err(mut vm, "Maximum BigInt size exceeded") }
+            let total: u64 = a.len() + b.len()
+            let out: Vec<u64> = std.Vec.filled(total, 0u64)
+            let olen: u64 = u64_mul(a, b, mut out.slice_mut(0u64, total))
+            vm.new_big_u64(an != bn, out.view_of()[0u64..olen])?
+        },
+        OP_MOD => {
+            if a.is_empty() { return val_big_small(false, 0u64) }
+            let c: i32 = u64_cmp(a, b)
+            if c < 0i32 { return l }
+            if c == 0i32 { return val_big_small(false, 0u64) }
+            if b.len() == 1u64 {
+                let dummy: [u64; 1] = [0u64; 1]
+                let (_, rem) = u64_div_1(a, b[0], mut dummy, false)
+                return vm.new_big_word(an, rem)?
+            }
+            let uv: Vec<u64> = std.Vec.filled(a.len() + 1u64, 0u64)
+            let vv: Vec<u64> = std.Vec.filled(b.len(), 0u64)
+            let dummy: [u64; 1] = [0u64; 1]
+            let (_, rlen) = u64_divmod_knuth(a, b, mut uv.slice_mut(0u64, a.len() + 1u64), mut vv.slice_mut(0u64, b.len()), mut dummy, false, true)
+            vm.new_big_u64(an, uv.view_of()[0u64..rlen])?
+        },
+        OP_DIV => {
+            if a.is_empty() { return val_big_small(false, 0u64) }
+            let c: i32 = u64_cmp(a, b)
+            if c < 0i32 { return val_big_small(false, 0u64) }
+            if c == 0i32 { return val_big_small(an != bn, 1u64) }
+            if b.len() == 1u64 {
+                let qv: Vec<u64> = std.Vec.filled(a.len(), 0u64)
+                let (qlen, _) = u64_div_1(a, b[0], mut qv.slice_mut(0u64, a.len()), true)
+                return vm.new_big_u64(an != bn, qv.view_of()[0u64..qlen])?
+            }
+            let qn: u64 = a.len() - b.len() + 1u64
+            let uv: Vec<u64> = std.Vec.filled(a.len() + 1u64, 0u64)
+            let vv: Vec<u64> = std.Vec.filled(b.len(), 0u64)
+            let qv: Vec<u64> = std.Vec.filled(qn, 0u64)
+            let (qlen, _) = u64_divmod_knuth(a, b, mut uv.slice_mut(0u64, a.len() + 1u64), mut vv.slice_mut(0u64, b.len()), mut qv.slice_mut(0u64, qn), true, false)
+            vm.new_big_u64(an != bn, qv.view_of()[0u64..qlen])?
+        },
+        _ => {
+            let cap: u64 = std.num.max(a.len(), b.len()) + 1u64
+            let out: Vec<u64> = std.Vec.filled(cap, 0u64)
+            let (rneg, olen) = u64_bits_op(op, an, a, bn, b, mut out.slice_mut(0u64, cap))
+            vm.new_big_u64(rneg, out.view_of()[0u64..olen])?
+        },
+    }
 }
 
 priv fn big_is_zero(v: u64) -> bool { v == TAG_BIG_SMALL }
@@ -702,25 +1506,40 @@ priv fn big_shift_out(mut vm: Vm, l: u64, left: bool) -> u64 fails { JsError } {
     val_big_small(neg, if neg { 1u64 } else { 0u64 })
 }
 
-priv fn big_pow(mut vm: Vm, a: Big, b: Big) -> u64 fails { JsError } {
-    if b.neg { fail vm_throw_range_err(mut vm, "Exponent must be non-negative") }
-    if b.mag.is_empty() { return val_big_small(false, 1u64) }
-    let odd: bool = (b.mag[0] & 1u32) != 0u32
-    if a.mag.is_empty() { return val_big_small(false, 0u64) }
-    if a.mag.len() == 1u64 && a.mag[0] == 1u32 { return val_big_small(a.neg && odd, 1u64) }
-    let n: u64 = mag_low64(b.mag)
-    if b.mag.len() > 1u64 || (mag_bits(a.mag) - 1u64) * n >= MAX_BIG_BITS { fail vm_throw_range_err(mut vm, "Maximum BigInt size exceeded") }
-    let size: u64 = mag_bits(a.mag) * n / 32u64
+priv fn big_pow(mut vm: Vm, l: u64, r: u64) -> u64 fails { JsError } {
+    if big_is_neg(vm, r) { fail vm_throw_range_err(mut vm, "Exponent must be non-negative") }
+    if big_is_zero(r) { return val_big_small(false, 1u64) }
+    let (an, av) = load_big_u64_vec(vm, l)
+    let (_, bv) = load_big_u64_vec(vm, r)
+    let odd: bool = (bv[0] & 1u64) != 0u64
+    if av.is_empty() { return val_big_small(false, 0u64) }
+    if av.len() == 1u64 && av[0] == 1u64 { return val_big_small(an && odd, 1u64) }
+    let n: u64 = bv[0]
+    let abits: u64 = u64_bits(av.view_of())
+    if bv.len() > 1u64 || n >= MAX_BIG_BITS || (abits - 1u64) * n >= MAX_BIG_BITS {
+        fail vm_throw_range_err(mut vm, "Maximum BigInt size exceeded")
+    }
+    let size: u64 = abits * n / 32u64
     charge_steps(mut vm, size * size / 128u64)?
-    let out: Vec<u32> = [1u32]
-    let sq: Vec<u32> = a.mag.clone()
+    let out: Vec<u64> = [1u64]
+    let sq: Vec<u64> = move av
     loop {
-        if (n & 1u64) != 0u64 { out = mag_mul(out, sq) }
+        if (n & 1u64) != 0u64 {
+            let cap: u64 = out.len() + sq.len()
+            let next: Vec<u64> = std.Vec.filled(cap, 0u64)
+            let nlen: u64 = u64_mul(out.view_of(), sq.view_of(), mut next.slice_mut(0u64, cap))
+            next.truncate(nlen)
+            out = move next
+        }
         n = n >> 1
         if n == 0u64 { break }
-        sq = mag_mul(sq, sq)
+        let cap: u64 = sq.len() * 2u64
+        let next_sq: Vec<u64> = std.Vec.filled(cap, 0u64)
+        let slen: u64 = u64_sqr(sq.view_of(), mut next_sq.slice_mut(0u64, cap))
+        next_sq.truncate(slen)
+        sq = move next_sq
     }
-    vm.new_big(big_make(a.neg && odd, out))?
+    vm.new_big_u64(an && odd, out.view_of())?
 }
 
 /// Operands of at most 64 bits, without building magnitudes. None when the general code has to answer.
@@ -739,9 +1558,8 @@ priv fn big_word_op(mut vm: Vm, op: u8, an: bool, a: u64, bn: bool, b: u64) -> O
         OP_MUL => {
             let w: std.u64.Wide = a.mul_wide(b)
             if w.hi == 0u64 { return .Some(vm.new_big_word(an != bn, w.lo)?) }
-            let m: Vec<u32> = [(w.lo & 0xFFFF_FFFFu64).to_u32(), (w.lo >> 32).to_u32(), (w.hi & 0xFFFF_FFFFu64).to_u32(), (w.hi >> 32).to_u32()]
-            mag_trim(mut m)
-            .Some(vm.new_big(Big { neg: an != bn, mag: m })?)
+            let limbs: [u64; 2] = [w.lo, w.hi]
+            .Some(vm.new_big_u64(an != bn, limbs)?)
         },
         OP_DIV => if b == 0u64 { .None } else { .Some(vm.new_big_word(an != bn, a / b)?) },
         OP_MOD => if b == 0u64 { .None } else { .Some(vm.new_big_word(an, a % b)?) },
@@ -771,10 +1589,21 @@ priv fn big_unary(mut vm: Vm, op: u8, v: u64) -> u64 fails { JsError } {
         OP_DEC_REG => big_binary(mut vm, OP_SUB, v, one)?,
         OP_BIT_NOT => {
             let up: u64 = big_binary(mut vm, OP_ADD, v, one)?
-            big_binary(mut vm, OP_SUB, val_big_small(false, 0u64), up)?
+            big_negate(mut vm, up)?
         },
-        _ => big_binary(mut vm, OP_SUB, val_big_small(false, 0u64), v)?,
+        _ => big_negate(mut vm, v)?,
     }
+}
+
+/// Exact `-v` for any BigInt without `mag_sub`.
+priv fn big_negate(mut vm: Vm, v: u64) -> u64 fails { JsError } {
+    if big_is_zero(v) { return v }
+    if big_word(vm, v) is .Some((neg, lo)) { return vm.new_big_word(!neg, lo)? }
+    let id: u64 = big_id(v)
+    let neg: bool = !vm.bigs[id].neg
+    let mag: Vec<u32> = vm.bigs[id].mag.clone()
+    let cost: u64 = BIG_BYTES + mag.len() * 4u64
+    vm.add_big(JsBig { neg, lo: 0u64, mag: move mag, keyed: false, charged: cost, alive: true, mark: GC_NEW })?
 }
 
 /// Key of heap BigInt `v` in Map and Set tables: the entry that stands for its value. None if no table has seen it.
@@ -859,17 +1688,177 @@ test "bigint magnitudes: division, shifts and text agree with multiplication" {
     assert checked > 100u64
 }
 
-/// `l op r` for two BigInts of at most 64 bits, or VAL_TDZ when the general code has to do it (loop_calls.blood).
-@inline(never)
-priv fn big_in_loop(mut vm: Vm, op: u8, l: u64, r: u64) -> u64 {
-    if !is_big(l) || !is_big(r) || !vm.has_room(2u64 * BIG_BYTES) { return VAL_TDZ }
-    let .Some((an, a)) = big_word(vm, l) else { return VAL_TDZ }
-    let .Some((bn, b)) = big_word(vm, r) else { return VAL_TDZ }
-    if !count_in_loop(mut vm, 16u64) { return VAL_TDZ }
-    let .Ok(out) = try big_word_op(mut vm, op, an, a, bn, b) else { return VAL_TDZ }
-    out ?? VAL_TDZ
+/// Non-failing in-loop 64-bit word arithmetic; returns `VAL_TDZ` when multi-limb or slow path must answer.
+@overflow(wrap)
+priv fn big_word_in_loop(mut vm: Vm, op: u8, an: bool, a: u64, bn: bool, b: u64) -> u64 {
+    match op {
+        OP_ADD | OP_SUB => {
+            let sn: bool = if op == OP_SUB { !bn } else { bn }
+            if an == sn {
+                let s: u64 = a + b
+                if s < a {
+                    let limbs: [u64; 2] = [s, 1u64]
+                    return alloc_big_u64_in_loop(mut vm, an, limbs)
+                }
+                return alloc_big_word_in_loop(mut vm, an, s)
+            }
+            if a >= b { alloc_big_word_in_loop(mut vm, an, a - b) } else { alloc_big_word_in_loop(mut vm, sn, b - a) }
+        },
+        OP_MUL => {
+            let w: std.u64.Wide = a.mul_wide(b)
+            if w.hi == 0u64 { return alloc_big_word_in_loop(mut vm, an != bn, w.lo) }
+            let limbs: [u64; 2] = [w.lo, w.hi]
+            alloc_big_u64_in_loop(mut vm, an != bn, limbs)
+        },
+        OP_DIV => if b == 0u64 { VAL_TDZ } else { alloc_big_word_in_loop(mut vm, an != bn, a / b) },
+        OP_MOD => if b == 0u64 { VAL_TDZ } else { alloc_big_word_in_loop(mut vm, an, a % b) },
+        OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR => {
+            if an || bn { return VAL_TDZ }
+            alloc_big_word_in_loop(mut vm, false, match op { OP_BIT_AND => a & b, OP_BIT_OR => a | b, _ => a ^ b })
+        },
+        OP_SHL | OP_SHR => {
+            if b > 63u64 { return VAL_TDZ }
+            if (op == OP_SHL) != bn {
+                if b > 0u64 && (a >> (64u64 - b)) != 0u64 { return VAL_TDZ }
+                return alloc_big_word_in_loop(mut vm, an, a << b)
+            }
+            let q: u64 = a >> b
+            alloc_big_word_in_loop(mut vm, an, if an && (q << b) != a { q + 1u64 } else { q })
+        },
+        _ => VAL_TDZ,
+    }
 }
 
-/// Two BigInts of at most 64 bits, which can be compared without charging for their length.
+/// Non-failing in-loop stack-buffered 64-bit arithmetic for BigInts up to 1024 bits.
+priv fn big_multi_in_loop(mut vm: Vm, op: u8, l: u64, r: u64) -> u64 {
+    let la32: u64 = if is_big_heap(l) { vm.bigs[big_id(l)].mag.len() } else { 0u64 }
+    if la32 > STACK_U32 { return VAL_TDZ }
+    if op == OP_SHL || op == OP_SHR {
+        let .Some((rn, by)) = big_word(vm, r) else { return VAL_TDZ }
+        if big_is_zero(l) || by == 0u64 { return l }
+        let left: bool = (op == OP_SHL) != rn
+        if by > MAX_BIG_BITS {
+            if left { return VAL_TDZ }
+            let neg: bool = big_is_neg(vm, l)
+            return val_big_small(neg, if neg { 1u64 } else { 0u64 })
+        }
+        let abuf: [u64; 16] = [0u64; 16]
+        let (an, la) = load_big_u64(vm, l, mut abuf)
+        if !left {
+            if by >= la * 64u64 { return val_big_small(an, if an { 1u64 } else { 0u64 }) }
+            let out: [u64; 16] = [0u64; 16]
+            let (olen, lost) = u64_shr(abuf[0u64..la], by, mut out)
+            if an && lost { olen = u64_add_one(mut out, olen) }
+            return alloc_big_u64_in_loop(mut vm, an, out[0u64..olen])
+        }
+        if u64_bits(abuf[0u64..la]) + by > STACK_U64 * 64u64 { return VAL_TDZ }
+        let out: [u64; 16] = [0u64; 16]
+        let olen: u64 = u64_shl(abuf[0u64..la], by, mut out)
+        return alloc_big_u64_in_loop(mut vm, an, out[0u64..olen])
+    }
+    let lb32: u64 = if is_big_heap(r) { vm.bigs[big_id(r)].mag.len() } else { 0u64 }
+    if lb32 > STACK_U32 { return VAL_TDZ }
+    if vm.step_budget > 0u64 && (op == OP_MUL || op == OP_DIV || op == OP_MOD) {
+        let la_cost: u64 = if is_big_heap(l) { la32 + 2u64 } else { 2u64 }
+        let lb_cost: u64 = if is_big_heap(r) { lb32 + 2u64 } else { 2u64 }
+        if la_cost * lb_cost >= 128u64 { return VAL_TDZ }
+    }
+    if (op == OP_DIV || op == OP_MOD) && big_is_zero(r) { return VAL_TDZ }
+    let abuf: [u64; 16] = [0u64; 16]
+    let (an, la) = load_big_u64(vm, l, mut abuf)
+    if op == OP_MUL && l == r {
+        if la == 0u64 { return val_big_small(false, 0u64) }
+        let out: [u64; 32] = [0u64; 32]
+        let olen: u64 = u64_sqr(abuf[0u64..la], mut out)
+        return alloc_big_u64_in_loop(mut vm, false, out[0u64..olen])
+    }
+    let bbuf: [u64; 16] = [0u64; 16]
+    let (bn, lb) = load_big_u64(vm, r, mut bbuf)
+    let a: [u64] = abuf[0u64..la]
+    let b: [u64] = bbuf[0u64..lb]
+    match op {
+        OP_MOD => {
+            if la == 0u64 { return val_big_small(false, 0u64) }
+            let c: i32 = u64_cmp(a, b)
+            if c < 0i32 { return l }
+            if c == 0i32 { return val_big_small(false, 0u64) }
+            if lb == 1u64 {
+                let dummy: [u64; 1] = [0u64; 1]
+                let (_, rem) = u64_div_1(a, b[0], mut dummy, false)
+                return alloc_big_word_in_loop(mut vm, an, rem)
+            }
+            let ubuf: [u64; 17] = [0u64; 17]
+            let vbuf: [u64; 16] = [0u64; 16]
+            let dummy: [u64; 1] = [0u64; 1]
+            let (_, rlen) = u64_divmod_knuth(a, b, mut ubuf, mut vbuf, mut dummy, false, true)
+            alloc_big_u64_in_loop(mut vm, an, ubuf[0u64..rlen])
+        },
+        OP_ADD | OP_SUB => {
+            let bneg: bool = bn != (op == OP_SUB)
+            let out: [u64; 17] = [0u64; 17]
+            if an == bneg {
+                let olen: u64 = u64_add(a, b, mut out)
+                return alloc_big_u64_in_loop(mut vm, an, out[0u64..olen])
+            }
+            let c: i32 = u64_cmp(a, b)
+            if c == 0i32 { return val_big_small(false, 0u64) }
+            if c > 0i32 {
+                let olen: u64 = u64_sub(a, b, mut out)
+                return alloc_big_u64_in_loop(mut vm, an, out[0u64..olen])
+            }
+            let olen: u64 = u64_sub(b, a, mut out)
+            alloc_big_u64_in_loop(mut vm, bneg, out[0u64..olen])
+        },
+        OP_MUL => {
+            if la == 0u64 || lb == 0u64 { return val_big_small(false, 0u64) }
+            let out: [u64; 32] = [0u64; 32]
+            let olen: u64 = u64_mul(a, b, mut out)
+            alloc_big_u64_in_loop(mut vm, an != bn, out[0u64..olen])
+        },
+        OP_DIV => {
+            if la == 0u64 { return val_big_small(false, 0u64) }
+            let c: i32 = u64_cmp(a, b)
+            if c < 0i32 { return val_big_small(false, 0u64) }
+            if c == 0i32 { return val_big_small(an != bn, 1u64) }
+            let qbuf: [u64; 16] = [0u64; 16]
+            if lb == 1u64 {
+                let (qlen, _) = u64_div_1(a, b[0], mut qbuf, true)
+                return alloc_big_u64_in_loop(mut vm, an != bn, qbuf[0u64..qlen])
+            }
+            let ubuf: [u64; 17] = [0u64; 17]
+            let vbuf: [u64; 16] = [0u64; 16]
+            let (qlen, _) = u64_divmod_knuth(a, b, mut ubuf, mut vbuf, mut qbuf, true, false)
+            alloc_big_u64_in_loop(mut vm, an != bn, qbuf[0u64..qlen])
+        },
+        OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR => {
+            let out: [u64; 17] = [0u64; 17]
+            let (rneg, olen) = u64_bits_op(op, an, a, bn, b, mut out)
+            alloc_big_u64_in_loop(mut vm, rneg, out[0u64..olen])
+        },
+        _ => VAL_TDZ,
+    }
+}
+
+/// `l op r` for two BigInts (64-bit word fast path and <= 1024-bit stack-buffered 64-bit path),
+/// or `VAL_TDZ` when the general code in `vm_exec_core` must run.
 @inline(never)
-priv fn small_bigs(vm: Vm, l: u64, r: u64) -> bool { is_big(l) && is_big(r) && big_word(vm, l).is_some() && big_word(vm, r).is_some() }
+priv fn big_in_loop(mut vm: Vm, op: u8, l: u64, r: u64) -> u64 {
+    if !is_big(l) || !is_big(r) || vm.gc_stress { return VAL_TDZ }
+    if (vm.step_budget > 0u64 || vm.deadline_ns > 0u64 || vm.interrupt_fn.is_some() || vm.prof.cpu_on) && !count_in_loop(mut vm, 16u64) {
+        return VAL_TDZ
+    }
+    if big_word(vm, l) is .Some((an, a)) && big_word(vm, r) is .Some((bn, b)) {
+        let fast: u64 = big_word_in_loop(mut vm, op, an, a, bn, b)
+        if fast != VAL_TDZ { return fast }
+        if ((op == OP_DIV || op == OP_MOD) && b == 0u64) || !vm.has_room(BIG_BYTES) { return VAL_TDZ }
+    }
+    if vm.no_fast_paths { return VAL_TDZ }
+    big_multi_in_loop(mut vm, op, l, r)
+}
+
+/// Two BigInts whose `big_compare_cost` is 0 (`min(big_limbs(l), big_limbs(r)) < 128`), so the interpreter loop
+/// can compare them directly without leaving `vm_exec_frame`.
+@inline(always)
+priv fn small_bigs(vm: Vm, l: u64, r: u64) -> bool {
+    is_big(l) && is_big(r) && (!is_big_heap(l) || !is_big_heap(r) || vm.bigs[big_id(l)].mag.len() < 126u64 || vm.bigs[big_id(r)].mag.len() < 126u64)
+}
