@@ -899,6 +899,7 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_ST_LAY_C_PROTO    6987
 #define BJS_ST_BIND_PID       6988
 #define BJS_ST_CHAR_CACHE     6990  // weak 256-entry (code_unit, val_str) cache for 1-char BMP strings
+#define BJS_ST_ARR_LAY        6991  // arr_size, a_elems, a_len, a_cap, a_props, a_level, a_kind, a_mark, arrays_n
 #define BJS_ST_UTF16          4568  // 8-entry weak (str_val, u16_ptr, u16_len, spare) cache
 #define BJS_ST_LAY_S_OWNER    4567
 #define BJS_ST_TRANSITIONS    4562
@@ -2658,6 +2659,200 @@ static uint64_t bjs_jit_slice_key(uint64_t st_ptr, uint64_t text, uint64_t start
         ? e[3] : BJS_VAL_TDZ;
 }
 uint64_t bjs_jit_slice_key_at(void) { return (uint64_t)(uintptr_t)bjs_jit_slice_key; }
+
+// Decode a JS integer/finite-f64 argument for array slice/splice indices.
+// Returns 1 on success (writing truncated i64 to *out), 0 on non-numeric (bail to VM).
+static int bjs_arr_idx_arg(uint64_t v, int64_t *out) {
+    if ((v >> 32) == (BJS_TAG_INT >> 32)) {
+        *out = (int64_t)(int32_t)(uint32_t)v;
+        return 1;
+    }
+    if (v < BJS_TAG_BASE) {
+        double d;
+        memcpy(&d, &v, sizeof(d));
+        if (isnan(d)) { *out = 0; return 1; }
+        if (isinf(d)) { *out = d > 0.0 ? INT64_MAX / 2 : -(INT64_MAX / 2); return 1; }
+        if (d > 2147483647.0) { *out = 2147483647LL; return 1; }
+        if (d < -2147483648.0) { *out = -2147483648LL; return 1; }
+        *out = (int64_t)d;
+        return 1;
+    }
+    return 0;
+}
+
+static int bjs_arr_dirty_barrier(uint64_t *st, uintptr_t out_hdr, uint64_t out_val) {
+    uint8_t *markp = (uint8_t *)(out_hdr + (intptr_t)st[BJS_ST_ARR_LAY + 7]);
+    if (*markp == (uint8_t)st[BJS_ST_EPOCH]) {
+        uint64_t dn = st[BJS_ST_DIRTY_LEN];
+        if (dn >= 4096ULL) return 0;
+        uint64_t *dbuf = (uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF];
+        dbuf[dn] = out_val;
+        st[BJS_ST_DIRTY_LEN] = dn + 1ULL;
+        *markp = 3u; // GC_DIRTY
+    }
+    return 1;
+}
+
+// Fast native Array.prototype.slice(start, end) into a pool-allocated spare array.
+// Returns `out_val` on success, `BJS_VAL_TDZ` to fall back to `.Ask`.
+static uint64_t bjs_jit_arr_slice(uint64_t st_ptr, uint64_t out_val, uint64_t src_val, uint64_t start_val, uint64_t end_val) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    if ((src_val >> 32) != (BJS_TAG_ARR >> 32) || (out_val >> 32) != (BJS_TAG_ARR >> 32)) return BJS_VAL_TDZ;
+    uint64_t sid = src_val & 0xFFFFFFFFULL;
+    uint64_t oid = out_val & 0xFFFFFFFFULL;
+    uint64_t arr_n = st[BJS_ST_ARR_LAY + 8];
+    if (sid >= arr_n || oid >= arr_n || sid == oid) return BJS_VAL_TDZ;
+    uint64_t arr_size = st[BJS_ST_ARR_LAY + 0];
+    uintptr_t base = (uintptr_t)st[BJS_ST_ARRAYS];
+    uintptr_t sh = base + (uintptr_t)(sid * arr_size);
+    uintptr_t oh = base + (uintptr_t)(oid * arr_size);
+    if (*(const uint32_t *)(sh + (intptr_t)st[BJS_ST_ARR_LAY + 4]) != UINT32_MAX) return BJS_VAL_TDZ;
+    uint8_t skind = *(const uint8_t *)(sh + (intptr_t)st[BJS_ST_ARR_LAY + 6]);
+    if (skind >= 3u) return BJS_VAL_TDZ; // EK_HOLEY
+    int64_t slen = (int64_t)*(const uint64_t *)(sh + (intptr_t)st[BJS_ST_ARR_LAY + 2]);
+    int64_t s = 0, e = slen;
+    if (start_val != BJS_VAL_UNDEFINED) {
+        if (!bjs_arr_idx_arg(start_val, &s)) return BJS_VAL_TDZ;
+        if (s < 0) { s += slen; if (s < 0) s = 0; }
+        else if (s > slen) s = slen;
+    }
+    if (end_val != BJS_VAL_UNDEFINED) {
+        if (!bjs_arr_idx_arg(end_val, &e)) return BJS_VAL_TDZ;
+        if (e < 0) { e += slen; if (e < 0) e = 0; }
+        else if (e > slen) e = slen;
+    }
+    uint64_t cnt = (e > s) ? (uint64_t)(e - s) : 0ULL;
+    uint64_t ocap = *(const uint64_t *)(oh + (intptr_t)st[BJS_ST_ARR_LAY + 3]);
+    if (cnt > ocap) return BJS_VAL_TDZ;
+    if (skind >= 2u && cnt > 0ULL && !bjs_arr_dirty_barrier(st, oh, out_val)) return BJS_VAL_TDZ;
+    if (cnt > 0ULL) {
+        const uint64_t *se = *(const uint64_t *const *)(sh + (intptr_t)st[BJS_ST_ARR_LAY + 1]);
+        uint64_t *oe = *(uint64_t **)(oh + (intptr_t)st[BJS_ST_ARR_LAY + 1]);
+        memcpy(oe, se + s, (size_t)cnt * sizeof(uint64_t));
+    }
+    *(uint64_t *)(oh + (intptr_t)st[BJS_ST_ARR_LAY + 2]) = cnt;
+    *(uint8_t *)(oh + (intptr_t)st[BJS_ST_ARR_LAY + 6]) = skind;
+    return out_val;
+}
+uint64_t bjs_jit_arr_slice_at(void) { return (uint64_t)(uintptr_t)bjs_jit_arr_slice; }
+
+// Fast native 2-arg Array.prototype.splice(start, deleteCount) into a pool-allocated spare array.
+// Returns `out_val` on success, `BJS_VAL_TDZ` to fall back to `.Ask`.
+static uint64_t bjs_jit_arr_splice2(uint64_t st_ptr, uint64_t out_val, uint64_t src_val, uint64_t start_val, uint64_t del_val) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    if ((src_val >> 32) != (BJS_TAG_ARR >> 32) || (out_val >> 32) != (BJS_TAG_ARR >> 32)) return BJS_VAL_TDZ;
+    uint64_t sid = src_val & 0xFFFFFFFFULL;
+    uint64_t oid = out_val & 0xFFFFFFFFULL;
+    uint64_t arr_n = st[BJS_ST_ARR_LAY + 8];
+    if (sid >= arr_n || oid >= arr_n || sid == oid) return BJS_VAL_TDZ;
+    uint64_t arr_size = st[BJS_ST_ARR_LAY + 0];
+    uintptr_t base = (uintptr_t)st[BJS_ST_ARRAYS];
+    uintptr_t sh = base + (uintptr_t)(sid * arr_size);
+    uintptr_t oh = base + (uintptr_t)(oid * arr_size);
+    if (*(const uint32_t *)(sh + (intptr_t)st[BJS_ST_ARR_LAY + 4]) != UINT32_MAX) return BJS_VAL_TDZ;
+    if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_ARR_LAY + 5]) != 0u) return BJS_VAL_TDZ; // sealed/frozen
+    uint8_t skind = *(const uint8_t *)(sh + (intptr_t)st[BJS_ST_ARR_LAY + 6]);
+    if (skind >= 3u) return BJS_VAL_TDZ; // EK_HOLEY
+    int64_t slen = (int64_t)*(const uint64_t *)(sh + (intptr_t)st[BJS_ST_ARR_LAY + 2]);
+    int64_t s = 0, d = 0;
+    if (start_val != BJS_VAL_UNDEFINED) {
+        if (!bjs_arr_idx_arg(start_val, &s)) return BJS_VAL_TDZ;
+        if (s < 0) { s += slen; if (s < 0) s = 0; }
+        else if (s > slen) s = slen;
+    }
+    if (del_val != BJS_VAL_UNDEFINED) {
+        if (!bjs_arr_idx_arg(del_val, &d)) return BJS_VAL_TDZ;
+    }
+    if (d < 0) d = 0;
+    int64_t avail = slen - s;
+    if (d > avail) d = avail;
+    uint64_t cnt = (uint64_t)d;
+    uint64_t ocap = *(const uint64_t *)(oh + (intptr_t)st[BJS_ST_ARR_LAY + 3]);
+    if (cnt > ocap) return BJS_VAL_TDZ;
+    if (skind >= 2u && cnt > 0ULL && !bjs_arr_dirty_barrier(st, oh, out_val)) return BJS_VAL_TDZ;
+    uint64_t *se = *(uint64_t **)(sh + (intptr_t)st[BJS_ST_ARR_LAY + 1]);
+    if (cnt > 0ULL) {
+        uint64_t *oe = *(uint64_t **)(oh + (intptr_t)st[BJS_ST_ARR_LAY + 1]);
+        memcpy(oe, se + s, (size_t)cnt * sizeof(uint64_t));
+        int64_t tail = slen - (s + d);
+        if (tail > 0) {
+            memmove(se + s, se + s + d, (size_t)tail * sizeof(uint64_t));
+        }
+        *(uint64_t *)(sh + (intptr_t)st[BJS_ST_ARR_LAY + 2]) = (uint64_t)(slen - d);
+    }
+    *(uint64_t *)(oh + (intptr_t)st[BJS_ST_ARR_LAY + 2]) = cnt;
+    *(uint8_t *)(oh + (intptr_t)st[BJS_ST_ARR_LAY + 6]) = skind;
+    return out_val;
+}
+uint64_t bjs_jit_arr_splice_at(void) { return (uint64_t)(uintptr_t)bjs_jit_arr_splice2; }
+
+// Fast native 1-arg Array.prototype.concat(b) into a pool-allocated spare array.
+// Returns `out_val` on success, `BJS_VAL_TDZ` to fall back to `.Ask`.
+static uint64_t bjs_jit_arr_concat1(uint64_t st_ptr, uint64_t out_val, uint64_t a_val, uint64_t b_val) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    if ((a_val >> 32) != (BJS_TAG_ARR >> 32) || (out_val >> 32) != (BJS_TAG_ARR >> 32)) return BJS_VAL_TDZ;
+    uint64_t aid = a_val & 0xFFFFFFFFULL;
+    uint64_t oid = out_val & 0xFFFFFFFFULL;
+    uint64_t arr_n = st[BJS_ST_ARR_LAY + 8];
+    if (aid >= arr_n || oid >= arr_n || aid == oid) return BJS_VAL_TDZ;
+    uint64_t arr_size = st[BJS_ST_ARR_LAY + 0];
+    uintptr_t base = (uintptr_t)st[BJS_ST_ARRAYS];
+    uintptr_t ah = base + (uintptr_t)(aid * arr_size);
+    uintptr_t oh = base + (uintptr_t)(oid * arr_size);
+    if (*(const uint32_t *)(ah + (intptr_t)st[BJS_ST_ARR_LAY + 4]) != UINT32_MAX) return BJS_VAL_TDZ;
+    uint8_t akind = *(const uint8_t *)(ah + (intptr_t)st[BJS_ST_ARR_LAY + 6]);
+    if (akind >= 3u) return BJS_VAL_TDZ; // EK_HOLEY
+    uint64_t alen = *(const uint64_t *)(ah + (intptr_t)st[BJS_ST_ARR_LAY + 2]);
+    uint64_t ocap = *(const uint64_t *)(oh + (intptr_t)st[BJS_ST_ARR_LAY + 3]);
+    if ((b_val >> 32) == (BJS_TAG_ARR >> 32)) {
+        uint64_t bid = b_val & 0xFFFFFFFFULL;
+        if (bid >= arr_n || bid == oid) return BJS_VAL_TDZ;
+        uintptr_t bh = base + (uintptr_t)(bid * arr_size);
+        if (*(const uint32_t *)(bh + (intptr_t)st[BJS_ST_ARR_LAY + 4]) != UINT32_MAX) return BJS_VAL_TDZ;
+        uint8_t bkind = *(const uint8_t *)(bh + (intptr_t)st[BJS_ST_ARR_LAY + 6]);
+        if (bkind >= 3u) return BJS_VAL_TDZ;
+        uint64_t blen = *(const uint64_t *)(bh + (intptr_t)st[BJS_ST_ARR_LAY + 2]);
+        uint64_t total = alen + blen;
+        if (total < alen || total > ocap) return BJS_VAL_TDZ;
+        uint8_t okind = akind > bkind ? akind : bkind;
+        if (okind >= 2u && total > 0ULL && !bjs_arr_dirty_barrier(st, oh, out_val)) return BJS_VAL_TDZ;
+        uint64_t *oe = *(uint64_t **)(oh + (intptr_t)st[BJS_ST_ARR_LAY + 1]);
+        if (alen > 0ULL) {
+            const uint64_t *ae = *(const uint64_t *const *)(ah + (intptr_t)st[BJS_ST_ARR_LAY + 1]);
+            memcpy(oe, ae, (size_t)alen * sizeof(uint64_t));
+        }
+        if (blen > 0ULL) {
+            const uint64_t *be = *(const uint64_t *const *)(bh + (intptr_t)st[BJS_ST_ARR_LAY + 1]);
+            memcpy(oe + alen, be, (size_t)blen * sizeof(uint64_t));
+        }
+        *(uint64_t *)(oh + (intptr_t)st[BJS_ST_ARR_LAY + 2]) = total;
+        *(uint8_t *)(oh + (intptr_t)st[BJS_ST_ARR_LAY + 6]) = okind;
+        return out_val;
+    }
+    // Only fast-path primitive non-object b_val (numbers, booleans, null, undefined, strings)
+    uint64_t btag = b_val >> 32;
+    int is_prim = (b_val < BJS_TAG_BASE) || (btag == (BJS_TAG_INT >> 32))
+        || (btag == (BJS_TAG_STR >> 32)) || (btag == (BJS_VAL_UNDEFINED >> 32));
+    if (!is_prim) return BJS_VAL_TDZ;
+    uint64_t total = alen + 1ULL;
+    if (total > ocap) return BJS_VAL_TDZ;
+    uint8_t okind = akind;
+    if ((b_val >> 32) != (BJS_TAG_INT >> 32)) {
+        if (b_val < BJS_TAG_BASE) { if (okind < 1u) okind = 1u; }
+        else { if (okind < 2u) okind = 2u; }
+    }
+    if (okind >= 2u && !bjs_arr_dirty_barrier(st, oh, out_val)) return BJS_VAL_TDZ;
+    uint64_t *oe = *(uint64_t **)(oh + (intptr_t)st[BJS_ST_ARR_LAY + 1]);
+    if (alen > 0ULL) {
+        const uint64_t *ae = *(const uint64_t *const *)(ah + (intptr_t)st[BJS_ST_ARR_LAY + 1]);
+        memcpy(oe, ae, (size_t)alen * sizeof(uint64_t));
+    }
+    oe[alen] = b_val;
+    *(uint64_t *)(oh + (intptr_t)st[BJS_ST_ARR_LAY + 2]) = total;
+    *(uint8_t *)(oh + (intptr_t)st[BJS_ST_ARR_LAY + 6]) = okind;
+    return out_val;
+}
+uint64_t bjs_jit_arr_concat_at(void) { return (uint64_t)(uintptr_t)bjs_jit_arr_concat1; }
 
 uint64_t bjs_jit_set_add_at(void)  { return (uint64_t)(uintptr_t)bjs_jit_set_add; }
 uint64_t bjs_jit_map_first_at(void) { return (uint64_t)(uintptr_t)bjs_jit_map_first; }
