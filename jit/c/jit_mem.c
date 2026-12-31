@@ -901,7 +901,20 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_ST_CHAR_CACHE     6990  // weak 256-entry (code_unit, val_str) cache for 1-char BMP strings
 #define BJS_ST_ARR_LAY        6991  // arr_size, a_elems, a_len, a_cap, a_props, a_level, a_kind, a_mark, arrays_n
 #define BJS_ST_LAY_S_HAS_ACC  7001
+#define BJS_ST_STR_META       7002
+#define BJS_ST_STR_U16_N      7003
+#define BJS_ST_STR_POOL_HAVE  7004
+#define BJS_ST_STR_POOL_LIST  7005
 #define BJS_ST_UTF16          4568  // 8-entry weak (str_val, u16_ptr, u16_len, spare) cache
+
+typedef struct {
+    uint32_t a;
+    uint32_t b;
+    uint8_t kind;
+    uint8_t mark;
+    uint8_t flags;
+    uint8_t alive;
+} BjsStrMeta;
 #define BJS_ST_LAY_S_OWNER    4567
 #define BJS_ST_TRANSITIONS    4562
 #define BJS_ST_SLICES         4624
@@ -967,12 +980,63 @@ void bjs_jit_add_put(uint64_t cache_ptr, uint64_t left, uint64_t right, uint64_t
 }
 
 uint64_t bjs_jit_add_lookup(uint64_t st_ptr, uint64_t left, uint64_t right) {
-    const uint64_t *st = (const uint64_t *)(uintptr_t)st_ptr;
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     uint64_t cache_ptr = st[BJS_ST_ADD_CACHE];
-    if (cache_ptr == 0) return BJS_VAL_TDZ;
-    const uint64_t *s = (const uint64_t *)(uintptr_t)(cache_ptr + bjs_add_set(left, right) * 48ULL);
-    if (s[2] != 0 && s[0] == left && s[1] == right) return s[2];
-    if (s[5] != 0 && s[3] == left && s[4] == right) return s[5];
+    if (cache_ptr != 0) {
+        const uint64_t *s = (const uint64_t *)(uintptr_t)(cache_ptr + bjs_add_set(left, right) * 48ULL);
+        if (s[2] != 0 && s[0] == left && s[1] == right) return s[2];
+        if (s[5] != 0 && s[3] == left && s[4] == right) return s[5];
+    }
+    // Zero-ask O(1) ConsString fast path for str + str using lazily-refilled spare string IDs.
+    uint64_t have = st[BJS_ST_STR_POOL_HAVE];
+    if (have > 0 && (left >> 32) == (BJS_TAG_STR >> 32) && (right >> 32) == (BJS_TAG_STR >> 32)) {
+        uint64_t active_own = st[BJS_ST_APPEND];
+        if (active_own != 0 && (left == active_own || right == active_own)) return BJS_VAL_TDZ;
+        uint64_t n = st[BJS_ST_STR_U16_N];
+        uint32_t li = (uint32_t)left;
+        uint32_t ri = (uint32_t)right;
+        uint32_t *u16 = (uint32_t *)(uintptr_t)st[BJS_ST_STR_U16];
+        BjsStrMeta *meta = (BjsStrMeta *)(uintptr_t)st[BJS_ST_STR_META];
+        if (u16 != NULL && meta != NULL && (uint64_t)li < n && (uint64_t)ri < n) {
+            uint32_t lu = u16[li];
+            uint32_t ru = u16[ri];
+            if (lu == 0) {
+                meta[ri].flags |= 2u;
+                return right;
+            }
+            if (ru == 0) {
+                meta[li].flags |= 2u;
+                return left;
+            }
+            uint64_t total = (uint64_t)lu + (uint64_t)ru;
+            if (total >= 24ULL && total <= 16777216ULL) {
+                const uint32_t *pool = (const uint32_t *)(uintptr_t)st[BJS_ST_STR_POOL_LIST];
+                if (pool != NULL) {
+                    have -= 1ULL;
+                    st[BJS_ST_STR_POOL_HAVE] = have;
+                    uint32_t sid = pool[have];
+                    u16[sid] = (uint32_t)total;
+                    meta[sid].a = li;
+                    meta[sid].b = ri;
+                    meta[sid].kind = 1u;   // STR_CONS
+                    meta[sid].mark = 0u;   // GC_NEW
+                    meta[sid].flags = 0u;
+                    meta[sid].alive = 1u;
+                    meta[li].flags |= 2u;  // STR_FLAG_FROZEN
+                    meta[ri].flags |= 2u;
+                    uint64_t tab_n = st[BJS_ST_STR_TAB_N];
+                    if ((uint64_t)sid < tab_n) {
+                        uint64_t *tab = (uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB];
+                        if (tab != NULL) {
+                            tab[2ULL * sid] = 0ULL;
+                            tab[2ULL * sid + 1ULL] = 0ULL;
+                        }
+                    }
+                    return BJS_TAG_STR | (uint64_t)sid;
+                }
+            }
+        }
+    }
     return BJS_VAL_TDZ;
 }
 
@@ -992,7 +1056,7 @@ static uint64_t bjs_jit_append(uint64_t st_ptr, uint64_t left, uint64_t right) {
         if (id >= st[BJS_ST_STR_TAB_N]) return BJS_VAL_TDZ;
         const uint64_t *tab = (const uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB];
         const uint64_t *s = tab + 2ULL * id;
-        if (s[0] <= 1 || s[1] >= 128) return BJS_VAL_TDZ;
+        if (s[0] <= 1 || s[1] >= 512) return BJS_VAL_TDZ;
         if (s[1] == 0) return left;
         src = (const uint8_t *)(uintptr_t)s[0];
         n = (size_t)s[1];
