@@ -39,7 +39,7 @@ mkdir ../calc
 cat > ../calc/package.blood <<EOF
 Package {
     name: "aot_program"
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
     deps: [Dep { name: "bloodjs", caps: [], source: .Git { url: "file://$PWD", rev: "$(git rev-parse HEAD)" } }]
 }
 EOF
