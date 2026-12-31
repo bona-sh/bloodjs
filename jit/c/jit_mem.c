@@ -1910,12 +1910,19 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
     if (slot >= len) {
         // Grow only into existing capacity. A hit describes a transition
         // that the VM actually performed from this immutable shared shape.
-        if (sid >= st[BJS_ST_TRANSITIONS + 1]) return BJS_VAL_TDZ;
-        uint64_t entry = ((const uint64_t *)(uintptr_t)st[BJS_ST_TRANSITIONS])[sid];
-        if ((uint32_t)entry != kid + 1 || len != *(const uint64_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEN]))
+        if (st[BJS_ST_TRANSITIONS + 1] == 0) return BJS_VAL_TDZ;
+        const uint64_t *ttab = (const uint64_t *)(uintptr_t)st[BJS_ST_TRANSITIONS];
+        uint64_t want = (uint64_t)sid | ((kid + 1ULL) << 32);
+        uint32_t th = ((sid * 0x9E3779B1u) ^ ((uint32_t)(kid + 1u) * 0x85EBCA6Bu)) >> 21;
+        uint64_t ti = (uint64_t)th * 2ULL;
+        if (ttab[ti] != want) {
+            ti = (uint64_t)(th ^ 1u) * 2ULL;
+            if (ttab[ti] != want) return BJS_VAL_TDZ;
+        }
+        if (len != *(const uint64_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEN]))
             return BJS_VAL_TDZ;
         uint64_t proof = st[BJS_ST_MISSING + ((kid + 1) & 1023)];
-        next = (uint32_t)(entry >> 32);
+        next = (uint32_t)ttab[ti + 1ULL];
         if ((uint32_t)proof != kid + 1 || !next || next >= st[BJS_ST_SHAPES_N] ||
             *(const uint32_t *)(uintptr_t)st[BJS_ST_ROOT] != (proof >> 32) ||
             *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_PROTO]) != UINT32_MAX ||
