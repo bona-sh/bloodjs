@@ -53,6 +53,9 @@ test("Octane reports speed from scores and retains explanations for both subtest
   `);
   assert.equal(r.status, 0, r.stderr);
   const { results, geomean } = r.suites.octane;
+  assert.equal(r.mode, "diagnostic");
+  assert.equal(r.overall.officialGeomeanSpeedPercent, null);
+  assert.equal(r.overall.official99GeomeanSpeedPercent, null);
   assert.deepEqual(results.map((x) => x.speedPercent), [200, 50]);
   assert.equal(geomean.speedPercent, 100);
   assert.equal(r.suites.octane.fullSuiteGeomean, null);
@@ -101,6 +104,9 @@ test("Octane publishes a full-suite mean only for all 17 measured scores", (t) =
   const smoke = run(t, ["--suite", "octane", "--smoke"], engine);
   assert.equal(smoke.status, 0, smoke.stderr);
   assert.equal(smoke.suites.octane.fullSuiteGeomean, null);
+  const diagnostic = run(t, ["--suite", "octane", "--jit-stats", "--no-d8"], engine);
+  assert.equal(diagnostic.status, 0, diagnostic.stderr);
+  assert.equal(diagnostic.suites.octane.fullSuiteGeomean, null);
   const failed = run(t, ["--suite", "octane", "--no-d8"],
     `if (file.endsWith("box2d.js")) process.exit(1);\n${engine}`);
   assert.equal(failed.status, 1);
@@ -169,6 +175,66 @@ test("an invalid d8 result fails comparison but preserves the BloodJS time", (t)
   assert.equal(row.d8, null);
   assert.equal(geomean.speedPercent, null);
   assert.equal(geomean.count, 0);
+});
+
+test("duplicate timing lines invalidate the entire pass on just that engine", (t) => {
+  for (const [suite, filter, line] of [
+    ["kraken", "fast", "KRAKEN_MS 5"],
+    ["sunspider", "3d-cube", "JS_TIMES [5]"],
+  ]) {
+    const r = run(t, ["--suite", suite, "--filter", filter, "--passes", "1", "--iterations", "1"], `
+      console.log("${line}");
+      if (blood) console.log("${line}");
+    `);
+    assert.equal(r.status, 1, r.stderr);
+    const [row] = r.suites[suite].results;
+    assert.equal(row.bloodjs, null);
+    assert.match(row.bloodjsError, /duplicate/);
+    assert.equal(row.d8, 5);
+    assert.equal(r.overall.complete, 0);
+    assert.equal(r.overall.geomeanSpeedPercent, null);
+  }
+});
+
+test("all scorecards use the same successful pairs after a failed comparison", (t) => {
+  const r = run(t, ["--suite", "kraken", "--passes", "2"], `
+    if (!blood && file.endsWith("slow.js")) process.exit(1);
+    console.log("KRAKEN_MS " + (blood ? 4 : 2));
+  `);
+  assert.equal(r.status, 1);
+  assert.equal(r.overall.complete, 1);
+  assert.equal(Math.round(r.overall.geomeanSpeedPercent), 50);
+  assert.equal(r.overall.officialGeomeanSpeedPercent, null);
+  assert.equal(r.overall.official99GeomeanSpeedPercent, null);
+  assert.equal(r.scorecards.firstIteration.count, 1);
+  assert.equal(r.scorecards.coldStart.count, 1);
+  assert.deepEqual(r.scorecards.passVariance.workloads.map(w => w.name), ["fast"]);
+  assert.equal(r.scorecards.passVariance.count, 1);
+});
+
+test("canary selection keeps its guards and distinguishes parity from wins", (t) => {
+  const r = run(t, ["--suite", "octane", "--canary"], `
+    const names = { raytrace: "RayTrace", "earley-boyer": "EarleyBoyer", box2d: "Box2D", "navier-stokes": "NavierStokes" };
+    const id = require("node:path").basename(file, ".js").slice("octane-".length);
+    console.log("OCTANE_RESULT " + names[id] + " " + (blood && id === "raytrace" ? 20 : 10));
+  `);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.overall.selected, 4);
+  assert.equal(r.overall.wins, 1);
+  assert.equal(r.overall.perSuite.octane.wins, 1);
+  assert.equal(r.overall.canary.canaryComplete, 3);
+  assert.equal(r.overall.canary.guardComplete, 1);
+  assert.equal(r.overall.expectedTotal, 99);
+  assert.equal(r.overall.isFull99, false);
+  assert.equal(r.overall.official99GeomeanSpeedPercent, null);
+});
+
+test("strict scoring rejects instrumentation and smoke before running workloads", () => {
+  for (const arg of ["--jit-explain", "--jit-stats", "--smoke"]) {
+    const r = spawnSync(process.execPath, [join(import.meta.dirname, "run.mjs"), "--strict-scoring", arg], { encoding: "utf8" });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /--strict-scoring refuses/);
+  }
 });
 
 test("smoke checks fail on empty selections and malformed or missing samples", (t) => {

@@ -66,6 +66,10 @@ test("CI retains partial coverage and rejects missing, invalid or duplicate meas
     d => { d.suites["react-apps"].results[0].bloodjsError = "failed"; },
     d => { d.suites["web-tooling"].results[0].d8 = 0; },
     d => { d.smoke = true; },
+    d => { d.mode = "diagnostic"; },
+    d => { d.diagnostic = { active: true }; },
+    d => { d.bloodjsFlags = ["--jit-stats"]; },
+    d => { d.officialScoring = false; },
   ]) {
     const broken = report();
     change(broken);

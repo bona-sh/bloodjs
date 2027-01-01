@@ -1,16 +1,22 @@
 namespace bloodjs_jit
 
-// Native x86-64 Mini-Irregexp JIT compiler for hot pure-ASCII ECMAScript RegExps.
+// Native x86-64 + ARM64 Mini-Irregexp JIT compiler and cache for ECMAScript RegExps.
 //
-// Compiles `bloodjs.ReJitProg` directly to native x86-64 machine code with:
-// - Fixed register layout:
+// Compiles `bloodjs.ReJitProg` directly to native x86-64 (this file) or ARM64 (`regex_arm64.blood`) machine code with:
+// - Fixed register layout (x86-64):
 //     R12 = str_ptr, R13 = str_end, R14 = caps_ptr, R15 = step_budget,
 //     RBP = bt_sp, RBX = bt_end, RDI = try_ptr, RSI = cur_ptr
 // - Bounded backtrack stack with continuation-address dispatch and step-budget checks
-// - Unaligned 4/8-byte literal comparisons (case-sensitive and case-insensitive)
+// - Unaligned 8/4/2/1-byte literal comparisons (ASCII case-sensitive/insensitive & exact UTF-8)
 // - 128-bit ASCII character class bitmaps (range fast paths + 1-uop `bt r64, r64`)
+// - Full `/u` Unicode support: ASCII `< 0x80` fast paths + shared UTF-8 fwd/rev decode stubs +
+//   deduplicated constant-pool sorted `(u32, u32)` range tables (`\p{ID_Start}`, `\p{ID_Continue}`, etc.)
+// - Fixed-width positive/negative lookbehind (`(?<=...)`, `(?<!...)`) including multi-branch fixed-width
+//   alternations (`(?<=a|ab)`, `(?<=\s|^)`) and exact capture rollback
+// - 16-byte SIMD outer lead-byte scanner (AVX2/SSE2 on x86-64, NEON on ARM64)
 // - Exact ECMA-262 capture undo on backtrack, capture clearing & empty-iteration guard on quantifiers
-// - Clean fallback (`RE_JIT_BAIL`) on unsupported constructs, backtrack stack overflow, or budget exhaustion
+// - Clean fallback (`RE_JIT_BAIL`) on unsupported constructs, backtrack stack overflow, budget exhaustion,
+//   or BloodJS lone-surrogate escapes
 
 const RE_RBX: u32 = 3u32
 const RE_RBP: u32 = 5u32
@@ -24,6 +30,7 @@ const O_ADD64: u32 = OW | 0x03u32
 const O_SUB64: u32 = OW | 0x2Bu32
 const O_CMP64: u32 = OW | 0x3Bu32
 const O_OR64: u32 = OW | 0x0Bu32
+const O_OR32: u32 = 0x0Bu32
 const O_CMP32: u32 = 0x3Bu32
 const O_TEST32: u32 = 0x85u32
 const O_BSF32: u32 = T1 | 0xBCu32
@@ -68,7 +75,7 @@ struct RegexJitCache {
     bt_buf: u64
     compiled_count: u64 = 0u64
     cpu_checked: bool = false
-    is_x64: bool = false
+    cpu: i32 = -1i32
     pending_key: u64 = 0u64
     pending_slot: u32 = 0xFFFF_FFFFu32
     pending_addr: u64 = 0u64
@@ -101,10 +108,23 @@ priv fn X64Asm.re_or32_imm(mut a: X64Asm, r: u32, k: i64) {
     else { a.op_i32(0x81u32, 1u32, rm_reg(r), k) }
 }
 
+priv fn X64Asm.re_and32_imm(mut a: X64Asm, r: u32, k: i64) {
+    if k >= -128i64 && k < 128i64 { a.op_i8(0x83u32, 4u32, rm_reg(r), k) }
+    else { a.op_i32(0x81u32, 4u32, rm_reg(r), k) }
+}
+
 priv fn X64Asm.re_sub32_imm(mut a: X64Asm, r: u32, k: i64) {
     if k == 0i64 { return }
     if k >= -128i64 && k < 128i64 { a.op_i8(0x83u32, 5u32, rm_reg(r), k) }
     else { a.op_i32(0x81u32, 5u32, rm_reg(r), k) }
+}
+
+priv fn X64Asm.re_shl32_imm(mut a: X64Asm, r: u32, shift: i64) {
+    a.op_i8(0xC1u32, 4u32, rm_reg(r), shift)
+}
+
+priv fn X64Asm.re_shr64_imm(mut a: X64Asm, r: u32, shift: i64) {
+    a.op_i8(OW | 0xC1u32, 5u32, rm_reg(r), shift)
 }
 
 priv fn is_single_byte_node(nodes: [bloodjs.ReJitNode], nid: u32) -> bool {
@@ -115,7 +135,7 @@ priv fn is_single_byte_node(nodes: [bloodjs.ReJitNode], nid: u32) -> bool {
     }
 }
 
-/// Count how many general (non-single-byte) quantifier slots are needed.
+/// Count how many general (non-single-char) quantifier slots are needed.
 priv fn count_qslots(nodes: [bloodjs.ReJitNode]) -> u32 {
     let n: u32 = 0u32
     for nd in nodes {
@@ -126,11 +146,11 @@ priv fn count_qslots(nodes: [bloodjs.ReJitNode]) -> u32 {
     n
 }
 
-/// Count how many lookahead slots are needed.
+/// Count how many lookahead/lookbehind slots are needed.
 priv fn count_looks(nodes: [bloodjs.ReJitNode]) -> u32 {
     let n: u32 = 0u32
     for nd in nodes {
-        if nd is .Look { .. } { n += 1u32 }
+        if nd is .Look { .. } || nd is .LookBehind { .. } { n += 1u32 }
     }
     n
 }
@@ -160,6 +180,18 @@ priv fn node_group_range(nodes: [bloodjs.ReJitNode], nid: u32) -> (u32, u32) {
             let hi: u32 = 0u32
             for br in branches {
                 let (ilo, ihi) = node_group_range(nodes, br)
+                if ilo <= ihi {
+                    if ilo < lo { lo = ilo }
+                    if ihi > hi { hi = ihi }
+                }
+            }
+            if lo <= hi { (lo, hi) } else { (1u32, 0u32) }
+        },
+        .LookBehind { branches, .. } => {
+            let lo: u32 = 0xFFFF_FFFFu32
+            let hi: u32 = 0u32
+            for br in branches {
+                let (ilo, ihi) = node_group_range(nodes, br.0)
                 if ilo <= ihi {
                     if ilo < lo { lo = ilo }
                     if ihi > hi { hi = ihi }
@@ -206,20 +238,63 @@ priv fn bitmap_single_range(lo: u64, hi: u64) -> Option<(u8, u8)> {
     if last - first + 1u64 == pop { .Some((first.to_u8(), last.to_u8())) } else { .None }
 }
 
+/// If `(lo, hi)` consists solely of symmetric ASCII letter pairs (`'A'` iff `'a'`),
+/// return `.Some((0, lower_hi))` holding only the lowercase bits (`'a'..'z'`).
+/// Testing `(byte | 0x20)` against `lower_hi` is exact across all 256 byte values.
+priv fn bitmap_folded_letters(lo: u64, hi: u64) -> Option<(u64, u64)> {
+    if lo != 0u64 || hi == 0u64 { return .None }
+    let upper_mask: u64 = 0x07FF_FFFEu64
+    let lower_mask: u64 = upper_mask << 32u64
+    if (hi & ~(upper_mask | lower_mask)) != 0u64 { return .None }
+    let u: u64 = hi & upper_mask
+    let l: u64 = (hi >> 32u64) & upper_mask
+    if u != l { return .None }
+    .Some((0u64, u << 32u64))
+}
+
+struct X64RangeTable {
+    label_id: u64
+    ranges: Vec<(u32, u32)>
+}
+
 struct ReCompiler {
     a: X64Asm
     prog: bloodjs.ReJitProg
+    range_tables: Vec<X64RangeTable>
     fail_lbl: u64
     bail_lbl: u64
     no_match_lbl: u64
     attempt_fail_lbl: u64
     undo_cap_lbl: u64
     restore_qslot_lbl: u64
+    utf8_fwd_lbl: u64
+    utf8_rev_lbl: u64
+    range_bsearch_lbl: u64
+    need_utf8_fwd: bool
+    need_utf8_rev: bool
+    need_bsearch: bool
     next_qslot: u32
     next_look: u32
     look_base: i64
     has_caps: bool
     has_qslots: bool
+}
+
+priv fn ReCompiler.intern_range_table(mut c: ReCompiler, ranges: [(u32, u32)]) -> u64 {
+    let n: u64 = ranges.len()
+    for t in c.range_tables {
+        if t.ranges.len() == n {
+            let eq: bool = for i in 0u64..n {
+                if t.ranges[i].0 != ranges[i].0 || t.ranges[i].1 != ranges[i].1 { break false }
+            } else { true }
+            if eq { return t.label_id }
+        }
+    }
+    let lbl: u64 = c.a.new_label()
+    let copy: Vec<(u32, u32)> = Vec.with_capacity(n)
+    for r in ranges { copy.push(r) }
+    c.range_tables.push(X64RangeTable { label_id: lbl, ranges: move copy })
+    lbl
 }
 
 /// Emit test of byte in `RAX` (0..127, zero-extended) against 128-bit bitmap `(lo, hi)`.
@@ -271,9 +346,48 @@ priv fn ReCompiler.emit_bitmap_test(mut c: ReCompiler, lo: u64, hi: u64, on_miss
     c.a.jcc(X_AE, on_miss) // JNC (CF == 0)
 }
 
-/// Emit test of single byte at `[RSI]` against a single-byte node (`Lit(1)`, `Any`, or `Class`).
-/// Assumes `RSI < R13` has already been checked! Does NOT advance `RSI`. Branches to `on_miss` on mismatch.
-priv fn ReCompiler.emit_single_byte_test(mut c: ReCompiler, nid: u32, on_miss: u64) {
+/// Emit test of non-ASCII code point in `RAX` against sorted disjoint `u_ranges` (`>= 0x80`).
+/// Preserves `RDX` (`blen`), `R8`, `R9`. Branches to `on_miss` if NOT in `u_ranges`.
+priv fn ReCompiler.emit_unicode_ranges_test(mut c: ReCompiler, u_ranges: [(u32, u32)], on_miss: u64) {
+    let nr: u64 = u_ranges.len()
+    if nr == 0u64 {
+        c.a.jmp(on_miss)
+        return
+    }
+    if nr == 1u64 && u_ranges[0].0 == 0x80u32 && u_ranges[0].1 == 0x10FFFFu32 {
+        return
+    }
+    if nr <= 4u64 {
+        let hit_lbl: u64 = c.a.new_label()
+        for i in 0u64..nr {
+            let (rlo, rhi) = u_ranges[i]
+            let is_last: bool = i + 1u64 == nr
+            if rlo == rhi {
+                c.a.re_cmp32_imm(RAX, rlo.to_i64())
+                if is_last { c.a.jcc(X_NE, on_miss) } else { c.a.jcc(X_E, hit_lbl) }
+            } else {
+                c.a.re_cmp32_imm(RAX, rlo.to_i64())
+                c.a.jcc(X_B, on_miss)
+                c.a.re_cmp32_imm(RAX, rhi.to_i64())
+                if is_last { c.a.jcc(X_A, on_miss) } else { c.a.jcc(X_BE, hit_lbl) }
+            }
+        }
+        c.a.bind(hit_lbl)
+        return
+    }
+    c.need_bsearch = true
+    let tbl_lbl: u64 = c.intern_range_table(u_ranges)
+    c.a.lea_label(R10, tbl_lbl)
+    c.a.mov_imm(R11, nr.to_i64())
+    c.a.call(c.range_bsearch_lbl)
+    c.a.op(O_TEST32, RCX, rm_reg(RCX))
+    c.a.jcc(X_E, on_miss)
+}
+
+/// Consume 1 character (`Lit(1)`, `Any`, or `Class`) at `[RSI]`, advancing `RSI` on match or
+/// branching to `on_miss` without modifying `RSI`. Assumes `RSI < R13`! Preserves `R8`, `R9`.
+priv fn ReCompiler.emit_single_char_consume(mut c: ReCompiler, nid: u32, on_miss: u64) {
+    let utf8: bool = c.prog.utf8_safe
     match c.prog.nodes[nid.to_u64()] {
         .Lit { bytes, mask } => {
             c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
@@ -282,19 +396,73 @@ priv fn ReCompiler.emit_single_byte_test(mut c: ReCompiler, nid: u32, on_miss: u
             }
             c.a.re_cmp32_imm(RAX, bytes[0].to_i64())
             c.a.jcc(X_NE, on_miss)
+            c.a.re_add_imm(RSI, 1i64)
         },
         .Any { dot_all } => {
-            if !dot_all {
+            if !utf8 {
+                if !dot_all {
+                    c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
+                    c.a.re_cmp32_imm(RAX, 10i64)
+                    c.a.jcc(X_E, on_miss)
+                    c.a.re_cmp32_imm(RAX, 13i64)
+                    c.a.jcc(X_E, on_miss)
+                }
+                c.a.re_add_imm(RSI, 1i64)
+            } else {
+                c.need_utf8_fwd = true
+                let slow_u: u64 = c.a.new_label()
+                let done_u: u64 = c.a.new_label()
                 c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
-                c.a.re_cmp32_imm(RAX, 10i64)
-                c.a.jcc(X_E, on_miss)
-                c.a.re_cmp32_imm(RAX, 13i64)
-                c.a.jcc(X_E, on_miss)
+                c.a.re_cmp32_imm(RAX, 0x80i64)
+                c.a.jcc(X_AE, slow_u)
+                if !dot_all {
+                    c.a.re_cmp32_imm(RAX, 10i64)
+                    c.a.jcc(X_E, on_miss)
+                    c.a.re_cmp32_imm(RAX, 13i64)
+                    c.a.jcc(X_E, on_miss)
+                }
+                c.a.re_add_imm(RSI, 1i64)
+                c.a.jmp(done_u)
+                c.a.bind(slow_u)
+                c.a.call(c.utf8_fwd_lbl) // RAX = cp, RDX = blen
+                if !dot_all {
+                    c.a.re_cmp32_imm(RAX, 0x2028i64)
+                    c.a.jcc(X_E, on_miss)
+                    c.a.re_cmp32_imm(RAX, 0x2029i64)
+                    c.a.jcc(X_E, on_miss)
+                }
+                c.a.op(O_ADD64, RSI, rm_reg(RDX))
+                c.a.bind(done_u)
             }
         },
-        .Class { lo, hi } => {
-            c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
-            c.emit_bitmap_test(lo, hi, on_miss)
+        .Class { lo, hi, u_ranges } => {
+            if !utf8 {
+                c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
+                c.emit_bitmap_test(lo, hi, on_miss)
+                c.a.re_add_imm(RSI, 1i64)
+            } else {
+                c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
+                if u_ranges.is_empty() {
+                    c.a.re_cmp32_imm(RAX, 0x80i64)
+                    c.a.jcc(X_AE, on_miss)
+                    c.emit_bitmap_test(lo, hi, on_miss)
+                    c.a.re_add_imm(RSI, 1i64)
+                } else {
+                    c.need_utf8_fwd = true
+                    let slow_u: u64 = c.a.new_label()
+                    let done_u: u64 = c.a.new_label()
+                    c.a.re_cmp32_imm(RAX, 0x80i64)
+                    c.a.jcc(X_AE, slow_u)
+                    c.emit_bitmap_test(lo, hi, on_miss)
+                    c.a.re_add_imm(RSI, 1i64)
+                    c.a.jmp(done_u)
+                    c.a.bind(slow_u)
+                    c.a.call(c.utf8_fwd_lbl) // RAX = cp, RDX = blen
+                    c.emit_unicode_ranges_test(u_ranges.view_of(), on_miss)
+                    c.a.op(O_ADD64, RSI, rm_reg(RDX))
+                    c.a.bind(done_u)
+                }
+            }
         },
         _ => {},
     }
@@ -347,11 +515,10 @@ priv fn ReCompiler.emit_clear_group(mut c: ReCompiler, g: u32) {
     c.a.bind(skip)
 }
 
-/// Emit coalesced ASCII literal matching using 8/4/2/1-byte unaligned loads.
-priv fn ReCompiler.emit_lit(mut c: ReCompiler, bytes: [u8], mask: [u8]) {
+/// Emit coalesced byte-sequence matching using 8/4/2/1-byte unaligned loads.
+priv fn ReCompiler.emit_lit_bytes(mut c: ReCompiler, bytes: [u8], mask: [u8], has_mask: bool) {
     let n: u64 = bytes.len()
     if n == 0u64 { return }
-    // Bounds check: RSI + n <= R13
     c.a.op(O_LEA, RAX, rm_mem(RSI, n.to_i64()))
     c.a.op(O_CMP64, RAX, rm_reg(RE_R13))
     c.a.jcc(X_A, c.fail_lbl)
@@ -361,7 +528,7 @@ priv fn ReCompiler.emit_lit(mut c: ReCompiler, bytes: [u8], mask: [u8]) {
         let m64: u64 = 0u64
         for k in 0u64..8u64 {
             want = want | (bytes[off + k].to_u64() << (k * 8u64))
-            m64 = m64 | (mask[off + k].to_u64() << (k * 8u64))
+            if has_mask { m64 = m64 | (mask[off + k].to_u64() << (k * 8u64)) }
         }
         c.a.op(O_MOV, RAX, rm_mem(RSI, off.to_i64()))
         if m64 != 0u64 {
@@ -378,7 +545,7 @@ priv fn ReCompiler.emit_lit(mut c: ReCompiler, bytes: [u8], mask: [u8]) {
         let m32: u64 = 0u64
         for k in 0u64..4u64 {
             want = want | (bytes[off + k].to_u64() << (k * 8u64))
-            m32 = m32 | (mask[off + k].to_u64() << (k * 8u64))
+            if has_mask { m32 = m32 | (mask[off + k].to_u64() << (k * 8u64)) }
         }
         c.a.op(O_MOV32, RAX, rm_mem(RSI, off.to_i64()))
         if m32 != 0u64 {
@@ -390,7 +557,7 @@ priv fn ReCompiler.emit_lit(mut c: ReCompiler, bytes: [u8], mask: [u8]) {
     }
     while off + 2u64 <= n {
         let want: u64 = bytes[off].to_u64() | (bytes[off + 1u64].to_u64() << 8u64)
-        let m16: u64 = mask[off].to_u64() | (mask[off + 1u64].to_u64() << 8u64)
+        let m16: u64 = if has_mask { mask[off].to_u64() | (mask[off + 1u64].to_u64() << 8u64) } else { 0u64 }
         c.a.op(O_MOVZX16, RAX, rm_mem(RSI, off.to_i64()))
         if m16 != 0u64 {
             c.a.re_or32_imm(RAX, m16.to_i64())
@@ -401,7 +568,7 @@ priv fn ReCompiler.emit_lit(mut c: ReCompiler, bytes: [u8], mask: [u8]) {
     }
     if off < n {
         c.a.op(O_MOVZX8, RAX, rm_mem(RSI, off.to_i64()))
-        if mask[off] != 0u8 {
+        if has_mask && mask[off] != 0u8 {
             c.a.re_or32_imm(RAX, mask[off].to_i64())
         }
         c.a.re_cmp32_imm(RAX, bytes[off].to_i64())
@@ -410,28 +577,50 @@ priv fn ReCompiler.emit_lit(mut c: ReCompiler, bytes: [u8], mask: [u8]) {
     c.a.re_add_imm(RSI, n.to_i64())
 }
 
-/// Emit single-byte atom quantifier (`*`, `+`, `?`, `{m,n}`, greedy or lazy).
+/// Step `reg` backwards by 1 valid UTF-8 code point (clobbers `RDX`).
+priv fn ReCompiler.emit_step_back_utf8_valid(mut c: ReCompiler, reg: u32) {
+    if !c.prog.utf8_safe {
+        c.a.re_sub_imm(reg, 1i64)
+        return
+    }
+    let back_loop: u64 = c.a.new_label()
+    c.a.bind(back_loop)
+    c.a.re_sub_imm(reg, 1i64)
+    c.a.op(O_MOVZX8, RDX, rm_mem(reg, 0i64))
+    c.a.re_and32_imm(RDX, 0xC0i64)
+    c.a.re_cmp32_imm(RDX, 0x80i64)
+    c.a.jcc(X_E, back_loop)
+}
+
+/// Emit single-char atom quantifier (`*`, `+`, `?`, `{m,n}`, greedy or lazy).
 priv fn ReCompiler.emit_single_quant(mut c: ReCompiler, inner: u32, min: u32, max: u32, lazy: bool) {
+    let utf8: bool = c.prog.utf8_safe
     // 1. Match `min` mandatory copies
     if min > 0u32 {
         if min <= 4u32 {
             for _ in 0u32..min {
                 c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
                 c.a.jcc(X_AE, c.fail_lbl)
-                c.emit_single_byte_test(inner, c.fail_lbl)
-                c.a.re_add_imm(RSI, 1i64)
+                c.emit_single_char_consume(inner, c.fail_lbl)
             }
-        } else {
-            // Bounds check upfront: RSI + min <= R13
+        } else if !utf8 {
             c.a.op(O_LEA, R8, rm_mem(RSI, min.to_i64()))
             c.a.op(O_CMP64, R8, rm_reg(RE_R13))
             c.a.jcc(X_A, c.fail_lbl)
             let min_loop: u64 = c.a.new_label()
             c.a.bind(min_loop)
-            c.emit_single_byte_test(inner, c.fail_lbl)
-            c.a.re_add_imm(RSI, 1i64)
+            c.emit_single_char_consume(inner, c.fail_lbl)
             c.a.op(O_CMP64, RSI, rm_reg(R8))
             c.a.jcc(X_B, min_loop)
+        } else {
+            c.a.mov_imm(R8, min.to_i64())
+            let min_loop: u64 = c.a.new_label()
+            c.a.bind(min_loop)
+            c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
+            c.a.jcc(X_AE, c.fail_lbl)
+            c.emit_single_char_consume(inner, c.fail_lbl)
+            c.a.re_sub_imm(R8, 1i64)
+            c.a.jcc(X_NE, min_loop)
         }
     }
     if max <= min { return }
@@ -442,45 +631,60 @@ priv fn ReCompiler.emit_single_quant(mut c: ReCompiler, inner: u32, min: u32, ma
     if !lazy {
         // Greedy: scan as far as possible, then push one O(1) GiveBack frame if cur > low
         c.a.op(O_MOV, R8, rm_reg(RSI)) // R8 = low_ptr
-        let limit_reg: u32 = RE_R13
-        if !unbounded {
+        let scan_loop: u64 = c.a.new_label()
+        let scan_done: u64 = c.a.new_label()
+        if !unbounded && !utf8 {
             c.a.op(O_LEA, R9, rm_mem(RSI, extra.to_i64()))
             c.a.op(O_CMP64, R9, rm_reg(RE_R13))
             c.a.op(O_CMOV + X_A, R9, rm_reg(RE_R13))
-            limit_reg = R9
+            c.a.bind(scan_loop)
+            c.a.op(O_CMP64, RSI, rm_reg(R9))
+            c.a.jcc(X_AE, scan_done)
+            c.emit_single_char_consume(inner, scan_done)
+            c.a.jmp(scan_loop)
+        } else if !unbounded {
+            c.a.mov_imm(R9, extra.to_i64())
+            c.a.bind(scan_loop)
+            c.a.op(O_TEST, R9, rm_reg(R9))
+            c.a.jcc(X_E, scan_done)
+            c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
+            c.a.jcc(X_AE, scan_done)
+            c.emit_single_char_consume(inner, scan_done)
+            c.a.re_sub_imm(R9, 1i64)
+            c.a.jmp(scan_loop)
+        } else {
+            c.a.bind(scan_loop)
+            c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
+            c.a.jcc(X_AE, scan_done)
+            c.emit_single_char_consume(inner, scan_done)
+            c.a.jmp(scan_loop)
         }
-        let scan_loop: u64 = c.a.new_label()
-        let scan_done: u64 = c.a.new_label()
-        c.a.bind(scan_loop)
-        c.a.op(O_CMP64, RSI, rm_reg(limit_reg))
-        c.a.jcc(X_AE, scan_done)
-        c.emit_single_byte_test(inner, scan_done)
-        c.a.re_add_imm(RSI, 1i64)
-        c.a.jmp(scan_loop)
         c.a.bind(scan_done)
 
         c.a.op(O_CMP64, RSI, rm_reg(R8))
         c.a.jcc(X_E, after_lbl)
-        // Push GiveBack frame: [rbp+0]=low, [rbp+8]=cur-1, [rbp+16]=&giveback_lbl
+        // Push GiveBack frame: [rbp+0]=low, [rbp+8]=prev_char_ptr, [rbp+16]=&giveback_lbl
         let giveback_lbl: u64 = c.a.new_label()
         c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
         c.a.jcc(X_AE, c.bail_lbl)
         c.a.op(O_PUT, R8, rm_mem(RE_RBP, 0i64))
-        c.a.op(O_LEA, RAX, rm_mem(RSI, -1i64))
+        c.a.op(O_MOV, RAX, rm_reg(RSI))
+        c.emit_step_back_utf8_valid(RAX)
         c.a.op(O_PUT, RAX, rm_mem(RE_RBP, 8i64))
         c.a.lea_label(RCX, giveback_lbl)
         c.a.op(O_PUT, RCX, rm_mem(RE_RBP, 16i64))
         c.a.re_add_imm(RE_RBP, 24i64)
         c.a.jmp(after_lbl)
 
-        // GiveBack handler (RBP points right after [cur-1] because fail_label popped &giveback_lbl)
+        // GiveBack handler (RBP points right after [prev_char_ptr])
         c.a.bind(giveback_lbl)
         c.a.op(O_MOV, RSI, rm_mem(RE_RBP, -8i64))
         c.a.op(O_MOV, RAX, rm_mem(RE_RBP, -16i64))
         let gb_last: u64 = c.a.new_label()
         c.a.op(O_CMP64, RSI, rm_reg(RAX))
         c.a.jcc(X_E, gb_last)
-        c.a.op(O_LEA, RCX, rm_mem(RSI, -1i64))
+        c.a.op(O_MOV, RCX, rm_reg(RSI))
+        c.emit_step_back_utf8_valid(RCX)
         c.a.op(O_PUT, RCX, rm_mem(RE_RBP, -8i64))
         c.a.re_add_imm(RE_RBP, 8i64) // re-arm handler on top of stack
         c.a.jmp(after_lbl)
@@ -505,8 +709,7 @@ priv fn ReCompiler.emit_single_quant(mut c: ReCompiler, inner: u32, min: u32, ma
         c.a.op(O_MOV, RSI, rm_mem(RE_RBP, -16i64))
         c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
         c.a.jcc(X_AE, tm_fail)
-        c.emit_single_byte_test(inner, tm_fail)
-        c.a.re_add_imm(RSI, 1i64)
+        c.emit_single_char_consume(inner, tm_fail)
         if !unbounded {
             c.a.op(O_MOV, R8, rm_mem(RE_RBP, -8i64))
             c.a.re_sub_imm(R8, 1i64)
@@ -560,7 +763,6 @@ priv fn ReCompiler.emit_general_quant(mut c: ReCompiler, inner: u32, min: u32, m
     }
 
     if !lazy {
-        // Greedy: push choice to exit quantifier at current cur_ptr, then try another iteration
         let exit_choice: u64 = c.a.new_label()
         c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
         c.a.jcc(X_AE, c.bail_lbl)
@@ -575,7 +777,6 @@ priv fn ReCompiler.emit_general_quant(mut c: ReCompiler, inner: u32, min: u32, m
         c.a.op(O_MOV, RSI, rm_mem(RE_RBP, 0i64))
         c.a.jmp(done_lbl)
     } else {
-        // Lazy: push choice to run another iteration (saving cur_ptr and count), then exit quantifier
         let lazy_repeat: u64 = c.a.new_label()
         c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
         c.a.jcc(X_AE, c.bail_lbl)
@@ -594,7 +795,7 @@ priv fn ReCompiler.emit_general_quant(mut c: ReCompiler, inner: u32, min: u32, m
     }
 
     c.a.bind(do_iter_lbl)
-    // Save old (count, prev_pos) on backtrack stack so inner backtracking restores them accurately
+    // Save old (count, prev_pos) on backtrack stack
     c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
     c.a.jcc(X_AE, c.bail_lbl)
     c.a.op(O_MOV, RAX, rm_mem(RSP, q_off))
@@ -633,31 +834,71 @@ priv fn ReCompiler.emit_general_quant(mut c: ReCompiler, inner: u32, min: u32, m
     c.a.bind(done_lbl)
 }
 
+/// Rewind `RSI` by fixed width `(cw chars, bw bytes)`. Jumps to `on_short` if before `RE_R12`.
+priv fn ReCompiler.emit_lookbehind_rewind(mut c: ReCompiler, cw: u32, bw: u32, on_short: u64) {
+    if cw == 0u32 && bw == 0u32 { return }
+    if bw != bloodjs.RE_VAR_BYTE_WIDTH {
+        c.a.op(O_MOV, RAX, rm_reg(RSI))
+        c.a.op(O_SUB64, RAX, rm_reg(RE_R12))
+        c.a.re_cmp_imm(RAX, bw.to_i64())
+        c.a.jcc(X_B, on_short)
+        c.a.re_sub_imm(RSI, bw.to_i64())
+        return
+    }
+    c.need_utf8_rev = true
+    if cw == 1u32 {
+        let slow_rev: u64 = c.a.new_label()
+        let step_done: u64 = c.a.new_label()
+        c.a.op(O_CMP64, RSI, rm_reg(RE_R12))
+        c.a.jcc(X_E, on_short)
+        c.a.op(O_MOVZX8, RAX, rm_mem(RSI, -1i64))
+        c.a.re_cmp32_imm(RAX, 0x80i64)
+        c.a.jcc(X_AE, slow_rev)
+        c.a.re_sub_imm(RSI, 1i64)
+        c.a.jmp(step_done)
+        c.a.bind(slow_rev)
+        c.a.op(O_MOV, R10, rm_reg(RSI))
+        c.a.call(c.utf8_rev_lbl) // R10 = updated ptr
+        c.a.op(O_MOV, RSI, rm_reg(R10))
+        c.a.bind(step_done)
+    } else {
+        c.a.mov_imm(R9, cw.to_i64())
+        let rev_loop: u64 = c.a.new_label()
+        let slow_rev: u64 = c.a.new_label()
+        let step_next: u64 = c.a.new_label()
+        c.a.bind(rev_loop)
+        c.a.op(O_CMP64, RSI, rm_reg(RE_R12))
+        c.a.jcc(X_E, on_short)
+        c.a.op(O_MOVZX8, RAX, rm_mem(RSI, -1i64))
+        c.a.re_cmp32_imm(RAX, 0x80i64)
+        c.a.jcc(X_AE, slow_rev)
+        c.a.re_sub_imm(RSI, 1i64)
+        c.a.jmp(step_next)
+        c.a.bind(slow_rev)
+        c.a.op(O_MOV, R10, rm_reg(RSI))
+        c.a.call(c.utf8_rev_lbl) // preserves R9
+        c.a.op(O_MOV, RSI, rm_reg(R10))
+        c.a.bind(step_next)
+        c.a.re_sub_imm(R9, 1i64)
+        c.a.jcc(X_NE, rev_loop)
+    }
+}
+
 /// Emit x86-64 machine code for `ReJitNode` `nid`, falling through on match or jumping to `fail_lbl` on mismatch.
 priv fn ReCompiler.emit_node(mut c: ReCompiler, nid: u32) {
+    let utf8: bool = c.prog.utf8_safe
     match c.prog.nodes[nid.to_u64()] {
         .Empty => {},
         .Lit { bytes, mask } => {
-            c.emit_lit(bytes.view_of(), mask.view_of())
+            c.emit_lit_bytes(bytes.view_of(), mask.view_of(), true)
         },
-        .Any { dot_all } => {
+        .Utf8Lit { bytes } => {
+            c.emit_lit_bytes(bytes.view_of(), [], false)
+        },
+        .Any { .. } | .Class { .. } => {
             c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
             c.a.jcc(X_AE, c.fail_lbl)
-            if !dot_all {
-                c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
-                c.a.re_cmp32_imm(RAX, 10i64)
-                c.a.jcc(X_E, c.fail_lbl)
-                c.a.re_cmp32_imm(RAX, 13i64)
-                c.a.jcc(X_E, c.fail_lbl)
-            }
-            c.a.re_add_imm(RSI, 1i64)
-        },
-        .Class { lo, hi } => {
-            c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
-            c.a.jcc(X_AE, c.fail_lbl)
-            c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
-            c.emit_bitmap_test(lo, hi, c.fail_lbl)
-            c.a.re_add_imm(RSI, 1i64)
+            c.emit_single_char_consume(nid, c.fail_lbl)
         },
         .AnchorStart { multiline } => {
             if !multiline {
@@ -668,10 +909,29 @@ priv fn ReCompiler.emit_node(mut c: ReCompiler, nid: u32) {
                 c.a.op(O_CMP64, RSI, rm_reg(RE_R12))
                 c.a.jcc(X_E, ok)
                 c.a.op(O_MOVZX8, RAX, rm_mem(RSI, -1i64))
-                c.a.re_cmp32_imm(RAX, 10i64)
-                c.a.jcc(X_E, ok)
-                c.a.re_cmp32_imm(RAX, 13i64)
-                c.a.jcc(X_NE, c.fail_lbl)
+                if utf8 {
+                    let check_wide: u64 = c.a.new_label()
+                    c.a.re_cmp32_imm(RAX, 0x80i64)
+                    c.a.jcc(X_AE, check_wide)
+                    c.a.re_cmp32_imm(RAX, 10i64)
+                    c.a.jcc(X_E, ok)
+                    c.a.re_cmp32_imm(RAX, 13i64)
+                    c.a.jcc(X_NE, c.fail_lbl)
+                    c.a.jmp(ok)
+                    c.a.bind(check_wide)
+                    c.need_utf8_rev = true
+                    c.a.op(O_MOV, R10, rm_reg(RSI))
+                    c.a.call(c.utf8_rev_lbl) // RAX = prev cp
+                    c.a.re_cmp32_imm(RAX, 0x2028i64)
+                    c.a.jcc(X_E, ok)
+                    c.a.re_cmp32_imm(RAX, 0x2029i64)
+                    c.a.jcc(X_NE, c.fail_lbl)
+                } else {
+                    c.a.re_cmp32_imm(RAX, 10i64)
+                    c.a.jcc(X_E, ok)
+                    c.a.re_cmp32_imm(RAX, 13i64)
+                    c.a.jcc(X_NE, c.fail_lbl)
+                }
                 c.a.bind(ok)
             }
         },
@@ -684,30 +944,91 @@ priv fn ReCompiler.emit_node(mut c: ReCompiler, nid: u32) {
                 c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
                 c.a.jcc(X_E, ok)
                 c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
-                c.a.re_cmp32_imm(RAX, 10i64)
-                c.a.jcc(X_E, ok)
-                c.a.re_cmp32_imm(RAX, 13i64)
-                c.a.jcc(X_NE, c.fail_lbl)
+                if utf8 {
+                    let check_wide: u64 = c.a.new_label()
+                    c.a.re_cmp32_imm(RAX, 0x80i64)
+                    c.a.jcc(X_AE, check_wide)
+                    c.a.re_cmp32_imm(RAX, 10i64)
+                    c.a.jcc(X_E, ok)
+                    c.a.re_cmp32_imm(RAX, 13i64)
+                    c.a.jcc(X_NE, c.fail_lbl)
+                    c.a.jmp(ok)
+                    c.a.bind(check_wide)
+                    c.need_utf8_fwd = true
+                    c.a.call(c.utf8_fwd_lbl) // RAX = next cp
+                    c.a.re_cmp32_imm(RAX, 0x2028i64)
+                    c.a.jcc(X_E, ok)
+                    c.a.re_cmp32_imm(RAX, 0x2029i64)
+                    c.a.jcc(X_NE, c.fail_lbl)
+                } else {
+                    c.a.re_cmp32_imm(RAX, 10i64)
+                    c.a.jcc(X_E, ok)
+                    c.a.re_cmp32_imm(RAX, 13i64)
+                    c.a.jcc(X_NE, c.fail_lbl)
+                }
                 c.a.bind(ok)
             }
         },
-        .WordBound { neg } => {
+        .WordBound { neg, unicode_ic } => {
             // left_w -> R8 (0 or 1)
             let left_done: u64 = c.a.new_label()
             c.a.mov_imm(R8, 0i64)
             c.a.op(O_CMP64, RSI, rm_reg(RE_R12))
             c.a.jcc(X_E, left_done)
             c.a.op(O_MOVZX8, RAX, rm_mem(RSI, -1i64))
-            c.emit_is_word(R8)
+            if utf8 {
+                let left_wide: u64 = c.a.new_label()
+                c.a.re_cmp32_imm(RAX, 0x80i64)
+                c.a.jcc(X_AE, left_wide)
+                c.emit_is_word(R8)
+                c.a.jmp(left_done)
+                c.a.bind(left_wide)
+                if unicode_ic {
+                    c.need_utf8_rev = true
+                    c.a.op(O_MOV, R10, rm_reg(RSI))
+                    c.a.call(c.utf8_rev_lbl) // preserves R8
+                    let left_set1: u64 = c.a.new_label()
+                    c.a.re_cmp32_imm(RAX, 0x017Fi64)
+                    c.a.jcc(X_E, left_set1)
+                    c.a.re_cmp32_imm(RAX, 0x212Ai64)
+                    c.a.jcc(X_NE, left_done)
+                    c.a.bind(left_set1)
+                    c.a.mov_imm(R8, 1i64)
+                }
+            } else {
+                c.emit_is_word(R8)
+            }
             c.a.bind(left_done)
+
             // right_w -> R9 (0 or 1)
             let right_done: u64 = c.a.new_label()
             c.a.mov_imm(R9, 0i64)
             c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
             c.a.jcc(X_AE, right_done)
             c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
-            c.emit_is_word(R9)
+            if utf8 {
+                let right_wide: u64 = c.a.new_label()
+                c.a.re_cmp32_imm(RAX, 0x80i64)
+                c.a.jcc(X_AE, right_wide)
+                c.emit_is_word(R9)
+                c.a.jmp(right_done)
+                c.a.bind(right_wide)
+                if unicode_ic {
+                    c.need_utf8_fwd = true
+                    c.a.call(c.utf8_fwd_lbl) // preserves R8, R9
+                    let right_set1: u64 = c.a.new_label()
+                    c.a.re_cmp32_imm(RAX, 0x017Fi64)
+                    c.a.jcc(X_E, right_set1)
+                    c.a.re_cmp32_imm(RAX, 0x212Ai64)
+                    c.a.jcc(X_NE, right_done)
+                    c.a.bind(right_set1)
+                    c.a.mov_imm(R9, 1i64)
+                }
+            } else {
+                c.emit_is_word(R9)
+            }
             c.a.bind(right_done)
+
             c.a.op(O_CMP32, R8, rm_reg(R9))
             c.a.jcc(if neg { X_NE } else { X_E }, c.fail_lbl)
         },
@@ -748,25 +1069,12 @@ priv fn ReCompiler.emit_node(mut c: ReCompiler, nid: u32) {
         },
         .Group { idx, inner } => {
             let g_off: i64 = idx.to_i64() * 16i64
-            // Save previous (start, end) on backtrack stack
-            c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
-            c.a.jcc(X_AE, c.bail_lbl)
-            c.a.op(O_MOV, RAX, rm_mem(RE_R14, g_off))
-            c.a.op(O_PUT, RAX, rm_mem(RE_RBP, 0i64))
-            c.a.op(O_MOV, RDX, rm_mem(RE_R14, g_off + 8i64))
-            c.a.op(O_PUT, RDX, rm_mem(RE_RBP, 8i64))
-            c.a.op_i32(O_PUT_IMM, 0u32, rm_mem(RE_RBP, 16i64), g_off)
-            c.a.lea_label(RCX, c.undo_cap_lbl)
-            c.a.op(O_PUT, RCX, rm_mem(RE_RBP, 24i64))
-            c.a.re_add_imm(RE_RBP, 32i64)
-            // Write start offset and clear end
+            c.emit_save_group(idx)
             c.a.op(O_MOV, RAX, rm_reg(RSI))
             c.a.op(O_SUB64, RAX, rm_reg(RE_R12))
             c.a.op(O_PUT, RAX, rm_mem(RE_R14, g_off))
             c.a.op_i32(O_PUT_IMM, 0u32, rm_mem(RE_R14, g_off + 8i64), -1i64)
-            // Emit inner
             c.emit_node(inner)
-            // Write end offset
             c.a.op(O_MOV, RAX, rm_reg(RSI))
             c.a.op(O_SUB64, RAX, rm_reg(RE_R12))
             c.a.op(O_PUT, RAX, rm_mem(RE_R14, g_off + 8i64))
@@ -783,24 +1091,15 @@ priv fn ReCompiler.emit_node(mut c: ReCompiler, nid: u32) {
             c.next_look += 1u32
             let (g_lo, g_hi) = node_group_range(c.prog.nodes.view_of(), inner)
             if !neg {
-                // Positive lookahead (?=inner):
-                // Pre-save any captures modified inside `inner` below `saved_rbp` so that if `inner`
-                // succeeds (discarding its internal choices) and a later node fails, outer backtracking
-                // still restores those captures to their pre-lookahead values.
                 if g_lo <= g_hi {
                     for g in g_lo..=g_hi { c.emit_save_group(g) }
                 }
                 c.a.op(O_PUT, RSI, rm_mem(RSP, look_off))
                 c.a.op(O_PUT, RE_RBP, rm_mem(RSP, look_off + 8i64))
                 c.emit_node(inner)
-                // First match is final: restore cur_ptr and discard inner backtrack choices.
                 c.a.op(O_MOV, RSI, rm_mem(RSP, look_off))
                 c.a.op(O_MOV, RE_RBP, rm_mem(RSP, look_off + 8i64))
             } else {
-                // Negative lookahead (?!inner):
-                // If `inner` has captures, save undo frames below `neg_ok_lbl` so that if `inner`
-                // succeeds we pop to those undo frames and jump to `fail_lbl` (restoring them);
-                // if `inner` fails, `inner` already undid its own writes and `neg_ok_lbl` drops the frames.
                 let n_g: i64 = if g_lo <= g_hi { (g_hi - g_lo + 1u32).to_i64() } else { 0i64 }
                 if g_lo <= g_hi {
                     for g in g_lo..=g_hi { c.emit_save_group(g) }
@@ -814,11 +1113,9 @@ priv fn ReCompiler.emit_node(mut c: ReCompiler, nid: u32) {
                 c.a.re_add_imm(RE_RBP, 16i64)
                 c.a.op(O_PUT, RE_RBP, rm_mem(RSP, look_off))
                 c.emit_node(inner)
-                // `inner` matched -> negative lookahead FAILS: discard inner choices + `neg_ok_lbl` and fail.
                 c.a.op(O_MOV, RE_RBP, rm_mem(RSP, look_off))
                 c.a.re_sub_imm(RE_RBP, 16i64)
                 c.a.jmp(c.fail_lbl)
-                // `inner` failed -> negative lookahead SUCCEEDS at saved RSI.
                 c.a.bind(neg_ok_lbl)
                 c.a.re_sub_imm(RE_RBP, 8i64)
                 c.a.op(O_MOV, RSI, rm_mem(RE_RBP, 0i64))
@@ -827,23 +1124,121 @@ priv fn ReCompiler.emit_node(mut c: ReCompiler, nid: u32) {
                 }
             }
         },
+        .LookBehind { branches, neg } => {
+            let look_off: i64 = c.look_base + c.next_look.to_i64() * 16i64
+            c.next_look += 1u32
+            let (g_lo, g_hi) = node_group_range(c.prog.nodes.view_of(), nid)
+            let nb: u64 = branches.len()
+            if nb == 0u64 {
+                if neg { c.a.jmp(c.fail_lbl) }
+                return
+            }
+            if !neg {
+                if nb == 1u64 && branches[0].2 != bloodjs.RE_VAR_BYTE_WIDTH && branches[0].2 > 0u32 {
+                    c.a.op(O_MOV, RAX, rm_reg(RSI))
+                    c.a.op(O_SUB64, RAX, rm_reg(RE_R12))
+                    c.a.re_cmp_imm(RAX, branches[0].2.to_i64())
+                    c.a.jcc(X_B, c.fail_lbl)
+                }
+                if g_lo <= g_hi {
+                    for g in g_lo..=g_hi { c.emit_save_group(g) }
+                }
+                c.a.op(O_PUT, RSI, rm_mem(RSP, look_off))
+                c.a.op(O_PUT, RE_RBP, rm_mem(RSP, look_off + 8i64))
+                let lb_done: u64 = c.a.new_label()
+                for i in 0u64..nb {
+                    let (br, cw, bw) = branches[i]
+                    let is_last: bool = i + 1u64 == nb
+                    let next_lbl: u64 = if is_last { 0u64 } else { c.a.new_label() }
+                    if !is_last {
+                        c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
+                        c.a.jcc(X_AE, c.bail_lbl)
+                        c.a.op(O_PUT, RSI, rm_mem(RE_RBP, 0i64))
+                        c.a.lea_label(RCX, next_lbl)
+                        c.a.op(O_PUT, RCX, rm_mem(RE_RBP, 8i64))
+                        c.a.re_add_imm(RE_RBP, 16i64)
+                    }
+                    c.emit_lookbehind_rewind(cw, bw, c.fail_lbl)
+                    c.emit_node(br)
+                    if !is_last {
+                        c.a.jmp(lb_done)
+                        c.a.bind(next_lbl)
+                        c.a.re_sub_imm(RE_RBP, 8i64)
+                        c.a.op(O_MOV, RSI, rm_mem(RE_RBP, 0i64))
+                    }
+                }
+                c.a.bind(lb_done)
+                c.a.op(O_MOV, RSI, rm_mem(RSP, look_off))
+                c.a.op(O_MOV, RE_RBP, rm_mem(RSP, look_off + 8i64))
+            } else {
+                let neg_done: u64 = c.a.new_label()
+                if nb == 1u64 && branches[0].2 != bloodjs.RE_VAR_BYTE_WIDTH && branches[0].2 > 0u32 {
+                    c.a.op(O_MOV, RAX, rm_reg(RSI))
+                    c.a.op(O_SUB64, RAX, rm_reg(RE_R12))
+                    c.a.re_cmp_imm(RAX, branches[0].2.to_i64())
+                    c.a.jcc(X_B, neg_done)
+                }
+                let n_g: i64 = if g_lo <= g_hi { (g_hi - g_lo + 1u32).to_i64() } else { 0i64 }
+                if g_lo <= g_hi {
+                    for g in g_lo..=g_hi { c.emit_save_group(g) }
+                }
+                let neg_ok_lbl: u64 = c.a.new_label()
+                c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
+                c.a.jcc(X_AE, c.bail_lbl)
+                c.a.op(O_PUT, RSI, rm_mem(RE_RBP, 0i64))
+                c.a.lea_label(RCX, neg_ok_lbl)
+                c.a.op(O_PUT, RCX, rm_mem(RE_RBP, 8i64))
+                c.a.re_add_imm(RE_RBP, 16i64)
+                c.a.op(O_PUT, RE_RBP, rm_mem(RSP, look_off))
+                let lb_matched: u64 = c.a.new_label()
+                for i in 0u64..nb {
+                    let (br, cw, bw) = branches[i]
+                    let is_last: bool = i + 1u64 == nb
+                    let next_lbl: u64 = if is_last { 0u64 } else { c.a.new_label() }
+                    if !is_last {
+                        c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
+                        c.a.jcc(X_AE, c.bail_lbl)
+                        c.a.op(O_PUT, RSI, rm_mem(RE_RBP, 0i64))
+                        c.a.lea_label(RCX, next_lbl)
+                        c.a.op(O_PUT, RCX, rm_mem(RE_RBP, 8i64))
+                        c.a.re_add_imm(RE_RBP, 16i64)
+                    }
+                    c.emit_lookbehind_rewind(cw, bw, c.fail_lbl)
+                    c.emit_node(br)
+                    if !is_last {
+                        c.a.jmp(lb_matched)
+                        c.a.bind(next_lbl)
+                        c.a.re_sub_imm(RE_RBP, 8i64)
+                        c.a.op(O_MOV, RSI, rm_mem(RE_RBP, 0i64))
+                    }
+                }
+                c.a.bind(lb_matched)
+                c.a.op(O_MOV, RE_RBP, rm_mem(RSP, look_off))
+                c.a.re_sub_imm(RE_RBP, 16i64)
+                c.a.jmp(c.fail_lbl)
+                c.a.bind(neg_ok_lbl)
+                c.a.re_sub_imm(RE_RBP, 8i64)
+                c.a.op(O_MOV, RSI, rm_mem(RE_RBP, 0i64))
+                if n_g > 0i64 {
+                    c.a.re_sub_imm(RE_RBP, n_g * 32i64)
+                }
+                c.a.bind(neg_done)
+            }
+        },
         .Backref { idx, ignore_case } => {
             let g_off: i64 = idx.to_i64() * 16i64
             let done_lbl: u64 = c.a.new_label()
             c.a.op(O_MOV, R8, rm_mem(RE_R14, g_off))
             c.a.op(O_MOV, R9, rm_mem(RE_R14, g_off + 8i64))
-            // Unmatched or currently-open group matches empty string per ECMA-262
             c.a.op(O_TEST, R9, rm_reg(R9))
             c.a.jcc(X_S, done_lbl)
             c.a.op(O_TEST, R8, rm_reg(R8))
             c.a.jcc(X_S, done_lbl)
             c.a.op(O_SUB64, R9, rm_reg(R8))
             c.a.jcc(X_E, done_lbl)
-            // Bounds check: RSI + len <= R13
             c.a.op(O_LEA, RAX, rm_index(RSI, R9, 0u32))
             c.a.op(O_CMP64, RAX, rm_reg(RE_R13))
             c.a.jcc(X_A, c.fail_lbl)
-            // R8 = str_ptr + cap_start
             c.a.op(O_ADD64, R8, rm_reg(RE_R12))
             let cmp_loop: u64 = c.a.new_label()
             c.a.bind(cmp_loop)
@@ -853,6 +1248,12 @@ priv fn ReCompiler.emit_node(mut c: ReCompiler, nid: u32) {
                 c.a.op(O_CMP32, RAX, rm_reg(RDX))
                 c.a.jcc(X_NE, c.fail_lbl)
             } else {
+                if utf8 {
+                    c.a.op(O_MOV32, RCX, rm_reg(RAX))
+                    c.a.op(O_OR32, RCX, rm_reg(RDX))
+                    c.a.re_cmp32_imm(RCX, 0x80i64)
+                    c.a.jcc(X_AE, c.bail_lbl)
+                }
                 let byte_ok: u64 = c.a.new_label()
                 c.a.op(O_CMP32, RAX, rm_reg(RDX))
                 c.a.jcc(X_E, byte_ok)
@@ -874,6 +1275,275 @@ priv fn ReCompiler.emit_node(mut c: ReCompiler, nid: u32) {
     }
 }
 
+/// Emit shared x86-64 UTF-8 forward decode leaf stub.
+/// Input: `RAX = b0 >= 0x80` at `[RSI]`.
+/// Output: `RAX = cp`, `RDX = blen` (2/3/4). Preserves `R8`, `R9`.
+/// On bail (`0xEF 0xB7 0x90` or malformed UTF-8): pops return addr and jumps to `bail_lbl`.
+priv fn ReCompiler.emit_utf8_fwd_stub(mut c: ReCompiler) {
+    let try3: u64 = c.a.new_label()
+    let try4: u64 = c.a.new_label()
+    let stub_bail: u64 = c.a.new_label()
+
+    c.a.bind(c.utf8_fwd_lbl)
+    // 2-byte: (b0 & 0xE0) == 0xC0
+    c.a.op(O_MOV32, RCX, rm_reg(RAX))
+    c.a.re_and32_imm(RCX, 0xE0i64)
+    c.a.re_cmp32_imm(RCX, 0xC0i64)
+    c.a.jcc(X_NE, try3)
+    c.a.op(O_LEA, R10, rm_mem(RSI, 2i64))
+    c.a.op(O_CMP64, R10, rm_reg(RE_R13))
+    c.a.jcc(X_A, stub_bail)
+    c.a.op(O_MOVZX8, R10, rm_mem(RSI, 1i64))
+    c.a.op(O_MOV32, RCX, rm_reg(R10))
+    c.a.re_and32_imm(RCX, 0xC0i64)
+    c.a.re_cmp32_imm(RCX, 0x80i64)
+    c.a.jcc(X_NE, stub_bail)
+    c.a.re_and32_imm(RAX, 0x1Fi64)
+    c.a.re_shl32_imm(RAX, 6i64)
+    c.a.re_and32_imm(R10, 0x3Fi64)
+    c.a.op(O_OR32, RAX, rm_reg(R10))
+    c.a.mov_imm(RDX, 2i64)
+    c.a.ret()
+
+    // 3-byte: (b0 & 0xF0) == 0xE0
+    c.a.bind(try3)
+    c.a.op(O_MOV32, RCX, rm_reg(RAX))
+    c.a.re_and32_imm(RCX, 0xF0i64)
+    c.a.re_cmp32_imm(RCX, 0xE0i64)
+    c.a.jcc(X_NE, try4)
+    c.a.op(O_LEA, R10, rm_mem(RSI, 3i64))
+    c.a.op(O_CMP64, R10, rm_reg(RE_R13))
+    c.a.jcc(X_A, stub_bail)
+    c.a.op(O_MOVZX8, R10, rm_mem(RSI, 1i64))
+    c.a.op(O_MOVZX8, R11, rm_mem(RSI, 2i64))
+    c.a.op(O_MOV32, RCX, rm_reg(R10))
+    c.a.re_and32_imm(RCX, 0xC0i64)
+    c.a.re_cmp32_imm(RCX, 0x80i64)
+    c.a.jcc(X_NE, stub_bail)
+    c.a.op(O_MOV32, RCX, rm_reg(R11))
+    c.a.re_and32_imm(RCX, 0xC0i64)
+    c.a.re_cmp32_imm(RCX, 0x80i64)
+    c.a.jcc(X_NE, stub_bail)
+    let not_esc3: u64 = c.a.new_label()
+    c.a.re_cmp32_imm(RAX, 0xEFi64)
+    c.a.jcc(X_NE, not_esc3)
+    c.a.re_cmp32_imm(R10, 0xB7i64)
+    c.a.jcc(X_NE, not_esc3)
+    c.a.re_cmp32_imm(R11, 0x90i64)
+    c.a.jcc(X_E, stub_bail)
+    c.a.bind(not_esc3)
+    c.a.re_and32_imm(RAX, 0x0Fi64)
+    c.a.re_shl32_imm(RAX, 12i64)
+    c.a.re_and32_imm(R10, 0x3Fi64)
+    c.a.re_shl32_imm(R10, 6i64)
+    c.a.re_and32_imm(R11, 0x3Fi64)
+    c.a.op(O_OR32, RAX, rm_reg(R10))
+    c.a.op(O_OR32, RAX, rm_reg(R11))
+    c.a.mov_imm(RDX, 3i64)
+    c.a.ret()
+
+    // 4-byte: (b0 & 0xF8) == 0xF0
+    c.a.bind(try4)
+    c.a.op(O_MOV32, RCX, rm_reg(RAX))
+    c.a.re_and32_imm(RCX, 0xF8i64)
+    c.a.re_cmp32_imm(RCX, 0xF0i64)
+    c.a.jcc(X_NE, stub_bail)
+    c.a.op(O_LEA, R10, rm_mem(RSI, 4i64))
+    c.a.op(O_CMP64, R10, rm_reg(RE_R13))
+    c.a.jcc(X_A, stub_bail)
+    c.a.op(O_MOVZX8, R10, rm_mem(RSI, 1i64))
+    c.a.op(O_MOV32, RCX, rm_reg(R10))
+    c.a.re_and32_imm(RCX, 0xC0i64)
+    c.a.re_cmp32_imm(RCX, 0x80i64)
+    c.a.jcc(X_NE, stub_bail)
+    c.a.op(O_MOVZX8, R11, rm_mem(RSI, 2i64))
+    c.a.op(O_MOV32, RCX, rm_reg(R11))
+    c.a.re_and32_imm(RCX, 0xC0i64)
+    c.a.re_cmp32_imm(RCX, 0x80i64)
+    c.a.jcc(X_NE, stub_bail)
+    c.a.op(O_MOVZX8, RDX, rm_mem(RSI, 3i64))
+    c.a.op(O_MOV32, RCX, rm_reg(RDX))
+    c.a.re_and32_imm(RCX, 0xC0i64)
+    c.a.re_cmp32_imm(RCX, 0x80i64)
+    c.a.jcc(X_NE, stub_bail)
+    c.a.re_and32_imm(RAX, 0x07i64)
+    c.a.re_shl32_imm(RAX, 18i64)
+    c.a.re_and32_imm(R10, 0x3Fi64)
+    c.a.re_shl32_imm(R10, 12i64)
+    c.a.re_and32_imm(R11, 0x3Fi64)
+    c.a.re_shl32_imm(R11, 6i64)
+    c.a.re_and32_imm(RDX, 0x3Fi64)
+    c.a.op(O_OR32, RAX, rm_reg(R10))
+    c.a.op(O_OR32, RAX, rm_reg(R11))
+    c.a.op(O_OR32, RAX, rm_reg(RDX))
+    c.a.mov_imm(RDX, 4i64)
+    c.a.ret()
+
+    c.a.bind(stub_bail)
+    c.a.re_add_imm(RSP, 8i64)
+    c.a.jmp(c.bail_lbl)
+}
+
+/// Emit shared x86-64 UTF-8 reverse decode leaf stub.
+/// Input: `R10 = ptr` (`ptr > RE_R12`, `ptr[-1] >= 0x80`).
+/// Output: `RAX = cp`, `RDX = blen`, `R10 = ptr - blen`. Preserves `R8`, `R9`.
+priv fn ReCompiler.emit_utf8_rev_stub(mut c: ReCompiler) {
+    let walk_loop: u64 = c.a.new_label()
+    let walk_done: u64 = c.a.new_label()
+    let not_prev_esc: u64 = c.a.new_label()
+    let rev3: u64 = c.a.new_label()
+    let rev4: u64 = c.a.new_label()
+    let stub_bail: u64 = c.a.new_label()
+
+    c.a.bind(c.utf8_rev_lbl)
+    c.a.op(O_LEA, R11, rm_mem(R10, -1i64))
+    c.a.mov_imm(RCX, 3i64)
+    c.a.bind(walk_loop)
+    c.a.op(O_MOVZX8, RAX, rm_mem(R11, 0i64))
+    c.a.op(O_MOV32, RDX, rm_reg(RAX))
+    c.a.re_and32_imm(RDX, 0xC0i64)
+    c.a.re_cmp32_imm(RDX, 0x80i64)
+    c.a.jcc(X_NE, walk_done)
+    c.a.op(O_CMP64, R11, rm_reg(RE_R12))
+    c.a.jcc(X_E, stub_bail)
+    c.a.op(O_TEST32, RCX, rm_reg(RCX))
+    c.a.jcc(X_E, stub_bail)
+    c.a.re_sub_imm(R11, 1i64)
+    c.a.re_sub_imm(RCX, 1i64)
+    c.a.jmp(walk_loop)
+
+    c.a.bind(walk_done)
+    // Check if preceded by 0xEF 0xB7 0x90 (6-byte JS lone-surrogate escape)
+    c.a.op(O_MOV, RDX, rm_reg(R11))
+    c.a.op(O_SUB64, RDX, rm_reg(RE_R12))
+    c.a.re_cmp_imm(RDX, 3i64)
+    c.a.jcc(X_B, not_prev_esc)
+    c.a.op(O_MOVZX8, RCX, rm_mem(R11, -3i64))
+    c.a.re_cmp32_imm(RCX, 0xEFi64)
+    c.a.jcc(X_NE, not_prev_esc)
+    c.a.op(O_MOVZX8, RCX, rm_mem(R11, -2i64))
+    c.a.re_cmp32_imm(RCX, 0xB7i64)
+    c.a.jcc(X_NE, not_prev_esc)
+    c.a.op(O_MOVZX8, RCX, rm_mem(R11, -1i64))
+    c.a.re_cmp32_imm(RCX, 0x90i64)
+    c.a.jcc(X_E, stub_bail)
+    c.a.bind(not_prev_esc)
+
+    // RDX = blen = orig_ptr - start_ptr; R10 = start_ptr
+    c.a.op(O_MOV, RDX, rm_reg(R10))
+    c.a.op(O_SUB64, RDX, rm_reg(R11))
+    c.a.op(O_MOV, R10, rm_reg(R11))
+
+    c.a.re_cmp_imm(RDX, 2i64)
+    c.a.jcc(X_NE, rev3)
+    c.a.op(O_MOV32, RCX, rm_reg(RAX))
+    c.a.re_and32_imm(RCX, 0xE0i64)
+    c.a.re_cmp32_imm(RCX, 0xC0i64)
+    c.a.jcc(X_NE, stub_bail)
+    c.a.op(O_MOVZX8, RCX, rm_mem(R10, 1i64))
+    c.a.re_and32_imm(RAX, 0x1Fi64)
+    c.a.re_shl32_imm(RAX, 6i64)
+    c.a.re_and32_imm(RCX, 0x3Fi64)
+    c.a.op(O_OR32, RAX, rm_reg(RCX))
+    c.a.ret()
+
+    c.a.bind(rev3)
+    c.a.re_cmp_imm(RDX, 3i64)
+    c.a.jcc(X_NE, rev4)
+    c.a.op(O_MOV32, RCX, rm_reg(RAX))
+    c.a.re_and32_imm(RCX, 0xF0i64)
+    c.a.re_cmp32_imm(RCX, 0xE0i64)
+    c.a.jcc(X_NE, stub_bail)
+    c.a.op(O_MOVZX8, RCX, rm_mem(R10, 1i64))
+    c.a.op(O_MOVZX8, R11, rm_mem(R10, 2i64))
+    let not_esc_r3: u64 = c.a.new_label()
+    c.a.re_cmp32_imm(RAX, 0xEFi64)
+    c.a.jcc(X_NE, not_esc_r3)
+    c.a.re_cmp32_imm(RCX, 0xB7i64)
+    c.a.jcc(X_NE, not_esc_r3)
+    c.a.re_cmp32_imm(R11, 0x90i64)
+    c.a.jcc(X_E, stub_bail)
+    c.a.bind(not_esc_r3)
+    c.a.re_and32_imm(RAX, 0x0Fi64)
+    c.a.re_shl32_imm(RAX, 12i64)
+    c.a.re_and32_imm(RCX, 0x3Fi64)
+    c.a.re_shl32_imm(RCX, 6i64)
+    c.a.re_and32_imm(R11, 0x3Fi64)
+    c.a.op(O_OR32, RAX, rm_reg(RCX))
+    c.a.op(O_OR32, RAX, rm_reg(R11))
+    c.a.ret()
+
+    c.a.bind(rev4)
+    c.a.re_cmp_imm(RDX, 4i64)
+    c.a.jcc(X_NE, stub_bail)
+    c.a.op(O_MOV32, RCX, rm_reg(RAX))
+    c.a.re_and32_imm(RCX, 0xF8i64)
+    c.a.re_cmp32_imm(RCX, 0xF0i64)
+    c.a.jcc(X_NE, stub_bail)
+    c.a.re_and32_imm(RAX, 0x07i64)
+    c.a.re_shl32_imm(RAX, 18i64)
+    c.a.op(O_MOVZX8, RCX, rm_mem(R10, 1i64))
+    c.a.re_and32_imm(RCX, 0x3Fi64)
+    c.a.re_shl32_imm(RCX, 12i64)
+    c.a.op(O_OR32, RAX, rm_reg(RCX))
+    c.a.op(O_MOVZX8, RCX, rm_mem(R10, 2i64))
+    c.a.re_and32_imm(RCX, 0x3Fi64)
+    c.a.re_shl32_imm(RCX, 6i64)
+    c.a.op(O_OR32, RAX, rm_reg(RCX))
+    c.a.op(O_MOVZX8, RCX, rm_mem(R10, 3i64))
+    c.a.re_and32_imm(RCX, 0x3Fi64)
+    c.a.op(O_OR32, RAX, rm_reg(RCX))
+    c.a.ret()
+
+    c.a.bind(stub_bail)
+    c.a.re_add_imm(RSP, 8i64)
+    c.a.jmp(c.bail_lbl)
+}
+
+/// Emit shared x86-64 sorted `(u32, u32)` range-table binary search leaf stub.
+/// Inputs: `RAX = cp (u32)`, `R10 = table_ptr`, `R11 = table_len`.
+/// Output: `RCX = 1` if found, `0` if miss. Preserves `RAX`, `RDX` (`blen`), `R8`, `R9`.
+priv fn ReCompiler.emit_range_bsearch_stub(mut c: ReCompiler) {
+    let loop_lbl: u64 = c.a.new_label()
+    let go_left: u64 = c.a.new_label()
+    let go_right: u64 = c.a.new_label()
+    let miss_lbl: u64 = c.a.new_label()
+
+    c.a.bind(c.range_bsearch_lbl)
+    c.a.push(R8)
+    c.a.push(R9)
+    c.a.mov_imm(R8, 0i64) // lo = 0, R11 = hi
+    c.a.bind(loop_lbl)
+    c.a.op(O_CMP64, R8, rm_reg(R11))
+    c.a.jcc(X_AE, miss_lbl)
+    c.a.op(O_LEA, RCX, rm_index(R8, R11, 0u32))
+    c.a.re_shr64_imm(RCX, 1i64) // mid = (lo + hi) >> 1
+    c.a.op(O_MOV32, R9, rm_index(R10, RCX, 3u32)) // r_lo
+    c.a.op(O_CMP32, RAX, rm_reg(R9))
+    c.a.jcc(X_B, go_left)
+    c.a.op(O_MOV32, R9, rm_index_disp(R10, RCX, 3u32, 4i64)) // r_hi
+    c.a.op(O_CMP32, RAX, rm_reg(R9))
+    c.a.jcc(X_A, go_right)
+    c.a.mov_imm(RCX, 1i64)
+    c.a.pop(R9)
+    c.a.pop(R8)
+    c.a.ret()
+
+    c.a.bind(go_left)
+    c.a.op(O_MOV, R11, rm_reg(RCX))
+    c.a.jmp(loop_lbl)
+
+    c.a.bind(go_right)
+    c.a.op(O_LEA, R8, rm_mem(RCX, 1i64))
+    c.a.jmp(loop_lbl)
+
+    c.a.bind(miss_lbl)
+    c.a.mov_imm(RCX, 0i64)
+    c.a.pop(R9)
+    c.a.pop(R8)
+    c.a.ret()
+}
+
 /// Compile a `bloodjs.ReJitProg` into x86-64 machine code bytes.
 pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodjs.JsError } {
     for nd in prog.nodes {
@@ -889,7 +1559,7 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
     }
     let n_looks: u32 = count_looks(prog.nodes.view_of())
     if n_looks > RE_MAX_LOOKS {
-        fail bloodjs.js_compile_err("regex JIT: too many lookaheads")
+        fail bloodjs.js_compile_err("regex JIT: too many lookarounds")
     }
     let a: X64Asm = X64Asm.new()
     let fail_lbl: u64 = a.new_label()
@@ -898,6 +1568,9 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
     let attempt_fail_lbl: u64 = a.new_label()
     let undo_cap_lbl: u64 = a.new_label()
     let restore_qslot_lbl: u64 = a.new_label()
+    let utf8_fwd_lbl: u64 = a.new_label()
+    let utf8_rev_lbl: u64 = a.new_label()
+    let range_bsearch_lbl: u64 = a.new_label()
     let epilogue_lbl: u64 = a.new_label()
     let search_loop_lbl: u64 = a.new_label()
     let try_at_rdi_lbl: u64 = a.new_label()
@@ -906,18 +1579,26 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
     let c: ReCompiler = ReCompiler {
         a: move a,
         prog,
+        range_tables: [],
         fail_lbl,
         bail_lbl,
         no_match_lbl,
         attempt_fail_lbl,
         undo_cap_lbl,
         restore_qslot_lbl,
+        utf8_fwd_lbl,
+        utf8_rev_lbl,
+        range_bsearch_lbl,
+        need_utf8_fwd: false,
+        need_utf8_rev: false,
+        need_bsearch: false,
         next_qslot: 0u32,
         next_look: 0u32,
         look_base,
-        has_caps: prog.num_groups > 0u32,
+        has_caps: false,
         has_qslots: n_qslots > 0u32,
     }
+    c.has_caps = c.prog.num_groups > 0u32
 
     let frame_bytes: i64 = look_base + n_looks.to_i64() * 16i64
 
@@ -940,7 +1621,6 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
     c.a.op(O_LEA, RE_RBX, rm_mem(R8, RE_BT_LIMIT))
     c.a.op(O_MOV, RE_R15, rm_reg(R9))
     c.a.op(O_PUT, R9, rm_mem(RSP, 24i64))
-    // try_ptr = str_ptr + start_pos
     c.a.op(O_LEA, RDI, rm_index(RE_R12, RDX, 0u32))
 
     // Quick length / anchor checks
@@ -961,6 +1641,19 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
     c.a.jcc(X_A, no_match_lbl)
     c.a.op(O_PUT, RAX, rm_mem(RSP, 8i64)) // [rsp+8] = last_try
 
+    // In UTF-8 mode, bail if start_pos lands on a UTF-8 continuation byte
+    let utf8: bool = c.prog.utf8_safe
+    if utf8 {
+        let start_ok: u64 = c.a.new_label()
+        c.a.op(O_CMP64, RDI, rm_reg(RE_R13))
+        c.a.jcc(X_AE, start_ok)
+        c.a.op(O_MOVZX8, RAX, rm_mem(RDI, 0i64))
+        c.a.re_and32_imm(RAX, 0xC0i64)
+        c.a.re_cmp32_imm(RAX, 0x80i64)
+        c.a.jcc(X_E, bail_lbl)
+        c.a.bind(start_ok)
+    }
+
     // Initialize capture slots 1..=num_groups to -1
     if c.prog.num_groups > 0u32 {
         for g in 1u32..=c.prog.num_groups {
@@ -971,21 +1664,33 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
     }
 
     // Hoist 16-byte SIMD lead-byte constants once outside the outer search loop.
+    let lead_wide: bool = utf8 && c.prog.lead_wide
     let use_lead: bool = !c.prog.anchored && !c.prog.sticky && c.prog.has_lead && c.prog.min_len > 0u64
-    let simd_bytes: Vec<u8> = if use_lead { bitmap_small_bytes(c.prog.lead_lo, c.prog.lead_hi) } else { [] }
+    let (simd_lo, simd_hi, simd_fold): (u64, u64, bool) = if use_lead {
+        if bitmap_folded_letters(c.prog.lead_lo, c.prog.lead_hi) is .Some((flo, fhi)) {
+            (flo, fhi, true)
+        } else {
+            (c.prog.lead_lo, c.prog.lead_hi, false)
+        }
+    } else { (0u64, 0u64, false) }
+    let simd_bytes: Vec<u8> = if use_lead { bitmap_small_bytes(simd_lo, simd_hi) } else { [] }
     let simd_range: Option<(u8, u8)> = if use_lead && simd_bytes.is_empty() {
-        if bitmap_single_range(c.prog.lead_lo, c.prog.lead_hi) is .Some((f, l)) {
-            if f == 0u8 && l == 127u8 { .None } else { .Some((f, l)) }
+        if bitmap_single_range(simd_lo, simd_hi) is .Some((f, l)) {
+            if f == 0u8 && l == 127u8 && !lead_wide { .None } else { .Some((f, l)) }
         } else { .None }
     } else { .None }
+    let simd_only_wide: bool = use_lead && lead_wide && c.prog.lead_lo == 0u64 && c.prog.lead_hi == 0u64
+    let use_simd: bool = !simd_bytes.is_empty() || simd_range.is_some() || simd_only_wide
+    let use_fold: bool = simd_fold && (!simd_bytes.is_empty() || simd_range.is_some())
+
     if !simd_bytes.is_empty() {
         for i in 0u64..simd_bytes.len() {
             let s: u64 = splat_byte_u64(simd_bytes[i])
             c.a.vex(V_MOVUPS, i.to_u32(), 0u32, c.a.lit(s, s))
         }
     } else if simd_range is .Some((first, last)) {
-        if first > 0u8 {
-            let s_lo: u64 = splat_byte_u64(first - 1u8)
+        let s_lo: u64 = if first > 0u8 { splat_byte_u64(first - 1u8) } else { splat_byte_u64(0xFFu8) }
+        if first > 0u8 || utf8 {
             c.a.vex(V_MOVUPS, 0u32, 0u32, c.a.lit(s_lo, s_lo))
         }
         if last < 127u8 {
@@ -993,13 +1698,23 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
             c.a.vex(V_MOVUPS, 1u32, 0u32, c.a.lit(s_hi, s_hi))
         }
     }
+    if use_fold {
+        let s_20: u64 = splat_byte_u64(0x20u8)
+        c.a.vex(V_MOVUPS, 10u32, 0u32, c.a.lit(s_20, s_20))
+    }
+    if use_simd && lead_wide {
+        // XMM8 = 0xBF (-65 signed), XMM9 = 0x00: bytes >= 0xC0 satisfy (b > -65) & (0 > b) signed
+        let s_neg65: u64 = splat_byte_u64(0xBFu8)
+        c.a.vex(V_MOVUPS, 8u32, 0u32, c.a.lit(s_neg65, s_neg65))
+        c.a.vex(V_MOVUPS, 9u32, 0u32, c.a.lit(0u64, 0u64))
+    }
 
     // Outer search loop
     c.a.bind(search_loop_lbl)
     if use_lead {
         c.a.op(O_MOV, R10, rm_mem(RSP, 8i64)) // R10 = last_try
         let scan_lbl: u64 = c.a.new_label()
-        if !simd_bytes.is_empty() || simd_range.is_some() {
+        if use_simd {
             let simd_loop: u64 = c.a.new_label()
             let simd_hit: u64 = c.a.new_label()
             c.a.bind(simd_loop)
@@ -1009,21 +1724,38 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
             c.a.op(O_CMP64, RDI, rm_reg(R10))
             c.a.jcc(X_A, no_match_lbl)
             c.a.vex(V_MOVUPS, 4u32, 0u32, rm_mem(RDI, 0i64))
+            let cmp_reg: u32 = if use_fold {
+                c.a.vex(V_POR, 11u32, 4u32, rm_reg(10u32))
+                11u32
+            } else { 4u32 }
             if !simd_bytes.is_empty() {
-                c.a.vex(V_PCMPEQB, 5u32, 4u32, rm_reg(0u32))
+                c.a.vex(V_PCMPEQB, 5u32, cmp_reg, rm_reg(0u32))
                 for i in 1u64..simd_bytes.len() {
-                    c.a.vex(V_PCMPEQB, 6u32, 4u32, rm_reg(i.to_u32()))
+                    c.a.vex(V_PCMPEQB, 6u32, cmp_reg, rm_reg(i.to_u32()))
                     c.a.vex(V_POR, 5u32, 5u32, rm_reg(6u32))
                 }
             } else if simd_range is .Some((first, last)) {
-                if first > 0u8 && last < 127u8 {
-                    c.a.vex(V_PCMPGTB, 5u32, 4u32, rm_reg(0u32))
-                    c.a.vex(V_PCMPGTB, 6u32, 1u32, rm_reg(4u32))
+                let need_lo: bool = first > 0u8 || utf8
+                if need_lo && last < 127u8 {
+                    c.a.vex(V_PCMPGTB, 5u32, cmp_reg, rm_reg(0u32))
+                    c.a.vex(V_PCMPGTB, 6u32, 1u32, rm_reg(cmp_reg))
                     c.a.vex(V_PAND, 5u32, 5u32, rm_reg(6u32))
-                } else if first > 0u8 {
-                    c.a.vex(V_PCMPGTB, 5u32, 4u32, rm_reg(0u32))
+                } else if need_lo {
+                    c.a.vex(V_PCMPGTB, 5u32, cmp_reg, rm_reg(0u32))
                 } else {
-                    c.a.vex(V_PCMPGTB, 5u32, 1u32, rm_reg(4u32))
+                    c.a.vex(V_PCMPGTB, 5u32, 1u32, rm_reg(cmp_reg))
+                }
+            }
+            if lead_wide {
+                if simd_only_wide {
+                    c.a.vex(V_PCMPGTB, 5u32, 4u32, rm_reg(8u32))
+                    c.a.vex(V_PCMPGTB, 6u32, 9u32, rm_reg(4u32))
+                    c.a.vex(V_PAND, 5u32, 5u32, rm_reg(6u32))
+                } else {
+                    c.a.vex(V_PCMPGTB, 6u32, 4u32, rm_reg(8u32))
+                    c.a.vex(V_PCMPGTB, 7u32, 9u32, rm_reg(4u32))
+                    c.a.vex(V_PAND, 6u32, 6u32, rm_reg(7u32))
+                    c.a.vex(V_POR, 5u32, 5u32, rm_reg(6u32))
                 }
             }
             c.a.vex(V_PMOVMSKB, RAX, 0u32, rm_reg(5u32))
@@ -1043,6 +1775,17 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
         c.a.op(O_CMP64, RDI, rm_reg(R10))
         c.a.jcc(X_A, no_match_lbl)
         c.a.op(O_MOVZX8, RAX, rm_mem(RDI, 0i64))
+        if utf8 {
+            if lead_wide {
+                c.a.re_cmp32_imm(RAX, 0xC0i64)
+                c.a.jcc(X_AE, try_at_rdi_lbl)
+                c.a.re_cmp32_imm(RAX, 0x80i64)
+                c.a.jcc(X_AE, lead_next)
+            } else {
+                c.a.re_cmp32_imm(RAX, 0x80i64)
+                c.a.jcc(X_AE, lead_next)
+            }
+        }
         c.emit_bitmap_test(c.prog.lead_lo, c.prog.lead_hi, lead_next)
         c.a.jmp(try_at_rdi_lbl)
         c.a.bind(lead_next)
@@ -1072,7 +1815,25 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
     if !c.prog.anchored && !c.prog.sticky {
         c.a.re_sub_imm(RE_R15, 1i64)
         c.a.jcc(X_LE, bail_lbl)
-        c.a.re_add_imm(RDI, 1i64)
+        if utf8 {
+            c.a.op(O_CMP64, RDI, rm_reg(RE_R13))
+            c.a.jcc(X_AE, no_match_lbl)
+            c.a.op(O_MOVZX8, RAX, rm_mem(RDI, 0i64))
+            let adv_wide: u64 = c.a.new_label()
+            let adv_done: u64 = c.a.new_label()
+            c.a.re_cmp32_imm(RAX, 0x80i64)
+            c.a.jcc(X_AE, adv_wide)
+            c.a.re_add_imm(RDI, 1i64)
+            c.a.jmp(adv_done)
+            c.a.bind(adv_wide)
+            c.need_utf8_fwd = true
+            c.a.op(O_MOV, RSI, rm_reg(RDI))
+            c.a.call(c.utf8_fwd_lbl) // RDX = blen, bails on 0xEF 0xB7 0x90
+            c.a.op(O_ADD64, RDI, rm_reg(RDX))
+            c.a.bind(adv_done)
+        } else {
+            c.a.re_add_imm(RDI, 1i64)
+        }
         c.a.op(O_CMP64, RDI, rm_mem(RSP, 8i64))
         c.a.jcc(X_BE, search_loop_lbl)
     }
@@ -1131,12 +1892,46 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
         c.a.jmp(fail_lbl)
     }
 
+    // Shared UTF-8 / Unicode helper stubs
+    if c.need_utf8_fwd { c.emit_utf8_fwd_stub() }
+    if c.need_utf8_rev { c.emit_utf8_rev_stub() }
+    if c.need_bsearch { c.emit_range_bsearch_stub() }
+
+    // Emit deduplicated Unicode range tables directly in the read-only constant pool
+    let tables: Vec<X64RangeTable> = std.mem.take(mut c.range_tables)
+    if !tables.is_empty() {
+        while (c.a.code.len() & 3u64) != 0u64 { c.a.code.push(0xCCu8) }
+        for t in tables {
+            c.a.bind(t.label_id)
+            for r in t.ranges {
+                for b in 0u32..4u32 { c.a.code.push(((r.0 >> (b * 8u32)) & 0xFFu32).to_u8()) }
+                for b in 0u32..4u32 { c.a.code.push(((r.1 >> (b * 8u32)) & 0xFFu32).to_u8()) }
+            }
+        }
+    }
+
     c.a.finish()?
     move c.a.code
 }
 
+/// Compile a `bloodjs.ReJitProg` for the current host CPU (ARM64 or x86-64).
+pub fn compile_regex_native(move prog: bloodjs.ReJitProg) -> Vec<u8> needs { JitMem } fails { bloodjs.JsError } {
+    let cpu: i32 = JitMem.cpu()
+    if cpu == CPU_X64 {
+        compile_regex_x64(move prog)?
+    } else if cpu == CPU_ARM64 || cpu == CPU_ARM64_JS {
+        compile_regex_arm64(move prog)?
+    } else {
+        fail bloodjs.js_compile_err("regex JIT: unsupported CPU architecture")
+    }
+}
+
+priv fn cpu_supports_regex_jit(cpu: i32) -> bool {
+    cpu == CPU_X64 || cpu == CPU_ARM64 || cpu == CPU_ARM64_JS
+}
+
 pub fn RegexJitCache.empty() -> RegexJitCache {
-    RegexJitCache { slots: [], bt_buf: 0u64, compiled_count: 0u64, cpu_checked: false, is_x64: false }
+    RegexJitCache { slots: [], bt_buf: 0u64, compiled_count: 0u64, cpu_checked: false, cpu: -1i32 }
 }
 
 pub fn RegexJitCache.release(mut cache: RegexJitCache) needs { JitMem } {
@@ -1151,7 +1946,7 @@ pub fn RegexJitCache.release(mut cache: RegexJitCache) needs { JitMem } {
     cache.compiled_count = 0u64
 }
 
-/// Execute `prog` via native x86-64 Mini-Irregexp once hot (>= RE_JIT_HOT calls),
+/// Execute `prog` via native ARM64 or x86-64 Mini-Irregexp once hot (>= RE_JIT_HOT calls),
 /// returning `>= 0` on match, `RE_JIT_NO_MATCH` (-1) on miss, or `RE_JIT_BAIL` (-2) to fall back.
 pub fn RegexJitCache.exec(
     mut cache: RegexJitCache,
@@ -1163,9 +1958,9 @@ pub fn RegexJitCache.exec(
 ) -> i64 needs { JitMem } {
     if !cache.cpu_checked {
         cache.cpu_checked = true
-        cache.is_x64 = JitMem.cpu() == CPU_X64
+        cache.cpu = JitMem.cpu()
     }
-    if !cache.is_x64 || prog.jit_key == 0u64 || max_steps == 0u64 { return bloodjs.RE_JIT_BAIL }
+    if !cpu_supports_regex_jit(cache.cpu) || prog.jit_key == 0u64 || max_steps == 0u64 { return bloodjs.RE_JIT_BAIL }
     // O(1) direct-dispatch fast path using `(jit_slot, jit_fn_addr)` cached on `Regex` (zero string compares).
     let fast_slot: u64 = prog.jit_slot.to_u64()
     if fast_slot < cache.slots.len() && prog.jit_fn_addr != 0u64 {
@@ -1241,7 +2036,12 @@ pub fn RegexJitCache.exec(
         cache.slots[idx].hits += 1u32
         if cache.slots[idx].hits >= RE_JIT_HOT {
             if prog.to_jit_prog() is .Some(ir) {
-                match try compile_regex_x64(move ir) {
+                let compiled: Result<Vec<u8>, bloodjs.JsError> = if cache.cpu == CPU_X64 {
+                    try compile_regex_x64(move ir)
+                } else {
+                    try compile_regex_arm64(move ir)
+                }
+                match compiled {
                     .Ok(bytes) => {
                         match try publish_code(bytes.view_of()) {
                             .Ok(jc) => {

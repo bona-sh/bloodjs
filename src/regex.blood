@@ -34,21 +34,30 @@ pub struct RegexJitReq {
     pub caps: [i64; 64] = [-1i64; 64]
 }
 
+pub const RE_VAR_BYTE_WIDTH: u32 = 0xFFFF_FFFFu32
+
 pub enum ReJitNode {
     Empty
     /// Coalesced ASCII literal bytes: `(input[i] | mask[i]) == bytes[i]`.
     Lit { bytes: Vec<u8>, mask: Vec<u8> }
+    /// Coalesced exact UTF-8 literal bytes (case-sensitive; may contain multi-byte UTF-8).
+    Utf8Lit { bytes: Vec<u8> }
     Any { dot_all: bool }
-    /// 128-bit ASCII membership bitmap (`lo`: 0..63, `hi`: 64..127).
-    Class { lo: u64, hi: u64 }
+    /// 128-bit ASCII membership bitmap (`lo`: 0..63, `hi`: 64..127) plus sorted disjoint
+    /// non-ASCII (`>= 0x80`) code-point ranges for `/u` UTF-8 execution.
+    Class { lo: u64, hi: u64, u_ranges: Vec<(u32, u32)> = [] }
     AnchorStart { multiline: bool }
     AnchorEnd { multiline: bool }
-    WordBound { neg: bool }
+    WordBound { neg: bool, unicode_ic: bool = false }
     Seq { items: Vec<u32> }
     Alt { branches: Vec<u32> }
     Group { idx: u32, inner: u32 }
     Quant { inner: u32, min: u32, max: u32, lazy: bool, g_lo: u32, g_hi: u32 }
     Look { inner: u32, neg: bool }
+    /// Fixed-width lookbehind `(?<=...)` / `(?<!...)`.
+    /// Each entry in `branches` is `(branch_nid, char_width, fixed_byte_width)` where
+    /// `fixed_byte_width == RE_VAR_BYTE_WIDTH` indicates variable UTF-8 byte width (`char_width` code points).
+    LookBehind { branches: Vec<(u32, u32, u32)>, neg: bool }
     Backref { idx: u32, ignore_case: bool }
 }
 
@@ -58,10 +67,13 @@ pub struct ReJitProg {
     pub num_groups: u32
     pub anchored: bool
     pub sticky: bool
+    pub unicode: bool = false
+    pub utf8_safe: bool = false
     pub min_len: u64
     pub has_lead: bool
     pub lead_lo: u64
     pub lead_hi: u64
+    pub lead_wide: bool = false
 }
 
 pub struct Regex {
@@ -2781,7 +2793,7 @@ priv fn re_jit_hash(pat: str, flags: str) -> u64 {
     if h == 0u64 { 1u64 } else { h }
 }
 
-priv fn re_lit_byte(node: ReNode) -> Option<(u8, u8)> {
+priv fn re_lit_byte(node: ReNode, unicode: bool) -> Option<(u8, u8)> {
     match node {
         .Lit { b, ignore_case } if b < 128u8 => {
             let ic: bool = ignore_case && is_ascii_letter(b)
@@ -2789,6 +2801,9 @@ priv fn re_lit_byte(node: ReNode) -> Option<(u8, u8)> {
         },
         .LitCp { cp, ignore_case } if cp < 128u32 => {
             let b: u8 = cp.to_u8()
+            if unicode && ignore_case && (b == 'k' || b == 'K' || b == 's' || b == 'S') {
+                return .None
+            }
             let ic: bool = ignore_case && is_ascii_letter(b)
             .Some((if ic { ascii_lower(b) } else { b }, if ic { 0x20u8 } else { 0u8 }))
         },
@@ -2796,7 +2811,162 @@ priv fn re_lit_byte(node: ReNode) -> Option<(u8, u8)> {
     }
 }
 
-priv fn re_lower_jit_node(nodes: [ReNode], nid: u32, mut out: Vec<ReJitNode>, depth: u32) -> Option<u32> {
+priv fn re_push_cp_utf8(cp: u32, mut bs: Vec<u8>) {
+    if cp < 0x80u32 {
+        bs.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        bs.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        bs.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        bs.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        bs.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        bs.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        bs.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        bs.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        bs.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        bs.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn re_exact_utf8_cp(node: ReNode, unicode: bool) -> Option<u32> {
+    match node {
+        .Lit { b, ignore_case } if b < 128u8 && !(ignore_case && is_ascii_letter(b)) => .Some(b.to_u32()),
+        .LitCp { cp, ignore_case } => {
+            // Exclude surrogates, U+FDD0, and PUA U+E000..U+E800 (second half of 6-byte JS lone-surrogate escape).
+            if (cp >= 0xD800u32 && cp <= 0xDFFFu32) || cp == 0xFDD0u32 || (cp >= 0xE000u32 && cp <= 0xE800u32) {
+                return .None
+            }
+            if !ignore_case { return .Some(cp) }
+            // Non-ASCII case-insensitive literal in non-/u mode never folds to ASCII, so on ASCII subjects it never matches.
+            if !unicode && cp >= 128u32 { return .Some(cp) }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Materialize sorted disjoint non-ASCII (`>= 0x80`) code-point ranges for a `/u` `ReNode.Class`.
+priv fn re_class_non_ascii_ranges(
+    neg: bool,
+    ignore_case: bool,
+    chars: [u32],
+    ranges: [(u32, u32)],
+    cls_mask: u8,
+    props: [(CharProp, bool)],
+    sorted: bool,
+) -> Option<Vec<(u32, u32)>> {
+    let acc: Vec<(u32, u32)> = if sorted {
+        let copy: Vec<(u32, u32)> = Vec.with_capacity(ranges.len())
+        for r in ranges { copy.push(r) }
+        copy
+    } else {
+        let raw: Vec<(u32, u32)> = Vec.with_capacity(chars.len() + ranges.len())
+        for c in chars { raw.push((c, c)) }
+        for r in ranges { raw.push(r) }
+        let cur: Vec<(u32, u32)> = ranges_from_unsorted(move raw)
+        for pr in props {
+            let mut_pr: Vec<(u32, u32)> = char_prop_ranges(pr.0)
+            if pr.1 { mut_pr = ranges_complement(mut_pr.view_of()) }
+            cur = ranges_union(cur.view_of(), mut_pr.view_of())
+        }
+        if ignore_case {
+            cur = case_fold_ranges(cur.view_of())
+        }
+        if cls_mask != 0u8 {
+            for m in [CLS_S, CLS_NS, CLS_D, CLS_ND, CLS_W, CLS_NW] {
+                if (cls_mask & m) != 0u8 {
+                    let cs: CharSet = v_charset_from_mask(m, ignore_case)
+                    cur = ranges_union(cur.view_of(), cs.ranges.view_of())
+                }
+            }
+        }
+        if neg {
+            cur = ranges_complement(cur.view_of())
+        }
+        cur
+    }
+    let out: Vec<(u32, u32)> = []
+    for r in acc {
+        if r.1 < 0x80u32 { continue }
+        let lo: u32 = if r.0 < 0x80u32 { 0x80u32 } else { r.0 }
+        out.push((lo, r.1))
+    }
+    if out.len() > 2048u64 { return .None }
+    .Some(move out)
+}
+
+/// Compute `(char_width, fixed_byte_width)` of a lowered `ReJitNode` for fixed-width lookbehind.
+/// Returns `.None` if variable-width, contains backreferences, or repeats a capture group > 1 time.
+priv fn re_jit_fixed_width(nodes: [ReJitNode], nid: u32, unicode: bool, depth: u32) -> Option<(u32, u32)> {
+    if depth > 64u32 { return .None }
+    match nodes[nid.to_u64()] {
+        .Empty | .AnchorStart { .. } | .AnchorEnd { .. } | .WordBound { .. } | .Look { .. } | .LookBehind { .. } => .Some((0u32, 0u32)),
+        .Lit { bytes, .. } => {
+            if bytes.len() > 1024u64 { return .None }
+            let w: u32 = bytes.len().to_u32()
+            .Some((w, w))
+        },
+        .Utf8Lit { bytes } => {
+            if bytes.len() > 1024u64 { return .None }
+            let cps: u32 = 0u32
+            for b in bytes {
+                if b < 0x80u8 || b >= 0xC0u8 { cps += 1u32 }
+            }
+            .Some((cps, bytes.len().to_u32()))
+        },
+        .Any { .. } => .Some((1u32, if unicode { RE_VAR_BYTE_WIDTH } else { 1u32 })),
+        .Class { u_ranges, .. } => .Some((1u32, if unicode && !u_ranges.is_empty() { RE_VAR_BYTE_WIDTH } else { 1u32 })),
+        .Group { inner, .. } => re_jit_fixed_width(nodes, inner, unicode, depth + 1u32),
+        .Seq { items } => {
+            let cw: u32 = 0u32
+            let bw: u32 = 0u32
+            let fixed_b: bool = true
+            for it in items {
+                let .Some((ic, ib)) = re_jit_fixed_width(nodes, it, unicode, depth + 1u32) else { return .None }
+                cw += ic
+                if cw > 1024u32 { return .None }
+                if ib == RE_VAR_BYTE_WIDTH {
+                    fixed_b = false
+                } else if fixed_b {
+                    bw += ib
+                    if bw > 1024u32 { return .None }
+                }
+            }
+            .Some((cw, if fixed_b { bw } else { RE_VAR_BYTE_WIDTH }))
+        },
+        .Alt { branches } => {
+            if branches.is_empty() { return .Some((0u32, 0u32)) }
+            let .Some((w0, b0)) = re_jit_fixed_width(nodes, branches[0], unicode, depth + 1u32) else { return .None }
+            let fixed_b: bool = b0 != RE_VAR_BYTE_WIDTH
+            let bw: u32 = b0
+            for i in 1u64..branches.len() {
+                let .Some((wi, bi)) = re_jit_fixed_width(nodes, branches[i], unicode, depth + 1u32) else { return .None }
+                if wi != w0 { return .None }
+                if bi == RE_VAR_BYTE_WIDTH || (fixed_b && bi != bw) { fixed_b = false }
+            }
+            .Some((w0, if fixed_b { bw } else { RE_VAR_BYTE_WIDTH }))
+        },
+        .Quant { inner, min, max, g_lo, g_hi, .. } => {
+            if min != max || min > 64u32 { return .None }
+            // Repeating a capturing group >1 time reverses which iteration wins in right-to-left lookbehind.
+            if min > 1u32 && g_lo <= g_hi { return .None }
+            if min == 0u32 { return .Some((0u32, 0u32)) }
+            let .Some((ic, ib)) = re_jit_fixed_width(nodes, inner, unicode, depth + 1u32) else { return .None }
+            let cw: u32 = ic * min
+            if cw > 1024u32 { return .None }
+            let bw: u32 = if ib == RE_VAR_BYTE_WIDTH { RE_VAR_BYTE_WIDTH } else {
+                let p: u32 = ib * min
+                if p > 1024u32 { return .None }
+                p
+            }
+            .Some((cw, bw))
+        },
+        .Backref { .. } => .None,
+    }
+}
+
+priv fn re_lower_jit_node(nodes: [ReNode], nid: u32, unicode: bool, mut out: Vec<ReJitNode>, depth: u32) -> Option<u32> {
     if depth > 128u32 || out.len() >= 2048u64 { return .None }
     match nodes[nid.to_u64()] {
         .Empty => {
@@ -2805,19 +2975,49 @@ priv fn re_lower_jit_node(nodes: [ReNode], nid: u32, mut out: Vec<ReJitNode>, de
             .Some(id)
         },
         .Lit { .. } | .LitCp { .. } => {
-            let .Some((b, m)) = re_lit_byte(nodes[nid.to_u64()]) else { return .None }
-            let id: u32 = out.len().to_u32()
-            out.push(.Lit { bytes: [b], mask: [m] })
-            .Some(id)
+            if re_lit_byte(nodes[nid.to_u64()], unicode) is .Some((b, m)) {
+                let id: u32 = out.len().to_u32()
+                out.push(.Lit { bytes: [b], mask: [m] })
+                return .Some(id)
+            }
+            if re_exact_utf8_cp(nodes[nid.to_u64()], unicode) is .Some(cp) {
+                let bs: Vec<u8> = Vec.with_capacity(4u64)
+                re_push_cp_utf8(cp, mut bs)
+                let id: u32 = out.len().to_u32()
+                out.push(.Utf8Lit { bytes: move bs })
+                return .Some(id)
+            }
+            if unicode {
+                if nodes[nid.to_u64()] is .LitCp { cp, ignore_case } {
+                    if (cp >= 0xD800u32 && cp <= 0xDFFFu32) || cp == 0xFDD0u32 { return .None }
+                    let folded: Vec<(u32, u32)> = if ignore_case { case_fold_ranges([(cp, cp)]) } else { [(cp, cp)] }
+                    let (lo, hi) = ranges_ascii_bits(folded.view_of())
+                    let u_ranges: Vec<(u32, u32)> = []
+                    for r in folded {
+                        if r.1 < 0x80u32 { continue }
+                        u_ranges.push((if r.0 < 0x80u32 { 0x80u32 } else { r.0 }, r.1))
+                    }
+                    let id: u32 = out.len().to_u32()
+                    out.push(.Class { lo, hi, u_ranges: move u_ranges })
+                    return .Some(id)
+                }
+            }
+            .None
         },
         .Any { dot_all } => {
             let id: u32 = out.len().to_u32()
             out.push(.Any { dot_all })
             .Some(id)
         },
-        .Class { lo, hi, .. } => {
+        .Class { neg, ignore_case, chars, ranges, cls_mask, props, lo, hi, sorted } => {
+            let u_ranges: Vec<(u32, u32)> = if unicode {
+                let .Some(ur) = re_class_non_ascii_ranges(
+                    neg, ignore_case, chars.view_of(), ranges.view_of(), cls_mask, props.view_of(), sorted,
+                ) else { return .None }
+                move ur
+            } else { [] }
             let id: u32 = out.len().to_u32()
-            out.push(.Class { lo, hi })
+            out.push(.Class { lo, hi, u_ranges: move u_ranges })
             .Some(id)
         },
         .AnchorStart { multiline } => {
@@ -2830,21 +3030,21 @@ priv fn re_lower_jit_node(nodes: [ReNode], nid: u32, mut out: Vec<ReJitNode>, de
             out.push(.AnchorEnd { multiline })
             .Some(id)
         },
-        .WordBound { neg, .. } => {
+        .WordBound { neg, ignore_case } => {
             let id: u32 = out.len().to_u32()
-            out.push(.WordBound { neg })
+            out.push(.WordBound { neg, unicode_ic: unicode && ignore_case })
             .Some(id)
         },
         .Seq { items } => {
             let lowered: Vec<u32> = Vec.with_capacity(items.len())
             let i: u64 = 0u64
             while i < items.len() {
-                if re_lit_byte(nodes[items[i].to_u64()]) is .Some((b0, m0)) {
+                if re_lit_byte(nodes[items[i].to_u64()], unicode) is .Some((b0, m0)) {
                     let bs: Vec<u8> = [b0]
                     let ms: Vec<u8> = [m0]
                     i += 1u64
                     while i < items.len() {
-                        let .Some((bi, mi)) = re_lit_byte(nodes[items[i].to_u64()]) else { break }
+                        let .Some((bi, mi)) = re_lit_byte(nodes[items[i].to_u64()], unicode) else { break }
                         bs.push(bi)
                         ms.push(mi)
                         i += 1u64
@@ -2852,8 +3052,20 @@ priv fn re_lower_jit_node(nodes: [ReNode], nid: u32, mut out: Vec<ReJitNode>, de
                     let id: u32 = out.len().to_u32()
                     out.push(.Lit { bytes: move bs, mask: move ms })
                     lowered.push(id)
+                } else if re_exact_utf8_cp(nodes[items[i].to_u64()], unicode) is .Some(cp0) {
+                    let bs: Vec<u8> = Vec.with_capacity(8u64)
+                    re_push_cp_utf8(cp0, mut bs)
+                    i += 1u64
+                    while i < items.len() {
+                        let .Some(cpi) = re_exact_utf8_cp(nodes[items[i].to_u64()], unicode) else { break }
+                        re_push_cp_utf8(cpi, mut bs)
+                        i += 1u64
+                    }
+                    let id: u32 = out.len().to_u32()
+                    out.push(.Utf8Lit { bytes: move bs })
+                    lowered.push(id)
                 } else {
-                    let .Some(sub) = re_lower_jit_node(nodes, items[i], mut out, depth + 1u32) else { return .None }
+                    let .Some(sub) = re_lower_jit_node(nodes, items[i], unicode, mut out, depth + 1u32) else { return .None }
                     lowered.push(sub)
                     i += 1u64
                 }
@@ -2866,7 +3078,7 @@ priv fn re_lower_jit_node(nodes: [ReNode], nid: u32, mut out: Vec<ReJitNode>, de
         .Alt { branches } => {
             let lowered: Vec<u32> = Vec.with_capacity(branches.len())
             for br in branches {
-                let .Some(sub) = re_lower_jit_node(nodes, br, mut out, depth + 1u32) else { return .None }
+                let .Some(sub) = re_lower_jit_node(nodes, br, unicode, mut out, depth + 1u32) else { return .None }
                 lowered.push(sub)
             }
             let id: u32 = out.len().to_u32()
@@ -2874,22 +3086,39 @@ priv fn re_lower_jit_node(nodes: [ReNode], nid: u32, mut out: Vec<ReJitNode>, de
             .Some(id)
         },
         .Group { idx, inner } => {
-            let .Some(sub) = re_lower_jit_node(nodes, inner, mut out, depth + 1u32) else { return .None }
+            let .Some(sub) = re_lower_jit_node(nodes, inner, unicode, mut out, depth + 1u32) else { return .None }
             let id: u32 = out.len().to_u32()
             out.push(.Group { idx, inner: sub })
             .Some(id)
         },
         .Quant { inner, min, max, lazy, g_lo, g_hi } => {
-            let .Some(sub) = re_lower_jit_node(nodes, inner, mut out, depth + 1u32) else { return .None }
+            let .Some(sub) = re_lower_jit_node(nodes, inner, unicode, mut out, depth + 1u32) else { return .None }
             let id: u32 = out.len().to_u32()
             out.push(.Quant { inner: sub, min, max, lazy, g_lo, g_hi })
             .Some(id)
         },
         .Look { inner, neg, behind } => {
-            if behind { return .None }
-            let .Some(sub) = re_lower_jit_node(nodes, inner, mut out, depth + 1u32) else { return .None }
+            if !behind {
+                let .Some(sub) = re_lower_jit_node(nodes, inner, unicode, mut out, depth + 1u32) else { return .None }
+                let id: u32 = out.len().to_u32()
+                out.push(.Look { inner: sub, neg })
+                return .Some(id)
+            }
+            // Fixed-width lookbehind: support a single fixed-width body or an alternation of fixed-width branches.
+            let lb_branches: Vec<(u32, u32, u32)> = []
+            if nodes[inner.to_u64()] is .Alt { branches: raw_brs } {
+                for br in raw_brs {
+                    let .Some(sub) = re_lower_jit_node(nodes, br, unicode, mut out, depth + 1u32) else { return .None }
+                    let .Some((cw, bw)) = re_jit_fixed_width(out.view_of(), sub, unicode, 0u32) else { return .None }
+                    lb_branches.push((sub, cw, bw))
+                }
+            } else {
+                let .Some(sub) = re_lower_jit_node(nodes, inner, unicode, mut out, depth + 1u32) else { return .None }
+                let .Some((cw, bw)) = re_jit_fixed_width(out.view_of(), sub, unicode, 0u32) else { return .None }
+                lb_branches.push((sub, cw, bw))
+            }
             let id: u32 = out.len().to_u32()
-            out.push(.Look { inner: sub, neg })
+            out.push(.LookBehind { branches: move lb_branches, neg })
             .Some(id)
         },
         .Backref { idx, ignore_case } => {
@@ -2902,27 +3131,31 @@ priv fn re_lower_jit_node(nodes: [ReNode], nid: u32, mut out: Vec<ReJitNode>, de
     }
 }
 
-/// Lower a compiled `Regex` into the portable `ReJitProg` IR for native x86-64 Mini-Irregexp compilation.
-/// Returns `.None` if the pattern uses unsupported constructs (lookbehind, duplicate named backrefs, `/v` string classes, non-ASCII literals).
+/// Lower a compiled `Regex` into the portable `ReJitProg` IR for native x86-64/ARM64 Mini-Irregexp compilation.
+/// Returns `.None` if the pattern uses unsupported constructs (variable-width lookbehind, duplicate named backrefs, `/v` string classes, lone-surrogate literals).
 pub fn Regex.to_jit_prog(prog: Regex) -> Option<ReJitProg> {
     if prog.num_groups > RE_JIT_MAX_GROUPS || prog.nodes.is_empty() || prog.nodes.len() > 2048u64 || prog.unicode_sets {
         return .None
     }
     let out: Vec<ReJitNode> = Vec.with_capacity(prog.nodes.len())
-    let .Some(root) = re_lower_jit_node(prog.nodes.view_of(), prog.root, mut out, 0u32) else { return .None }
+    let .Some(root) = re_lower_jit_node(prog.nodes.view_of(), prog.root, prog.unicode, mut out, 0u32) else { return .None }
     let has_lead: bool = !prog.lead.is_empty()
     let lead_lo: u64 = if has_lead { prog.lead[0].lo } else { 0u64 }
     let lead_hi: u64 = if has_lead { prog.lead[0].hi } else { 0u64 }
+    let lead_wide: bool = has_lead && prog.lead_wide && prog.lead.len() == 1u64
     .Some(ReJitProg {
         nodes: move out,
         root,
         num_groups: prog.num_groups,
         anchored: prog.anchored,
         sticky: prog.sticky,
+        unicode: prog.unicode,
+        utf8_safe: prog.unicode,
         min_len: prog.min_len,
         has_lead,
         lead_lo,
         lead_hi,
+        lead_wide,
     })
 }
 
@@ -4566,12 +4799,13 @@ priv fn regex_exec_metered_core(
         }
     }
     if has_jit && !exact_steps && ample && prog.num_groups <= RE_JIT_MAX_GROUPS
-        && (ascii_subject || (!(prog.anchored && n > 4096u64) && re_bytes_ascii(bytes))) {
+        && (ascii_subject || (prog.unicode && !prog.unicode_sets) || (!(prog.anchored && n > 4096u64) && re_bytes_ascii(bytes))) {
         let caps: [i64; 64] = [-1i64; 64]
         let max_steps: u64 = std.num.min(lim.left(), 2_000_000u64)
         let rc: i64 = run_jit(prog, bytes, pos, mut caps[0u64..slots * 2u64], max_steps)
         if rc == RE_JIT_NO_MATCH { return .None }
         if rc >= 0i64 {
+            if rc > 0i64 { lim.spend(rc.to_u64())? }
             let s0: u64 = caps[0].to_u64()
             let e0: u64 = caps[1].to_u64()
             let groups: Vec<Option<(u64, u64)>> = Vec.with_capacity(slots)
@@ -4798,12 +5032,13 @@ priv fn regex_test_scratch_core(
             for i in 1u64..slots { groups[i] = .None }
         }
     }
-    if ascii_subject && has_jit && !exact_steps && ample && prog.num_groups <= RE_JIT_MAX_GROUPS {
+    if (ascii_subject || (prog.unicode && !prog.unicode_sets)) && has_jit && !exact_steps && ample && prog.num_groups <= RE_JIT_MAX_GROUPS {
         let caps: [i64; 64] = [-1i64; 64]
         let max_steps: u64 = std.num.min(lim.left(), 2_000_000u64)
         let rc: i64 = run_jit(prog, bytes, pos, mut caps[0u64..slots * 2u64], max_steps)
         if rc == RE_JIT_NO_MATCH { return .None }
         if rc >= 0i64 {
+            if rc > 0i64 { lim.spend(rc.to_u64())? }
             let s0: u64 = caps[0].to_u64()
             let e0: u64 = caps[1].to_u64()
             for i in 0u64..slots {
@@ -5004,6 +5239,7 @@ priv fn regex_replace_all_ascii_plain_core(
                 let rc: i64 = run_jit(prog, bytes, p, mut jit_caps[0u64..slots * 2u64], std.num.min(lim.left(), 2_000_000u64))
                 if rc == RE_JIT_NO_MATCH { break }
                 if rc >= 0i64 {
+                    if rc > 0i64 { lim.spend(rc.to_u64())? }
                     m_start = jit_caps[0].to_u64()
                     m_end = jit_caps[1].to_u64()
                     from_jit = true
