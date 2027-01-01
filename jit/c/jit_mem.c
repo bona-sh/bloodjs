@@ -2502,7 +2502,8 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
             uint32_t psid = *(const uint32_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
             if (psid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
             uintptr_t psh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)psid * st[BJS_ST_LAY_SH_SIZE]);
-            if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0)
+            if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0 ||
+                *(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_LEVEL]) != 0)
                 return BJS_VAL_TDZ;
             // Unmarked prototypes (`S_MARKED == 0 && S_HAS_ACC == 0`) contain only plain writable data
             // properties, so shadowing `kid` on the receiver is always ES-compliant. Marked prototypes
