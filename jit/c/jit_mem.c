@@ -881,6 +881,7 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_ST_ASCII_ORDER    4425
 #define BJS_ST_LAY_O_PROTO    4553
 #define BJS_ST_CTORS          4554
+#define BJS_ST_NAMES          4604
 #define BJS_ST_LAY_SPILL_SIZE 4560
 #define BJS_ST_LAY_SP_PTR     4561
 #define BJS_ST_LAY_SP_LEN     4566
@@ -1771,6 +1772,19 @@ static inline uint64_t bjs_cached_slot(uint64_t *st, uintptr_t sh, uint32_t sid,
     return slot;
 }
 
+// A slot miss on these objects says nothing about their virtual properties.
+// The global object additionally keeps its bindings outside the slot table.
+static inline int bjs_virtual_proto(const uint64_t *st, uint32_t oid, uint8_t kind) {
+    if (kind == 4u) return 0; // ordinary function prototype
+    if (kind == 3u) { // class prototypes include ArrayBuffer, SharedArrayBuffer and DataView
+        return oid == st[BJS_ST_NAMES + 8] || oid == st[BJS_ST_NAMES + 9] || oid == st[BJS_ST_NAMES + 10];
+    }
+    if (kind != 0u) return 1;
+    uint64_t obj = BJS_TAG_OBJ | (uint64_t)oid;
+    for (int i = 1; i <= 7; i++) if (st[BJS_ST_NAMES + i] == obj) return 1;
+    return 0;
+}
+
 uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, uint64_t has) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     if ((obj_val >> 32) != (BJS_TAG_OBJ >> 32)) return BJS_VAL_TDZ;
@@ -1871,7 +1885,7 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
     uint32_t cur_proto = proto;
     int hops = 0;
     while (cur_proto != UINT32_MAX && hops < 12) {
-        if ((uint64_t)cur_proto >= st[BJS_ST_OBJS_N]) return BJS_VAL_TDZ;
+        if ((uint64_t)cur_proto >= st[BJS_ST_OBJS_N] || cur_proto == st[BJS_ST_GLOBAL_OID]) return BJS_VAL_TDZ;
         uintptr_t pobj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)((uint64_t)cur_proto * st[BJS_ST_LAY_OBJ_SIZE]);
         uint8_t pkind = *(const uint8_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_KIND]);
         if (pkind != 0 && pkind != 3 && pkind != 4 && pkind != 5 && pkind != 7) return BJS_VAL_TDZ;
@@ -1901,7 +1915,8 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
             const uint64_t *pbuf = *(const uint64_t *const *)(psp + (intptr_t)st[BJS_ST_LAY_SP_PTR]);
             return pbuf[pslot - BJS_OBJ_INLINE];
         }
-        if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0) return BJS_VAL_TDZ;
+        if (bjs_virtual_proto(st, cur_proto, pkind) ||
+            *(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0) return BJS_VAL_TDZ;
         cur_proto = *(const uint32_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_PROTO]);
         hops++;
     }
@@ -1918,7 +1933,6 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
 // entry holds for ordinary objects of its shape without an explicit prototype
 // while Object.prototype has the shape it had. The words after the address of
 // the table are the objects that answer to more names than their shape has.
-#define BJS_ST_NAMES 4604
 static uint64_t bjs_jit_loop_names(uint64_t st_ptr, uint64_t obj_val) {
     const uint64_t *st = (const uint64_t *)(uintptr_t)st_ptr;
     const uint64_t *table = (const uint64_t *)(uintptr_t)st[BJS_ST_NAMES];
@@ -2174,7 +2188,7 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
             if ((uint64_t)cur_proto >= st[BJS_ST_OBJS_N]) return BJS_VAL_TDZ;
             uintptr_t pobj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)((uint64_t)cur_proto * st[BJS_ST_LAY_OBJ_SIZE]);
             uint8_t pkind = *(const uint8_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_KIND]);
-            if (pkind != 0u && pkind != 3u && pkind != 4u) return BJS_VAL_TDZ;
+            if (bjs_virtual_proto(st, cur_proto, pkind)) return BJS_VAL_TDZ;
             uint32_t psid = *(const uint32_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
             if (psid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
             uintptr_t psh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)psid * st[BJS_ST_LAY_SH_SIZE]);
@@ -3120,7 +3134,7 @@ uint64_t bjs_jit_method_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val)
                 if (poid == UINT32_MAX || (uint64_t)poid >= st[BJS_ST_OBJS_N]) return BJS_VAL_TDZ;
                 uintptr_t pobj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)((uint64_t)poid * st[BJS_ST_LAY_OBJ_SIZE]);
                 uint8_t pkind = *(const uint8_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_KIND]);
-                if (pkind != 0u && pkind != 3u && pkind != 4u) return BJS_VAL_TDZ;
+                if (bjs_virtual_proto(st, poid, pkind)) return BJS_VAL_TDZ;
                 uint32_t psid = *(const uint32_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
                 if (psid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
                 uintptr_t psh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)psid * st[BJS_ST_LAY_SH_SIZE]);
