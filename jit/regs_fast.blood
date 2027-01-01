@@ -1,0 +1,600 @@
+namespace bloodjs_jit
+
+// Tier-1.5 (Maglev) Fast Linear-Scan Register Allocator (`allocate_fast`).
+//
+// Bypasses `Ir.improve()`, `widen_outer_loops`, `vec_loop`, and the heavy quadratic
+// coalescing / bitset-eviction machinery in `jit/regs.blood`, while populating EVERY
+// field of `Alloc` (`reg`, `slot`, `slots`, `order`, `used`) to exact ABI invariants
+// for BOTH ARM64 (`emit_code`) AND x86-64 (`emit_x64` + `check_x64_unit`).
+//
+// Register contracts respected strictly:
+// - ARM64 (`!f.x64`):
+//   * Allocatable GPRs: caller-saved x0..x13 (14), callee-saved x19..x28 (10).
+//   * Reserved (never allocated): x14..x15 (emit.blood spill/const scratch),
+//     x16..x17 (IP0/IP1), x18 (Darwin platform-reserved), x29 (FP), x30 (LR), sp/xzr.
+//   * Allocatable FP/V: caller-saved v0..v7, v16..v27 (20), callee-saved v8..v15 (8, low 64b only).
+//   * Reserved: v28..v31 (emit.blood scratch).
+// - x86-64 (`f.x64`):
+//   * Allocatable GPRs: caller-saved rax(0), rcx(1), rdx(2), rsi(6), rdi(7), r8(8), r9(9) (7),
+//     callee-saved rbx(3), rbp(5, ABI v3 reclaimed), r12..r15 (6).
+//   * Reserved: rsp(4), r10(10), r11(11) (emit_x64 scratch).
+//   * Allocatable FP/XMM/YMM: caller-saved xmm0..xmm13 (14); 0 callee-saved across C/Ask calls.
+//   * Reserved: xmm14(14), xmm15(15) (emit_x64 scratch).
+
+@derive(Copy)
+priv struct FastInterval {
+    from: u32
+    to: u32
+    val: u32
+    ty: Ty
+    crosses: bool
+}
+
+@derive(Copy)
+priv struct ActiveReg {
+    from: u32
+    to: u32
+    reg: u32
+    val: u32
+    ty: Ty
+    is_callee: bool
+}
+
+priv struct FastSpillPool {
+    slot_end: Vec<u32>
+    slot_cls: Vec<u8>
+    count: u32
+}
+
+priv fn FastSpillPool.new() -> FastSpillPool {
+    FastSpillPool { slot_end: [], slot_cls: [], count: 0u32 }
+}
+
+priv fn fast_spill_class(ty: Ty) -> u8 {
+    match ty {
+        .W => 2u8,
+        .V => 1u8,
+        _ => 0u8,
+    }
+}
+
+/// Assign a non-overlapping stack spill slot of matching width class.
+/// Invariant: `slot_end[s]` stores the maximum `to` of all intervals ever placed in `s`,
+/// so `slot_end[s] <= from` guarantees zero overlap with `[from, to)`.
+priv fn FastSpillPool.assign(mut p: FastSpillPool, from: u32, to: u32, ty: Ty) -> u32 {
+    let cls: u8 = fast_spill_class(ty)
+    let limit: u64 = std.num.min(p.slot_end.len(), 64u64)
+    for s in 0u64..limit {
+        if p.slot_cls[s] == cls && p.slot_end[s] <= from {
+            p.slot_end[s] = to
+            return s.to_u32()
+        }
+    }
+    let idx: u32 = p.count
+    p.count += 1u32
+    p.slot_end.push(to)
+    p.slot_cls.push(cls)
+    idx
+}
+
+/// Compute RPO block order of reachable blocks, sinking pure-sink cold blocks
+/// (blocks whose entire reachable subgraph is cold, e.g., deopt stubs/trampoline) to the tail.
+priv fn fast_block_order(f: Ir) -> Vec<u32> {
+    let nb: u64 = f.blks.len()
+    if nb == 0u64 { return [] }
+    let visited: Vec<bool> = std.Vec.filled(nb, false)
+    let post: Vec<u32> = Vec.with_capacity(nb)
+    let stack_b: Vec<u32> = [0u32]
+    let stack_s: Vec<u8> = [0u8]
+    visited[0] = true
+    while !stack_b.is_empty() {
+        let top: u64 = stack_b.len() - 1u64
+        let b: u32 = stack_b[top]
+        let st: u8 = stack_s[top]
+        let bi: u64 = b.to_u64()
+        if st == 0u8 {
+            stack_s[top] = 1u8
+            // Visit s2 before s1 so s1 (typically hot/fallthrough) comes FIRST in RPO!
+            let s2: u32 = f.blks[bi].s2
+            if s2 != NONE && s2.to_u64() < nb && !visited[s2.to_u64()] {
+                visited[s2.to_u64()] = true
+                stack_b.push(s2)
+                stack_s.push(0u8)
+            }
+        } else if st == 1u8 {
+            stack_s[top] = 2u8
+            let s1: u32 = f.blks[bi].s1
+            if s1 != NONE && s1.to_u64() < nb && !visited[s1.to_u64()] {
+                visited[s1.to_u64()] = true
+                stack_b.push(s1)
+                stack_s.push(0u8)
+            }
+        } else {
+            let _ = stack_b.pop() ?? 0u32
+            let _ = stack_s.pop() ?? 0u8
+            post.push(b)
+        }
+    }
+
+    let rpo: Vec<u32> = Vec.with_capacity(post.len())
+    let k: u64 = post.len()
+    while k > 0u64 {
+        k -= 1u64
+        rpo.push(post[k])
+    }
+
+    // Identify pure-sink cold blocks (cold blocks that never jump back into hot code).
+    let sink_cold: Vec<bool> = std.Vec.filled(nb, false)
+    for b in rpo {
+        if f.blks[b.to_u64()].cold { sink_cold[b.to_u64()] = true }
+    }
+    let changed: bool = true
+    while changed {
+        changed = false
+        for b in rpo {
+            let bi: u64 = b.to_u64()
+            if !sink_cold[bi] { continue }
+            let s1: u32 = f.blks[bi].s1
+            let s2: u32 = f.blks[bi].s2
+            if (s1 != NONE && !sink_cold[s1.to_u64()]) || (s2 != NONE && !sink_cold[s2.to_u64()]) {
+                sink_cold[bi] = false
+                changed = true
+            }
+        }
+    }
+
+    let order: Vec<u32> = Vec.with_capacity(rpo.len())
+    for b in rpo { if !sink_cold[b.to_u64()] { order.push(b) } }
+    for b in rpo { if sink_cold[b.to_u64()] { order.push(b) } }
+    order
+}
+
+/// Binary search sorted `calls` to check if half-open interval `[from, to)` crosses any Call/Ask.
+/// Operands are read at `call_pos + 1` and results defined at `call_pos + 1`, so `[from, to)`
+/// crosses `call_pos` iff `from <= call_pos && to > call_pos + 1`.
+priv fn interval_crosses_call(calls: [u32], from: u32, to: u32) -> bool {
+    if calls.is_empty() { return false }
+    let lo: u64 = 0u64
+    let hi: u64 = calls.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if calls[mid] < from { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo < calls.len() && to > calls[lo] + 1u32
+}
+
+priv fn collect_fast_operands(f: Ir, v: u32, mut out: Vec<u32>) {
+    out.clear()
+    let x: Ins = f.at(v)
+    if x.op == .Call || x.op == .Ask {
+        for a in f.args[x.c.to_u64()] { out.push(a) }
+        return
+    }
+    if x.a != NONE { out.push(x.a) }
+    if x.b != NONE && !contained(f, x, 1u32) { out.push(x.b) }
+    if x.c != NONE { out.push(x.c) }
+    if x.d != NONE { out.push(x.d) }
+}
+
+/// Core linear-scan pass for one register bank (GPR or FP/V) with furthest-end spill heuristic.
+priv fn linear_scan_bank(
+    intervals: [FastInterval],
+    caller_regs: [u32],
+    callee_regs: [u32],
+    phi_hint: [u32],
+    forbid_vec_callee: bool,
+    mut reg: Vec<u32>,
+    mut slot: Vec<u32>,
+    mut spills: FastSpillPool,
+) {
+    let busy: [bool; 32] = [false; 32]
+    let is_callee_lut: [bool; 32] = [false; 32]
+    let is_alloc_lut: [bool; 32] = [false; 32]
+    for r in caller_regs { is_alloc_lut[r.to_u64()] = true }
+    for r in callee_regs {
+        is_alloc_lut[r.to_u64()] = true
+        is_callee_lut[r.to_u64()] = true
+    }
+
+    let active: Vec<ActiveReg> = Vec.with_capacity(caller_regs.len() + callee_regs.len())
+
+    for iv in intervals {
+        // 1. Expire all active intervals that ended at or before `iv.from`.
+        let w: u64 = 0u64
+        for i in 0u64..active.len() {
+            if active[i].to <= iv.from {
+                busy[active[i].reg.to_u64()] = false
+            } else {
+                if w != i { active[w] = active[i] }
+                w += 1u64
+            }
+        }
+        active.truncate(w)
+
+        // 2. If crossing a call and no callee-saved register can hold this type, spill immediately.
+        let must_callee: bool = iv.crosses
+        if must_callee && (callee_regs.is_empty() || (forbid_vec_callee && (iv.ty == .V || iv.ty == .W))) {
+            slot[iv.val.to_u64()] = spills.assign(iv.from, iv.to, iv.ty)
+            continue
+        }
+
+        // 3. Try free 1-hop phi-hint register first (reduces edge moves at zero quadratic cost).
+        let chosen: u32 = NONE
+        let mate: u32 = phi_hint[iv.val.to_u64()]
+        if mate != NONE {
+            let hr: u32 = reg[mate.to_u64()]
+            if hr != NONE && hr < 32u32 && is_alloc_lut[hr.to_u64()] && !busy[hr.to_u64()] {
+                if !must_callee || is_callee_lut[hr.to_u64()] {
+                    chosen = hr
+                }
+            }
+        }
+
+        // 4. Otherwise pick the first free eligible register (caller-saved first when not crossing a call).
+        if chosen == NONE {
+            if !must_callee {
+                for r in caller_regs {
+                    if !busy[r.to_u64()] { chosen = r; break }
+                }
+            }
+            if chosen == NONE {
+                for r in callee_regs {
+                    if !busy[r.to_u64()] { chosen = r; break }
+                }
+            }
+        }
+
+        if chosen != NONE {
+            busy[chosen.to_u64()] = true
+            reg[iv.val.to_u64()] = chosen
+            active.push(ActiveReg {
+                from: iv.from,
+                to: iv.to,
+                reg: chosen,
+                val: iv.val,
+                ty: iv.ty,
+                is_callee: is_callee_lut[chosen.to_u64()],
+            })
+            continue
+        }
+
+        // 5. All eligible registers occupied -> furthest-end spill heuristic!
+        let best_idx: u64 = std.u64.MAX
+        let best_end: u32 = iv.to
+        for i in 0u64..active.len() {
+            if must_callee && !active[i].is_callee { continue }
+            if active[i].to > best_end {
+                best_end = active[i].to
+                best_idx = i
+            }
+        }
+        if best_idx != std.u64.MAX {
+            let vic: ActiveReg = active[best_idx]
+            reg[vic.val.to_u64()] = NONE
+            slot[vic.val.to_u64()] = spills.assign(vic.from, vic.to, vic.ty)
+            reg[iv.val.to_u64()] = vic.reg
+            active[best_idx] = ActiveReg {
+                from: iv.from,
+                to: iv.to,
+                reg: vic.reg,
+                val: iv.val,
+                ty: iv.ty,
+                is_callee: vic.is_callee,
+            }
+        } else {
+            slot[iv.val.to_u64()] = spills.assign(iv.from, iv.to, iv.ty)
+        }
+    }
+}
+
+/// Fast O(N log N) linear-scan register allocator for Tier-1.5 (Maglev).
+/// Populates every field of `Alloc` for BOTH ARM64 (`emit_code`) and x86-64 (`emit_x64`).
+pub fn allocate_fast(f: Ir) -> Alloc fails { bloodjs.JsError } {
+    let nb: u64 = f.blks.len()
+    let nv: u64 = f.ins.len()
+    let order: Vec<u32> = fast_block_order(f)
+    if order.is_empty() {
+        return Alloc {
+            reg: std.Vec.filled(nv, NONE),
+            slot: std.Vec.filled(nv, NONE),
+            slots: 0u32,
+            order: [],
+            used: std.Vec.filled(64u64, false),
+        }
+    }
+
+    // 1. Number linear positions (2 per instruction, matching `regs.blood` conventions)
+    //    and collect sorted Call/Ask positions.
+    let begin: Vec<u32> = std.Vec.filled(nb, 0u32)
+    let end: Vec<u32> = std.Vec.filled(nb, 0u32)
+    let at: Vec<u32> = std.Vec.filled(nv, 0u32)
+    let home: Vec<u32> = std.Vec.filled(nv, NONE)
+    let calls: Vec<u32> = []
+    let pos: u32 = 0u32
+
+    for b in order {
+        let bi: u64 = b.to_u64()
+        begin[bi] = pos
+        for p in f.blks[bi].phis {
+            at[p.to_u64()] = pos
+            home[p.to_u64()] = b
+        }
+        pos += 2u32
+        for i in f.blks[bi].ins {
+            at[i.to_u64()] = pos
+            home[i.to_u64()] = b
+            if f.at(i).op == .Call || f.at(i).op == .Ask {
+                calls.push(pos)
+            }
+            pos += 2u32
+        }
+        pos += 2u32
+        end[bi] = pos
+    }
+
+    // 2. Collect uses per block and identify cross-block (`wide`) values.
+    let first: Vec<u64> = std.Vec.filled(nb + 1u64, 0u64)
+    let uses: Vec<(u32, u32)> = Vec.with_capacity(2u64 * nv)
+    let used_at_all: Vec<bool> = std.Vec.filled(nv, false)
+    let no: Vec<u32> = std.Vec.filled(nv, NONE)
+    let wide: Vec<u32> = []
+    let ops: Vec<u32> = []
+    let phi_hint: Vec<u32> = std.Vec.filled(nv, NONE)
+
+    for b in order {
+        let bi: u64 = b.to_u64()
+        first[bi] = uses.len()
+        for p in f.blks[bi].phis {
+            // Record a cheap 1-hop phi preference hint between phi and its first non-const arg.
+            for a in f.args[f.at(p).c.to_u64()] {
+                if a != p && !is_const(f, a) {
+                    if phi_hint[p.to_u64()] == NONE { phi_hint[p.to_u64()] = a }
+                    if phi_hint[a.to_u64()] == NONE { phi_hint[a.to_u64()] = p }
+                    break
+                }
+            }
+        }
+        for i in f.blks[bi].ins {
+            collect_fast_operands(f, i, mut ops)
+            for o in ops { uses.push((o, at[i.to_u64()] + 1u32)) }
+        }
+        if f.blks[bi].a != NONE { uses.push((f.blks[bi].a, end[bi] - 1u32)) }
+        if f.blks[bi].b != NONE && !term_contained(f, f.blks[bi]) { uses.push((f.blks[bi].b, end[bi] - 1u32)) }
+        let (s1, s2): (u32, u32) = (f.blks[bi].s1, f.blks[bi].s2)
+        for s in [s1, if s2 == s1 { NONE } else { s2 }] {
+            if s == NONE || f.blks[s.to_u64()].phis.is_empty() { continue }
+            for k in 0u64..f.blks[s.to_u64()].preds.len() {
+                if f.blks[s.to_u64()].preds[k] != b { continue }
+                for p in f.blks[s.to_u64()].phis { uses.push((f.args[f.at(p).c.to_u64()][k], end[bi])) }
+            }
+        }
+        // Keep x64 `AddSh` base/index live across immediate pair loads for `can_elide_addsh`.
+        if f.x64 {
+            let blen: u64 = f.blks[bi].ins.len()
+            for k in 0u64..blen {
+                if k + 2u64 >= blen { break }
+                let i: u32 = f.blks[bi].ins[k]
+                let ax: Ins = f.at(i)
+                if ax.op != .AddSh || ax.imm < 0i64 || ax.imm > 3i64 { continue }
+                let n0: Ins = f.at(f.blks[bi].ins[k + 1u64])
+                let n1: Ins = f.at(f.blks[bi].ins[k + 2u64])
+                if (n0.op == .Load || n0.op == .Store) && n0.c == NONE && n0.a == i && fits_i32(n0.imm)
+                    && (n1.op == .Load || n1.op == .Store) && n1.c == NONE && n1.a == i && fits_i32(n1.imm) {
+                    let p2: u32 = at[f.blks[bi].ins[k + 2u64].to_u64()] + 1u32
+                    if ax.a != NONE && !is_const(f, ax.a) { uses.push((ax.a, p2)) }
+                    if ax.b != NONE && !is_const(f, ax.b) { uses.push((ax.b, p2)) }
+                }
+            }
+        }
+        for u in first[bi]..uses.len() {
+            let o: u64 = uses[u].0.to_u64()
+            used_at_all[o] = true
+            if home[o] != b {
+                if no[o] == NONE { no[o] = wide.len().to_u32(); wide.push(uses[u].0) }
+            } else if uses[u].1 <= at[o] + 1u32 && f.at(uses[u].0).op != .Phi {
+                fail bloodjs.js_compile_err("JIT fast regalloc: value used before definition")
+            }
+        }
+    }
+
+    // 3. Exact bitset block liveness fixpoint (automatically extends every live interval
+    //    across all loop backedges and arbitrary CFG joins in O(B * W)).
+    let words: u64 = (wide.len() + 63u64) / 64u64
+    let gen: Vec<u64> = std.Vec.filled(nb * words, 0u64)
+    let kill: Vec<u64> = std.Vec.filled(nb * words, 0u64)
+    for i in 0u64..wide.len() {
+        let h: u32 = home[wide[i].to_u64()]
+        if h == NONE { fail bloodjs.js_compile_err("JIT fast regalloc: value does not reach its use") }
+        let idx: u64 = h.to_u64() * words + i / 64u64
+        kill[idx] = kill[idx] | (1u64 << (i % 64u64))
+    }
+    for oi in 0u64..order.len() {
+        let b: u32 = order[oi]
+        let upto: u64 = if oi + 1u64 < order.len() { first[order[oi + 1u64].to_u64()] } else { uses.len() }
+        for u in first[b.to_u64()]..upto {
+            let n: u32 = no[uses[u].0.to_u64()]
+            if n == NONE || home[uses[u].0.to_u64()] == b { continue }
+            let idx: u64 = b.to_u64() * words + n.to_u64() / 64u64
+            gen[idx] = gen[idx] | (1u64 << (n % 64u32).to_u64())
+        }
+    }
+    let alive: Vec<u64> = gen
+    let succ_blks: Vec<u64> = Vec.with_capacity(order.len())
+    let oi_s: u64 = order.len()
+    while oi_s > 0u64 {
+        oi_s -= 1u64
+        let bi: u64 = order[oi_s].to_u64()
+        if f.blks[bi].s1 != NONE || f.blks[bi].s2 != NONE { succ_blks.push(bi) }
+    }
+    let changed: bool = words > 0u64 && !succ_blks.is_empty()
+    while changed {
+        changed = false
+        for bi in succ_blks {
+            let s1: u32 = f.blks[bi].s1
+            let s2: u32 = f.blks[bi].s2
+            let base_bi: u64 = bi * words
+            if s1 != NONE {
+                let base_s: u64 = s1.to_u64() * words
+                for k in 0u64..words {
+                    let x: u64 = alive[base_s + k] & ~kill[base_bi + k]
+                    let y: u64 = alive[base_bi + k]
+                    if (x | y) != y { alive[base_bi + k] = x | y; changed = true }
+                }
+            }
+            if s2 != NONE && s2 != s1 {
+                let base_s: u64 = s2.to_u64() * words
+                for k in 0u64..words {
+                    let x: u64 = alive[base_s + k] & ~kill[base_bi + k]
+                    let y: u64 = alive[base_bi + k]
+                    if (x | y) != y { alive[base_bi + k] = x | y; changed = true }
+                }
+            }
+        }
+    }
+    for k in 0u64..words {
+        if alive[k] != 0u64 { fail bloodjs.js_compile_err("JIT fast regalloc: value live-in at entry block 0") }
+    }
+
+    // 4. Compute exact loop-extended single live interval `[iv_from[v], iv_to[v])` for every
+    //    allocatable value (leaving constants unallocated so emitters materialize `LOC_CONST`).
+    let iv_from: Vec<u32> = std.Vec.filled(nv, NONE)
+    let iv_to: Vec<u32> = std.Vec.filled(nv, 0u32)
+    let last_in_blk: Vec<u32> = std.Vec.filled(nv, 0u32)
+
+    for oi in 0u64..order.len() {
+        let bi: u64 = order[oi].to_u64()
+        let upto: u64 = if oi + 1u64 < order.len() { first[order[oi + 1u64].to_u64()] } else { uses.len() }
+        for u in first[bi]..upto {
+            let vu: u64 = uses[u].0.to_u64()
+            if uses[u].1 > last_in_blk[vu] { last_in_blk[vu] = uses[u].1 }
+        }
+        let s1: u32 = f.blks[bi].s1
+        let s2: u32 = f.blks[bi].s2
+        let has_succ: bool = s1 != NONE || s2 != NONE
+        let base_bi: u64 = bi * words
+        let base_s1: u64 = if s1 != NONE { s1.to_u64() * words } else { 0u64 }
+        let base_s2: u64 = if s2 != NONE { s2.to_u64() * words } else { 0u64 }
+
+        // Extend live-in values across block `bi` (to `end[bi]` if live-out, else to last use in `bi`).
+        for k in 0u64..words {
+            let ow: u64 = (if s1 != NONE { alive[base_s1 + k] } else { 0u64 })
+                | (if s2 != NONE { alive[base_s2 + k] } else { 0u64 })
+            let x: u64 = alive[base_bi + k]
+            while x != 0u64 {
+                let bit: u64 = x.trailing_zeros()
+                x = x & (x - 1u64)
+                let v: u64 = wide[k * 64u64 + bit].to_u64()
+                if is_const(f, v.to_u32()) { continue }
+                let to_p: u32 = if has_succ && ((ow >> bit) & 1u64) == 1u64 { end[bi] } else { last_in_blk[v] }
+                if iv_from[v] == NONE || begin[bi] < iv_from[v] { iv_from[v] = begin[bi] }
+                if to_p > iv_to[v] { iv_to[v] = to_p }
+            }
+        }
+
+        // Define intervals for phis and instructions in block `bi`.
+        let np: u64 = f.blks[bi].phis.len()
+        let total: u64 = np + f.blks[bi].ins.len()
+        for k in 0u64..total {
+            let v: u32 = if k < np { f.blks[bi].phis[k] } else { f.blks[bi].ins[k - np] }
+            let vi: u64 = v.to_u64()
+            let ins_v: Ins = f.at(v)
+            if ins_v.ty == .No || ins_v.op == .Nop || is_const(f, v) { continue }
+            // Unused ParI/ParF/Call/Ask can stay unallocated (both emitters skip them cleanly);
+            // every other value-producing ins or Phi MUST get a valid reg or slot for `loc_of`.
+            let skip_unused: bool = (ins_v.op is .ParI | .ParF | .Call | .Ask) && !used_at_all[vi]
+            if skip_unused { continue }
+            let from_p: u32 = if k < np || ((ins_v.op is .ParI | .ParF) && ins_v.a == NONE) {
+                begin[bi]
+            } else {
+                at[vi] + 1u32
+            }
+            let n: u32 = no[vi]
+            let live_out_here: bool = false
+            if has_succ && n != NONE {
+                let w_idx: u64 = (n / 64u32).to_u64()
+                let b_idx: u64 = (n % 64u32).to_u64()
+                let ow: u64 = (if s1 != NONE { alive[base_s1 + w_idx] } else { 0u64 })
+                    | (if s2 != NONE { alive[base_s2 + w_idx] } else { 0u64 })
+                live_out_here = ((ow >> b_idx) & 1u64) == 1u64
+            }
+            let to_p: u32 = if live_out_here {
+                end[bi]
+            } else if last_in_blk[vi] > from_p {
+                last_in_blk[vi]
+            } else {
+                from_p + 1u32
+            }
+            if iv_from[vi] == NONE || from_p < iv_from[vi] { iv_from[vi] = from_p }
+            if to_p > iv_to[vi] { iv_to[vi] = to_p }
+        }
+        // Reset per-block last_in_blk for values touched in this block.
+        for u in first[bi]..upto { last_in_blk[uses[u].0.to_u64()] = 0u32 }
+    }
+
+    // 5. Partition intervals into GPR bank and FP/V bank, sorted by `(from, to, val)`.
+    let gpr_ivs: Vec<FastInterval> = Vec.with_capacity(nv)
+    let fp_ivs: Vec<FastInterval> = Vec.with_capacity(nv / 4u64)
+    for vi in 0u64..nv {
+        if iv_from[vi] == NONE { continue }
+        let from_p: u32 = iv_from[vi]
+        let to_p: u32 = if iv_to[vi] > from_p { iv_to[vi] } else { from_p + 1u32 }
+        let ty: Ty = f.ins[vi].ty
+        let iv: FastInterval = FastInterval {
+            from: from_p,
+            to: to_p,
+            val: vi.to_u32(),
+            ty,
+            crosses: interval_crosses_call(calls.view_of(), from_p, to_p),
+        }
+        if is_fp(ty) { fp_ivs.push(iv) } else { gpr_ivs.push(iv) }
+    }
+    gpr_ivs.sort_by({ a, b =>
+        if a.from != b.from { a.from.cmp(b.from) }
+        else if a.to != b.to { a.to.cmp(b.to) }
+        else { a.val.cmp(b.val) }
+    })
+    fp_ivs.sort_by({ a, b =>
+        if a.from != b.from { a.from.cmp(b.from) }
+        else if a.to != b.to { a.to.cmp(b.to) }
+        else { a.val.cmp(b.val) }
+    })
+
+    // 6. Run linear scan independently on GPR and FP/V register banks for target arch.
+    let reg: Vec<u32> = std.Vec.filled(nv, NONE)
+    let slot: Vec<u32> = std.Vec.filled(nv, NONE)
+    let spills: FastSpillPool = FastSpillPool.new()
+
+    if f.x64 {
+        let x_gpr_caller: [u32; 7] = [0u32, 1u32, 2u32, 6u32, 7u32, 8u32, 9u32]
+        let x_gpr_callee: [u32; 6] = [3u32, 5u32, 12u32, 13u32, 14u32, 15u32]
+        let x_fp_caller: [u32; 14] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32]
+        let x_fp_callee: [u32; 0] = []
+        linear_scan_bank(gpr_ivs.view_of(), x_gpr_caller, x_gpr_callee, phi_hint.view_of(), false, mut reg, mut slot, mut spills)
+        linear_scan_bank(fp_ivs.view_of(), x_fp_caller, x_fp_callee, phi_hint.view_of(), true, mut reg, mut slot, mut spills)
+    } else {
+        let a_gpr_caller: [u32; 14] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32]
+        let a_gpr_callee: [u32; 10] = [19u32, 20u32, 21u32, 22u32, 23u32, 24u32, 25u32, 26u32, 27u32, 28u32]
+        let a_fp_caller: [u32; 20] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 16u32, 17u32, 18u32, 19u32, 20u32, 21u32, 22u32, 23u32, 24u32, 25u32, 26u32, 27u32]
+        let a_fp_callee: [u32; 8] = [8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32]
+        linear_scan_bank(gpr_ivs.view_of(), a_gpr_caller, a_gpr_callee, phi_hint.view_of(), false, mut reg, mut slot, mut spills)
+        linear_scan_bank(fp_ivs.view_of(), a_fp_caller, a_fp_callee, phi_hint.view_of(), true, mut reg, mut slot, mut spills)
+    }
+
+    // 7. Build exact minimal `used: Vec<bool>` (len 64) from final register assignments.
+    let used: Vec<bool> = std.Vec.filled(64u64, false)
+    for vi in 0u64..nv {
+        let r: u32 = reg[vi]
+        if r != NONE {
+            let idx: u64 = r.to_u64() + (if is_fp(f.ins[vi].ty) { 32u64 } else { 0u64 })
+            if idx < 64u64 { used[idx] = true }
+        }
+    }
+
+    Alloc {
+        reg: move reg,
+        slot: move slot,
+        slots: spills.count,
+        order: move order,
+        used: move used,
+    }
+}

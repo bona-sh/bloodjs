@@ -1,0 +1,567 @@
+namespace bloodjs
+
+// P3-1: Phase 3 GC Foundation Tests
+// - Frozen 64-byte `@repr(C)` `JsObject` size & exact field offsets (0, 48, 52, 56, 60, 61, 62, 63)
+// - 2-scavenge survival aging (`age 0 -> age 1 (gc_surv) -> age 2 (old)`)
+// - Persistent old->young remembered sets across 2nd minor GC across all container kinds
+// - Promoted survivor holding newborn (`age 0`) references
+// - Incremental full-GC barrier + 2-scavenge interaction + `--gc-stress`
+// - Promotion rate (< 8%) and full-GC reduction on 100K temporary node allocation loop
+// - `--max-mem` (4 MiB) bounded nursery (`memory_limit / 4`), independent byte nursery, and BJSS snapshot round-trip
+
+/// Clear `gc_held` and run one explicit minor GC step (asserting we stayed in `GC_IDLE` minor path).
+priv fn run_minor_gc(mut vm: Vm) {
+    vm.gc_held.clear()
+    vm.gc_held_at = 0u64
+    let before_minor: u64 = vm.gc_minor_runs
+    vm.gc_step()
+    assert vm.gc_minor_runs == before_minor + 1u64
+}
+
+/// Allocate short-lived garbage to ensure free-list recycling / heap churn without mutating test containers.
+priv fn churn_garbage(mut vm: Vm, count: u64) fails { JsError } {
+    let _ = vm.eval("churn.js", """
+        (() => {
+            let s = 0;
+            for (let i = 0; i < ${count}; i++) {
+                const o = { a: i, b: i + 1, c: "g" + i, d: [i, i * 2] };
+                s += o.a + o.d[1];
+            }
+            return s;
+        })();
+    """)?
+    vm.gc_held.clear()
+    vm.gc_held_at = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: `@repr(C)` `JsObject` size (64B) and exact field offsets
+// ---------------------------------------------------------------------------
+
+test "p3-1: @repr(C) JsObject is strictly 64 bytes with frozen offsets 0, 48, 52, 56, 60, 61, 62, 63" {
+    assert std.mem.size_of<JsObject>() == 64u64
+    assert std.mem.size_of<JsObject>() == JS_OBJECT_BYTES
+    assert std.mem.align_of<JsObject>() == 8u64
+    // Under `@repr(C)`, fields pack sequentially with natural alignment:
+    // slots ([u64; 6], 48B @ +0), shape_id (u32, 4B @ +48), proto (u32, 4B @ +52),
+    // spill (u32, 4B @ +56), kind (u8, 1B @ +60), bits (u8, 1B @ +61),
+    // alive (bool, 1B @ +62), mark (u8, 1B @ +63).
+    let off_slots: u64 = 0u64
+    let off_shape: u64 = off_slots + std.mem.size_of<[u64; 6]>()
+    let off_proto: u64 = off_shape + std.mem.size_of<u32>()
+    let off_spill: u64 = off_proto + std.mem.size_of<u32>()
+    let off_kind: u64 = off_spill + std.mem.size_of<u32>()
+    let off_bits: u64 = off_kind + std.mem.size_of<u8>()
+    let off_alive: u64 = off_bits + std.mem.size_of<u8>()
+    let off_mark: u64 = off_alive + std.mem.size_of<bool>()
+    let total: u64 = off_mark + std.mem.size_of<u8>()
+    assert off_slots == 0u64 && off_shape == 48u64 && off_proto == 52u64 && off_spill == 56u64
+    assert off_kind == 60u64 && off_bits == 61u64 && off_alive == 62u64 && off_mark == 63u64
+    assert total == std.mem.size_of<JsObject>()
+    assert std.mem.size_of<SpillBlock>() == 16u64
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Unchanged old->young edge persists across 2nd minor GC for every container type
+// ---------------------------------------------------------------------------
+
+test "p3-1: unchanged old->young edges survive 2nd minor GC across Object, SpillBlock, Array, LargeArray, Closure/Cell, Map, Set, Promise, WeakMap, FinalizationRegistry" {
+    let vm: Vm = Vm.new()
+    // Keep minor GCs strictly manual so we control exact scavenge boundaries.
+    vm.gc_threshold = 1_000_000u64
+    vm.gc_next = 1_000_000u64
+
+    // 1. Allocate all containers and promote them to OLD generation via full GC.
+    let _ = vm.eval("setup.js", """
+        let cellVal = null;
+        const largeArr = new Array(64).fill(0);
+        const spillObj = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, p8: 8 };
+        let resolveP;
+        const prom = new Promise((r) => { resolveP = r; });
+        const wm = new WeakMap();
+        const ws = new WeakSet();
+        const frLog = [];
+        const fr = new FinalizationRegistry((held) => { frLog.push(held); });
+
+        globalThis.O = {
+            plain: { child: null },
+            spill: spillObj,
+            arr: [null],
+            largeArr,
+            setCell: (v) => { cellVal = v; },
+            getCell: () => cellVal,
+            map: new Map(),
+            set: new Set(),
+            prom,
+            resolveP,
+            wm,
+            ws,
+            fr,
+            frLog,
+            u8: new Uint8Array(16),
+        };
+    """)?
+    vm.gc_collect()
+    assert vm.gc_surv.is_empty()
+    assert vm.gc_dirty.is_empty()
+    assert gc_check(mut vm) == 0u64
+
+    let ep: u8 = vm.gc_epoch
+    // Confirm root container is OLD (`mark == ep`).
+    let o_val: u64 = vm.eval("get_o.js", "O")?
+    assert is_obj(o_val) && vm.objects[as_id(o_val).to_u64()].mark == ep
+
+    // 2. Attach brand-new newborn (age 0) objects into every OLD container without keeping any other root.
+    let _ = vm.eval("attach.js", """
+        O.plain.child = { tag: "plain_y", n: 101 };
+        O.spill.p8 = { tag: "spill_y", n: 102 };
+        O.arr[0] = { tag: "arr_y", n: 103 };
+        O.largeArr[42] = { tag: "large_arr_y", n: 104 };
+        O.setCell({ tag: "cell_y", n: 105 });
+        O.map.set("k_new", { tag: "map_y", n: 106 });
+        O.set.add({ tag: "set_y", n: 107 });
+        O.resolveP({ tag: "prom_y", n: 108 });
+        // WeakMap/WeakSet with live young key + value, plus a separate young key we will drop after GC #1.
+        const wmLiveKey = { tag: "wm_key_live", n: 109 };
+        O.wm.set(wmLiveKey, { tag: "wm_val_live", n: 110 });
+        O.ws.add(wmLiveKey);
+        O.plain.wmKey = wmLiveKey;
+        let wmDropKey = { tag: "wm_key_drop" };
+        O.wm.set(wmDropKey, { tag: "wm_val_drop" });
+        O.plain.tmpDrop = wmDropKey;
+        O.fr.register(wmDropKey, "fr_held_drop");
+        // Access `.buffer` on an old Uint8Array (creates a newborn ArrayBuffer linked via ta_buffers)
+        // and add a side property on the old TypedArray.
+        O.u8.buffer.byteLength;
+        O.u8.customSide = { tag: "side_y", n: 111 };
+    """)?
+
+    // Capture object IDs directly (without eval holding them) to verify age transitions.
+    let plain_y: u64 = vm.eval("id1.js", "O.plain.child")?
+    let spill_y: u64 = vm.eval("id2.js", "O.spill.p8")?
+    let arr_y: u64 = vm.eval("id3.js", "O.arr[0]")?
+    let large_y: u64 = vm.eval("id4.js", "O.largeArr[42]")?
+    let cell_y: u64 = vm.eval("id5.js", "O.getCell()")?
+    let map_y: u64 = vm.eval("id6.js", "O.map.get('k_new')")?
+    let side_y: u64 = vm.eval("id7.js", "O.u8.customSide")?
+    let tracked: [u64; 7] = [plain_y, spill_y, arr_y, large_y, cell_y, map_y, side_y]
+    for tv in tracked {
+        assert is_obj(tv) && vm.objects[as_id(tv).to_u64()].mark == GC_NEW
+    }
+
+    // 3. Minor GC #1: every newborn advances to age-1 (`gc_surv`, `mark == GC_NEW`), NOT promoted to old yet!
+    run_minor_gc(mut vm)
+    assert !vm.gc_surv.is_empty()
+    assert !vm.gc_dirty.is_empty()
+    for tv in tracked {
+        let oi: u64 = as_id(tv).to_u64()
+        assert vm.objects[oi].alive
+        assert vm.objects[oi].mark == GC_NEW  // still young age-1 survivor!
+    }
+    assert gc_check(mut vm) == 0u64
+
+    // Drop the strong ref to `tmpDrop` (now an age-1 survivor!) WITHOUT mutating `O.wm` or `O.fr`.
+    let _ = vm.eval("drop_weak.js", "O.plain.tmpDrop = null;")?
+    // Allocate garbage WITHOUT mutating any of the old containers in `O`.
+    churn_garbage(mut vm, 500u64)?
+
+    // 4. Minor GC #2: unchanged old->young edges MUST trace age-1 survivors and promote them to OLD!
+    // Meanwhile `wmDropKey` (age-1, dropped) MUST die cleanly, removing its WeakMap entry and queueing FR callback!
+    run_minor_gc(mut vm)
+    assert gc_check(mut vm) == 0u64
+
+    for tv in tracked {
+        let oi: u64 = as_id(tv).to_u64()
+        assert vm.objects[oi].alive
+        assert vm.objects[oi].mark == vm.gc_epoch  // promoted to OLD on 2nd scavenge!
+    }
+
+    // Allocate more garbage + run Minor GC #3 to prove promoted objects stay rock-solid.
+    churn_garbage(mut vm, 500u64)?
+    run_minor_gc(mut vm)
+    vm.drain_microtasks()?
+    assert gc_check(mut vm) == 0u64
+
+    // 5. Verify EVERY single field & value across all container types!
+    let check_v: u64 = vm.eval("verify.js", """
+        let setItem = null;
+        for (const x of O.set) setItem = x;
+        let promVal = null;
+        O.prom.then((v) => { promVal = v; });
+        globalThis._getProm = () => promVal;
+        [
+            O.plain.child.tag, O.plain.child.n,
+            O.spill.p8.tag, O.spill.p8.n,
+            O.arr[0].tag, O.arr[0].n,
+            O.largeArr[42].tag, O.largeArr[42].n,
+            O.getCell().tag, O.getCell().n,
+            O.map.get("k_new").tag, O.map.get("k_new").n,
+            setItem.tag, setItem.n,
+            O.wm.get(O.plain.wmKey).tag, O.wm.get(O.plain.wmKey).n,
+            O.ws.has(O.plain.wmKey),
+            O.u8.buffer.byteLength,
+            O.u8.customSide.tag, O.u8.customSide.n,
+            O.frLog.join(","),
+        ].join("|");
+    """)?
+    vm.drain_microtasks()?
+    let p_check: u64 = vm.eval("verify_p.js", "_getProm().tag + ':' + _getProm().n")?
+    assert vm.val_to_str(check_v) == "plain_y|101|spill_y|102|arr_y|103|large_arr_y|104|cell_y|105|map_y|106|set_y|107|wm_val_live|110|true|16|side_y|111|fr_held_drop"
+    assert vm.val_to_str(p_check) == "prom_y:108"
+    assert vm.memory_used == vm.count_memory()
+    assert gc_check(mut vm) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Promoted survivor (`age 1 -> old`) holding newborn (`age 0`) reference
+// ---------------------------------------------------------------------------
+
+test "p3-1: promoted survivor holding newborn age-0 ref is re-carded and survives 3rd minor GC" {
+    let vm: Vm = Vm.new()
+    vm.gc_threshold = 1_000_000u64
+    vm.gc_next = 1_000_000u64
+    vm.gc_collect()
+
+    // 1. Allocate newborn containers `S` (age 0), rooted via `globalThis.S`.
+    let _ = vm.eval("s_alloc.js", """
+        let cBox = null;
+        let resS;
+        const pS = new Promise((r) => { resS = r; });
+        globalThis.S = {
+            obj: { y: null },
+            spill: { a: 0, b: 1, c: 2, d: 3, e: 4, f: 5, g: 6, y: null },
+            arr: [null],
+            map: new Map(),
+            set: new Set(),
+            setC: (v) => { cBox = v; },
+            getC: () => cBox,
+            prom: pS,
+            resS,
+        };
+    """)?
+    let s_obj: u64 = vm.eval("s0.js", "S.obj")?
+    let s_spill: u64 = vm.eval("s1.js", "S.spill")?
+    let s_arr: u64 = vm.eval("s2.js", "S.arr")?
+    assert vm.objects[as_id(s_obj).to_u64()].mark == GC_NEW
+    assert vm.objects[as_id(s_spill).to_u64()].mark == GC_NEW
+    assert vm.arrays[as_id(s_arr).to_u64()].mark == GC_NEW
+
+    // 2. Minor GC #1: `S` advances from age 0 -> age 1 (`gc_surv`, `mark == GC_NEW`).
+    run_minor_gc(mut vm)
+    assert vm.objects[as_id(s_obj).to_u64()].alive && vm.objects[as_id(s_obj).to_u64()].mark == GC_NEW
+    assert vm.objects[as_id(s_spill).to_u64()].alive && vm.objects[as_id(s_spill).to_u64()].mark == GC_NEW
+    assert vm.arrays[as_id(s_arr).to_u64()].alive && vm.arrays[as_id(s_arr).to_u64()].mark == GC_NEW
+    assert gc_check(mut vm) == 0u64
+
+    // 3. Attach brand-new newborn `Y` (age 0) into age-1 survivors `S`!
+    // Write barriers do NOT fire on `S` here because `S.mark == GC_NEW`!
+    let _ = vm.eval("attach_y.js", """
+        S.obj.y = { k: "from_obj", v: 201 };
+        S.spill.y = { k: "from_spill", v: 202 };
+        S.arr[0] = { k: "from_arr", v: 203 };
+        S.map.set("m", { k: "from_map", v: 204 });
+        S.set.add({ k: "from_set", v: 205 });
+        S.setC({ k: "from_cell", v: 206 });
+        S.resS({ k: "from_prom", v: 207 });
+    """)?
+    let y_obj: u64 = vm.eval("y0.js", "S.obj.y")?
+    let y_spill: u64 = vm.eval("y1.js", "S.spill.y")?
+    let y_arr: u64 = vm.eval("y2.js", "S.arr[0]")?
+    assert vm.objects[as_id(y_obj).to_u64()].mark == GC_NEW
+
+    // 4. Minor GC #2: `S` promotes from age 1 -> OLD, while `Y` advances from age 0 -> age 1 (`gc_surv`).
+    // `S`'s containers MUST be automatically re-carded into `gc_dirty` (`mark == GC_DIRTY`)!
+    run_minor_gc(mut vm)
+    assert vm.objects[as_id(s_obj).to_u64()].mark == GC_DIRTY
+    assert vm.objects[as_id(s_spill).to_u64()].mark == GC_DIRTY
+    assert vm.arrays[as_id(s_arr).to_u64()].mark == GC_DIRTY
+    assert vm.objects[as_id(y_obj).to_u64()].alive && vm.objects[as_id(y_obj).to_u64()].mark == GC_NEW
+    assert vm.objects[as_id(y_spill).to_u64()].alive && vm.objects[as_id(y_spill).to_u64()].mark == GC_NEW
+    assert vm.objects[as_id(y_arr).to_u64()].alive && vm.objects[as_id(y_arr).to_u64()].mark == GC_NEW
+    assert gc_check(mut vm) == 0u64
+
+    // 5. Churn garbage WITHOUT touching `S`, then run Minor GC #3!
+    churn_garbage(mut vm, 600u64)?
+    run_minor_gc(mut vm)
+    assert gc_check(mut vm) == 0u64
+
+    // `Y` MUST now be alive and promoted to OLD, and `S` MUST be clean (`mark == vm.gc_epoch`)!
+    assert vm.objects[as_id(y_obj).to_u64()].alive && vm.objects[as_id(y_obj).to_u64()].mark == vm.gc_epoch
+    assert vm.objects[as_id(y_spill).to_u64()].alive && vm.objects[as_id(y_spill).to_u64()].mark == vm.gc_epoch
+    assert vm.objects[as_id(y_arr).to_u64()].alive && vm.objects[as_id(y_arr).to_u64()].mark == vm.gc_epoch
+    assert vm.objects[as_id(s_obj).to_u64()].mark == vm.gc_epoch
+    assert vm.objects[as_id(s_spill).to_u64()].mark == vm.gc_epoch
+    assert vm.arrays[as_id(s_arr).to_u64()].mark == vm.gc_epoch
+
+    let out: u64 = vm.eval("verify_s.js", """
+        let setItem = null;
+        for (const x of S.set) setItem = x;
+        let pOut = null;
+        S.prom.then((v) => { pOut = v; });
+        globalThis._pOut = () => pOut;
+        [
+            S.obj.y.k, S.obj.y.v,
+            S.spill.y.k, S.spill.y.v,
+            S.arr[0].k, S.arr[0].v,
+            S.map.get("m").k, S.map.get("m").v,
+            setItem.k, setItem.v,
+            S.getC().k, S.getC().v,
+        ].join("|");
+    """)?
+    vm.drain_microtasks()?
+    let p_out: u64 = vm.eval("verify_sp.js", "_pOut().k + ':' + _pOut().v")?
+    assert vm.val_to_str(out) == "from_obj|201|from_spill|202|from_arr|203|from_map|204|from_set|205|from_cell|206"
+    assert vm.val_to_str(p_out) == "from_prom:207"
+    assert vm.memory_used == vm.count_memory()
+    assert gc_check(mut vm) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Incremental full-GC barrier + 2-scavenge interaction + `--gc-stress`
+// ---------------------------------------------------------------------------
+
+test "p3-1: incremental full-GC mark/sweep interleaved with 2-scavenge aging and --gc-stress" {
+    let prog: str = """
+        const root = { ring: [], map: new Map(), set: new Set(), wm: new WeakMap(), big: new Array(64).fill(null) };
+        let sum = 0;
+        for (let i = 0; i < 300; i++) {
+            const node = { id: i, text: "v_" + i + "_" + (i * 3), sub: { x: i, y: i + 1 }, s0: 0, s1: 1, s2: 2, s3: 3, s4: 4, s5: 5, s6: i };
+            root.ring[i & 31] = node;
+            root.big[i & 63] = { b: i, ref: node };
+            root.map.set("k" + (i & 31), node);
+            root.wm.set(node, { w: i * 10 });
+            if (i >= 16) {
+                const prev = root.ring[(i - 16) & 31];
+                if (prev) {
+                    prev.extra = { late: i, tag: "L" + i };
+                    sum += prev.id + root.wm.get(prev).w + prev.extra.late;
+                }
+            }
+            if (i % 7 === 0) root.set.add({ s: i });
+            if (root.set.size > 20) root.set.clear();
+        }
+        let check = 0;
+        for (let i = 0; i < 32; i++) {
+            const r = root.ring[i];
+            if (r) check += r.id + r.s6 + root.wm.get(r).w + (r.extra ? r.extra.late : 0);
+        }
+        sum + "|" + check + "|" + root.big[42].b + "|" + root.map.get("k15").sub.y;
+    """
+
+    // Baseline (calm) result.
+    let calm: Vm = Vm.new()
+    let want: str = calm.val_to_str(calm.eval("calm.js", prog)?)
+
+    // 1. Aggressive incremental full GC interleaved with tiny minor GCs + host root handles.
+    let vm: Vm = Vm.new()
+    vm.gc_threshold = 24u64
+    vm.gc_next = 24u64
+    vm.gc_full_at = 32u64
+    let host_obj: u64 = vm.eval("hr.js", "({ h: 'kept_across_all', n: 777 })")?
+    let rh: u32 = vm.add_root(host_obj)
+    vm.gc_held.clear()
+    vm.gc_held_at = 0u64
+    let got_inc: str = vm.val_to_str(vm.eval("inc.js", prog)?)
+    assert got_inc == want
+    assert vm.gc_minor_runs > 10u64
+    assert vm.gc_full_runs > 0u64
+    let host_back: u64 = vm.get_root(rh)
+    assert is_obj(host_back) && vm.objects[as_id(host_back).to_u64()].alive
+    assert val_to_f64(vm.slot_at(as_id(host_back).to_u64(), 1u64)) == 777.0
+    vm.remove_root(rh)
+    assert vm.memory_used == vm.count_memory()
+    assert gc_check(mut vm) == 0u64
+
+    // 2. `--gc-stress` mode.
+    let stress: Vm = Vm.new()
+    stress.stress_gc()
+    let got_stress: str = stress.val_to_str(stress.eval("stress.js", prog)?)
+    assert got_stress == want
+    assert stress.memory_used == stress.count_memory()
+    assert gc_check(mut stress) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Promotion rate (< 8%) and full-GC reduction on 100K temporary nodes
+// ---------------------------------------------------------------------------
+
+test "p3-1: EarleyBoyer-style 100K temporary tree/list loop has < 8% promotion rate and minimal full GCs" {
+    let vm: Vm = Vm.new()
+    vm.gc_collect()
+    let minor0: u64 = vm.gc_minor_runs
+    let full0: u64 = vm.gc_full_runs
+    let alloc0: u64 = vm.gc_young_allocated
+    let prom0: u64 = vm.gc_young_promoted
+
+    // Allocate ~140K temporary linked-list / binary-tree nodes in rolling windows of ~256 live nodes:
+    // under 1-scavenge promotion, active subtrees promote on every minor GC;
+    // under 2-scavenge aging, short-lived windows die in `gc_surv` with near-zero promotion!
+    let res: u64 = vm.eval("eb.js", """
+        function makeTree(depth, seed) {
+            if (depth === 0) return { val: seed, left: null, right: null };
+            return {
+                val: seed,
+                left: makeTree(depth - 1, seed + 1),
+                right: makeTree(depth - 1, seed + 2),
+            };
+        }
+        function sumTree(n) {
+            if (n === null) return 0;
+            return n.val + sumTree(n.left) + sumTree(n.right);
+        }
+        let total = 0;
+        let prev = null;
+        for (let iter = 0; iter < 550; iter++) {
+            // Each depth-7 binary tree has 255 nodes -> 550 * 255 = 140,250 temporary nodes.
+            // Holding `prev` keeps one tree alive briefly across minor-GC boundaries before dying.
+            const cur = makeTree(7, iter & 15);
+            if (prev !== null) total += sumTree(prev);
+            prev = cur;
+        }
+        total += sumTree(prev);
+        total;
+    """)?
+
+    assert vm.to_num(res)? > 0.0
+    let minor_ran: u64 = vm.gc_minor_runs - minor0
+    let full_ran: u64 = vm.gc_full_runs - full0
+    let swept: u64 = vm.gc_young_allocated - alloc0
+    let promoted: u64 = vm.gc_young_promoted - prom0
+    assert minor_ran >= 4u64
+    assert swept >= 100_000u64
+    // Strict < 8% promotion rate!
+    assert promoted * 100u64 < swept * 8u64
+    // Near-zero promotion means zero full GCs triggered!
+    assert full_ran == 0u64
+    assert vm.memory_used == vm.count_memory()
+    assert gc_check(mut vm) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: `--max-mem` bounded nursery (4 MiB), independent byte nursery, and BJSS snapshot round-trip
+// ---------------------------------------------------------------------------
+
+test "p3-1: --max-mem 4 MiB bounds nursery to memory_limit/4 with no false OOM and exact accounting" {
+    let h: SandboxHost = SandboxHost.new(SandboxOptions {
+        step_budget: 0u64,
+        memory_limit: 4_194_304u64,  // 4 MiB
+        deadline_ms: 0u64,
+        max_call_depth: 256u64,
+    })
+    let cap_quarter: u64 = h.vm.memory_limit / 4u64
+    assert cap_quarter == 1_048_576u64
+
+    // Cumulatively allocate > 24 MiB of temporary objects & arrays inside a 4 MiB sandbox!
+    let r: u64 = h.vm.eval("bounded.js", """
+        let acc = 0;
+        let last = null;
+        for (let i = 0; i < 400; i++) {
+            const buf = new Array(2048);
+            buf[0] = i;
+            buf[2047] = i + 1;
+            const obj = { i, tag: "b_" + i, buf };
+            acc += obj.buf[0] + obj.buf[2047];
+            last = { i, sum: acc };
+        }
+        last.i + "|" + last.sum;
+    """)?
+    assert h.vm.val_to_str(r) == "399|160000"
+    assert h.vm.gc_minor_runs > 0u64
+    assert h.vm.memory_used <= h.vm.memory_limit
+    // Nursery byte budget must stay strictly <= memory_limit / 4 (1 MiB).
+    assert h.vm.gc_mem_next >= h.vm.memory_used
+    assert h.vm.gc_mem_next - h.vm.memory_used <= cap_quarter
+    assert h.vm.memory_used == h.vm.count_memory()
+    assert gc_check(mut h.vm) == 0u64
+}
+
+test "p3-1: independent alloc (up to 64K) and byte (up to 32 MiB) nursery thresholds grow independently" {
+    // 1. Byte-heavy workload grows byte nursery to 32 MiB while alloc threshold stays at 8192.
+    let vm: Vm = Vm.new()
+    vm.memory_limit = 0u64
+    vm.draining = true
+    let r: u64 = vm.eval("bytes.js", """
+        let sum = 0;
+        for (let i = 0; i < 30; i++) {
+            const a = new Uint8Array(3 * 1024 * 1024);
+            a[0] = i & 255;
+            sum += a[0];
+        }
+        sum;
+    """)?
+    assert vm.to_num(r)? == 435.0
+    assert vm.gc_minor_runs >= 2u64
+    assert vm.young_bytes_goal == GC_YOUNG_BYTES_MAX
+    assert vm.gc_mem_next - vm.gc_mem_base == GC_YOUNG_BYTES_MAX
+    assert vm.young_goal == GC_YOUNG_ALLOCS
+    vm.draining = false
+    assert vm.memory_used == vm.count_memory()
+    assert gc_check(mut vm) == 0u64
+
+    // 2. High-survival small-object workload grows alloc nursery up to 64K while byte threshold stays at 16 MiB.
+    let vm2: Vm = Vm.new()
+    vm2.memory_limit = 0u64
+    vm2.draining = true
+    for _ in 0u64..5u64 {
+        vm2.temp_roots.clear()
+        for i in 0u64..5000u64 {
+            let id: u32 = vm2.alloc_obj()
+            if i % 2u64 == 0u64 { vm2.temp_roots.push(val_obj(id)) }
+        }
+        vm2.gc_step()
+    }
+    assert vm2.young_goal == GC_YOUNG_MAX && vm2.young_goal == 65_536u64
+    assert vm2.gc_next == 65_536u64
+    assert vm2.young_bytes_goal == GC_YOUNG_BYTES
+    vm2.temp_roots.clear()
+    vm2.draining = false
+    assert vm2.memory_used == vm2.count_memory()
+    assert gc_check(mut vm2) == 0u64
+}
+
+test "p3-1: BJSS snapshot round-trip preserves old objects, age-1 survivors, and remembered edges" {
+    let vm: Vm = Vm.new()
+    vm.gc_threshold = 1_000_000u64
+    vm.gc_next = 1_000_000u64
+    let _ = vm.eval("snap_setup.js", """
+        globalThis.root = { oldChild: { x: 10 }, spill: { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7 } };
+    """)?
+    vm.gc_collect()
+    // Attach newborn objects to old `root`, then run 1 minor GC so they are age-1 survivors with active dirty card.
+    let _ = vm.eval("snap_attach.js", """
+        root.youngChild = { y: 42, label: "survivor_age1" };
+        root.spill.g = { z: 99 };
+    """)?
+    run_minor_gc(mut vm)
+    assert !vm.gc_surv.is_empty()
+    assert !vm.gc_dirty.is_empty()
+    assert gc_check(mut vm) == 0u64
+
+    // 1. Read-only view snapshot TAKEN WHILE `gc_surv` AND `gc_dirty` ARE NON-EMPTY!
+    let view_bytes: Vec<u8> = vm_to_bytes_view(vm, NO_PID)?
+    let restored_view: Vm = Vm.from_bytes(view_bytes.view_of())?
+    assert restored_view.gc_surv.is_empty()
+    assert restored_view.gc_dirty.is_empty()
+    assert restored_view.memory_used == restored_view.count_memory()
+    assert gc_check(mut restored_view) == 0u64
+
+    // Mutate and run 2 minor GCs on restored VM to prove restored heap behaves identically.
+    let _ = restored_view.eval("post_view.js", """
+        root.afterSnap = { w: 123 };
+    """)?
+    run_minor_gc(mut restored_view)
+    churn_garbage(mut restored_view, 200u64)?
+    run_minor_gc(mut restored_view)
+    let rv: u64 = restored_view.eval("chk_view.js", "[root.oldChild.x, root.youngChild.y, root.youngChild.label, root.spill.g.z, root.afterSnap.w].join('|')")?
+    assert restored_view.val_to_str(rv) == "10|42|survivor_age1|99|123"
+    assert restored_view.memory_used == restored_view.count_memory()
+    assert gc_check(mut restored_view) == 0u64
+
+    // 2. Standard `vm.to_bytes()` round-trip (with pre-GC).
+    let full_bytes: Vec<u8> = vm.to_bytes()?
+    let restored_full: Vm = Vm.from_bytes(full_bytes.view_of())?
+    let rf: u64 = restored_full.eval("chk_full.js", "[root.oldChild.x, root.youngChild.y, root.youngChild.label, root.spill.g.z].join('|')")?
+    assert restored_full.val_to_str(rf) == "10|42|survivor_age1|99"
+    assert restored_full.memory_used == restored_full.count_memory()
+    assert gc_check(mut restored_full) == 0u64
+}

@@ -4000,3 +4000,119 @@ void bjs_jit_job_drop(uint64_t job) {
     pthread_mutex_unlock(&jobs_lock);
     if (done) job_free(j);
 }
+
+// ============================================================================
+// RT-4 Cat-A Array Fast Helpers (frozen 48-byte `@repr(C)` JsArray ABI)
+// ============================================================================
+// Offsets relative to `charged` (arrs_at base, arr_size == 48):
+//   +8  props_oid (u32)
+//   +12 level (u8: 0 = OPEN)
+//   +13 storage_kind (u8: 0 = ARR_STORAGE_VEC, 1 = ARR_STORAGE_ARENA)
+//   +14 alive (bool/u8)
+//   +16 elems_kind (u8: 0 = SMI, 1 = DOUBLE, 2 = ANY, 3 = HOLEY)
+//   +17 mark (u8)
+#define BJS_ARR_SIZE_FROZEN    48ULL
+#define BJS_ARR_OFF_PROPS      8
+#define BJS_ARR_OFF_LEVEL      12
+#define BJS_ARR_OFF_STORAGE    13
+#define BJS_ARR_OFF_ALIVE      14
+#define BJS_ARR_OFF_KIND       16
+#define BJS_ARR_OFF_MARK       17
+#define BJS_ARR_STORAGE_VEC    0u
+
+// The element vector precedes the charge word. Validate the complete
+// measured record before either operation dereferences a vector field.
+static uintptr_t bjs_jit_plain_array(const uint64_t *st, uint64_t arr_val) {
+    if (!st || (arr_val >> 32) != (BJS_TAG_ARR >> 32)) return 0;
+    uint64_t aid = arr_val & 0xFFFFFFFFULL;
+    if (aid >= st[BJS_ST_ARR_LAY + 8]) return 0;
+    uint64_t arr_size = st[BJS_ST_ARR_LAY + 0];
+    if (arr_size != BJS_ARR_SIZE_FROZEN
+        || (intptr_t)st[BJS_ST_ARR_LAY + 1] != -24
+        || (intptr_t)st[BJS_ST_ARR_LAY + 2] != -16
+        || (intptr_t)st[BJS_ST_ARR_LAY + 3] != -8
+        || (intptr_t)st[BJS_ST_ARR_LAY + 4] != BJS_ARR_OFF_PROPS
+        || (intptr_t)st[BJS_ST_ARR_LAY + 5] != BJS_ARR_OFF_LEVEL
+        || (intptr_t)st[BJS_ST_ARR_LAY + 6] != BJS_ARR_OFF_KIND
+        || (intptr_t)st[BJS_ST_ARR_LAY + 7] != BJS_ARR_OFF_MARK) {
+        return 0;
+    }
+    uintptr_t base = (uintptr_t)st[BJS_ST_ARRAYS];
+    if (base == 0) return 0;
+    uintptr_t hdr = base + (uintptr_t)(aid * arr_size);
+    if (*(const uint32_t *)(hdr + BJS_ARR_OFF_PROPS) != UINT32_MAX) return 0;
+    if (*(const uint8_t *)(hdr + BJS_ARR_OFF_LEVEL) != 0u) return 0;
+    if (*(const uint8_t *)(hdr + BJS_ARR_OFF_STORAGE) != BJS_ARR_STORAGE_VEC) return 0;
+    if (*(const uint8_t *)(hdr + BJS_ARR_OFF_ALIVE) == 0u) return 0;
+    return hdr;
+}
+
+// Push without reallocation. A refusal leaves the array and all charges intact.
+uint64_t bjs_jit_arr_push_fast(uint64_t st_ptr, uint64_t arr_val, uint64_t elem_val) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    uintptr_t hdr = bjs_jit_plain_array(st, arr_val);
+    if (!hdr || elem_val == BJS_VAL_TDZ) return BJS_VAL_TDZ;
+
+    uint64_t *lenp = (uint64_t *)(hdr + (intptr_t)st[BJS_ST_ARR_LAY + 2]);
+    uint64_t len = *lenp;
+    uint64_t cap = *(const uint64_t *)(hdr + (intptr_t)st[BJS_ST_ARR_LAY + 3]);
+    if (len >= cap || len >= 0x7FFFFFFFULL) return BJS_VAL_TDZ;
+    uint64_t *elems = *(uint64_t **)(hdr + (intptr_t)st[BJS_ST_ARR_LAY + 1]);
+    if (elems == NULL) return BJS_VAL_TDZ;
+
+    uint64_t new_len = len + 1ULL;
+    uint64_t used = *(const uint64_t *)hdr;
+    uint64_t need = 32ULL + new_len * 8ULL;
+    uint64_t extra = (need > used) ? (need - used) : 0ULL;
+    uint64_t grown = st[BJS_ST_GROWN];
+    if (extra > 0ULL) {
+        uint64_t room = st[BJS_ST_MAP_ORDER + 11];
+        if (grown > room || extra > room - grown) return BJS_VAL_TDZ;
+    }
+
+    uint8_t *markp = (uint8_t *)(hdr + BJS_ARR_OFF_MARK);
+    int need_dirty = (elem_val >= BJS_TAG_STR) && (*markp == (uint8_t)st[BJS_ST_EPOCH]);
+    if (need_dirty) {
+        if (st[BJS_ST_DIRTY_BUF] == 0ULL || st[BJS_ST_DIRTY_LEN] >= 4096ULL) return BJS_VAL_TDZ;
+        uint64_t dn = st[BJS_ST_DIRTY_LEN];
+        ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[dn] = arr_val;
+        st[BJS_ST_DIRTY_LEN] = dn + 1ULL;
+        *markp = BJS_GC_DIRTY;
+    }
+    uint8_t vk;
+    if ((elem_val >> 32) == (BJS_TAG_INT >> 32)) vk = 0u;
+    else if (elem_val < BJS_TAG_BASE) vk = 1u;
+    else vk = 2u;
+    uint8_t *kindp = (uint8_t *)(hdr + BJS_ARR_OFF_KIND);
+    if (vk > *kindp) *kindp = vk;
+
+    if (extra > 0ULL) {
+        *(uint64_t *)hdr = need;
+        st[BJS_ST_GROWN] = grown + extra;
+    }
+    elems[len] = elem_val;
+    *lenp = new_len;
+    return BJS_TAG_INT | (uint32_t)new_len;
+}
+uint64_t bjs_jit_arr_push_fast_at(void) { return (uint64_t)(uintptr_t)bjs_jit_arr_push_fast; }
+
+// Cat-A fast Array.prototype.pop.
+// Returns popped element (or `BJS_VAL_UNDEFINED` when `len == 0`), or `BJS_VAL_TDZ` on hole/fallback
+// with ZERO partial effects.
+uint64_t bjs_jit_arr_pop_fast(uint64_t st_ptr, uint64_t arr_val) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    uintptr_t hdr = bjs_jit_plain_array(st, arr_val);
+    if (!hdr) return BJS_VAL_TDZ;
+
+    uint64_t *lenp = (uint64_t *)(hdr + (intptr_t)st[BJS_ST_ARR_LAY + 2]);
+    uint64_t len = *lenp;
+    if (len == 0ULL) return BJS_VAL_UNDEFINED;
+    if (len > *(const uint64_t *)(hdr + (intptr_t)st[BJS_ST_ARR_LAY + 3])) return BJS_VAL_TDZ;
+    const uint64_t *elems = *(const uint64_t *const *)(hdr + (intptr_t)st[BJS_ST_ARR_LAY + 1]);
+    if (elems == NULL) return BJS_VAL_TDZ;
+    uint64_t val = elems[len - 1ULL];
+    if (val == BJS_VAL_TDZ) return BJS_VAL_TDZ;
+    *lenp = len - 1ULL;
+    return val;
+}
+uint64_t bjs_jit_arr_pop_fast_at(void) { return (uint64_t)(uintptr_t)bjs_jit_arr_pop_fast; }
