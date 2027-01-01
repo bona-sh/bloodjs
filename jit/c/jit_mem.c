@@ -1017,6 +1017,44 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_ST_STR_TAB_N      3893
 #define BJS_ST_STR_U16        3894
 #define BJS_ST_DIRTY_LEN      3895
+#define BJS_ST_OBJ_CARDS      3956
+#define BJS_ST_OBJ_CARDS_W    3957
+#define BJS_ST_ARR_CARDS      3958
+#define BJS_ST_ARR_CARDS_W    3959
+#define BJS_ST_MAP_CARDS      3960
+#define BJS_ST_MAP_CARDS_W    3961
+#define BJS_ST_SET_CARDS      3962
+#define BJS_ST_SET_CARDS_W    3963
+#define BJS_ST_CELL_CARDS     3964
+#define BJS_ST_CELL_CARDS_W   3965
+#define BJS_ST_CARDS_DIRTY    3966
+
+static inline int bjs_card_dirty(uint64_t *st, uint64_t id, int cards_slot, int words_slot) {
+    uint64_t base = st[cards_slot];
+    uint64_t card = id >> 6ULL;
+    uint64_t word = card >> 6ULL;
+    if (base != 0ULL && word < st[words_slot]) {
+        ((uint64_t *)(uintptr_t)base)[word] |= (1ULL << (card & 63ULL));
+        st[BJS_ST_CARDS_DIRTY] = 1ULL;
+        return 1;
+    }
+    return 0;
+}
+
+static inline int bjs_obj_can_dirty(const uint64_t *st, uint64_t oid) {
+    uint64_t word = oid >> 12ULL;
+    if (st[BJS_ST_OBJ_CARDS] != 0ULL && word < st[BJS_ST_OBJ_CARDS_W]) return 1;
+    return st[BJS_ST_DIRTY_BUF] != 0ULL && st[BJS_ST_DIRTY_LEN] < 4096ULL;
+}
+
+static inline void bjs_obj_commit_dirty(uint64_t *st, uint8_t *dmp, uint64_t dst_val, uint64_t oid) {
+    if (!bjs_card_dirty(st, oid, BJS_ST_OBJ_CARDS, BJS_ST_OBJ_CARDS_W)) {
+        uint64_t cnt = st[BJS_ST_DIRTY_LEN];
+        ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = dst_val;
+        st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
+        *dmp = BJS_GC_DIRTY;
+    }
+}
 #define BJS_ST_KEYS           3910
 #define BJS_ST_ADD_CACHE      4256
 #define BJS_ST_APPEND         4294
@@ -1663,11 +1701,15 @@ static inline uint64_t bjs_table_insert(uint64_t *st, uint64_t map_val, uintptr_
     if (ck >= BJS_TAG_STR || (!set && val >= BJS_TAG_STR)) {
         uint8_t *mp = (uint8_t *)(m + (intptr_t)lay[7]);
         if (*mp == (uint8_t)st[BJS_ST_EPOCH]) {
-            uint64_t cnt = st[BJS_ST_DIRTY_LEN];
-            if (cnt >= 4096ULL) return BJS_VAL_TDZ;
-            ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = map_val;
-            st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
-            *mp = BJS_GC_DIRTY;
+            uint64_t tid = map_val & 0xFFFFFFFFULL;
+            if (!bjs_card_dirty(st, tid, set ? BJS_ST_SET_CARDS : BJS_ST_MAP_CARDS,
+                                set ? BJS_ST_SET_CARDS_W : BJS_ST_MAP_CARDS_W)) {
+                uint64_t cnt = st[BJS_ST_DIRTY_LEN];
+                if (st[BJS_ST_DIRTY_BUF] == 0ULL || cnt >= 4096ULL) return BJS_VAL_TDZ;
+                ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = map_val;
+                st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
+                *mp = BJS_GC_DIRTY;
+            }
         }
     }
     if (seqs) {
@@ -1843,15 +1885,18 @@ uint64_t bjs_jit_map_set(uint64_t st_ptr, uint64_t map_val, uint64_t key, uint64
     uint64_t *p = bjs_map_place(st, map_val, key, &m, &empty, &ck);
     if ((uintptr_t)p == 1) return BJS_VAL_TDZ;
     if (!p) return bjs_table_insert(st, map_val, m, empty, ck, val, 0);
-    // The collector has been here: record in ST_DIRTY_BUF inline instead of bailing.
+    // The collector has been here: record via non-overflowing card bitmap (fallback to ST_DIRTY_BUF if unwired).
     if (val >= BJS_TAG_STR) {
         uint8_t *mp = (uint8_t *)(m + (intptr_t)st[BJS_ST_LAY_MAP + 7]);
         if (*mp == (uint8_t)st[BJS_ST_EPOCH]) {
-            uint64_t cnt = st[BJS_ST_DIRTY_LEN];
-            if (cnt >= 4096ULL) return BJS_VAL_TDZ;
-            ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = map_val;
-            st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
-            *mp = BJS_GC_DIRTY;
+            uint64_t mid = map_val & 0xFFFFFFFFULL;
+            if (!bjs_card_dirty(st, mid, BJS_ST_MAP_CARDS, BJS_ST_MAP_CARDS_W)) {
+                uint64_t cnt = st[BJS_ST_DIRTY_LEN];
+                if (st[BJS_ST_DIRTY_BUF] == 0ULL || cnt >= 4096ULL) return BJS_VAL_TDZ;
+                ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = map_val;
+                st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
+                *mp = BJS_GC_DIRTY;
+            }
         }
     }
     *p = val;
@@ -2422,11 +2467,13 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
     if (val >= BJS_TAG_STR) {
         uint8_t *mp = (uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_MARK]);
         if (*mp == (uint8_t)st[BJS_ST_EPOCH]) {
-            uint64_t cnt = st[BJS_ST_DIRTY_LEN];
-            if (cnt >= 4096ULL) return BJS_VAL_TDZ;
-            ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = obj_val;
-            st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
-            *mp = BJS_GC_DIRTY;
+            if (!bjs_card_dirty(st, oid, BJS_ST_OBJ_CARDS, BJS_ST_OBJ_CARDS_W)) {
+                uint64_t cnt = st[BJS_ST_DIRTY_LEN];
+                if (st[BJS_ST_DIRTY_BUF] == 0ULL || cnt >= 4096ULL) return BJS_VAL_TDZ;
+                ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = obj_val;
+                st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
+                *mp = BJS_GC_DIRTY;
+            }
         }
     }
     if (slot < BJS_OBJ_INLINE) {
@@ -2940,13 +2987,10 @@ uint64_t bjs_jit_obj_assign_plain(uint64_t st_ptr, uint64_t dst_val, uint64_t sr
             for (uint64_t k = 0; k < s_splen; ++k) if (src_spill[k] >= BJS_TAG_STR) { need_barrier = 1; break; }
         }
         int do_dirty = need_barrier && (*dmp == cur_epoch);
-        if (do_dirty && (st[BJS_ST_DIRTY_BUF] == 0 || st[BJS_ST_DIRTY_LEN] >= 4096ULL)) return BJS_VAL_TDZ;
+        if (do_dirty && !bjs_obj_can_dirty(st, doid)) return BJS_VAL_TDZ;
 
         if (do_dirty) {
-            uint64_t cnt = st[BJS_ST_DIRTY_LEN];
-            ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = dst_val;
-            st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
-            *dmp = BJS_GC_DIRTY;
+            bjs_obj_commit_dirty(st, dmp, dst_val, doid);
         }
         for (uint64_t k = 0; k < s_icnt; ++k) dst_slots[k] = src_slots[k];
         if (s_splen > 0) {
@@ -2967,13 +3011,10 @@ uint64_t bjs_jit_obj_assign_plain(uint64_t st_ptr, uint64_t dst_val, uint64_t sr
             for (uint64_t k = 0; k < s_splen; ++k) if (src_spill[k] >= BJS_TAG_STR) { need_barrier = 1; break; }
         }
         int do_dirty = need_barrier && (*dmp == cur_epoch);
-        if (do_dirty && (st[BJS_ST_DIRTY_BUF] == 0 || st[BJS_ST_DIRTY_LEN] >= 4096ULL)) return BJS_VAL_TDZ;
+        if (do_dirty && !bjs_obj_can_dirty(st, doid)) return BJS_VAL_TDZ;
 
         if (do_dirty) {
-            uint64_t cnt = st[BJS_ST_DIRTY_LEN];
-            ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = dst_val;
-            st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
-            *dmp = BJS_GC_DIRTY;
+            bjs_obj_commit_dirty(st, dmp, dst_val, doid);
         }
         for (uint64_t k = 0; k < s_icnt; ++k) dst_slots[k] = src_slots[k];
         for (uint64_t k = 0; k < s_splen; ++k) dst_spill[k] = src_spill[k];
@@ -3035,14 +3076,11 @@ uint64_t bjs_jit_obj_assign_plain(uint64_t st_ptr, uint64_t dst_val, uint64_t sr
         if (room < bytes || st[BJS_ST_GROWN] > room - bytes) return BJS_VAL_TDZ;
     }
     int do_dirty = need_barrier && (*dmp == cur_epoch);
-    if (do_dirty && (st[BJS_ST_DIRTY_BUF] == 0 || st[BJS_ST_DIRTY_LEN] >= 4096ULL)) return BJS_VAL_TDZ;
+    if (do_dirty && !bjs_obj_can_dirty(st, doid)) return BJS_VAL_TDZ;
 
     // Phase 2: infallible commit.
     if (do_dirty) {
-        uint64_t cnt = st[BJS_ST_DIRTY_LEN];
-        ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = dst_val;
-        st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
-        *dmp = BJS_GC_DIRTY;
+        bjs_obj_commit_dirty(st, dmp, dst_val, doid);
     }
     for (uint64_t j = 0; j < s_len; ++j) {
         uint64_t sv = (j < BJS_OBJ_INLINE) ? src_slots[j] : src_spill[j - BJS_OBJ_INLINE];
@@ -3094,6 +3132,12 @@ static uint64_t bjs_jit_obj_assign_many(uint64_t st_ptr, uint64_t dst, uint64_t 
     }
     memcpy(saved, obj, sizeof(saved));
     uint64_t grown = st[BJS_ST_GROWN], dirty = st[BJS_ST_DIRTY_LEN];
+    uint64_t cards_dirty = st[BJS_ST_CARDS_DIRTY];
+    uint64_t *card_word = NULL, saved_word = 0;
+    if (st[BJS_ST_OBJ_CARDS] && (oid >> 12) < st[BJS_ST_OBJ_CARDS_W]) {
+        card_word = (uint64_t *)(uintptr_t)st[BJS_ST_OBJ_CARDS] + (oid >> 12);
+        saved_word = *card_word;
+    }
     const uint64_t sources[] = {a, b, c, d};
     for (unsigned i = 0; i < 4; ++i) {
         if (sources[i] == BJS_VAL_UNDEFINED || sources[i] == BJS_VAL_NULL) continue;
@@ -3105,6 +3149,8 @@ static uint64_t bjs_jit_obj_assign_many(uint64_t st_ptr, uint64_t dst, uint64_t 
             }
             st[BJS_ST_GROWN] = grown;
             st[BJS_ST_DIRTY_LEN] = dirty;
+            if (card_word) *card_word = saved_word;
+            st[BJS_ST_CARDS_DIRTY] = cards_dirty;
             return BJS_VAL_TDZ;
         }
     }
@@ -3418,12 +3464,15 @@ static int bjs_arr_idx_arg(uint64_t v, int64_t *out) {
 static int bjs_arr_dirty_barrier(uint64_t *st, uintptr_t out_hdr, uint64_t out_val) {
     uint8_t *markp = (uint8_t *)(out_hdr + (intptr_t)st[BJS_ST_ARR_LAY + 7]);
     if (*markp == (uint8_t)st[BJS_ST_EPOCH]) {
-        uint64_t dn = st[BJS_ST_DIRTY_LEN];
-        if (dn >= 4096ULL) return 0;
-        uint64_t *dbuf = (uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF];
-        dbuf[dn] = out_val;
-        st[BJS_ST_DIRTY_LEN] = dn + 1ULL;
-        *markp = 3u; // GC_DIRTY
+        uint64_t aid = out_val & 0xFFFFFFFFULL;
+        if (!bjs_card_dirty(st, aid, BJS_ST_ARR_CARDS, BJS_ST_ARR_CARDS_W)) {
+            uint64_t dn = st[BJS_ST_DIRTY_LEN];
+            if (st[BJS_ST_DIRTY_BUF] == 0ULL || dn >= 4096ULL) return 0;
+            uint64_t *dbuf = (uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF];
+            dbuf[dn] = out_val;
+            st[BJS_ST_DIRTY_LEN] = dn + 1ULL;
+            *markp = 3u; // GC_DIRTY
+        }
     }
     return 1;
 }
@@ -4073,7 +4122,7 @@ uint64_t bjs_jit_arr_push_fast(uint64_t st_ptr, uint64_t arr_val, uint64_t elem_
 
     uint8_t *markp = (uint8_t *)(hdr + BJS_ARR_OFF_MARK);
     int need_dirty = (elem_val >= BJS_TAG_STR) && (*markp == (uint8_t)st[BJS_ST_EPOCH]);
-    if (need_dirty) {
+    if (need_dirty && !bjs_card_dirty(st, (uint32_t)arr_val, BJS_ST_ARR_CARDS, BJS_ST_ARR_CARDS_W)) {
         if (st[BJS_ST_DIRTY_BUF] == 0ULL || st[BJS_ST_DIRTY_LEN] >= 4096ULL) return BJS_VAL_TDZ;
         uint64_t dn = st[BJS_ST_DIRTY_LEN];
         ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[dn] = arr_val;

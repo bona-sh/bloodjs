@@ -1,0 +1,932 @@
+namespace bloodjs_jit
+
+// P3-2: Dense 1-bit-per-64-containers 4 KiB Card-Bitmap Write Barrier & Non-Overflowing Remembered Sets
+//
+// Verifies:
+// 1. > 17,000 distinct old objects + arrays + maps mutated in a single native JIT run with ZERO
+//    dirty-buffer bailouts (`ST_DIRTY_LEN == 0`, zero exits), exact 2-scavenge survival, and exact memory accounting.
+// 2. Persistent 2-scavenge card retention across minor GC #1 (age 0 -> age 1 in `gc_surv`) and
+//    automatic card bit clearing once promoted (minor GC #2 / clean minor GC).
+// 3. Incremental full-GC (`GC_MARK`) black->white write barrier soundness from BOTH Tier-1 Baseline
+//    and Tier-2 JIT across objects, arrays, maps, and cells.
+// 4. Splay-like 5,000-node binary tree mutation (100,000 ops) exact parity with interpreter, plus
+//    `--gc-stress` and bounded `--max-mem` verification.
+// 5. BJSS snapshot round-trip mid-workload with active dirty cards, followed by minor & full GC.
+
+priv fn p32_card_dirty(bits: [u64], id: u64) -> bool {
+    let card: u64 = id >> 6u64
+    let w: u64 = card >> 6u64
+    w < bits.len() && (bits[w] & (1u64 << (card & 63u64))) != 0u64
+}
+
+priv fn p32_driver(policy: UnitPolicy) -> Driver needs { JitMem } {
+    // Deterministic compilation in tests (mirrors `coverage_driver` in unit_tests.blood).
+    let d: Driver = Driver.new(false, policy)
+    d.lag = 5u64
+    d
+}
+
+priv fn p32_run_minor(mut vm: bloodjs.Vm) {
+    vm.gc_held.clear()
+    vm.gc_held_at = 0u64
+    let before: u64 = vm.gc_minor_runs
+    vm.gc_step()
+    assert vm.gc_minor_runs == before + 1u64
+}
+
+test "p3-2: suspended card growth accounts for both copies, pending bytes and prior dirty references" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let vm = bloodjs.Vm.new()
+        let d = p32_driver(UnitPolicy {})
+        defer d.release(mut vm)
+        assert d.set_up()
+        let owner = vm.eval("parent.js", "({child:null})")?
+        vm.pin_root(owner)
+        vm.gc_collect()
+        let oi = bloodjs.as_id(owner).to_u64()
+        let child = vm.eval("child.js", "({n:73})")?
+        let ci = bloodjs.as_id(child).to_u64()
+        d.bases(mut vm)
+        let old_n = d.words[ST_OBJ_CARDS_W]
+        assert old_n > 0u64 && d.words[ST_OBJ_CARDS] != 0u64
+        vm.put_slot(oi, 0u64, child)
+        vm.obj_card_dirty[oi >> 12u64] |= 1u64 << ((oi >> 6u64) & 63u64)
+        d.words[ST_CARDS_DIRTY] = 1u64
+        d.flush_dirty(mut vm)
+        vm.reserve_objects(old_n * 4096u64 + 1u64)
+        let next_n = (vm.objects.cap() + 4095u64) >> 12u64
+        let before = vm.memory_used
+        let gc = vm.gc_runs
+        assert next_n > old_n && before == vm.count_memory()
+        d.words[ST_GROWN.to_u64() / 8u64] = 16u64
+        vm.memory_limit = before + 16u64 + 8u64 * next_n - 1u64
+        d.publish_answer(mut vm, bloodjs.VAL_TDZ)
+        assert vm.memory_used == before && vm.gc_runs == gc
+        assert d.words[ST_OBJ_CARDS] == 0u64 && d.words[ST_OBJ_CARDS_W] == 0u64
+        assert vm.obj_card_dirty.len() == old_n && p32_card_dirty(vm.obj_card_dirty.view_of(), oi)
+        vm.memory_limit += 1u64
+        d.publish_answer(mut vm, bloodjs.VAL_TDZ)
+        assert d.words[ST_OBJ_CARDS_W] == next_n
+        assert d.words[ST_OBJ_CARDS] == JitMem.addr_of(mut vm.obj_card_dirty.items.slice_mut(0u64, 1u64))
+        assert vm.memory_used == before + 8u64 * (next_n - old_n) && vm.memory_used == vm.count_memory()
+        assert vm.gc_runs == gc && p32_card_dirty(vm.obj_card_dirty.view_of(), oi)
+        d.words[ST_GROWN.to_u64() / 8u64] = 0u64
+        vm.memory_limit = 0u64
+        p32_run_minor(mut vm)
+        p32_run_minor(mut vm)
+        assert vm.objects[ci].alive && vm.slot_at(ci, 0u64) == bloodjs.val_int(73i32)
+        assert bloodjs.gc_check(mut vm) == 0u64 && vm.memory_used == vm.count_memory()
+    }
+}
+
+priv fn p32_churn(mut vm: bloodjs.Vm, count: u64) fails { bloodjs.JsError } {
+    let _ = vm.eval("p32_churn.js", """
+        (() => {
+            let s = 0;
+            for (let i = 0; i < ${count}; i++) {
+                const o = { a: i, b: i + 1, c: "c" + i, d: [i, i * 2] };
+                s += o.a + o.d[1];
+            }
+            return s;
+        })();
+    """)?
+    vm.gc_held.clear()
+    vm.gc_held_at = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: > 17,000 distinct old objects + arrays + maps mutated in a single native JIT run
+// ---------------------------------------------------------------------------
+
+test "p3-2: >17,000 distinct old objects, arrays, and maps mutated in one JIT run with zero dirty-buffer bailouts" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 2u32
+        let d: Driver = p32_driver(UnitPolicy { baseline_first: false })
+        defer d.release(mut vm)
+
+        // Build 10,000 objects, 5,000 arrays, and 2,000 maps + non-allocating JIT mutators.
+        let _ = d.eval(mut vm, "setup1.js", """
+            globalThis.OBJS = [];
+            for (let i = 0; i < 10000; i++) OBJS.push({ child: null, id: i });
+            globalThis.ARRS = [];
+            for (let i = 0; i < 5000; i++) ARRS.push([null, i]);
+            globalThis.MAPS = [];
+            for (let i = 0; i < 2000; i++) {
+                const m = new Map();
+                m.set("k", null);
+                MAPS.push(m);
+            }
+            globalThis.mutateObjs = function mutateObjs(list, src, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const y = src[i];
+                    list[i].child = y;
+                    s += y.tag;
+                }
+                return s;
+            };
+            globalThis.mutateArrs = function mutateArrs(list, src, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const y = src[i];
+                    list[i][0] = y;
+                    s += y.tag;
+                }
+                return s;
+            };
+            globalThis.mutateMaps = function mutateMaps(list, src, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const y = src[i];
+                    list[i].set("k", y);
+                    s += y.tag;
+                }
+                return s;
+            };
+            globalThis.W_OBJS = [{ child: null, id: 0 }, { child: null, id: 1 }, { child: null, id: 2 }, { child: null, id: 3 }];
+            globalThis.W_ARRS = [[null, 0], [null, 1], [null, 2], [null, 3]];
+            globalThis.W_MAPS = [new Map([["k", null]]), new Map([["k", null]]), new Map([["k", null]]), new Map([["k", null]])];
+            globalThis.W_SRC = [{ tag: 1, kind: 1 }, { tag: 2, kind: 1 }, { tag: 3, kind: 1 }, { tag: 4, kind: 1 }];
+        """)?
+        // Warm up each mutator at pc=0 (n=1 avoids hitting the loop backedge first; 6 calls clear the first-ask guard).
+        let _ = d.eval(mut vm, "warm1.js", """
+            mutateObjs(W_OBJS, W_SRC, 1); mutateObjs(W_OBJS, W_SRC, 1); mutateObjs(W_OBJS, W_SRC, 1);
+            mutateObjs(W_OBJS, W_SRC, 1); mutateObjs(W_OBJS, W_SRC, 1); mutateObjs(W_OBJS, W_SRC, 4);
+            mutateArrs(W_ARRS, W_SRC, 1); mutateArrs(W_ARRS, W_SRC, 1); mutateArrs(W_ARRS, W_SRC, 1);
+            mutateArrs(W_ARRS, W_SRC, 1); mutateArrs(W_ARRS, W_SRC, 1); mutateArrs(W_ARRS, W_SRC, 4);
+            mutateMaps(W_MAPS, W_SRC, 1); mutateMaps(W_MAPS, W_SRC, 1); mutateMaps(W_MAPS, W_SRC, 1);
+            mutateMaps(W_MAPS, W_SRC, 1); mutateMaps(W_MAPS, W_SRC, 1); mutateMaps(W_MAPS, W_SRC, 4);
+        """)?
+
+        // Promote all 17,000 containers firmly into the OLD generation.
+        vm.gc_collect()
+        assert bloodjs.gc_check(mut vm) == 0u64
+
+        // Sample check that containers are old and cards are clean before the big native run.
+        let o0_id: u64 = bloodjs.as_id(vm.eval("o0.js", "OBJS[0]")?).to_u64()
+        let o9999_id: u64 = bloodjs.as_id(vm.eval("o9.js", "OBJS[9999]")?).to_u64()
+        let a0_id: u64 = bloodjs.as_id(vm.eval("a0.js", "ARRS[0]")?).to_u64()
+        let a4999_id: u64 = bloodjs.as_id(vm.eval("a4.js", "ARRS[4999]")?).to_u64()
+        let m0_id: u64 = bloodjs.as_id(vm.eval("m0.js", "MAPS[0]")?).to_u64()
+        let m1999_id: u64 = bloodjs.as_id(vm.eval("m1.js", "MAPS[1999]")?).to_u64()
+        assert vm.objects[o0_id].mark == vm.gc_epoch
+        assert vm.objects[o9999_id].mark == vm.gc_epoch
+        assert vm.arrays[a0_id].mark == vm.gc_epoch
+        assert vm.arrays[a4999_id].mark == vm.gc_epoch
+        assert vm.maps[m0_id].mark == vm.gc_epoch
+        assert vm.maps[m1999_id].mark == vm.gc_epoch
+        assert !p32_card_dirty(vm.obj_card_dirty.view_of(), o0_id) && !p32_card_dirty(vm.obj_card_dirty.view_of(), o9999_id)
+        assert !p32_card_dirty(vm.arr_card_dirty.view_of(), a0_id) && !p32_card_dirty(vm.arr_card_dirty.view_of(), a4999_id)
+        assert !p32_card_dirty(vm.map_card_dirty.view_of(), m0_id) && !p32_card_dirty(vm.map_card_dirty.view_of(), m1999_id)
+
+        // Hold off automatic GC and allocate 17,000 fresh age-0 YOUNG objects, then link ALL 17,000
+        // into the 17,000 OLD containers in ONE uninterrupted native JIT run (zero pool refills, zero exits!).
+        vm.gc_threshold = 2_000_000u64
+        vm.gc_next = 2_000_000u64
+        vm.gc_mem_next = vm.memory_used + 256_000_000u64
+        vm.mem_trip = vm.gc_mem_next
+
+        let _ = vm.eval("mk_young17k.js", """
+            globalThis.YO = [];
+            for (let i = 0; i < 10000; i++) YO.push({ tag: i + 1, kind: 1 });
+            globalThis.YA = [];
+            for (let i = 0; i < 5000; i++) YA.push({ tag: i + 100001, kind: 2 });
+            globalThis.YM = [];
+            for (let i = 0; i < 2000; i++) YM.push({ tag: i + 200001, kind: 3 });
+        """)?
+        // Clear any interpreter-dirtied entries from setup (YO/YA/YM live in globals, not in OBJS/ARRS/MAPS).
+        assert !p32_card_dirty(vm.obj_card_dirty.view_of(), o0_id) && !p32_card_dirty(vm.obj_card_dirty.view_of(), o9999_id)
+        assert !p32_card_dirty(vm.arr_card_dirty.view_of(), a0_id) && !p32_card_dirty(vm.arr_card_dirty.view_of(), a4999_id)
+        assert !p32_card_dirty(vm.map_card_dirty.view_of(), m0_id) && !p32_card_dirty(vm.map_card_dirty.view_of(), m1999_id)
+        let dirty_before: u64 = vm.gc_dirty.len()
+
+        let enters_before: u64 = d.enters
+        let leaves_before: u64 = d.leaves
+        let minor_before: u64 = vm.gc_minor_runs
+        let sum_v: u64 = d.eval(mut vm, "mutate17k.js", """
+            const r = mutateObjs(OBJS, YO, 10000) + mutateArrs(ARRS, YA, 5000) + mutateMaps(MAPS, YM, 2000);
+            YO = null;
+            YA = null;
+            YM = null;
+            r;
+        """)?
+        assert d.enters == enters_before + 3u64
+        assert d.leaves == leaves_before // ZERO bailouts across all 17,000 old-container mutations!
+        assert vm.gc_minor_runs == minor_before
+        // Legacy ST_DIRTY_BUF was never touched or overflowed!
+        assert d.words[ST_DIRTY_LEN.to_u64() / 8u64] == 0u64
+        assert vm.gc_dirty.len() == dirty_before
+        // Card bitmaps recorded every mutated region across > 4,096 distinct containers!
+        assert p32_card_dirty(vm.obj_card_dirty.view_of(), o0_id) && p32_card_dirty(vm.obj_card_dirty.view_of(), o9999_id)
+        assert p32_card_dirty(vm.arr_card_dirty.view_of(), a0_id) && p32_card_dirty(vm.arr_card_dirty.view_of(), a4999_id)
+        assert p32_card_dirty(vm.map_card_dirty.view_of(), m0_id) && p32_card_dirty(vm.map_card_dirty.view_of(), m1999_id)
+
+        // Expected exact sum:
+        //   sum(1..10000) + sum(100001..105000) + sum(200001..202000)
+        // = 50_005_000 + 512_502_500 + 402_001_000 = 964_508_500
+        assert bloodjs.val_to_f64(sum_v) == 964508500.0
+
+        // Minor GC #1: all 17,000 newborn children survive and advance to age-1 (`gc_surv`).
+        p32_run_minor(mut vm)
+        assert !vm.gc_surv.is_empty()
+        assert p32_card_dirty(vm.obj_card_dirty.view_of(), o0_id) && p32_card_dirty(vm.obj_card_dirty.view_of(), o9999_id)
+        assert p32_card_dirty(vm.arr_card_dirty.view_of(), a0_id) && p32_card_dirty(vm.arr_card_dirty.view_of(), a4999_id)
+        assert p32_card_dirty(vm.map_card_dirty.view_of(), m0_id) && p32_card_dirty(vm.map_card_dirty.view_of(), m1999_id)
+        assert bloodjs.gc_check(mut vm) == 0u64
+
+        // Minor GC #2 (without touching any of the 17,000 containers!): all 17,000 promote to OLD!
+        p32_run_minor(mut vm)
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+
+        // Verify all 17,000 young references survived both scavenges with exact tags & kinds.
+        let verify_v: u64 = vm.eval("verify17k.js", """
+            let total = 0, bad = 0;
+            for (let i = 0; i < 10000; i++) {
+                const c = OBJS[i].child;
+                if (!c || c.tag !== i + 1 || c.kind !== 1) bad++;
+                else total += c.tag;
+            }
+            for (let i = 0; i < 5000; i++) {
+                const c = ARRS[i][0];
+                if (!c || c.tag !== i + 100001 || c.kind !== 2) bad++;
+                else total += c.tag;
+            }
+            for (let i = 0; i < 2000; i++) {
+                const c = MAPS[i].get("k");
+                if (!c || c.tag !== i + 200001 || c.kind !== 3) bad++;
+                else total += c.tag;
+            }
+            bad === 0 ? total : -bad;
+        """)?
+        assert bloodjs.val_to_f64(verify_v) == 964508500.0
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1b: > 15,000 distinct old objects + arrays mutated in Tier-1 Baseline (zero dirty-buffer bailouts)
+// ---------------------------------------------------------------------------
+
+test "p3-2: >15,000 distinct old objects and arrays mutated in Tier-1 Baseline with zero dirty-buffer bailouts" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 2u32
+        let d: Driver = p32_driver(UnitPolicy { max_units: 0u64, baseline_first: true, baseline_entries: 2u32 })
+        defer d.release(mut vm)
+
+        let _ = d.eval(mut vm, "setup1b.js", """
+            globalThis.B_OBJS = [];
+            for (let i = 0; i < 10000; i++) B_OBJS.push({ child: null, id: i });
+            globalThis.B_ARRS = [];
+            for (let i = 0; i < 5000; i++) B_ARRS.push([null, i]);
+            globalThis.blMutObjs = function blMutObjs(list, src, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const y = src[i];
+                    list[i].child = y;
+                    s += y.tag;
+                }
+                return s;
+            };
+            globalThis.blMutArrs = function blMutArrs(list, src, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const y = src[i];
+                    list[i][0] = y;
+                    s += y.tag;
+                }
+                return s;
+            };
+            globalThis.BW_OBJS = [{ child: null, id: 0 }, { child: null, id: 1 }];
+            globalThis.BW_ARRS = [[null, 0], [null, 1]];
+            globalThis.BW_SRC = [{ tag: 1 }, { tag: 2 }];
+            for (let k = 0; k < 4; k++) {
+                blMutObjs(BW_OBJS, BW_SRC, 2);
+                blMutArrs(BW_ARRS, BW_SRC, 2);
+            }
+        """)?
+        assert d.baseline_enters > 0u64
+        assert d.units.is_empty()
+
+        vm.gc_collect()
+        let o0_id: u64 = bloodjs.as_id(vm.eval("bo0.js", "B_OBJS[0]")?).to_u64()
+        let o9999_id: u64 = bloodjs.as_id(vm.eval("bo9.js", "B_OBJS[9999]")?).to_u64()
+        let a0_id: u64 = bloodjs.as_id(vm.eval("ba0.js", "B_ARRS[0]")?).to_u64()
+        let a4999_id: u64 = bloodjs.as_id(vm.eval("ba4.js", "B_ARRS[4999]")?).to_u64()
+        assert !p32_card_dirty(vm.obj_card_dirty.view_of(), o0_id) && !p32_card_dirty(vm.obj_card_dirty.view_of(), o9999_id)
+        assert !p32_card_dirty(vm.arr_card_dirty.view_of(), a0_id) && !p32_card_dirty(vm.arr_card_dirty.view_of(), a4999_id)
+
+        vm.gc_threshold = 2_000_000u64
+        vm.gc_next = 2_000_000u64
+        vm.gc_mem_next = vm.memory_used + 256_000_000u64
+        vm.mem_trip = vm.gc_mem_next
+        let _ = vm.eval("mk_young15k.js", """
+            globalThis.BYO = [];
+            for (let i = 0; i < 10000; i++) BYO.push({ tag: i + 1 });
+            globalThis.BYA = [];
+            for (let i = 0; i < 5000; i++) BYA.push({ tag: i + 100001 });
+        """)?
+        let dirty_before: u64 = vm.gc_dirty.len()
+        let bl_before: u64 = d.baseline_enters
+        let sum_v: u64 = d.eval(mut vm, "bl_mut15k.js", """
+            const r = blMutObjs(B_OBJS, BYO, 10000) + blMutArrs(B_ARRS, BYA, 5000);
+            BYO = null;
+            BYA = null;
+            r;
+        """)?
+        assert d.baseline_enters >= bl_before + 2u64
+        assert d.units.is_empty()
+        assert d.words[ST_DIRTY_LEN.to_u64() / 8u64] == 0u64
+        assert vm.gc_dirty.len() == dirty_before
+        assert p32_card_dirty(vm.obj_card_dirty.view_of(), o0_id) && p32_card_dirty(vm.obj_card_dirty.view_of(), o9999_id)
+        assert p32_card_dirty(vm.arr_card_dirty.view_of(), a0_id) && p32_card_dirty(vm.arr_card_dirty.view_of(), a4999_id)
+        assert bloodjs.val_to_f64(sum_v) == 562507500.0
+
+        p32_run_minor(mut vm)
+        assert bloodjs.gc_check(mut vm) == 0u64
+        p32_run_minor(mut vm)
+        assert bloodjs.gc_check(mut vm) == 0u64
+
+        let verify_v: u64 = vm.eval("bl_verify15k.js", """
+            let total = 0, bad = 0;
+            for (let i = 0; i < 10000; i++) {
+                const c = B_OBJS[i].child;
+                if (!c || c.tag !== i + 1) bad++; else total += c.tag;
+            }
+            for (let i = 0; i < 5000; i++) {
+                const c = B_ARRS[i][0];
+                if (!c || c.tag !== i + 100001) bad++; else total += c.tag;
+            }
+            bad === 0 ? total : -bad;
+        """)?
+        assert bloodjs.val_to_f64(verify_v) == 562507500.0
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+
+        // Also verify Tier-1 Baseline OP_SET_PROP Shape PIC string card-bitmap barrier + Object.freeze parity.
+        let pic_src: str = """
+            (() => {
+                function readWrite6(o, tag) {
+                    let s = o.a + o.b + o.c + o.d + o.e + o.f;
+                    o.a = s & 1023;
+                    o.f = tag;
+                    return s + (typeof o.f === "string" ? o.f.length : o.f);
+                }
+                let p1 = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 };
+                let p2 = { x: 0, a: 2, b: 3, c: 4, d: 5, e: 6, f: 7 };
+                let total = 0;
+                for (let i = 0; i < 40; i++) {
+                    let o = (i & 1) === 0 ? p1 : p2;
+                    try {
+                        total += readWrite6(o, i === 30 ? "str_barrier" : i);
+                    } catch (e) {
+                        total += 1000;
+                    }
+                    if (i === 35) Object.freeze(p1);
+                }
+                return String(total);
+            })();
+        """
+        let ref_vm: bloodjs.Vm = bloodjs.Vm.new()
+        ref_vm.jit_threshold = 0u32
+        let want_pic: str = ref_vm.val_to_str(ref_vm.eval("pic_ref.js", pic_src)?)
+        let got_pic: str = vm.val_to_str(d.eval(mut vm, "pic_bl.js", pic_src)?)
+        assert got_pic == want_pic
+        assert bloodjs.gc_check(mut vm) == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: 2-scavenge persistent card retention & automatic clearing after promotion
+// ---------------------------------------------------------------------------
+
+test "p3-2: 2-scavenge persistent card retention keeps dirty card across scavenge 1 and clears after promotion" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 2u32
+        let d: Driver = p32_driver(UnitPolicy { baseline_first: false })
+        defer d.release(mut vm)
+
+        let _ = d.eval(mut vm, "setup2.js", """
+            let heldCell = null;
+            globalThis.OLD_OBJ = { child: null };
+            globalThis.OLD_ARR = [null];
+            globalThis.OLD_MAP = new Map([["x", null]]);
+            globalThis.OLD_SET = new Set(["seed"]);
+            globalThis.setOldCell = function setOldCell(v) { heldCell = v; return 1; };
+            globalThis.getOldCell = function getOldCell() { return heldCell; };
+            globalThis.storeObj = function storeObj(o, v) { o.child = v; return 1; };
+            globalThis.storeArr = function storeArr(a, v) { a[0] = v; return 1; };
+            globalThis.storeMap = function storeMap(m, v) { m.set("x", v); return 1; };
+            globalThis.storeSet = function storeSet(s, v) { s.add(v); return 1; };
+            globalThis.SO = { child: null };
+            globalThis.SA = [null];
+            globalThis.SM = new Map([["x", null]]);
+            globalThis.SS = new Set(["seed"]);
+            globalThis.SW = { name: "w", val: 0 };
+        """)?
+        // Warm up each mutator standalone at pc=0 inside one eval (no outer loop to inline into; 8 calls clear the first-ask guard).
+        let _ = d.eval(mut vm, "warm2.js", """
+            storeObj(SO, SW); storeObj(SO, SW); storeObj(SO, SW); storeObj(SO, SW);
+            storeObj(SO, SW); storeObj(SO, SW); storeObj(SO, SW); storeObj(SO, SW);
+            storeArr(SA, SW); storeArr(SA, SW); storeArr(SA, SW); storeArr(SA, SW);
+            storeArr(SA, SW); storeArr(SA, SW); storeArr(SA, SW); storeArr(SA, SW);
+            storeMap(SM, SW); storeMap(SM, SW); storeMap(SM, SW); storeMap(SM, SW);
+            storeMap(SM, SW); storeMap(SM, SW); storeMap(SM, SW); storeMap(SM, SW);
+            storeSet(SS, SW); storeSet(SS, SW); storeSet(SS, SW); storeSet(SS, SW);
+            storeSet(SS, SW); storeSet(SS, SW); storeSet(SS, SW); storeSet(SS, SW);
+            setOldCell(SW); setOldCell(SW); setOldCell(SW); setOldCell(SW);
+            setOldCell(SW); setOldCell(SW); setOldCell(SW); setOldCell(SW);
+        """)?
+        let _ = vm.eval("reset2.js", "setOldCell(null);")?
+        assert d.units.len() >= 4u64
+
+        // Promote all target containers to OLD and clear all cards.
+        vm.gc_collect()
+        vm.gc_threshold = 1_000_000u64
+        vm.gc_next = 1_000_000u64
+
+        let oi: u64 = bloodjs.as_id(vm.eval("g_o.js", "OLD_OBJ")?).to_u64()
+        let ai: u64 = bloodjs.as_id(vm.eval("g_a.js", "OLD_ARR")?).to_u64()
+        let mi: u64 = bloodjs.as_id(vm.eval("g_m.js", "OLD_MAP")?).to_u64()
+        let si: u64 = bloodjs.as_id(vm.eval("g_s.js", "OLD_SET")?).to_u64()
+        let clo_id: u64 = bloodjs.as_id(vm.eval("g_c.js", "setOldCell")?).to_u64()
+        let ci: u64 = vm.closures[clo_id].upvals[0].to_u64()
+        assert !p32_card_dirty(vm.obj_card_dirty.view_of(), oi)
+        assert !p32_card_dirty(vm.arr_card_dirty.view_of(), ai)
+        assert !p32_card_dirty(vm.map_card_dirty.view_of(), mi)
+        assert !p32_card_dirty(vm.set_card_dirty.view_of(), si)
+        assert !p32_card_dirty(vm.cell_card_dirty.view_of(), ci)
+
+        // Mutate each old container ONCE via JIT to store fresh age-0 young objects.
+        let enters_before: u64 = d.enters
+        let _ = d.eval(mut vm, "mut2.js", """
+            storeObj(OLD_OBJ, { name: "y_obj", val: 111 });
+            storeArr(OLD_ARR, { name: "y_arr", val: 222 });
+            storeMap(OLD_MAP, { name: "y_map", val: 333 });
+            storeSet(OLD_SET, { name: "y_set", val: 444 });
+            setOldCell({ name: "y_cell", val: 555 });
+        """)?
+        assert d.enters >= enters_before + 4u64
+
+        let y_obj_id: u64 = bloodjs.as_id(vm.eval("yo.js", "OLD_OBJ.child")?).to_u64()
+        let y_arr_id: u64 = bloodjs.as_id(vm.eval("ya.js", "OLD_ARR[0]")?).to_u64()
+        let y_map_id: u64 = bloodjs.as_id(vm.eval("ym.js", "OLD_MAP.get('x')")?).to_u64()
+        let y_cell_id: u64 = bloodjs.as_id(vm.eval("yc.js", "getOldCell()")?).to_u64()
+        assert vm.objects[y_obj_id].mark == bloodjs.GC_NEW
+        assert vm.objects[y_arr_id].mark == bloodjs.GC_NEW
+        assert vm.objects[y_map_id].mark == bloodjs.GC_NEW
+        assert vm.objects[y_cell_id].mark == bloodjs.GC_NEW
+
+        // Cards were dirtied by JIT!
+        assert p32_card_dirty(vm.obj_card_dirty.view_of(), oi)
+        assert p32_card_dirty(vm.arr_card_dirty.view_of(), ai)
+        assert p32_card_dirty(vm.map_card_dirty.view_of(), mi)
+        assert p32_card_dirty(vm.set_card_dirty.view_of(), si)
+        assert p32_card_dirty(vm.cell_card_dirty.view_of(), ci)
+
+        // Minor GC #1: young targets advance to age-1 (`gc_surv`, `mark == GC_NEW`).
+        // Persistent card retention MUST keep all dirty cards SET!
+        p32_run_minor(mut vm)
+        assert vm.objects[y_obj_id].alive && vm.objects[y_obj_id].mark == bloodjs.GC_NEW
+        assert vm.objects[y_arr_id].alive && vm.objects[y_arr_id].mark == bloodjs.GC_NEW
+        assert vm.objects[y_map_id].alive && vm.objects[y_map_id].mark == bloodjs.GC_NEW
+        assert vm.objects[y_cell_id].alive && vm.objects[y_cell_id].mark == bloodjs.GC_NEW
+        assert p32_card_dirty(vm.obj_card_dirty.view_of(), oi)
+        assert p32_card_dirty(vm.arr_card_dirty.view_of(), ai)
+        assert p32_card_dirty(vm.map_card_dirty.view_of(), mi)
+        assert p32_card_dirty(vm.set_card_dirty.view_of(), si)
+        assert p32_card_dirty(vm.cell_card_dirty.view_of(), ci)
+        assert bloodjs.gc_check(mut vm) == 0u64
+
+        // Churn unrelated garbage WITHOUT touching OLD_OBJ/OLD_ARR/OLD_MAP/OLD_SET/cell!
+        p32_churn(mut vm, 400u64)?
+
+        // Minor GC #2: all 5 young objects promote to OLD (`mark == vm.gc_epoch`)!
+        p32_run_minor(mut vm)
+        assert vm.objects[y_obj_id].alive && vm.objects[y_obj_id].mark == vm.gc_epoch
+        assert vm.objects[y_arr_id].alive && vm.objects[y_arr_id].mark == vm.gc_epoch
+        assert vm.objects[y_map_id].alive && vm.objects[y_map_id].mark == vm.gc_epoch
+        assert vm.objects[y_cell_id].alive && vm.objects[y_cell_id].mark == vm.gc_epoch
+        assert bloodjs.gc_check(mut vm) == 0u64
+
+        // Minor GC #3 (no new young refs remain in any of these cards): ALL card bits MUST now be cleared!
+        p32_run_minor(mut vm)
+        assert !p32_card_dirty(vm.obj_card_dirty.view_of(), oi)
+        assert !p32_card_dirty(vm.arr_card_dirty.view_of(), ai)
+        assert !p32_card_dirty(vm.map_card_dirty.view_of(), mi)
+        assert !p32_card_dirty(vm.set_card_dirty.view_of(), si)
+        assert !p32_card_dirty(vm.cell_card_dirty.view_of(), ci)
+
+        let out: u64 = vm.eval("check2.js", """
+            let setVal = null;
+            for (const x of OLD_SET) if (typeof x === "object") setVal = x;
+            [
+                OLD_OBJ.child.name, OLD_OBJ.child.val,
+                OLD_ARR[0].name, OLD_ARR[0].val,
+                OLD_MAP.get("x").name, OLD_MAP.get("x").val,
+                setVal.name, setVal.val,
+                getOldCell().name, getOldCell().val,
+            ].join("|");
+        """)?
+        assert vm.val_to_str(out) == "y_obj|111|y_arr|222|y_map|333|y_set|444|y_cell|555"
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Incremental full-GC (GC_MARK) black->white barrier soundness (Tier-1 + Tier-2)
+// ---------------------------------------------------------------------------
+
+test "p3-2: incremental full-GC (GC_MARK) black->white barriers sound from both Tier-1 Baseline and Tier-2 JIT" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 2u32
+        // Driver 1: Tier-1 Baseline only (`max_units: 0`)
+        let d_t1: Driver = Driver.new(false, UnitPolicy { max_units: 0u64, baseline_first: true })
+        defer d_t1.release(mut vm)
+        // Driver 2: Tier-2 optimizing JIT
+        let d_t2: Driver = Driver.new(false)
+        defer d_t2.release(mut vm)
+
+        let _ = vm.eval("setup3.js", """
+            // Build a large old-gen graph (> 40,000 objects) FIRST so it sits below our target globals
+            // on the LIFO mark worklist, allowing step 1 of GC_MARK to mark all targets BLACK while
+            // keeping GC_MARK active across multiple incremental slices!
+            globalThis.BACKING = [];
+            for (let i = 0; i < 40000; i++) {
+                BACKING.push({ a: i, b: i + 1, c: { d: i * 2 } });
+            }
+
+            let c1 = null, c2 = null;
+            globalThis.T1_OBJ = { ref: null };
+            globalThis.T1_ARR = [null];
+            globalThis.T2_OBJ = { ref: null };
+            globalThis.T2_ARR = [null];
+            globalThis.T2_MAP = new Map([["w", null]]);
+            globalThis.t1Write = function t1Write(o, a, vo, va, vc) {
+                o.ref = vo;
+                a[0] = va;
+                c1 = vc;
+                return 1;
+            };
+            globalThis.t2Write = function t2Write(o, a, m, vo, va, vm2, vc) {
+                o.ref = vo;
+                a[0] = va;
+                m.set("w", vm2);
+                c2 = vc;
+                return 1;
+            };
+            globalThis.getC1 = () => c1;
+            globalThis.getC2 = () => c2;
+        """)?
+
+        // Warm up Tier-1 and Tier-2 writers on scratch targets.
+        let _ = d_t1.eval(mut vm, "warm_t1.js", """
+            const o = { ref: null }, a = [null];
+            for (let i = 0; i < 20; i++) t1Write(o, a, { x: i }, { x: i }, { x: i });
+        """)?
+        let _ = d_t2.eval(mut vm, "warm_t2.js", """
+            const o = { ref: null }, a = [null], m = new Map([["w", null]]);
+            for (let i = 0; i < 20; i++) t2Write(o, a, m, { x: i }, { x: i }, { x: i }, { x: i });
+        """)?
+        assert d_t1.baseline_enters > 0u64
+        assert !d_t2.units.is_empty()
+
+        // Promote everything to OLD, then start an incremental full GC cycle (`GC_MARK`).
+        vm.gc_collect()
+        vm.gc_promoted = vm.gc_full_at + 1u64
+        vm.gc_step() // runs minor GC and starts GC_MARK!
+        assert vm.gc_phase == bloodjs.GC_MARK
+
+        let t1_oi: u64 = bloodjs.as_id(vm.eval("id1.js", "T1_OBJ")?).to_u64()
+        let t1_ai: u64 = bloodjs.as_id(vm.eval("id2.js", "T1_ARR")?).to_u64()
+        let t2_oi: u64 = bloodjs.as_id(vm.eval("id3.js", "T2_OBJ")?).to_u64()
+        let t2_ai: u64 = bloodjs.as_id(vm.eval("id4.js", "T2_ARR")?).to_u64()
+        let t2_mi: u64 = bloodjs.as_id(vm.eval("id5.js", "T2_MAP")?).to_u64()
+        let c1_id: u64 = vm.closures[bloodjs.as_id(vm.eval("id6.js", "t1Write")?).to_u64()].upvals[0].to_u64()
+        let c2_id: u64 = vm.closures[bloodjs.as_id(vm.eval("id7.js", "t2Write")?).to_u64()].upvals[0].to_u64()
+
+        // Advance incremental marking until our target containers are BLACK while GC_MARK is still active!
+        // (If roots marked them on step 1, verify `vm.gc_phase == GC_MARK`.)
+        let guard: u64 = 0u64
+        while vm.gc_phase == bloodjs.GC_MARK && guard < 10u64 && (
+            vm.objects[t1_oi].mark != vm.gc_epoch
+            || vm.arrays[t1_ai].mark != vm.gc_epoch
+            || vm.objects[t2_oi].mark != vm.gc_epoch
+            || vm.arrays[t2_ai].mark != vm.gc_epoch
+            || vm.maps[t2_mi].mark != vm.gc_epoch
+            || vm.cell_mark[c1_id] != vm.gc_epoch
+            || vm.cell_mark[c2_id] != vm.gc_epoch
+        ) {
+            vm.gc_step()
+            guard += 1u64
+        }
+        assert vm.gc_phase == bloodjs.GC_MARK
+        assert vm.objects[t1_oi].mark == vm.gc_epoch
+        assert vm.arrays[t1_ai].mark == vm.gc_epoch
+        assert vm.objects[t2_oi].mark == vm.gc_epoch
+        assert vm.arrays[t2_ai].mark == vm.gc_epoch
+        assert vm.maps[t2_mi].mark == vm.gc_epoch
+        assert vm.cell_mark[c1_id] == vm.gc_epoch
+        assert vm.cell_mark[c2_id] == vm.gc_epoch
+
+        // Store freshly allocated WHITE objects into already-BLACK containers from BOTH Tier-1 & Tier-2!
+        let _ = d_t1.eval(mut vm, "write_t1.js", """
+            t1Write(T1_OBJ, T1_ARR,
+                { tag: "t1_obj_white", n: 101 },
+                { tag: "t1_arr_white", n: 102 },
+                { tag: "t1_cell_white", n: 103 }
+            );
+        """)?
+        let _ = d_t2.eval(mut vm, "write_t2.js", """
+            t2Write(T2_OBJ, T2_ARR, T2_MAP,
+                { tag: "t2_obj_white", n: 201 },
+                { tag: "t2_arr_white", n: 202 },
+                { tag: "t2_map_white", n: 203 },
+                { tag: "t2_cell_white", n: 204 }
+            );
+        """)?
+        vm.gc_held.clear()
+        vm.gc_held_at = 0u64
+
+        // Finish the entire incremental mark + sweep cycle step by step.
+        let steps: u64 = 0u64
+        while vm.gc_phase != bloodjs.GC_IDLE && steps < 200u64 {
+            vm.gc_step()
+            steps += 1u64
+        }
+        assert vm.gc_phase == bloodjs.GC_IDLE
+        assert bloodjs.gc_check(mut vm) == 0u64
+
+        // Every white object stored into a black container MUST have survived sweep intact!
+        let res: u64 = vm.eval("verify3.js", """
+            [
+                T1_OBJ.ref.tag, T1_OBJ.ref.n,
+                T1_ARR[0].tag, T1_ARR[0].n,
+                getC1().tag, getC1().n,
+                T2_OBJ.ref.tag, T2_OBJ.ref.n,
+                T2_ARR[0].tag, T2_ARR[0].n,
+                T2_MAP.get("w").tag, T2_MAP.get("w").n,
+                getC2().tag, getC2().n,
+            ].join("|");
+        """)?
+        assert vm.val_to_str(res) == "t1_obj_white|101|t1_arr_white|102|t1_cell_white|103|t2_obj_white|201|t2_arr_white|202|t2_map_white|203|t2_cell_white|204"
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Splay-like 5,000-node binary tree mutation (100,000 ops) parity + --gc-stress + --max-mem
+// ---------------------------------------------------------------------------
+
+priv fn splay_workload(nodes: u64, ops: u64) -> str {
+    """
+    (() => {
+        let seed = 1337;
+        function nextRand() {
+            seed = (Math.imul(seed, 1664525) + 1013904223) | 0;
+            return seed >>> 0;
+        }
+        function Node(key, payload) {
+            this.key = key;
+            this.payload = payload;
+            this.left = null;
+            this.right = null;
+        }
+        function splay(root, key) {
+            if (!root) return null;
+            const dummy = new Node(0, null);
+            let left = dummy, right = dummy, cur = root;
+            while (true) {
+                if (key < cur.key) {
+                    if (!cur.left) break;
+                    if (key < cur.left.key) {
+                        const tmp = cur.left;
+                        cur.left = tmp.right;
+                        tmp.right = cur;
+                        cur = tmp;
+                        if (!cur.left) break;
+                    }
+                    right.left = cur;
+                    right = cur;
+                    cur = cur.left;
+                } else if (key > cur.key) {
+                    if (!cur.right) break;
+                    if (key > cur.right.key) {
+                        const tmp = cur.right;
+                        cur.right = tmp.left;
+                        tmp.left = cur;
+                        cur = tmp;
+                        if (!cur.right) break;
+                    }
+                    left.right = cur;
+                    left = cur;
+                    cur = cur.right;
+                } else {
+                    break;
+                }
+            }
+            left.right = cur.left;
+            right.left = cur.right;
+            cur.left = dummy.right;
+            cur.right = dummy.left;
+            return cur;
+        }
+        function insert(root, key, val) {
+            if (!root) return new Node(key, { v: val, tag: [val & 7, val & 15] });
+            root = splay(root, key);
+            if (root.key === key) {
+                root.payload = { v: val, tag: [val & 7, val & 15] };
+                return root;
+            }
+            const n = new Node(key, { v: val, tag: [val & 7, val & 15] });
+            if (key < root.key) {
+                n.left = root.left;
+                n.right = root;
+                root.left = null;
+            } else {
+                n.right = root.right;
+                n.left = root;
+                root.right = null;
+            }
+            return n;
+        }
+        function remove(root, key) {
+            if (!root) return null;
+            root = splay(root, key);
+            if (root.key !== key) return root;
+            if (!root.left) return root.right;
+            const right = root.right;
+            const newRoot = splay(root.left, key);
+            newRoot.right = right;
+            return newRoot;
+        }
+        let root = null;
+        const N = ${nodes};
+        for (let i = 0; i < N; i++) {
+            const k = (nextRand() % (N * 4)) | 0;
+            root = insert(root, k, i + 1);
+        }
+        let acc = 0;
+        const OPS = ${ops};
+        for (let i = 0; i < OPS; i++) {
+            const k = (nextRand() % (N * 4)) | 0;
+            if ((i & 3) === 0) {
+                root = remove(root, k);
+            } else {
+                root = insert(root, k, i + 10);
+            }
+            if (root && root.payload) {
+                acc = (acc + root.key + root.payload.v + root.payload.tag[1]) | 0;
+            }
+        }
+        // Walk final tree iteratively to checksum every surviving node & payload.
+        let count = 0, sum = 0;
+        const stack = root ? [root] : [];
+        while (stack.length > 0) {
+            const node = stack.pop();
+            count++;
+            sum = (sum + node.key + node.payload.v + node.payload.tag[0]) | 0;
+            if (node.left) stack.push(node.left);
+            if (node.right) stack.push(node.right);
+        }
+        return count + ":" + sum + ":" + acc;
+    })();
+    """
+}
+
+test "p3-2: Splay-like 5,000-node tree (100,000 ops) JIT parity, gc_check == 0, --gc-stress & --max-mem" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let src: str = splay_workload(5000u64, 100000u64)
+
+        // Pure interpreter reference
+        let ref_vm: bloodjs.Vm = bloodjs.Vm.new()
+        ref_vm.jit_threshold = 0u32
+        let want: str = ref_vm.val_to_str(ref_vm.eval("splay_ref.js", src)?)
+
+        // JIT execution with card-bitmap write barriers
+        let jit_vm: bloodjs.Vm = bloodjs.Vm.new()
+        jit_vm.jit_threshold = 2u32
+        let d: Driver = Driver.new(false)
+        defer d.release(mut jit_vm)
+        let got: str = jit_vm.val_to_str(d.eval(mut jit_vm, "splay_jit.js", src)?)
+        assert got == want
+        assert !d.units.is_empty()
+        assert d.words[ST_DIRTY_LEN.to_u64() / 8u64] == 0u64
+        assert bloodjs.gc_check(mut jit_vm) == 0u64
+        assert jit_vm.memory_used == jit_vm.count_memory()
+
+        // --gc-stress + bounded --max-mem parity on 400-node / 3,000-op tree
+        let stress_src: str = splay_workload(400u64, 3000u64)
+        let sref_vm: bloodjs.Vm = bloodjs.Vm.new()
+        sref_vm.jit_threshold = 0u32
+        let swant: str = sref_vm.val_to_str(sref_vm.eval("splay_sref.js", stress_src)?)
+
+        let stress_vm: bloodjs.Vm = bloodjs.Vm.new()
+        stress_vm.jit_threshold = 2u32
+        stress_vm.memory_limit = 32_000_000u64
+        stress_vm.stress_gc()
+        let ds: Driver = Driver.new(false)
+        defer ds.release(mut stress_vm)
+        let sgot: str = stress_vm.val_to_str(ds.eval(mut stress_vm, "splay_stress.js", stress_src)?)
+        assert sgot == swant
+        assert bloodjs.gc_check(mut stress_vm) == 0u64
+        assert stress_vm.memory_used == stress_vm.count_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: BJSS snapshot round-trip mid-workload with active dirty cards
+// ---------------------------------------------------------------------------
+
+test "p3-2: BJSS snapshot round-trip mid-workload with active dirty cards preserves graph and gc_check == 0" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let h: bloodjs.SandboxHost = bloodjs.SandboxHost.new_default()
+        h.vm.jit_threshold = 2u32
+        let d: Driver = p32_driver(UnitPolicy { baseline_first: false })
+        defer d.release(mut h.vm)
+
+        let _ = d.eval(mut h.vm, "snap_setup.js", """
+            globalThis.SNAP_OBJS = [];
+            for (let i = 0; i < 600; i++) SNAP_OBJS.push({ v: null, id: i });
+            globalThis.SNAP_ARRS = [];
+            for (let i = 0; i < 300; i++) SNAP_ARRS.push([null, i]);
+            globalThis.SNAP_MAP = new Map();
+            for (let i = 0; i < 200; i++) SNAP_MAP.set(i, null);
+            globalThis.dirtyAll = function dirtyAll(objs, arrs, m, salt) {
+                for (let i = 0; i < objs.length; i++) objs[i].v = { s: salt, i };
+                for (let i = 0; i < arrs.length; i++) arrs[i][0] = { s: salt + 1, i };
+                for (let i = 0; i < 200; i++) m.set(i, { s: salt + 2, i });
+                return objs.length + arrs.length;
+            };
+            globalThis.SWO = [{ v: null, id: 0 }];
+            globalThis.SWA = [[null, 0]];
+            globalThis.SWM = new Map();
+            for (let i = 0; i < 200; i++) SWM.set(i, null);
+            dirtyAll(SWO, SWA, SWM, 1); dirtyAll(SWO, SWA, SWM, 2); dirtyAll(SWO, SWA, SWM, 3);
+        """)?
+
+        // Promote to OLD, then dirty cards via JIT WITHOUT running GC yet!
+        h.vm.gc_collect()
+        h.vm.gc_threshold = 1_000_000u64
+        h.vm.gc_next = 1_000_000u64
+        let _ = d.eval(mut h.vm, "snap_dirty.js", "dirtyAll(SNAP_OBJS, SNAP_ARRS, SNAP_MAP, 700);")?
+
+        let o0: u64 = bloodjs.as_id(h.vm.eval("so0.js", "SNAP_OBJS[0]")?).to_u64()
+        let a0: u64 = bloodjs.as_id(h.vm.eval("sa0.js", "SNAP_ARRS[0]")?).to_u64()
+        let m0: u64 = bloodjs.as_id(h.vm.eval("sm0.js", "SNAP_MAP")?).to_u64()
+        assert p32_card_dirty(h.vm.obj_card_dirty.view_of(), o0)
+        assert p32_card_dirty(h.vm.arr_card_dirty.view_of(), a0)
+        assert p32_card_dirty(h.vm.map_card_dirty.view_of(), m0)
+
+        // Snapshot while dirty cards are actively set!
+        let snap_bytes: Vec<u8> = h.to_bytes()?
+        assert bloodjs.gc_check(mut h.vm) == 0u64
+
+        // Restore into a fresh SandboxHost, run minor GC, dirty again via JIT, run minor + full GC!
+        let h2: bloodjs.SandboxHost = bloodjs.SandboxHost.from_bytes(snap_bytes.view_of())?
+        assert bloodjs.gc_check(mut h2.vm) == 0u64
+        assert h2.vm.memory_used == h2.vm.count_memory()
+
+        let check_src: str = """
+            (() => {
+                let sum = 0;
+                for (let i = 0; i < SNAP_OBJS.length; i++) sum += SNAP_OBJS[i].v.s + SNAP_OBJS[i].v.i;
+                for (let i = 0; i < SNAP_ARRS.length; i++) sum += SNAP_ARRS[i][0].s + SNAP_ARRS[i][0].i;
+                for (let i = 0; i < 200; i++) sum += SNAP_MAP.get(i).s + SNAP_MAP.get(i).i;
+                return sum;
+            })();
+        """
+        let want1: str = h.vm.val_to_str(h.vm.eval("c_orig.js", check_src)?)
+        let got1: str = h2.vm.val_to_str(h2.vm.eval("c_rest.js", check_src)?)
+        assert got1 == want1
+
+        // Run minor GC, mutate again in JIT on restored VM, run 2 minor GCs + full GC.
+        h2.vm.jit_threshold = 2u32
+        let d2: Driver = Driver.new(false)
+        defer d2.release(mut h2.vm)
+        let _ = d2.eval(mut h2.vm, "rest_dirty.js", "dirtyAll(SNAP_OBJS, SNAP_ARRS, SNAP_MAP, 900);")?
+        p32_run_minor(mut h2.vm)
+        p32_run_minor(mut h2.vm)
+        h2.vm.gc_collect()
+        let got2: str = h2.vm.val_to_str(h2.vm.eval("c_rest2.js", check_src)?)
+        let _ = d.eval(mut h.vm, "orig_dirty2.js", "dirtyAll(SNAP_OBJS, SNAP_ARRS, SNAP_MAP, 900);")?
+        let want2: str = h.vm.val_to_str(h.vm.eval("c_orig2.js", check_src)?)
+        assert got2 == want2
+        assert bloodjs.gc_check(mut h2.vm) == 0u64
+        assert h2.vm.memory_used == h2.vm.count_memory()
+    }
+}
