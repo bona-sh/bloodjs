@@ -1,0 +1,575 @@
+namespace bloodjs
+
+// P3-3: 4 KiB Micro-Slab Nursery, Small `JsArray` (`<= 16`) Pooling & `ProtoFeedback` Shape/Key Pinning Tests
+//
+// Verifies:
+// 1. Frozen `@repr(C)` `JsObject` (64B) & `JsArray` (48B, `storage_kind == ARR_STORAGE_VEC`) ABI unchanged.
+// 2. 100K+ short-lived objects triggering zero-survivor 4 KiB micro-slab O(1) bulk resets
+//    (`gc_zero_surv_slabs_reset > 0`, `gc_slab_leases_reused > 0`, bounded `objects.len()`,
+//    `gc_check == 0`, `memory_used == count_memory()`).
+// 3. Partial-survivor slabs: mixed dead + live objects in the SAME 64-cell slab across 3 minor GCs
+//    (in-place aging `0 -> 1 -> old` with zero object movement, dead cells reclaimed via `slab_free_mask`
+//    and reused via `gc_partial_slab_reuses`, plus external-resource slab teardown safety).
+// 4. Reserve-before-allocate `(nursery_bump_oid, nursery_bump_end)` capacity & card-bitmap sync invariant
+//    + sparse-survivor fragmentation resistance + `Vm.swap` with active micro-slabs.
+// 5. High-churn small `JsArray` (`<= 16` elems) pooling across minor + full GCs + `--gc-stress`
+//    + tight `--max-mem` confinement + `compact_small_arr_pools`.
+// 6. `ProtoFeedback` shape & key pinning across full GC (`gc_collect()`) with aggressive shape churn,
+//    plus clean unpinning & reclamation once the owning prototype becomes unreachable.
+// 7. BJSS snapshot save/restore round-trip with active micro-slabs (without prior `gc_collect()`).
+
+priv fn p33_minor_gc(mut vm: Vm) {
+    vm.gc_held.clear()
+    vm.gc_held_at = 0u64
+    let before: u64 = vm.gc_minor_runs
+    vm.gc_step()
+    assert vm.gc_minor_runs == before + 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: 100K+ short-lived objects trigger zero-survivor 4 KiB micro-slab O(1) resets
+// ---------------------------------------------------------------------------
+
+test "p3-3: 100K+ short-lived objects trigger zero-survivor 4 KiB micro-slab O(1) resets" {
+    assert std.mem.size_of<JsObject>() == 64u64
+    assert std.mem.size_of<JsArray>() == 48u64
+    assert NURSERY_SLAB_CELLS == 64u64
+    assert NURSERY_SLAB_BYTES == 4096u64
+
+    let vm: Vm = Vm.new()
+    vm.gc_collect()
+    let resets0: u64 = vm.gc_zero_surv_slabs_reset
+    let reused0: u64 = vm.gc_slab_leases_reused
+
+    let v: u64 = vm.eval("churn100k.js", """
+        (() => {
+            let acc = 0;
+            for (let i = 0; i < 120000; i++) {
+                const o = { a: i, b: i + 1, c: i * 2 };
+                acc += (o.a + o.b - o.c);
+            }
+            return acc;
+        })();
+    """)?
+    assert val_to_f64(v) == 120000.0
+
+    // One final minor GC to reclaim the last nursery batch into `free_obj_slabs`.
+    vm.gc_held.clear()
+    vm.gc_held_at = 0u64
+    vm.gc_step()
+
+    // Hundreds of 4 KiB zero-survivor micro-slabs MUST have been O(1) bulk-reset & reused!
+    assert vm.gc_zero_surv_slabs_reset > resets0 + 200u64
+    assert vm.gc_slab_leases_reused > reused0 + 200u64
+    assert !vm.free_obj_slabs.is_empty()
+    // Slab reuse MUST prevent unbounded `vm.objects` growth across 120K objects.
+    assert vm.objects.len() < 40_000u64
+    assert vm.memory_used == vm.count_memory()
+    assert gc_check(mut vm) == 0u64
+
+    // Reserve-before-allocate check on the very next allocation from `free_obj_slabs`.
+    let next_v: u64 = vm.eval("next_alloc.js", "({ k: 42 }).k")?
+    assert val_to_f64(next_v) == 42.0
+    if vm.nursery_bump_oid < vm.nursery_bump_end {
+        assert vm.objects.cap() >= vm.nursery_bump_end
+        assert vm.obj_card_dirty.len() >= card_words_for(vm.nursery_bump_end)
+    }
+    assert vm.memory_used == vm.count_memory()
+    assert gc_check(mut vm) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Partial-survivor slabs across 3 minor GCs (in-place aging + dead-cell reuse)
+// ---------------------------------------------------------------------------
+
+test "p3-3: partial-survivor 64-cell slabs age survivors 0->1->old in place and reuse dead cells" {
+    let vm: Vm = Vm.new()
+    vm.gc_threshold = 1_000_000u64
+    vm.gc_next = 1_000_000u64
+    vm.gc_collect()
+
+    // Drain any existing free_objects so our new batch lands in clean contiguous 64-cell slabs.
+    let pre_n: u64 = vm.free_objects.len()
+    let _ = vm.eval("drain.js", """
+        globalThis._drain = [];
+        for (let i = 0; i < ${pre_n + 64u64}; i++) _drain.push({ d: i });
+        _drain = null;
+    """)?
+    p33_minor_gc(mut vm)
+    assert gc_check(mut vm) == 0u64
+
+    // Allocate 192 contiguous objects (3 full 64-cell slabs) keeping ONLY every 16th object alive
+    // (12 live survivors mixed with 180 dead cells inside the SAME 64-cell slabs!).
+    let _ = vm.eval("partial_setup.js", """
+        globalThis.kept = [];
+        for (let i = 0; i < 192; i++) {
+            const o = { tag: i, val: i * 10 + 7 };
+            if (i % 16 === 0) kept.push(o);
+        }
+    """)?
+
+    // Record exact object IDs and slab indices of the 12 survivors BEFORE any minor GC.
+    let surv_oids: Vec<u32> = []
+    let surv_slabs: Vec<u64> = []
+    let kept_arr_v: u64 = vm.eval("get_kept.js", "kept")?
+    assert is_arr(kept_arr_v)
+    let kept_aid: u64 = as_id(kept_arr_v).to_u64()
+    assert vm.arrays[kept_aid].elems.len() == 12u64
+    for i in 0u64..12u64 {
+        let ov: u64 = vm.arrays[kept_aid].elems[i]
+        assert is_obj(ov)
+        let oid: u32 = as_id(ov)
+        assert vm.objects[oid.to_u64()].mark == GC_NEW
+        surv_oids.push(oid)
+        surv_slabs.push(oid.to_u64() >> NURSERY_SLAB_SHIFT)
+    }
+    // Confirm multiple survivors actually share the SAME 64-cell micro-slab!
+    let shared_slab: bool = false
+    for i in 1u64..surv_slabs.len() {
+        if surv_slabs[i] == surv_slabs[i - 1u64] { shared_slab = true }
+    }
+    assert shared_slab
+
+    // Minor GC #1: survivors stay IN PLACE at exact same OID, age 0 -> 1 (`mark == GC_NEW`, in `gc_surv`),
+    // while the dead cells inside those same slabs enter `slab_free_mask`!
+    let p_swept0: u64 = vm.gc_partial_slabs_swept
+    p33_minor_gc(mut vm)
+    assert vm.gc_partial_slabs_swept > p_swept0
+    assert vm.partial_free_cells > 0u64
+    for i in 0u64..12u64 {
+        let oi: u64 = surv_oids[i].to_u64()
+        assert vm.objects[oi].alive
+        assert vm.objects[oi].mark == GC_NEW // age 1 survivor!
+        assert vm.arrays[kept_aid].elems[i] == val_obj(surv_oids[i])
+    }
+    assert gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+
+    // Allocate wave 2 (short-lived + a few rooted wave-2 objects): MUST reuse dead cells from partial slabs!
+    let p_reuse0: u64 = vm.gc_partial_slab_reuses
+    let _ = vm.eval("wave2.js", """
+        globalThis.wave2 = [];
+        for (let i = 0; i < 160; i++) {
+            const w = { w: i, sq: i * i };
+            if (i % 40 === 0) wave2.push(w);
+        }
+    """)?
+    assert vm.gc_partial_slab_reuses > p_reuse0 + 50u64
+    assert gc_check(mut vm) == 0u64
+
+    // Minor GC #2: wave-1 survivors promote age 1 -> OLD (`mark == vm.gc_epoch`), wave-2 advances 0 -> 1!
+    p33_minor_gc(mut vm)
+    let ep: u8 = vm.gc_epoch
+    for i in 0u64..12u64 {
+        let oi: u64 = surv_oids[i].to_u64()
+        assert vm.objects[oi].alive
+        assert vm.objects[oi].mark == ep // promoted to OLD in place!
+        assert bm_test(vm.obj_alive_bits.view_of(), oi)
+    }
+    assert gc_check(mut vm) == 0u64
+
+    // Drop wave2 and allocate wave 3, then Minor GC #3!
+    let _ = vm.eval("wave3.js", """
+        wave2 = null;
+        let s = 0;
+        for (let i = 0; i < 256; i++) {
+            const tmp = { x: i, y: i + 3 };
+            s += tmp.x + tmp.y;
+        }
+        s;
+    """)?
+    p33_minor_gc(mut vm)
+    assert gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+
+    // Verify every single wave-1 survivor field stayed 100% intact across all 3 minor GCs!
+    let check_v: u64 = vm.eval("verify_kept.js", """
+        kept.map((o, idx) => o.tag === idx * 16 && o.val === idx * 160 + 7).every(Boolean);
+    """)?
+    assert check_v == VAL_TRUE
+    assert gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: External-resource micro-slabs (spills, protos, custom charge, owned shapes, generators)
+// ---------------------------------------------------------------------------
+
+test "p3-3: zero-survivor micro-slabs with external resources tear down cleanly without leaks" {
+    let vm: Vm = Vm.new()
+    vm.gc_threshold = 1_000_000u64
+    vm.gc_next = 1_000_000u64
+    vm.gc_collect()
+
+    // Drain free_objects so subsequent allocations fill fresh micro-slabs.
+    let pre_n: u64 = vm.free_objects.len()
+    let _ = vm.eval("drain_ext.js", """
+        let a = [];
+        for (let i = 0; i < ${pre_n + 64u64}; i++) a.push({ a: i });
+        a = null;
+    """)?
+    p33_minor_gc(mut vm)
+    let ext0: u64 = vm.gc_ext_res_slabs_reset
+
+    // Allocate 256 dead objects mixing spills (>6 props), Object.create proto marks, Error custom charges,
+    // deleted-property owned shapes, and suspended generators — all dying together in full slabs!
+    let _ = vm.eval("ext_slab.js", """
+        function* gen(k) { yield k; yield k + 1; }
+        for (let i = 0; i < 256; i++) {
+            const r = i % 5;
+            if (r === 0) {
+                const sp = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: i };
+                if (sp.p7 < 0) globalThis._never = sp;
+            } else if (r === 1) {
+                const proto = { m: i };
+                const child = Object.create(proto);
+                if (child.m < 0) globalThis._never = child;
+            } else if (r === 2) {
+                const err = new Error("boom_" + i);
+                if (err.message.length < 0) globalThis._never = err;
+            } else if (r === 3) {
+                const own = { a: 1, b: 2, c: 3 };
+                delete own.b;
+                own["k" + i] = i;
+                if (own.a < 0) globalThis._never = own;
+            } else {
+                const g = gen(i);
+                g.next();
+                if (i < 0) globalThis._never = g;
+            }
+        }
+    """)?
+    let epoch_before: u32 = vm.proto_epoch
+    p33_minor_gc(mut vm)
+
+    // External-resource slabs MUST have executed full teardown (proto epoch bumped, spills/shapes/charges freed).
+    assert vm.gc_ext_res_slabs_reset > ext0
+    assert vm.proto_epoch != epoch_before
+    assert vm.memory_used == vm.count_memory()
+    assert gc_check(mut vm) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Sparse-survivor fragmentation resistance + Vm.swap with active micro-slabs
+// ---------------------------------------------------------------------------
+
+test "p3-3: sparse-survivor slabs reuse dead cells without growth and Vm.swap preserves slab state" {
+    let vm: Vm = Vm.new()
+    vm.gc_collect()
+
+    // Create 32 slabs with 1 survivor per slab (worst-case 1/64 sparse survival).
+    let _ = vm.eval("sparse.js", """
+        globalThis.anchors = [];
+        for (let i = 0; i < 2048; i++) {
+            const o = { id: i };
+            if (i % 64 === 0) anchors.push(o);
+        }
+    """)?
+    p33_minor_gc(mut vm)
+    let objs_after_seed: u64 = vm.objects.len()
+    assert gc_check(mut vm) == 0u64
+
+    // Churn 30K short-lived objects in batches; partial-slab bitmask reuse MUST keep `objects.len()` bounded!
+    for _ in 0u64..15u64 {
+        let _ = vm.eval("sparse_churn.js", """
+            let sum = 0;
+            for (let i = 0; i < 2000; i++) {
+                const t = { x: i, y: i + 1 };
+                sum += t.x + t.y;
+            }
+            sum;
+        """)?
+        p33_minor_gc(mut vm)
+    }
+    assert vm.gc_partial_slab_reuses > 0u64
+    assert vm.objects.len() < objs_after_seed + 6000u64
+    assert vm.val_to_str(vm.eval("anchors_ok.js", "anchors.map((a) => a.id).slice(0, 4).join(',')")?) == "0,64,128,192"
+    assert gc_check(mut vm) == 0u64
+
+    // Swap with a second VM that has its own active micro-slabs and small-array pools.
+    let other: Vm = Vm.new()
+    let _ = other.eval("other.js", """
+        globalThis.tag = "other";
+        let s = 0;
+        for (let i = 0; i < 10000; i++) {
+            const a = [i, i + 1, i + 2];
+            s += a[0];
+        }
+        s;
+    """)?
+    Vm.swap(mut vm, mut other)
+    assert gc_check(mut vm) == 0u64 && vm.memory_used == vm.count_memory()
+    assert gc_check(mut other) == 0u64 && other.memory_used == other.count_memory()
+    assert other.val_to_str(other.eval("check_swapped.js", "String(anchors.length)")?) == "32"
+    assert vm.val_to_str(vm.eval("check_other.js", "tag")?) == "other"
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: High-churn small `JsArray` (`<= 16` elems) pooling + `--gc-stress` + tight `--max-mem`
+// ---------------------------------------------------------------------------
+
+test "p3-3: high-churn small arrays (<= 16 elems) pool buffers across minor/full GC, gc-stress, and tight max-mem" {
+    // 1. Normal mode: 56K+ small arrays of sizes 0..16 (literals + push growth up to 16).
+    let vm: Vm = Vm.new()
+    vm.gc_collect()
+    let allocs0: u64 = vm.gc_small_arr_allocs
+    let reuses0: u64 = vm.gc_small_arr_reuses
+
+    let sum_v: u64 = vm.eval("small_arrs.js", """
+        (() => {
+            let total = 0;
+            for (let i = 0; i < 8000; i++) {
+                const a0 = [];
+                const a2 = [i, i + 1];
+                const a4 = [1, 2, 3, i];
+                const a8 = [1, 2, 3, 4, 5, 6, 7, i];
+                const a12 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, i];
+                const a16 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, i];
+                const g = [];
+                for (let k = 0; k < 16; k++) g.push(k);
+                total += a0.length + a2[1] + a4[3] + a8[7] + a12[11] + a16[15] + g[15];
+            }
+            return total;
+        })();
+    """)?
+    assert val_to_f64(sum_v) > 0.0
+    assert vm.gc_small_arr_allocs > allocs0 + 50_000u64
+    assert vm.gc_small_arr_reuses > reuses0 + 25_000u64
+    assert vm.memory_used == vm.count_memory()
+    assert gc_check(mut vm) == 0u64
+
+    // Full GC must compact idle pools cleanly and preserve storage_kind == ARR_STORAGE_VEC.
+    let live_a: u64 = vm.eval("live_arr.js", "globalThis.LA = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]; LA")?
+    assert is_arr(live_a) && vm.arrays[as_id(live_a).to_u64()].storage_kind == ARR_STORAGE_VEC
+    vm.gc_collect()
+    assert vm.val_to_str(vm.eval("la_chk.js", "LA.join(',')")?) == "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16"
+    assert vm.memory_used == vm.count_memory()
+    assert gc_check(mut vm) == 0u64
+
+    // 2. Tight `--max-mem` (1 MiB) confinement with high small-array churn.
+    let tight: Vm = Vm.new()
+    tight.memory_limit = 1_048_576u64
+    let tv: u64 = tight.eval("tight_arrs.js", """
+        (() => {
+            let s = 0;
+            for (let i = 0; i < 6000; i++) {
+                const a = [i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7];
+                const b = [i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7, 8, 9, 10, 11, 12, 13, 14, 15];
+                s += a[7] + b[15];
+            }
+            return s;
+        })();
+    """)?
+    assert val_to_f64(tv) > 0.0
+    assert tight.memory_used <= tight.memory_limit
+    assert tight.memory_used == tight.count_memory()
+    assert gc_check(mut tight) == 0u64
+
+    // Confirm genuine OOM still fails cleanly with `MemoryLimitExceeded` under tight limit.
+    let oom_r: Result<u64, JsError> = try tight.eval("oom_arrs.js", """
+        const hold = [];
+        for (let i = 0; i < 50000; i++) hold.push([i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7]);
+        hold.length;
+    """)
+    assert oom_r is .Err(JsError.MemoryLimitExceeded { .. })
+    tight.gc_collect()
+    assert tight.memory_used == tight.count_memory()
+    assert gc_check(mut tight) == 0u64
+
+    // 3. `--gc-stress` with small-array churn.
+    let stress: Vm = Vm.new()
+    stress.stress_gc()
+    let sv: u64 = stress.eval("stress_arrs.js", """
+        (() => {
+            let s = 0;
+            for (let i = 0; i < 200; i++) {
+                const a = [i, i + 1, i + 2, i + 3];
+                const b = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, i];
+                s += a[3] + b[15];
+            }
+            return s;
+        })();
+    """)?
+    assert val_to_f64(sv) == 40400.0
+    assert stress.memory_used == stress.count_memory()
+    assert gc_check(mut stress) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: `ProtoFeedback` shape & key pinning across full GC with shape churn
+// ---------------------------------------------------------------------------
+
+test "p3-3: ProtoFeedback pins referenced shapes and keys across full GC and unpins when proto dies" {
+    let vm: Vm = Vm.new()
+    let _ = vm.eval("fb_setup.js", """
+        globalThis.dispatch = function dispatch(o) {
+            const lit = { litA: 1, litB: 2 };
+            return o.work() + o.val + lit.litA;
+        };
+        globalThis.runOnce = function runOnce() {
+            const a = { p33Alpha: 1, val: 10, work() { return this.p33Alpha + 1; } };
+            const b = { p33Beta: 2, val: 20, work() { return this.p33Beta + 2; } };
+            const c = { p33Gamma: 3, val: 30, work() { return this.p33Gamma + 3; } };
+            return dispatch(a) + dispatch(b) + dispatch(c);
+        };
+    """)?
+
+    // Activate `ProtoFeedback` on `dispatch` BEFORE running so `call_stats` records `recv_shape`s!
+    let disp_v: u64 = vm.eval("get_disp.js", "dispatch")?
+    assert is_fn(disp_v) && !is_native_fn(disp_v)
+    let disp_pid: u64 = vm.closures[as_id(disp_v).to_u64()].proto_id.to_u64()
+    assert vm.ensure_proto_feedback(disp_pid)
+
+    let r1: u64 = vm.eval("warm_fb.js", "runOnce()")?
+    assert val_to_f64(r1) == 75.0
+
+    // Locate the `o.work()` method call site inside `dispatch`'s `ProtoFeedback` and extract its 3 `recv_shape`s.
+    let call_pc: u64 = std.u64.MAX
+    for si in 0u64..vm.proto_feedback[disp_pid].sites.len() {
+        let s: FeedbackSite = vm.proto_feedback[disp_pid].sites[si]
+        if s.kind == FB_KIND_METHOD {
+            call_pc = s.pc.to_u64()
+            break
+        }
+    }
+    assert call_pc != std.u64.MAX
+    let rmap_before: Vec<ReceiverFeedback> = vm.feedback_receiver_map(disp_pid, call_pc)
+    assert rmap_before.len() == 3u64
+    let pinned_shapes: Vec<u32> = []
+    for rf in rmap_before {
+        assert vm.feedback_shape_is_live(rf.recv_shape)
+        pinned_shapes.push(rf.recv_shape)
+    }
+
+    // Record a dynamic builtin method key (`NAT_METHOD_BASE + sid`) onto a feedback site too,
+    // to verify `find_names` pins feedback-referenced interned string keys across full GC.
+    let key_sid: u32 = vm.intern_checked("p33PinnedFeedbackKey")?
+    assert !vm.str_meta[key_sid.to_u64()].is_key()
+    vm.feedback_record_builtin_call(disp_pid, call_pc, NAT_METHOD_BASE + key_sid, pinned_shapes[0u64])
+
+    // All instances of `a`, `b`, `c` are ALREADY unreachable! Run full GC + aggressive shape/name churn!
+    vm.gc_collect()
+    assert gc_check(mut vm) == 0u64
+
+    // Create 400 unrelated brand-new shapes and strings to aggressively stress shape/string recycling.
+    let _ = vm.eval("shape_churn.js", """
+        globalThis._noise = [];
+        for (let i = 0; i < 400; i++) {
+            const o = {};
+            o["noiseA_" + i] = i;
+            o["noiseB_" + i] = i + 1;
+            _noise.push(o);
+        }
+        _noise = null;
+    """)?
+    vm.gc_collect()
+    assert gc_check(mut vm) == 0u64
+
+    // EVERY shape pinned by live `dispatch`'s `ProtoFeedback` MUST still be alive, NOT freed, and NOT recycled!
+    for sh in pinned_shapes {
+        assert !vm.free_shapes.contains(sh)
+        assert vm.feedback_shape_is_live(sh)
+        assert vm.shapes[sh.to_u64()].owner == NO_PID
+        assert vm.shapes[sh.to_u64()].keys.len() == 3u64
+    }
+    // The interned key referenced by `ProtoFeedback` MUST remain alive and permanent (`!is_key`)!
+    assert vm.str_meta[key_sid.to_u64()].alive
+    assert vm.str_is_interned[key_sid.to_u64()]
+    assert !vm.str_meta[key_sid.to_u64()].is_key()
+
+    let rmap_after: Vec<ReceiverFeedback> = vm.feedback_receiver_map(disp_pid, call_pc)
+    // 3 original JS method ways + 1 recorded builtin method way = 4 pinned receiver ways!
+    assert rmap_after.len() == 4u64
+    for rf in rmap_before {
+        let found: bool = for after in rmap_after {
+            if after.recv_shape == rf.recv_shape && after.target_pid == rf.target_pid && after.builtin_id == NO_PID {
+                break true
+            }
+        } else { false }
+        assert found
+    }
+    let found_bi: bool = for after in rmap_after {
+        if after.recv_shape == pinned_shapes[0u64] && after.builtin_id == NAT_METHOD_BASE + key_sid {
+            break true
+        }
+    } else { false }
+    assert found_bi
+    assert vm.memory_used == vm.count_memory()
+    assert gc_check(mut vm) == 0u64
+
+    // Now drop `dispatch` and `runOnce` and run full GC: `dispatch`'s proto dies, feedback resets,
+    // and the previously pinned shapes are cleanly unpinned & collected!
+    let _ = vm.eval("drop_disp.js", "delete globalThis.dispatch; delete globalThis.runOnce;")?
+    vm.gc_collect()
+    assert vm.protos[disp_pid].code.is_empty()
+    for sh in pinned_shapes {
+        assert is_free_place(vm.shapes[sh.to_u64()])
+    }
+    assert vm.memory_used == vm.count_memory()
+    assert gc_check(mut vm) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: BJSS snapshot save/restore round-trip with active micro-slabs
+// ---------------------------------------------------------------------------
+
+test "p3-3: BJSS snapshot round-trip with active micro-slabs preserves heap and resumes slab resets" {
+    let vm: Vm = Vm.new()
+    // Build a live state + active `free_obj_slabs`, `partial_obj_slabs`, and active bump lease WITHOUT `gc_collect()`.
+    let _ = vm.eval("snap_live.js", """
+        globalThis.state = { items: [], arrs: [] };
+        for (let i = 0; i < 40000; i++) {
+            const o = { idx: i, doubled: i * 2 };
+            if (i % 500 === 0) state.items.push(o);
+            if (i % 500 === 1) state.arrs.push([i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7]);
+        }
+    """)?
+    vm.gc_held.clear()
+    vm.gc_held_at = 0u64
+    vm.gc_step()
+    // Allocate a few more objects so an active bump lease is open right when taking the view snapshot!
+    let _ = vm.eval("open_lease.js", "state.extra = { hello: 'microslab', n: 99 };")?
+    assert vm.gc_zero_surv_slabs_reset > 0u64
+    assert gc_check(mut vm) == 0u64
+
+    // 1. Live view snapshot taken directly while micro-slabs & bump lease are active.
+    let view_bytes: Vec<u8> = vm_to_bytes_view(vm, NO_PID)?
+    let (vm2, _): (Vm, u32) = vm_from_bytes_with_key(view_bytes.view_of(), vm.sip_key)?
+    assert gc_check(mut vm2) == 0u64
+    assert vm2.memory_used == vm2.count_memory()
+
+    // Verify all live objects & small arrays survived restore byte-for-byte.
+    let chk: u64 = vm2.eval("snap_verify.js", """
+        [
+            state.items.length,
+            state.items[0].idx,
+            state.items[79].doubled,
+            state.arrs.length,
+            state.arrs[0].join(","),
+            state.extra.hello,
+            state.extra.n,
+        ].join("|");
+    """)?
+    assert vm2.val_to_str(chk) == "80|0|79000|80|1,2,3,4,5,6,7,8|microslab|99"
+
+    // 2. Continue churning 50K short-lived objects on the restored VM and confirm micro-slabs engage cleanly!
+    let post: u64 = vm2.eval("post_restore_churn.js", """
+        (() => {
+            let s = 0;
+            for (let i = 0; i < 50000; i++) {
+                const o = { a: i, b: i + 2 };
+                const a = [i, i + 1, i + 2, i + 3];
+                s += (o.b - o.a) + (a[3] - a[0]);
+            }
+            return s;
+        })();
+    """)?
+    assert val_to_f64(post) == 250000.0
+    vm2.gc_held.clear()
+    vm2.gc_held_at = 0u64
+    vm2.gc_step()
+    assert vm2.gc_zero_surv_slabs_reset > 0u64
+    assert vm2.gc_small_arr_reuses > 0u64
+    assert vm2.memory_used == vm2.count_memory()
+    assert gc_check(mut vm2) == 0u64
+}

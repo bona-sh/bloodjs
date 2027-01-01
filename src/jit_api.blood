@@ -1410,9 +1410,12 @@ priv fn fill_tdz(mut to: Vec<u64>, n: u64) {
 pub fn Vm.jit_recycled(mut vm: Vm, kind: u8, of: u32, n: u64, mut buf: Vec<u32>, first: u64, end: u64) -> u64 {
     if first >= end || (kind != SPARE_OBJ && kind != SPARE_ARR && kind != SPARE_ARR_HOLEY && kind != SPARE_NEW && kind != SPARE_FUN) { return first }
     let arr: bool = kind == SPARE_ARR || kind == SPARE_ARR_HOLEY
+    let leased_ex: u64 = if !arr && kind != SPARE_FUN && vm.nursery_bump_oid < vm.objects.len() {
+        std.num.min(vm.nursery_bump_end, vm.objects.len()) - vm.nursery_bump_oid
+    } else { 0u64 }
     let free: u64 = if arr { vm.free_arrays.len() }
         else if kind == SPARE_FUN { vm.free_closures.len() }
-        else { vm.free_objects.len() }
+        else { vm.free_objects.len() + vm.partial_free_cells + vm.free_obj_slabs.len() * NURSERY_SLAB_CELLS + leased_ex }
     let cost: u64 = spare_cost(kind, n)
     if free == 0u64 || !vm.has_room(cost) { return first }
     let k: u64 = std.num.min(std.num.min(end - first, free), vm.gc_next - vm.allocs_since_gc)
@@ -1424,12 +1427,23 @@ pub fn Vm.jit_recycled(mut vm: Vm, kind: u8, of: u32, n: u64, mut buf: Vec<u32>,
     vm.gc_young.reserve(k)
     if arr {
         let cap: u64 = std.num.max(n, std.num.max(4u64, of.to_u64()))
+        let is_small: bool = cap <= ARR_SMALL_MAX
+        if is_small { vm.gc_small_arr_allocs += k }
         let holey: bool = kind == SPARE_ARR_HOLEY
         for i in 0u64..k {
             let id: u32 = vm.free_arrays[free - 1u64 - i]
             let a: u64 = id.to_u64()
             let had: u64 = renew_arr(mut vm.arrays[a], cost)
-            if had < cap && cap <= 4096u64 { if fits_small(cap) { fit_elements(mut vm, a, cap) } else { arr_grow(mut vm, a, cap) } }
+            if had >= cap {
+                if is_small { vm.gc_small_arr_reuses += 1u64 }
+            } else if cap <= ARR_SMALL_MAX {
+                let (nb, reused) = take_small_arr_buf(mut vm, cap)
+                if reused { vm.gc_small_arr_reuses += 1u64 }
+                let old: Vec<u64> = std.mem.replace(mut vm.arrays[a].elems, move nb)
+                if old.cap() >= 4u64 { keep_small_arr_buf(mut vm, move old) }
+            } else if cap <= 4096u64 {
+                arr_grow(mut vm, a, cap)
+            }
             if holey {
                 fill_tdz(mut vm.arrays[a].elems, n)
                 if n > 0u64 { vm.arrays[a].elems_kind = EK_HOLEY }
@@ -1456,20 +1470,105 @@ pub fn Vm.jit_recycled(mut vm: Vm, kind: u8, of: u32, n: u64, mut buf: Vec<u32>,
         vm.free_closures.truncate(free - k)
     } else {
         let (shape, proto, count) = if kind == SPARE_OBJ { (of, NO_PID, n) } else { (0u32, of, 0u64) }
-        let objs: Vec<JsObject> = std.mem.take(mut vm.objects)
-        let young: Vec<u64> = std.mem.take(mut vm.gc_young)
-        let free_ids: [u32] = vm.free_objects.view_of()
-        let dst: [u32] = buf.items.slice_mut(first, first + k)
-        for i in 0u64..k {
-            let id: u32 = free_ids[free - 1u64 - i]
-            let o: u64 = id.to_u64()
-            renew_obj(mut objs[o], shape, count)
-            objs[o].proto = proto
-            let _ = young.try_push(val_obj(id))
-            dst[i] = id
+        let filled: u64 = 0u64
+        // 1. Drain legacy `free_objects` LIFO (preserves full-GC/direct-free slot reuse order).
+        let fl_take: u64 = std.num.min(k - filled, vm.free_objects.len())
+        if fl_take > 0u64 {
+            let fl_len: u64 = vm.free_objects.len()
+            for i in 0u64..fl_take {
+                let id: u32 = vm.free_objects[fl_len - 1u64 - i]
+                let o: u64 = id.to_u64()
+                bm_clear(mut vm.slab_fl_mask, o)
+                queue_nursery_slab(mut vm, o >> NURSERY_SLAB_SHIFT)
+                renew_obj(mut vm.objects[o], shape, count)
+                vm.objects[o].proto = proto
+                let _ = vm.gc_young.try_push(val_obj(id))
+                buf[first + filled + i] = id
+            }
+            vm.free_objects.truncate(fl_len - fl_take)
+            filled += fl_take
         }
-        vm.objects = move objs
-        vm.gc_young = move young
+        // 2. Reuse dead cells inside partial-survivor micro-slabs via bitmask.
+        while filled < k && !vm.partial_obj_slabs.is_empty() {
+            let last: u64 = vm.partial_obj_slabs.len() - 1u64
+            let s: u64 = vm.partial_obj_slabs[last].to_u64()
+            let mask: u64 = if s < vm.slab_free_mask.len() { vm.slab_free_mask[s] } else { 0u64 }
+            if mask == 0u64 {
+                vm.partial_obj_slabs.truncate(last)
+                bm_clear(mut vm.partial_slab_queued, s)
+                continue
+            }
+            queue_nursery_slab(mut vm, s)
+            let lo: u64 = s << NURSERY_SLAB_SHIFT
+            while filled < k && mask != 0u64 {
+                let tz: u64 = std.u64.trailing_zeros(mask)
+                mask = mask & (mask - 1u64)
+                let o: u64 = lo + tz
+                let id: u32 = o.to_u32()
+                renew_obj(mut vm.objects[o], shape, count)
+                vm.objects[o].proto = proto
+                let _ = vm.gc_young.try_push(val_obj(id))
+                buf[first + filled] = id
+                filled += 1u64
+                if vm.partial_free_cells > 0u64 { vm.partial_free_cells -= 1u64 }
+                vm.gc_partial_slab_reuses += 1u64
+            }
+            vm.slab_free_mask[s] = mask
+            if mask == 0u64 {
+                vm.partial_obj_slabs.truncate(last)
+                bm_clear(mut vm.partial_slab_queued, s)
+            }
+        }
+        // 3. Consume any active recycled-slab bump lease inside `0..vm.objects.len()`.
+        if filled < k && vm.nursery_bump_oid < vm.objects.len() {
+            let cur_hi: u64 = std.num.min(vm.nursery_bump_end, vm.objects.len())
+            let take: u64 = std.num.min(k - filled, cur_hi - vm.nursery_bump_oid)
+            let base: u64 = vm.nursery_bump_oid
+            vm.nursery_bump_oid = base + take
+            if vm.nursery_bump_oid >= vm.nursery_bump_end {
+                vm.nursery_bump_oid = 0u64
+                vm.nursery_bump_end = 0u64
+            }
+            for i in 0u64..take {
+                let o: u64 = base + i
+                let id: u32 = o.to_u32()
+                renew_obj(mut vm.objects[o], shape, count)
+                vm.objects[o].proto = proto
+                let _ = vm.gc_young.try_push(val_obj(id))
+                buf[first + filled + i] = id
+            }
+            filled += take
+        }
+        // 4. Bulk-lease whole recycled 4 KiB (64-cell) micro-slabs straight from `free_obj_slabs`!
+        while filled < k && !vm.free_obj_slabs.is_empty() {
+            let last: u64 = vm.free_obj_slabs.len() - 1u64
+            let s: u64 = vm.free_obj_slabs[last].to_u64()
+            vm.free_obj_slabs.truncate(last)
+            bm_clear(mut vm.free_slab_queued, s)
+            queue_nursery_slab(mut vm, s)
+            vm.gc_slab_leases_reused += 1u64
+            let lo: u64 = s << NURSERY_SLAB_SHIFT
+            let take: u64 = std.num.min(k - filled, NURSERY_SLAB_CELLS)
+            for i in 0u64..take {
+                let o: u64 = lo + i
+                let id: u32 = o.to_u32()
+                renew_obj(mut vm.objects[o], shape, count)
+                vm.objects[o].proto = proto
+                let _ = vm.gc_young.try_push(val_obj(id))
+                buf[first + filled + i] = id
+            }
+            filled += take
+            if take < NURSERY_SLAB_CELLS {
+                // Close any empty tail lease before retaining the unused slice of this recycled slab.
+                if vm.nursery_bump_oid >= vm.objects.len() {
+                    vm.nursery_bump_oid = lo + take
+                    vm.nursery_bump_end = lo + NURSERY_SLAB_CELLS
+                } else {
+                    let rem_mask: u64 = std.u64.mask_below(NURSERY_SLAB_CELLS - take) << take
+                    slab_add_free_bits(mut vm, s, rem_mask)
+                }
+            }
+        }
         let hint: u64 = if kind == SPARE_OBJ && n <= OBJ_INLINE { predicted_spill_room(vm, of, n) } else { 0u64 }
         let predict: bool = hint != 0u64
         if n > OBJ_INLINE || predict {
@@ -1501,6 +1600,7 @@ pub fn Vm.jit_recycled(mut vm: Vm, kind: u8, of: u32, n: u64, mut buf: Vec<u32>,
                 vm.spills = move spills
                 vm.spill_values = move svals
                 vm.free_spills.truncate(fsp - k)
+                for i in 0u64..k { slab_mark_ext_res(mut vm, buf[first + i].to_u64()) }
                 if has_slow {
                     for i in 0u64..k {
                         let o: u64 = buf[first + i].to_u64()
@@ -1518,7 +1618,6 @@ pub fn Vm.jit_recycled(mut vm: Vm, kind: u8, of: u32, n: u64, mut buf: Vec<u32>,
                 }
             }
         }
-        vm.free_objects.truncate(free - k)
     }
     first + k
 }
@@ -1538,6 +1637,8 @@ pub fn Vm.jit_bump_fill(mut vm: Vm, kind: u8, of: u32, n: u64, mut buf: Vec<u32>
     if k == 0u64 { return first }
     if is_arr {
         let cap: u64 = std.num.min(std.num.max(n, std.num.max(4u64, of.to_u64())), 4096u64)
+        let is_small: bool = cap <= ARR_SMALL_MAX
+        if is_small { vm.gc_small_arr_allocs += k }
         let holey: bool = kind == SPARE_ARR_HOLEY
         let ek: u8 = if holey { if n > 0u64 { EK_HOLEY } else { EK_PACKED_SMI } } else { EK_PACKED_ANY }
         let fill_v: u64 = if holey { VAL_TDZ } else { VAL_UNDEFINED }
@@ -1549,16 +1650,15 @@ pub fn Vm.jit_bump_fill(mut vm: Vm, kind: u8, of: u32, n: u64, mut buf: Vec<u32>
         let base: u64 = vm.arrays.len()
         for i in 0u64..k {
             let id: u32 = (base + i).to_u32()
-            let elems: Vec<u64> = if cap > 7u64 {
+            let elems: Vec<u64> = if is_small {
+                let (nb, reused) = take_small_arr_buf(mut vm, cap)
+                if reused { vm.gc_small_arr_reuses += 1u64 }
+                move nb
+            } else {
                 let b: Vec<u64> = []
-                if fits_small(cap) {
-                    let e: u64 = if cap <= 8u64 { SPARE_SIZES } else { SPARE_SIZES + 1u64 }
-                    if vm.spare_bufs[e].len() > 0u64 {
-                        if (try vm.spare_bufs[e].pop()) is .Ok(taken) { b = move taken } else { b = Vec.with_capacity(cap) }
-                    } else { b = Vec.with_capacity(cap) }
-                } else { vm.grow(mut b, cap) }
+                vm.grow(mut b, cap)
                 move b
-            } else { Vec.with_capacity(cap) }
+            }
             for _ in 0u64..n { elems.push(fill_v) }
             vm.arrays.push(JsArray {
                 elems: move elems,
@@ -1575,6 +1675,7 @@ pub fn Vm.jit_bump_fill(mut vm: Vm, kind: u8, of: u32, n: u64, mut buf: Vec<u32>
         vm.sync_card_bitmaps()
         return first + k
     }
+    close_nursery_lease(mut vm)
     vm.reserve_objects(k)
     vm.gc_young.reserve(k)
     vm.memory_used += k * cost
@@ -1597,6 +1698,9 @@ pub fn Vm.jit_bump_fill(mut vm: Vm, kind: u8, of: u32, n: u64, mut buf: Vec<u32>
     }
     vm.objects = move objs
     vm.gc_young = move young
+    let s0: u64 = base >> NURSERY_SLAB_SHIFT
+    let s1: u64 = (base + k - 1u64) >> NURSERY_SLAB_SHIFT
+    for s in s0..=s1 { queue_nursery_slab(mut vm, s) }
     vm.sync_card_bitmaps()
     let hint: u64 = if kind == SPARE_OBJ { predicted_spill_room(vm, of, n) } else { 0u64 }
     if hint != 0u64 {
@@ -1726,7 +1830,12 @@ priv const ASK_NEW: u64 = 512u64
 /// Have room for what questions make, before addresses are taken.
 pub fn Vm.jit_reserve(mut vm: Vm) {
     if vm.free_arrays.len() < ASK_NEW && vm.arrays.cap() < vm.arrays.len() + ASK_NEW { vm.arrays.reserve(vm.arrays.len() / 2u64 + 8u64 * ASK_NEW) }
-    if vm.free_objects.len() < ASK_NEW && vm.objects.cap() < vm.objects.len() + ASK_NEW { vm.reserve_objects(vm.objects.len() / 2u64 + 8u64 * ASK_NEW) }
+    let obj_len: u64 = vm.objects.len()
+    let leased_ex: u64 = if vm.nursery_bump_oid < obj_len {
+        std.num.min(vm.nursery_bump_end, obj_len) - vm.nursery_bump_oid
+    } else { 0u64 }
+    let avail_objs: u64 = vm.free_objects.len() + vm.free_obj_slabs.len() * NURSERY_SLAB_CELLS + vm.partial_free_cells + leased_ex
+    if avail_objs < ASK_NEW && vm.objects.cap() < obj_len + ASK_NEW { vm.reserve_objects(obj_len / 2u64 + 8u64 * ASK_NEW) }
     if vm.free_spills.len() < ASK_NEW && vm.spills.cap() < vm.spills.len() + ASK_NEW {
         let want: u64 = vm.spills.len() / 2u64 + 8u64 * ASK_NEW
         vm.spills.reserve(want)
