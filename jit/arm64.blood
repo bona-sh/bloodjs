@@ -3,12 +3,17 @@ namespace bloodjs_jit
 // Pure-Blood ARM64 + NEON (ASIMD) machine-code assembler for BloodJS JIT.
 // Encodes little-endian 32-bit AArch64 instructions directly into a `Vec<u32>`.
 
-// Condition codes for b.cond / csel / fcsel
+// Condition codes for b.cond / csel / cset / fcsel
 pub const COND_EQ: u32 = 0u32
 pub const COND_NE: u32 = 1u32
 pub const COND_HS: u32 = 2u32
 pub const COND_LO: u32 = 3u32
+pub const COND_MI: u32 = 4u32
+pub const COND_PL: u32 = 5u32
+pub const COND_VS: u32 = 6u32
+pub const COND_VC: u32 = 7u32
 pub const COND_HI: u32 = 8u32
+pub const COND_LS: u32 = 9u32
 pub const COND_GE: u32 = 10u32
 pub const COND_LT: u32 = 11u32
 pub const COND_GT: u32 = 12u32
@@ -22,9 +27,11 @@ pub const LR: u32 = 30u32
 
 @derive(Copy, Eq)
 priv enum FixupKind {
-    Branch26   // B / BL
-    Cond19     // B.cond / CBZ / CBNZ
-    Cond14     // TBZ / TBNZ
+    Branch26   // B / BL (+/- 128 MiB)
+    Cond19     // B.cond / CBZ / CBNZ (+/- 1 MiB; auto-relaxes to inverted + B)
+    Cond14     // TBZ / TBNZ (+/- 32 KiB; auto-relaxes to inverted + B)
+    Lit19      // LDR (literal) (+/- 1 MiB)
+    Adr21      // ADR (+/- 1 MiB)
 }
 
 @derive(Copy)
@@ -70,13 +77,13 @@ priv fn Arm64Asm.intern_lit128(mut a: Arm64Asm, w0: u32, w1: u32, w2: u32, w3: u
     lbl
 }
 
-/// Emit 16-byte-aligned PC-relative constant pool (call right after final `ret()` before `resolve_fixups()`).
+/// Emit 16-byte-aligned PC-relative constant pool (called automatically by `resolve_fixups()`).
 pub fn Arm64Asm.emit_literal_pool(mut a: Arm64Asm) {
     if a.lit128.is_empty() { return }
     while (a.code.len() & 3u64) != 0u64 {
         a.emit(0xD503_201Fu32) // NOP for 16-byte alignment
     }
-    let list: Vec<Lit128Entry> = a.lit128.clone()
+    let list: Vec<Lit128Entry> = std.mem.take(mut a.lit128)
     for e in list {
         a.bind(e.label_id)
         a.emit(e.w0)
@@ -93,7 +100,7 @@ pub fn Arm64Asm.ldr_d_f64(mut a: Arm64Asm, dd: u32, val: f64) {
     let lbl: u64 = a.intern_lit128(lo, hi, lo, hi)
     let idx: u64 = a.code.len()
     a.emit(0x5C00_0000u32 | (dd & 31u32))
-    a.fixups.push(BranchFixup { insn_idx: idx, label_id: lbl, kind: .Cond19 })
+    a.fixups.push(BranchFixup { insn_idx: idx, label_id: lbl, kind: .Lit19 })
 }
 
 /// The number twice.
@@ -110,7 +117,7 @@ pub fn Arm64Asm.ldr_q_f32x4(mut a: Arm64Asm, dd: u32, val: f32) {
     let lbl: u64 = a.intern_lit128(b, b, b, b)
     let idx: u64 = a.code.len()
     a.emit(0x9C00_0000u32 | (dd & 31u32))
-    a.fixups.push(BranchFixup { insn_idx: idx, label_id: lbl, kind: .Cond19 })
+    a.fixups.push(BranchFixup { insn_idx: idx, label_id: lbl, kind: .Lit19 })
 }
 
 pub fn Arm64Asm.emit(mut a: Arm64Asm, insn: u32) {
@@ -131,8 +138,125 @@ pub fn Arm64Asm.bind(mut a: Arm64Asm, label_id: u64) {
     a.labels[label_id] = a.code.len().to_i64()
 }
 
+/// Instruction index of `label_id` (updated across branch relaxation), or -1 if unbound.
+pub fn Arm64Asm.label_pos(a: Arm64Asm, label_id: u64) -> i64 {
+    a.labels[label_id]
+}
+
+priv fn invert_short_branch(cur: u32, kind: FixupKind) -> u32 {
+    match kind {
+        .Cond19 => {
+            if (cur & 0xFF00_0010u32) == 0x5400_0000u32 {
+                // B.cond: invert condition (flip bit 0) and skip next insn (+2 insns = +8 bytes)
+                let c: u32 = cur & 15u32
+                if c >= 14u32 { return 0xD503_201Fu32 } // AL/NV: NOP then B
+                return 0x5400_0040u32 | (c ^ 1u32)
+            }
+            // CBZ (0x34/0xB4) <-> CBNZ (0x35/0xB5): flip bit 24 and branch +2 insns
+            ((cur & 0xFF00_001Fu32) ^ 0x0100_0000u32) | 0x0000_0040u32
+        },
+        .Cond14 => {
+            // TBZ (0x36/0xB6) <-> TBNZ (0x37/0xB7): flip bit 24 and branch +2 insns
+            ((cur & 0xFFF8_001Fu32) ^ 0x0100_0000u32) | 0x0000_0040u32
+        },
+        _ => 0xD503_201Fu32,
+    }
+}
+
+/// Relax out-of-range conditional branches (`B.cond`, `CBZ`, `CBNZ`, `TBZ`, `TBNZ`) into a
+/// 2-instruction inverted short branch over an unconditional `B` (+/- 128 MiB). Runs to a
+/// fixed point so cascading distance increases never cause silent truncation or spurious failure.
+@overflow(wrap)
+priv fn Arm64Asm.relax_branches(mut a: Arm64Asm) fails { bloodjs.JsError } {
+    let n_fx: u64 = a.fixups.len()
+    if n_fx == 0u64 { return }
+    let needs_relax: bool = false
+    for fx in a.fixups {
+        if fx.kind == .Lit19 { continue }
+        let target: i64 = a.labels[fx.label_id]
+        if target < 0i64 {
+            fail bloodjs.js_compile_err("JIT: unbound ARM64 branch label")
+        }
+        let delta: i64 = target - fx.insn_idx.to_i64()
+        if fx.kind == .Cond19 && (delta < -262_144i64 || delta > 262_143i64) {
+            needs_relax = true
+        } else if fx.kind == .Cond14 && (delta < -8_192i64 || delta > 8_191i64) {
+            needs_relax = true
+        }
+    }
+    if !needs_relax { return }
+
+    let n_code: u64 = a.code.len()
+    let relaxed: Vec<bool> = std.Vec.filled(n_fx, false)
+    let prefix: Vec<i64> = std.Vec.filled(n_code + 1u64, 0i64)
+    let changed: bool = true
+    while changed {
+        changed = false
+        let added: i64 = 0i64
+        let fi: u64 = 0u64
+        for i in 0u64..n_code {
+            prefix[i] = added
+            while fi < n_fx && a.fixups[fi].insn_idx == i {
+                if relaxed[fi] { added += 1i64 }
+                fi += 1u64
+            }
+        }
+        prefix[n_code] = added
+
+        for j in 0u64..n_fx {
+            if relaxed[j] { continue }
+            let fx: BranchFixup = a.fixups[j]
+            if fx.kind != .Cond19 && fx.kind != .Cond14 { continue }
+            let target: i64 = a.labels[fx.label_id]
+            let src: i64 = fx.insn_idx.to_i64() + prefix[fx.insn_idx]
+            let dst: i64 = target + prefix[target.to_u64()]
+            let delta: i64 = dst - src
+            if fx.kind == .Cond19 && (delta < -262_144i64 || delta > 262_143i64) {
+                relaxed[j] = true
+                changed = true
+            } else if fx.kind == .Cond14 && (delta < -8_192i64 || delta > 8_191i64) {
+                relaxed[j] = true
+                changed = true
+            }
+        }
+    }
+
+    let total_added: u64 = prefix[n_code].to_u64()
+    for l in 0u64..a.labels.len() {
+        let pos: i64 = a.labels[l]
+        if pos >= 0i64 {
+            a.labels[l] = pos + prefix[pos.to_u64()]
+        }
+    }
+
+    let new_code: Vec<u32> = Vec.with_capacity(n_code + total_added)
+    let new_fixups: Vec<BranchFixup> = Vec.with_capacity(n_fx)
+    let fi: u64 = 0u64
+    for i in 0u64..n_code {
+        if fi < n_fx && a.fixups[fi].insn_idx == i {
+            let fx: BranchFixup = a.fixups[fi]
+            if relaxed[fi] {
+                new_code.push(invert_short_branch(a.code[i], fx.kind))
+                let b_idx: u64 = new_code.len()
+                new_code.push(0x1400_0000u32) // B target
+                new_fixups.push(BranchFixup { insn_idx: b_idx, label_id: fx.label_id, kind: .Branch26 })
+            } else {
+                let idx: u64 = new_code.len()
+                new_code.push(a.code[i])
+                new_fixups.push(BranchFixup { insn_idx: idx, label_id: fx.label_id, kind: fx.kind })
+            }
+            fi += 1u64
+        } else {
+            new_code.push(a.code[i])
+        }
+    }
+    a.code = move new_code
+    a.fixups = move new_fixups
+}
+
 @overflow(wrap)
 pub fn Arm64Asm.resolve_fixups(mut a: Arm64Asm) fails { bloodjs.JsError } {
+    a.relax_branches()?
     a.emit_literal_pool()
     for fx in a.fixups {
         let target: i64 = a.labels[fx.label_id]
@@ -163,8 +287,25 @@ pub fn Arm64Asm.resolve_fixups(mut a: Arm64Asm) fails { bloodjs.JsError } {
                 let imm14: u32 = (delta.to_u32() & 0x3FFFu32) << 5u32
                 a.code[fx.insn_idx] = (cur & 0xFFF8_001Fu32) | imm14
             },
+            .Lit19 => {
+                if delta < -262_144i64 || delta > 262_143i64 {
+                    fail bloodjs.js_compile_err("JIT: literal load out of range")
+                }
+                let imm19: u32 = (delta.to_u32() & 0x0007_FFFFu32) << 5u32
+                a.code[fx.insn_idx] = (cur & 0xFF00_001Fu32) | imm19
+            },
+            .Adr21 => {
+                if delta < -262_144i64 || delta > 262_143i64 {
+                    fail bloodjs.js_compile_err("JIT: adr21 out of range")
+                }
+                let byte_delta: u32 = (delta * 4i64).to_u32()
+                let immlo: u32 = (byte_delta & 3u32) << 29u32
+                let immhi: u32 = ((byte_delta >> 2u32) & 0x0007_FFFFu32) << 5u32
+                a.code[fx.insn_idx] = (cur & 0x9F00_001Fu32) | immlo | immhi
+            },
         }
     }
+    a.fixups.clear()
 }
 
 // ---------------------------------------------------------------------------
@@ -173,6 +314,20 @@ pub fn Arm64Asm.resolve_fixups(mut a: Arm64Asm) fails { bloodjs.JsError } {
 
 pub fn Arm64Asm.ret(mut a: Arm64Asm) {
     a.emit(0xD65F_03C0u32)
+}
+
+pub fn Arm64Asm.br(mut a: Arm64Asm, rn: u32) {
+    a.emit(0xD61F_0000u32 | ((rn & 31u32) << 5u32))
+}
+
+pub fn Arm64Asm.blr(mut a: Arm64Asm, rn: u32) {
+    a.emit(0xD63F_0000u32 | ((rn & 31u32) << 5u32))
+}
+
+pub fn Arm64Asm.adr(mut a: Arm64Asm, rd: u32, lbl: u64) {
+    let idx: u64 = a.code.len()
+    a.emit(0x1000_0000u32 | (rd & 31u32))
+    a.fixups.push(BranchFixup { insn_idx: idx, label_id: lbl, kind: .Adr21 })
 }
 
 pub fn Arm64Asm.b(mut a: Arm64Asm, label_id: u64) {
@@ -203,6 +358,29 @@ pub fn Arm64Asm.cbnz_x(mut a: Arm64Asm, rt: u32, label_id: u64) {
     let idx: u64 = a.code.len()
     a.emit(0xB500_0000u32 | (rt & 31u32))
     a.fixups.push(BranchFixup { insn_idx: idx, label_id, kind: .Cond19 })
+}
+
+/// Fixed 2-instruction conditional branch with +/- 128 MiB reach (`B.<inv> .+8; B label`).
+pub fn Arm64Asm.b_cond_far(mut a: Arm64Asm, cond: u32, label_id: u64) {
+    let c: u32 = cond & 15u32
+    if c >= 14u32 {
+        a.b(label_id)
+        return
+    }
+    a.emit(0x5400_0040u32 | (c ^ 1u32))
+    a.b(label_id)
+}
+
+/// Fixed 2-instruction CBZ with +/- 128 MiB reach (`CBNZ Xt, .+8; B label`).
+pub fn Arm64Asm.cbz_x_far(mut a: Arm64Asm, rt: u32, label_id: u64) {
+    a.emit(0xB500_0040u32 | (rt & 31u32))
+    a.b(label_id)
+}
+
+/// Fixed 2-instruction CBNZ with +/- 128 MiB reach (`CBZ Xt, .+8; B label`).
+pub fn Arm64Asm.cbnz_x_far(mut a: Arm64Asm, rt: u32, label_id: u64) {
+    a.emit(0xB400_0040u32 | (rt & 31u32))
+    a.b(label_id)
 }
 
 pub fn Arm64Asm.tbz(mut a: Arm64Asm, rt: u32, bit: u32, label_id: u64) {
@@ -339,6 +517,14 @@ pub fn Arm64Asm.sub_x_imm(mut a: Arm64Asm, rd: u32, rn: u32, imm12: u32) {
     a.emit(0xD100_0000u32 | ((imm12 & 0xFFFu32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
 }
 
+pub fn Arm64Asm.add_x_imm_lsl12(mut a: Arm64Asm, rd: u32, rn: u32, imm12: u32) {
+    a.emit(0x9140_0000u32 | ((imm12 & 0xFFFu32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+pub fn Arm64Asm.sub_x_imm_lsl12(mut a: Arm64Asm, rd: u32, rn: u32, imm12: u32) {
+    a.emit(0xD140_0000u32 | ((imm12 & 0xFFFu32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
 pub fn Arm64Asm.cmp_x_imm(mut a: Arm64Asm, rn: u32, imm12: u32) {
     a.emit(0xF100_001Fu32 | ((imm12 & 0xFFFu32) << 10u32) | ((rn & 31u32) << 5u32))
 }
@@ -353,6 +539,27 @@ pub fn Arm64Asm.add_x_lsl(mut a: Arm64Asm, rd: u32, rn: u32, rm: u32, shift: u32
 
 pub fn Arm64Asm.sub_x(mut a: Arm64Asm, rd: u32, rn: u32, rm: u32) {
     a.emit(0xCB00_0000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+pub fn Arm64Asm.adds_w(mut a: Arm64Asm, rd: u32, rn: u32, rm: u32) {
+    a.emit(0x2B00_0000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+pub fn Arm64Asm.subs_w(mut a: Arm64Asm, rd: u32, rn: u32, rm: u32) {
+    a.emit(0x6B00_0000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+/// 64-bit signed 32x32->64 multiply (`SMADDL Xd, Wn, Wm, XZR`).
+pub fn Arm64Asm.smull(mut a: Arm64Asm, rd: u32, rn: u32, rm: u32) {
+    a.emit(0x9B20_7C00u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+pub fn Arm64Asm.csel_x(mut a: Arm64Asm, rd: u32, rn: u32, rm: u32, cc: u32) {
+    a.emit(0x9A80_0000u32 | ((rm & 31u32) << 16u32) | ((cc & 15u32) << 12u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+pub fn Arm64Asm.cset_x(mut a: Arm64Asm, rd: u32, cc: u32) {
+    a.emit(0x9A9F_07E0u32 | (((cc & 15u32) ^ 1u32) << 12u32) | (rd & 31u32))
 }
 
 pub fn Arm64Asm.cmp_x(mut a: Arm64Asm, rn: u32, rm: u32) {
@@ -446,12 +653,118 @@ pub fn Arm64Asm.str_x_imm(mut a: Arm64Asm, rt: u32, rn: u32, byte_off: u32) {
     a.emit(0xF900_0000u32 | (((byte_off >> 3u32) & 0xFFFu32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32))
 }
 
+pub fn Arm64Asm.ldr_w_imm(mut a: Arm64Asm, rt: u32, rn: u32, byte_off: u32) {
+    a.emit(0xB940_0000u32 | (((byte_off >> 2u32) & 0xFFFu32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32))
+}
+
 pub fn Arm64Asm.str_w_imm(mut a: Arm64Asm, rt: u32, rn: u32, byte_off: u32) {
     a.emit(0xB900_0000u32 | (((byte_off >> 2u32) & 0xFFFu32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32))
 }
 
+pub fn Arm64Asm.ldrb_imm(mut a: Arm64Asm, rt: u32, rn: u32, byte_off: u32) {
+    a.emit(0x3940_0000u32 | ((byte_off & 0xFFFu32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32))
+}
+
+pub fn Arm64Asm.strb_imm(mut a: Arm64Asm, rt: u32, rn: u32, byte_off: u32) {
+    a.emit(0x3900_0000u32 | ((byte_off & 0xFFFu32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32))
+}
+
 pub fn Arm64Asm.ldr_q_imm(mut a: Arm64Asm, rt: u32, rn: u32, byte_off: u32) {
     a.emit(0x3DC0_0000u32 | (((byte_off >> 4u32) & 0xFFFu32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32))
+}
+
+priv fn Arm64Asm.mem_imm_scaled(mut a: Arm64Asm, load: bool, size: u32, rt: u32, rn: u32, byte_off: u32) {
+    match size {
+        1u32 => if load { a.ldrb_imm(rt, rn, byte_off) } else { a.strb_imm(rt, rn, byte_off) },
+        4u32 => if load { a.ldr_w_imm(rt, rn, byte_off) } else { a.str_w_imm(rt, rn, byte_off) },
+        _ => if load { a.ldr_x_imm(rt, rn, byte_off) } else { a.str_x_imm(rt, rn, byte_off) },
+    }
+}
+
+/// Safe arbitrary-offset load/store: uses a single scaled-immediate instruction when `off` fits in
+/// ARM64's unsigned 12-bit scaled range (and is aligned), LDUR/STUR for [-256, 255], a 2-3 insn
+/// ADD/SUB immediate sequence for |off| < 16 MiB, or `mov_imm64` + ADD for any 64-bit offset.
+@overflow(wrap)
+priv fn Arm64Asm.mem_off(mut a: Arm64Asm, load: bool, size: u32, rt: u32, rn: u32, off: i64, scratch: u32) {
+    let scale: i64 = size.to_i64()
+    if off >= 0i64 && (off & (scale - 1i64)) == 0i64 && off <= 4095i64 * scale {
+        a.mem_imm_scaled(load, size, rt, rn, off.to_u32())
+        return
+    }
+    if off >= -256i64 && off <= 255i64 {
+        let op: u32 = match size {
+            1u32 => if load { 0x3840_0000u32 } else { 0x3800_0000u32 },
+            4u32 => if load { 0xB840_0000u32 } else { 0xB800_0000u32 },
+            _ => if load { 0xF840_0000u32 } else { 0xF800_0000u32 },
+        }
+        let imm9: u32 = (off.to_u32() & 0x1FFu32) << 12u32
+        a.emit(op | imm9 | ((rn & 31u32) << 5u32) | (rt & 31u32))
+        return
+    }
+    if off >= 0i64 && (off & (scale - 1i64)) == 0i64 && off < 0x100_0000i64 {
+        let hi: u32 = (off >> 12i64).to_u32()
+        let lo: u32 = (off & 4095i64).to_u32()
+        a.add_x_imm_lsl12(scratch, rn, hi)
+        a.mem_imm_scaled(load, size, rt, scratch, lo)
+        return
+    }
+    if off >= 0i64 && off < 0x100_0000i64 {
+        let hi: u32 = (off >> 12i64).to_u32()
+        let lo: u32 = (off & 4095i64).to_u32()
+        if hi != 0u32 {
+            a.add_x_imm_lsl12(scratch, rn, hi)
+            if lo != 0u32 { a.add_x_imm(scratch, scratch, lo) }
+        } else {
+            a.add_x_imm(scratch, rn, lo)
+        }
+        a.mem_imm_scaled(load, size, rt, scratch, 0u32)
+        return
+    }
+    if off < 0i64 && off > -0x100_0000i64 {
+        let mag: i64 = -off
+        let hi: u32 = (mag >> 12i64).to_u32()
+        let lo: u32 = (mag & 4095i64).to_u32()
+        if hi != 0u32 {
+            a.sub_x_imm_lsl12(scratch, rn, hi)
+            if lo != 0u32 { a.sub_x_imm(scratch, scratch, lo) }
+        } else {
+            a.sub_x_imm(scratch, rn, lo)
+        }
+        a.mem_imm_scaled(load, size, rt, scratch, 0u32)
+        return
+    }
+    a.mov_imm64(scratch, off.to_u64())
+    if (rn & 31u32) == SP {
+        // Extended-register ADD (UXTX #0) reads Rn=31 as SP instead of XZR.
+        a.emit(0x8B20_6000u32 | ((scratch & 31u32) << 16u32) | (SP << 5u32) | (scratch & 31u32))
+    } else {
+        a.add_x(scratch, rn, scratch)
+    }
+    a.mem_imm_scaled(load, size, rt, scratch, 0u32)
+}
+
+pub fn Arm64Asm.ldr_x_off(mut a: Arm64Asm, rt: u32, rn: u32, off: i64, scratch: u32) {
+    a.mem_off(true, 8u32, rt, rn, off, scratch)
+}
+
+pub fn Arm64Asm.str_x_off(mut a: Arm64Asm, rt: u32, rn: u32, off: i64, scratch: u32) {
+    a.mem_off(false, 8u32, rt, rn, off, scratch)
+}
+
+pub fn Arm64Asm.ldr_w_off(mut a: Arm64Asm, rt: u32, rn: u32, off: i64, scratch: u32) {
+    a.mem_off(true, 4u32, rt, rn, off, scratch)
+}
+
+pub fn Arm64Asm.str_w_off(mut a: Arm64Asm, rt: u32, rn: u32, off: i64, scratch: u32) {
+    a.mem_off(false, 4u32, rt, rn, off, scratch)
+}
+
+pub fn Arm64Asm.ldrb_off(mut a: Arm64Asm, rt: u32, rn: u32, off: i64, scratch: u32) {
+    a.mem_off(true, 1u32, rt, rn, off, scratch)
+}
+
+pub fn Arm64Asm.strb_off(mut a: Arm64Asm, rt: u32, rn: u32, off: i64, scratch: u32) {
+    a.mem_off(false, 1u32, rt, rn, off, scratch)
 }
 
 // Register-indexed loads & stores
@@ -461,6 +774,18 @@ pub fn Arm64Asm.ldrb_reg(mut a: Arm64Asm, rt: u32, rn: u32, rm: u32) {
 
 pub fn Arm64Asm.strb_reg(mut a: Arm64Asm, rt: u32, rn: u32, rm: u32) {
     a.emit(0x3820_6800u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rt & 31u32))
+}
+
+pub fn Arm64Asm.ldr_x_reg_lsl3(mut a: Arm64Asm, rt: u32, rn: u32, rm: u32) {
+    a.emit(0xF860_7800u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rt & 31u32))
+}
+
+pub fn Arm64Asm.str_x_reg_lsl3(mut a: Arm64Asm, rt: u32, rn: u32, rm: u32) {
+    a.emit(0xF820_7800u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rt & 31u32))
+}
+
+pub fn Arm64Asm.ldr_w_reg_lsl2(mut a: Arm64Asm, rt: u32, rn: u32, rm: u32) {
+    a.emit(0xB860_7800u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rt & 31u32))
 }
 
 pub fn Arm64Asm.str_w_reg_lsl2(mut a: Arm64Asm, rt: u32, rn: u32, rm: u32) {
@@ -525,6 +850,54 @@ pub fn Arm64Asm.ldp_s_off(mut a: Arm64Asm, st: u32, st2: u32, rn: u32, byte_off:
 
 pub fn Arm64Asm.fmov_w_s(mut a: Arm64Asm, wd: u32, sn: u32) {
     a.emit(0x1E26_0000u32 | ((sn & 31u32) << 5u32) | (wd & 31u32))
+}
+
+pub fn Arm64Asm.fmov_x_d(mut a: Arm64Asm, rd: u32, vn: u32) {
+    a.emit(0x9E66_0000u32 | ((vn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+pub fn Arm64Asm.fmov_d_x(mut a: Arm64Asm, vd: u32, rn: u32) {
+    a.emit(0x9E67_0000u32 | ((rn & 31u32) << 5u32) | (vd & 31u32))
+}
+
+pub fn Arm64Asm.scvtf_d_w(mut a: Arm64Asm, vd: u32, rn: u32) {
+    a.emit(0x1E62_0000u32 | ((rn & 31u32) << 5u32) | (vd & 31u32))
+}
+
+pub fn Arm64Asm.fcvtzs_w_d(mut a: Arm64Asm, rd: u32, vn: u32) {
+    a.emit(0x1E78_0000u32 | ((vn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+pub fn Arm64Asm.fadd_d(mut a: Arm64Asm, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x1E60_2800u32 | ((vm & 31u32) << 16u32) | ((vn & 31u32) << 5u32) | (vd & 31u32))
+}
+
+pub fn Arm64Asm.fsub_d(mut a: Arm64Asm, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x1E60_3800u32 | ((vm & 31u32) << 16u32) | ((vn & 31u32) << 5u32) | (vd & 31u32))
+}
+
+pub fn Arm64Asm.fmul_d(mut a: Arm64Asm, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x1E60_0800u32 | ((vm & 31u32) << 16u32) | ((vn & 31u32) << 5u32) | (vd & 31u32))
+}
+
+pub fn Arm64Asm.fdiv_d(mut a: Arm64Asm, vd: u32, vn: u32, vm: u32) {
+    a.emit(0x1E60_1800u32 | ((vm & 31u32) << 16u32) | ((vn & 31u32) << 5u32) | (vd & 31u32))
+}
+
+pub fn Arm64Asm.fneg_d(mut a: Arm64Asm, vd: u32, vn: u32) {
+    a.emit(0x1E61_4000u32 | ((vn & 31u32) << 5u32) | (vd & 31u32))
+}
+
+pub fn Arm64Asm.fsqrt_d(mut a: Arm64Asm, vd: u32, vn: u32) {
+    a.emit(0x1E61_C000u32 | ((vn & 31u32) << 5u32) | (vd & 31u32))
+}
+
+pub fn Arm64Asm.fcmp_d(mut a: Arm64Asm, vn: u32, vm: u32) {
+    a.emit(0x1E60_2000u32 | ((vm & 31u32) << 16u32) | ((vn & 31u32) << 5u32))
+}
+
+pub fn Arm64Asm.fcsel_d(mut a: Arm64Asm, vd: u32, vn: u32, vm: u32, cc: u32) {
+    a.emit(0x1E60_0C00u32 | ((vm & 31u32) << 16u32) | ((cc & 15u32) << 12u32) | ((vn & 31u32) << 5u32) | (vd & 31u32))
 }
 
 // ---------------------------------------------------------------------------
