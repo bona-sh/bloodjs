@@ -839,6 +839,8 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_TA_MAP_TOP    0xFFFE0006ULL
 #define BJS_TA_SET_TOP    0xFFFE0007ULL
 #define BJS_TA_SYMBOL_TOP 0xFFFE000EULL
+#define BJS_OBJ_PROXY     14u
+#define BJS_OBJ_PROTO_HOLDER 21u
 #define BJS_OBJ_HOST_ALL  33u
 #define BJS_GC_DIRTY      3u
 
@@ -2251,6 +2253,9 @@ uint64_t bjs_jit_ctor_proto(uint64_t st_ptr, uint64_t fn_val) {
     for (unsigned links = 0; links < 16; ++links) {
         if (cur >= st[BJS_ST_OBJS_N]) return UINT32_MAX;
         uintptr_t base = (uintptr_t)st[BJS_ST_OBJS] + cur * st[BJS_ST_LAY_OBJ_SIZE];
+        uint8_t kind = *(const uint8_t *)(base + (intptr_t)st[BJS_ST_LAY_O_KIND]);
+        // A proxy or tagged prototype holder needs the VM's logical chain.
+        if (kind == BJS_OBJ_PROXY || kind == BJS_OBJ_PROTO_HOLDER) return UINT32_MAX;
         cur = *(const uint32_t *)(base + (intptr_t)st[BJS_ST_LAY_O_PROTO]);
         if (cur == UINT32_MAX) return (uint32_t)p;
     }
