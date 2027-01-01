@@ -1807,3 +1807,777 @@ pub fn inline_hir_fast(
     let ancestors: Vec<u32> = [f.proto_id]
     inline_hir_rec(mut f, vm, max_ops, max_depth, 0u32, ancestors, has_steps)?
 }
+
+// ============================================================================
+// P4-3 Peak Representation Selection & `Shape.field_reps` Specialization
+// ============================================================================
+
+/// Recorded compilation dependency on `(shape_id, slot, expected_rep, expected_rep_epoch)`.
+/// Validated against live `Vm` at install time (rejecting stale off-thread compiles) AND at
+/// runtime (invalidating active compiled units whenever `Shape.rep_epoch` bumps).
+@derive(Copy, Eq)
+pub struct HirFieldDep {
+    pub shape_id: u32
+    pub slot: u32
+    pub expected_rep: u8
+    pub expected_rep_epoch: u32
+}
+
+/// Validate every `HirFieldDep` against live `vm` shapes (returns `true` iff ALL deps still hold).
+pub fn validate_hir_field_deps(vm: bloodjs.Vm, deps: [HirFieldDep]) -> bool {
+    for d in deps {
+        if !vm.validate_field_rep_dep(d.shape_id, d.slot.to_u64(), d.expected_rep, d.expected_rep_epoch) {
+            return false
+        }
+    }
+    true
+}
+
+/// Immutable owned `(shape_id, slot) -> (field_rep, rep_epoch)` snapshot entry (VM-free).
+@derive(Copy, Eq)
+pub struct ShapeFieldRepEntry {
+    pub shape_id: u32
+    pub slot: u32
+    pub field_rep: u8
+    pub rep_epoch: u32
+}
+
+/// Read-only owned snapshot of live `Shape.field_reps` consumed by `optimize_hir_repr`.
+pub struct HirFieldRepView {
+    pub entries: Vec<ShapeFieldRepEntry>
+}
+
+pub fn HirFieldRepView.empty() -> HirFieldRepView {
+    HirFieldRepView { entries: [] }
+}
+
+/// Synchronize and snapshot all specialized field representations (`SMI32`, `NUMBER`, `HEAP_OBJ`)
+/// for the given live shared `shape_ids`.
+pub fn HirFieldRepView.from_vm_shapes(mut vm: bloodjs.Vm, shape_ids: [u32]) -> HirFieldRepView {
+    let entries: Vec<ShapeFieldRepEntry> = []
+    let seen: Vec<u32> = []
+    for sid in shape_ids {
+        if sid == 0u32 || sid == bloodjs.IC_INVALID_SHAPE || seen.contains(sid) { continue }
+        seen.push(sid)
+        if !vm.feedback_shape_is_live(sid) { continue }
+        let _ = vm.sync_shape_field_reps(sid)
+        let sh: view bloodjs.Shape = vm.shapes[sid.to_u64()]
+        let ep: u32 = sh.rep_epoch
+        if ep == 0u32 { continue }
+        let nkeys: u64 = sh.keys.len()
+        for slot in 0u64..nkeys {
+            let rep: u8 = sh.field_rep(slot)
+            if rep == bloodjs.FIELD_REP_SMI32 || rep == bloodjs.FIELD_REP_NUMBER || rep == bloodjs.FIELD_REP_HEAP_OBJ {
+                entries.push(ShapeFieldRepEntry {
+                    shape_id: sid,
+                    slot: slot.to_u32(),
+                    field_rep: rep,
+                    rep_epoch: ep,
+                })
+            }
+        }
+    }
+    HirFieldRepView { entries: move entries }
+}
+
+/// Collect all shape IDs guarded by `CheckShapeSet` in `f` and snapshot their `Shape.field_reps`.
+pub fn HirFieldRepView.from_vm_for_hir(mut vm: bloodjs.Vm, f: HirFunc) -> HirFieldRepView {
+    let sids: Vec<u32> = []
+    for bi in 0u64..f.blks.len() {
+        for nid in f.blks[bi].ins {
+            let n: HirNode = f.nodes[nid.to_u64()]
+            if n.op == .CheckShapeSet {
+                let start: u64 = n.extra_start.to_u64()
+                let end: u64 = start + n.extra_len.to_u64()
+                for k in start..end {
+                    let sid: u32 = f.args[k]
+                    if !sids.contains(sid) { sids.push(sid) }
+                }
+            }
+        }
+    }
+    HirFieldRepView.from_vm_shapes(mut vm, sids.view_of())
+}
+
+/// Look up `(field_rep, rep_epoch)` for `(shape_id, slot)`.
+pub fn HirFieldRepView.lookup(v: HirFieldRepView, shape_id: u32, slot: u32) -> Option<(u8, u32)> {
+    for e in v.entries {
+        if e.shape_id == shape_id && e.slot == slot {
+            return .Some((e.field_rep, e.rep_epoch))
+        }
+    }
+    .None
+}
+
+/// Compute the semilattice join of `slot`'s `field_rep` across every shape in `shapes[start..start+len]`.
+/// Returns `.Some((joined_rep, deps))` only if EVERY shape has a specialized rep and their join
+/// stays below `FIELD_REP_TAGGED`.
+pub fn HirFieldRepView.lookup_shape_set(
+    v: HirFieldRepView,
+    f: HirFunc,
+    start: u32,
+    len: u16,
+    slot: u32,
+) -> Option<(u8, Vec<HirFieldDep>)> {
+    if len == 0u16 { return .None }
+    let joined: u8 = bloodjs.FIELD_REP_UNINIT
+    let deps: Vec<HirFieldDep> = Vec.with_capacity(len.to_u64())
+    let s0: u64 = start.to_u64()
+    let end: u64 = s0 + len.to_u64()
+    for k in s0..end {
+        let sid: u32 = f.args[k]
+        let .Some((rep, ep)) = v.lookup(sid, slot) else { return .None }
+        joined = bloodjs.field_rep_join(joined, rep)
+        if joined == bloodjs.FIELD_REP_UNINIT || joined >= bloodjs.FIELD_REP_TAGGED { return .None }
+        deps.push(HirFieldDep {
+            shape_id: sid,
+            slot,
+            expected_rep: rep,
+            expected_rep_epoch: ep,
+        })
+    }
+    if joined == bloodjs.FIELD_REP_UNINIT || joined >= bloodjs.FIELD_REP_TAGGED { return .None }
+    .Some((joined, move deps))
+}
+
+/// Result of `optimize_hir_repr` including `Shape.field_reps` specialization telemetry and deps.
+pub struct HirReprResult {
+    pub stats: HirFastOptStats = HirFastOptStats {}
+    pub field_rep_elided_checks: u32 = 0u32
+    pub field_rep_specialized_loads: u32 = 0u32
+    pub deps: Vec<HirFieldDep> = []
+}
+
+priv fn push_unique_field_dep(mut out: Vec<HirFieldDep>, d: HirFieldDep) {
+    for cur in out {
+        if cur == d { return }
+    }
+    out.push(d)
+}
+
+// ---------------------------------------------------------------------------
+// Extended Phi Representation Selection (`Tagged` / `Int32` / `Uint32` / `Float64`)
+// ---------------------------------------------------------------------------
+
+priv fn tagged_const_u32_exact(bits: u64) -> Option<u32> {
+    if bloodjs.is_int(bits) {
+        let iv: i32 = bloodjs.as_i32_raw(bits)
+        if iv >= 0i32 { return .Some(iv.to_u32()) }
+        return .None
+    }
+    if bloodjs.is_f64(bits) {
+        // Reject -0.0 and non-integers; accept exact integers in [0, 0xFFFF_FFFF].
+        if bits == 0x8000_0000_0000_0000u64 { return .None }
+        let d: f64 = bloodjs.as_f64_raw(bits)
+        if d.is_nan() || d < 0.0 || d > 4294967295.0 { return .None }
+        let u: u32 = d.to_u32()
+        if u.to_f64() == d { return .Some(u) }
+    }
+    .None
+}
+
+priv fn is_i32_narrow_source_peak(f: HirFunc, v: u32, cand_i32: [bool]) -> bool {
+    if v == HIR_NONE || v.to_u64() >= f.nodes.len() { return false }
+    let n: HirNode = f.nodes[v.to_u64()]
+    if n.op == .Phi && n.rep == .Tagged {
+        return v.to_u64() < cand_i32.len() && cand_i32[v.to_u64()]
+    }
+    if n.op == .BoxInt32 || n.op == .CheckSmi { return true }
+    if n.op == .LoadField && n.ty == .Int32 { return true }
+    if n.op == .ConstTagged && bloodjs.is_int(n.imm.to_u64()) { return true }
+    false
+}
+
+priv fn is_u32_narrow_source_peak(f: HirFunc, v: u32, cand_u32: [bool]) -> bool {
+    if v == HIR_NONE || v.to_u64() >= f.nodes.len() { return false }
+    let n: HirNode = f.nodes[v.to_u64()]
+    if n.op == .Phi && n.rep == .Tagged {
+        return v.to_u64() < cand_u32.len() && cand_u32[v.to_u64()]
+    }
+    if n.op == .BoxUint32 { return true }
+    if n.op == .BoxInt32 && n.a != HIR_NONE && f.nodes[n.a.to_u64()].op == .ConstInt && f.nodes[n.a.to_u64()].imm >= 0i64 {
+        return true
+    }
+    if n.op == .ConstTagged && tagged_const_u32_exact(n.imm.to_u64()).is_some() { return true }
+    false
+}
+
+priv fn is_f64_narrow_source_peak(f: HirFunc, v: u32, cand_i32: [bool], cand_u32: [bool], cand_f64: [bool]) -> bool {
+    if v == HIR_NONE || v.to_u64() >= f.nodes.len() { return false }
+    let n: HirNode = f.nodes[v.to_u64()]
+    if n.op == .Phi && n.rep == .Tagged {
+        return (v.to_u64() < cand_f64.len() && cand_f64[v.to_u64()])
+            || (v.to_u64() < cand_i32.len() && cand_i32[v.to_u64()])
+            || (v.to_u64() < cand_u32.len() && cand_u32[v.to_u64()])
+    }
+    if n.op == .BoxFloat64 || n.op == .BoxInt32 || n.op == .BoxUint32 || n.op == .CheckNumber || n.op == .CheckSmi {
+        return true
+    }
+    if n.op == .LoadField && hir_type_is_numeric(n.ty) { return true }
+    if n.op == .ConstTagged {
+        let bits: u64 = n.imm.to_u64()
+        return bloodjs.is_f64(bits) || bloodjs.is_int(bits)
+    }
+    false
+}
+
+priv fn emit_const_u32_hir(mut f: HirFunc, blk: u32, u: u32, bc_pc: u32) -> u32 {
+    let ci: HirNode = hir_node(.ConstInt, .Int32, .Int32)
+    ci.imm = u.to_i32().to_i64()
+    ci.bc_pc = bc_pc
+    let iv: u32 = f.emit(blk, ci)
+    let cz: HirNode = hir_node(.ConstInt, .Int32, .Int32)
+    cz.imm = 0i64
+    cz.bc_pc = bc_pc
+    let zv: u32 = f.emit(blk, cz)
+    let sh: HirNode = hir_node(.UshrI32, .Uint32, .Uint32)
+    sh.a = iv
+    sh.b = zv
+    sh.bc_pc = bc_pc
+    f.emit(blk, sh)
+}
+
+/// Optimistic fixed-point Phi representation selection (`Tagged` -> `Int32` / `Uint32` / `Float64`)
+/// preserving exact `-0.0`, `NaN`, signed `Int32` overflow, and unsigned `Uint32` semantics.
+priv fn narrow_phis_peak(mut f: HirFunc, rpo: [u32], mut stats: HirFastOptStats) {
+    let orig_n: u64 = f.nodes.len()
+    let tagged_phis: Vec<u32> = []
+    let cand_i32: Vec<bool> = std.Vec.filled(orig_n, false)
+    let cand_u32: Vec<bool> = std.Vec.filled(orig_n, false)
+    let cand_f64: Vec<bool> = std.Vec.filled(orig_n, false)
+
+    for bi in rpo {
+        for pid in f.blks[bi.to_u64()].phis {
+            let pn: HirNode = f.nodes[pid.to_u64()]
+            if pn.op == .Phi && pn.rep == .Tagged && pn.extra_len > 0u16 {
+                tagged_phis.push(pid)
+                cand_i32[pid.to_u64()] = true
+            }
+        }
+    }
+    if tagged_phis.is_empty() { return }
+
+    // 1. Int32 fixed-point (exact Smi/BoxInt32/CheckSmi/SMI32 LoadField only; never -0.0 or NaN).
+    let changed: bool = true
+    while changed {
+        changed = false
+        for pid in tagged_phis {
+            if !cand_i32[pid.to_u64()] { continue }
+            let pn: HirNode = f.nodes[pid.to_u64()]
+            let start: u64 = pn.extra_start.to_u64()
+            let end: u64 = start + pn.extra_len.to_u64()
+            let has_non_self: bool = false
+            let ok: bool = for k in start..end {
+                let iv: u32 = f.args[k]
+                if iv == pid { continue }
+                has_non_self = true
+                if !is_i32_narrow_source_peak(f, iv, cand_i32.view_of()) { break false }
+            } else { true }
+            if !ok || !has_non_self {
+                cand_i32[pid.to_u64()] = false
+                changed = true
+            }
+        }
+    }
+
+    // 2. Uint32 fixed-point among remaining Tagged phis (only when fed by BoxUint32 + non-neg exact u32s).
+    for pid in tagged_phis {
+        if !cand_i32[pid.to_u64()] { cand_u32[pid.to_u64()] = true }
+    }
+    changed = true
+    while changed {
+        changed = false
+        for pid in tagged_phis {
+            if !cand_u32[pid.to_u64()] { continue }
+            let pn: HirNode = f.nodes[pid.to_u64()]
+            let start: u64 = pn.extra_start.to_u64()
+            let end: u64 = start + pn.extra_len.to_u64()
+            let has_u32_src: bool = false
+            let ok: bool = for k in start..end {
+                let iv: u32 = f.args[k]
+                if iv == pid { continue }
+                if !is_u32_narrow_source_peak(f, iv, cand_u32.view_of()) { break false }
+                let ivn: HirNode = f.nodes[iv.to_u64()]
+                if ivn.op == .BoxUint32 || (ivn.op == .Phi && cand_u32[iv.to_u64()]) { has_u32_src = true }
+            } else { true }
+            if !ok || !has_u32_src {
+                cand_u32[pid.to_u64()] = false
+                changed = true
+            }
+        }
+    }
+
+    // 3. Float64 fixed-point among remaining Tagged phis (preserving exact IEEE-754 -0.0 and NaN).
+    for pid in tagged_phis {
+        if !cand_i32[pid.to_u64()] && !cand_u32[pid.to_u64()] { cand_f64[pid.to_u64()] = true }
+    }
+    changed = true
+    while changed {
+        changed = false
+        for pid in tagged_phis {
+            if !cand_f64[pid.to_u64()] { continue }
+            let pn: HirNode = f.nodes[pid.to_u64()]
+            let start: u64 = pn.extra_start.to_u64()
+            let end: u64 = start + pn.extra_len.to_u64()
+            let has_non_self: bool = false
+            let ok: bool = for k in start..end {
+                let iv: u32 = f.args[k]
+                if iv == pid { continue }
+                has_non_self = true
+                if !is_f64_narrow_source_peak(f, iv, cand_i32.view_of(), cand_u32.view_of(), cand_f64.view_of()) {
+                    break false
+                }
+            } else { true }
+            if !ok || !has_non_self {
+                cand_f64[pid.to_u64()] = false
+                changed = true
+            }
+        }
+    }
+
+    let narrowed: Vec<u32> = []
+    for pid in tagged_phis {
+        if cand_i32[pid.to_u64()] || cand_u32[pid.to_u64()] || cand_f64[pid.to_u64()] {
+            narrowed.push(pid)
+        }
+    }
+    if narrowed.is_empty() { return }
+
+    for pid in narrowed {
+        if cand_i32[pid.to_u64()] {
+            f.nodes[pid.to_u64()].rep = .Int32
+            f.nodes[pid.to_u64()].ty = .Int32
+        } else if cand_u32[pid.to_u64()] {
+            f.nodes[pid.to_u64()].rep = .Uint32
+            f.nodes[pid.to_u64()].ty = .Uint32
+        } else {
+            f.nodes[pid.to_u64()].rep = .Float64
+            f.nodes[pid.to_u64()].ty = .Float64
+        }
+        stats.narrowed_phis += 1u32
+    }
+
+    for pid in narrowed {
+        let pn: HirNode = f.nodes[pid.to_u64()]
+        let pblk: u32 = pn.blk
+        let want: HirRep = pn.rep
+        let start: u64 = pn.extra_start.to_u64()
+        let n_preds: u64 = f.blks[pblk.to_u64()].preds.len()
+        for k in 0u64..n_preds {
+            let iv: u32 = f.args[start + k]
+            if iv == pid { continue }
+            let iv_n: HirNode = f.nodes[iv.to_u64()]
+            if iv_n.rep == want { continue }
+            let pred_blk: u32 = f.blks[pblk.to_u64()].preds[k]
+            let conv: u32 = if want == .Int32 {
+                if iv_n.op == .BoxInt32 {
+                    iv_n.a
+                } else if iv_n.op == .ConstTagged {
+                    let cn: HirNode = hir_node(.ConstInt, .Int32, .Int32)
+                    cn.imm = bloodjs.as_i32_raw(iv_n.imm.to_u64()).to_i64()
+                    cn.bc_pc = pn.bc_pc
+                    f.emit(0u32, cn)
+                } else {
+                    let ub: HirNode = hir_node(.UnboxInt32, .Int32, .Int32)
+                    ub.a = iv
+                    ub.bc_pc = pn.bc_pc
+                    f.emit(pred_blk, ub)
+                }
+            } else if want == .Uint32 {
+                if iv_n.op == .BoxUint32 {
+                    iv_n.a
+                } else if iv_n.op == .BoxInt32 && iv_n.a != HIR_NONE && f.nodes[iv_n.a.to_u64()].op == .ConstInt {
+                    emit_const_u32_hir(mut f, 0u32, f.nodes[iv_n.a.to_u64()].imm.to_u32(), pn.bc_pc)
+                } else if iv_n.op == .ConstTagged {
+                    let u: u32 = tagged_const_u32_exact(iv_n.imm.to_u64()) ?? 0u32
+                    emit_const_u32_hir(mut f, 0u32, u, pn.bc_pc)
+                } else {
+                    iv
+                }
+            } else {
+                // want == .Float64
+                if iv_n.op == .BoxFloat64 {
+                    iv_n.a
+                } else if iv_n.op == .BoxInt32 {
+                    let cv: HirNode = hir_node(.Int32ToFloat64, .Float64, .Float64)
+                    cv.a = iv_n.a
+                    cv.bc_pc = pn.bc_pc
+                    f.emit(pred_blk, cv)
+                } else if iv_n.rep == .Int32 {
+                    let cv: HirNode = hir_node(.Int32ToFloat64, .Float64, .Float64)
+                    cv.a = iv
+                    cv.bc_pc = pn.bc_pc
+                    f.emit(pred_blk, cv)
+                } else if iv_n.rep == .Uint32 {
+                    let bx: HirNode = hir_node(.BoxUint32, .Tagged, .Number)
+                    bx.a = iv
+                    bx.bc_pc = pn.bc_pc
+                    let bvid: u32 = f.emit(pred_blk, bx)
+                    let ub: HirNode = hir_node(.UnboxFloat64, .Float64, .Float64)
+                    ub.a = bvid
+                    ub.bc_pc = pn.bc_pc
+                    f.emit(pred_blk, ub)
+                } else if iv_n.op == .ConstTagged {
+                    let bits: u64 = iv_n.imm.to_u64()
+                    let fbits: u64 = if bloodjs.is_f64(bits) {
+                        bits
+                    } else {
+                        std.f64.to_bits(bloodjs.as_i32_raw(bits).to_f64())
+                    }
+                    let cn: HirNode = hir_node(.ConstFloat, .Float64, .Float64)
+                    cn.imm = fbits.to_i64()
+                    cn.bc_pc = pn.bc_pc
+                    f.emit(0u32, cn)
+                } else {
+                    let ub: HirNode = hir_node(.UnboxFloat64, .Float64, .Float64)
+                    ub.a = iv
+                    ub.bc_pc = pn.bc_pc
+                    f.emit(pred_blk, ub)
+                }
+            }
+            f.args[start + k] = conv
+        }
+    }
+
+    // Update DeoptTable FrameStates directly to unboxed reps.
+    for fi in 0u64..f.deopt.frame_states.len() {
+        if f.deopt.frame_states[fi].this_loc is .HirVal { val, .. } && val.to_u64() < orig_n {
+            if cand_i32[val.to_u64()] { f.deopt.frame_states[fi].this_loc = .HirVal { val, rep: DEOPT_REP_I32 } }
+            else if cand_u32[val.to_u64()] { f.deopt.frame_states[fi].this_loc = .HirVal { val, rep: DEOPT_REP_U32 } }
+            else if cand_f64[val.to_u64()] { f.deopt.frame_states[fi].this_loc = .HirVal { val, rep: DEOPT_REP_F64 } }
+        }
+        if f.deopt.frame_states[fi].closure_loc is .HirVal { val, .. } && val.to_u64() < orig_n {
+            if cand_i32[val.to_u64()] { f.deopt.frame_states[fi].closure_loc = .HirVal { val, rep: DEOPT_REP_I32 } }
+            else if cand_u32[val.to_u64()] { f.deopt.frame_states[fi].closure_loc = .HirVal { val, rep: DEOPT_REP_U32 } }
+            else if cand_f64[val.to_u64()] { f.deopt.frame_states[fi].closure_loc = .HirVal { val, rep: DEOPT_REP_F64 } }
+        }
+    }
+    for k in 0u64..f.deopt.fs_values.len() {
+        if f.deopt.fs_values[k].loc is .HirVal { val, .. } && val.to_u64() < orig_n {
+            if cand_i32[val.to_u64()] { f.deopt.fs_values[k].loc = .HirVal { val, rep: DEOPT_REP_I32 } }
+            else if cand_u32[val.to_u64()] { f.deopt.fs_values[k].loc = .HirVal { val, rep: DEOPT_REP_U32 } }
+            else if cand_f64[val.to_u64()] { f.deopt.fs_values[k].loc = .HirVal { val, rep: DEOPT_REP_F64 } }
+        }
+    }
+    for k in 0u64..f.deopt.vo_fields.len() {
+        if f.deopt.vo_fields[k] is .HirVal { val, .. } && val.to_u64() < orig_n {
+            if cand_i32[val.to_u64()] { f.deopt.vo_fields[k] = .HirVal { val, rep: DEOPT_REP_I32 } }
+            else if cand_u32[val.to_u64()] { f.deopt.vo_fields[k] = .HirVal { val, rep: DEOPT_REP_U32 } }
+            else if cand_f64[val.to_u64()] { f.deopt.vo_fields[k] = .HirVal { val, rep: DEOPT_REP_F64 } }
+        }
+    }
+
+    let box_of: Vec<u32> = std.Vec.filled(orig_n, HIR_NONE)
+    let prepends: Vec<Vec<u32>> = Vec.with_capacity(f.blks.len())
+    for _ in 0u64..f.blks.len() { prepends.push([]) }
+
+    for pid in narrowed {
+        let pn: HirNode = f.nodes[pid.to_u64()]
+        let bnode: HirNode = if pn.rep == .Int32 {
+            HirNode { a: pid, bc_pc: pn.bc_pc, blk: pn.blk, ..hir_node(.BoxInt32, .Tagged, .Int32) }
+        } else if pn.rep == .Uint32 {
+            HirNode { a: pid, bc_pc: pn.bc_pc, blk: pn.blk, ..hir_node(.BoxUint32, .Tagged, .Number) }
+        } else {
+            HirNode { a: pid, bc_pc: pn.bc_pc, blk: pn.blk, ..hir_node(.BoxFloat64, .Tagged, .Float64) }
+        }
+        let bid: u32 = f.nodes.len().to_u32()
+        f.nodes.push(bnode)
+        box_of[pid.to_u64()] = bid
+        prepends[pn.blk.to_u64()].push(bid)
+    }
+    for bi in 0u64..f.blks.len() {
+        if prepends[bi].is_empty() { continue }
+        let old_ins: Vec<u32> = std.mem.take(mut f.blks[bi].ins)
+        let merged: Vec<u32> = Vec.with_capacity(prepends[bi].len() + old_ins.len())
+        for x in prepends[bi] { merged.push(x) }
+        for x in old_ins { merged.push(x) }
+        f.blks[bi].ins = move merged
+    }
+
+    for i in 0u64..orig_n {
+        let n: HirNode = f.nodes[i]
+        if n.op == .Nop { continue }
+        if n.op == .Phi && n.rep != .Tagged { continue }
+        if n.a != HIR_NONE && n.a.to_u64() < orig_n && box_of[n.a.to_u64()] != HIR_NONE {
+            f.nodes[i].a = box_of[n.a.to_u64()]
+        }
+        if n.b != HIR_NONE && n.b.to_u64() < orig_n && box_of[n.b.to_u64()] != HIR_NONE {
+            f.nodes[i].b = box_of[n.b.to_u64()]
+        }
+        if n.c != HIR_NONE && n.c.to_u64() < orig_n && box_of[n.c.to_u64()] != HIR_NONE {
+            f.nodes[i].c = box_of[n.c.to_u64()]
+        }
+        if hir_op_extra_are_vals(n.op) {
+            let end: u64 = n.extra_start.to_u64() + n.extra_len.to_u64()
+            for k in n.extra_start.to_u64()..end {
+                let ov: u32 = f.args[k]
+                if ov != HIR_NONE && ov.to_u64() < orig_n && box_of[ov.to_u64()] != HIR_NONE {
+                    f.args[k] = box_of[ov.to_u64()]
+                }
+            }
+        }
+    }
+}
+
+/// Pre-pass: annotate `LoadField` nodes dominated by `CheckShapeSet` using `Shape.field_reps`,
+/// recording exact `(shape_id, slot, rep, rep_epoch)` dependencies into `res.deps` so both
+/// `narrow_phis_peak` and check elimination consume the specialized field types immediately.
+priv fn annotate_field_reps_dom(
+    mut f: HirFunc,
+    field_reps: HirFieldRepView,
+    b: u32,
+    dom_kids: [Vec<u32>],
+    blk_eff: [u32],
+    loop_eff: [u32],
+    idom: [u32],
+    blk_rpo: [u32],
+    in_shapes: Vec<ShapeFact>,
+    mut res: HirReprResult,
+) {
+    let shapes: Vec<ShapeFact> = in_shapes.clone()
+    let bi: u64 = b.to_u64()
+    if f.blks[bi].is_loop_header {
+        if effects_clobber_read(loop_eff[bi], EFF_READ_SHAPE) { shapes.clear() }
+    } else if f.blks[bi].preds.len() > 1u64 {
+        // Conservatively clear shape facts across non-loop merges if any path writes shapes.
+        let dom: u32 = idom[bi]
+        if dom == HIR_NONE || dom == b {
+            shapes.clear()
+        } else {
+            let mask: u32 = EFF_NONE
+            let seen: Vec<bool> = std.Vec.filled(f.blks.len(), false)
+            let work: Vec<u32> = []
+            for p in f.blks[bi].preds {
+                if p != dom && blk_rpo[p.to_u64()] != HIR_NONE && !seen[p.to_u64()] {
+                    seen[p.to_u64()] = true
+                    work.push(p)
+                }
+            }
+            let steps: u32 = 0u32
+            while !work.is_empty() {
+                if steps >= 64u32 { mask = EFF_ANY; break }
+                steps += 1u32
+                let cur: u32 = work.pop() ?? 0u32
+                mask |= blk_eff[cur.to_u64()]
+                for p in f.blks[cur.to_u64()].preds {
+                    if p != dom && blk_rpo[p.to_u64()] != HIR_NONE && !seen[p.to_u64()] {
+                        seen[p.to_u64()] = true
+                        work.push(p)
+                    }
+                }
+            }
+            if effects_clobber_read(mask, EFF_READ_SHAPE) { shapes.clear() }
+        }
+    }
+
+    for nid in f.blks[bi].ins {
+        let nu: u64 = nid.to_u64()
+        let n: HirNode = f.nodes[nu]
+        if n.op == .Nop { continue }
+        match n.op {
+            .CheckShapeSet => {
+                let root: u32 = canon_root(f, n.a)
+                shapes.push(ShapeFact { root_obj: root, node_id: nid, start: n.extra_start, len: n.extra_len })
+            },
+            .LoadField => {
+                if n.imm >= 0i64 && !field_reps.entries.is_empty() {
+                    let root: u32 = canon_root(f, n.a)
+                    let k: u64 = shapes.len()
+                    while k > 0u64 {
+                        k -= 1u64
+                        if shapes[k].root_obj == root {
+                            if field_reps.lookup_shape_set(f, shapes[k].start, shapes[k].len, n.imm.to_u32()) is .Some((rep, deps)) {
+                                if rep == bloodjs.FIELD_REP_SMI32 {
+                                    f.nodes[nu].ty = .Int32
+                                    res.field_rep_specialized_loads += 1u32
+                                    for d in deps { push_unique_field_dep(mut res.deps, d) }
+                                } else if rep == bloodjs.FIELD_REP_NUMBER {
+                                    if f.nodes[nu].ty != .Int32 { f.nodes[nu].ty = .Number }
+                                    res.field_rep_specialized_loads += 1u32
+                                    for d in deps { push_unique_field_dep(mut res.deps, d) }
+                                } else if rep == bloodjs.FIELD_REP_HEAP_OBJ {
+                                    f.nodes[nu].ty = .Object
+                                    res.field_rep_specialized_loads += 1u32
+                                    for d in deps { push_unique_field_dep(mut res.deps, d) }
+                                }
+                            }
+                            break
+                        }
+                    }
+                }
+            },
+            _ => {
+                let eff: u32 = hir_op_effects(n.op)
+                if effects_clobber_read(eff, EFF_READ_SHAPE) { shapes.clear() }
+            },
+        }
+    }
+
+    let kids: Vec<u32> = dom_kids[bi].clone()
+    for kid in kids {
+        if f.blks[kid.to_u64()].preds.is_empty() { continue }
+        annotate_field_reps_dom(mut f, field_reps, kid, dom_kids, blk_eff, loop_eff, idom, blk_rpo, shapes, mut res)
+    }
+}
+
+/// Peak representation selection & `Shape.field_reps` specialization pass:
+/// 1. Annotates `LoadField` nodes from `Shape.field_reps` (recording `HirFieldDep`s).
+/// 2. Narrows `Tagged` phis to `Int32` / `Uint32` / `Float64` preserving exact JS semantics.
+/// 3. Eliminates `CheckSmi` / `CheckNumber` / `CheckNotHole` proven redundant by `Shape.field_reps`
+///    and dominating guards, forwards `StoreField` & `AllocateObject` fields, folds constants/branches,
+///    sinks loop-header boxes, and prunes dead pure nodes.
+pub fn optimize_hir_repr(mut f: HirFunc, field_reps: HirFieldRepView) -> HirReprResult {
+    let res: HirReprResult = HirReprResult {}
+    if f.blks.is_empty() { return res }
+
+    let (rpo, blk_rpo) = f.compute_rpo()
+    let idom: Vec<u32> = f.compute_idom(rpo.view_of(), blk_rpo.view_of())
+    let nb: u64 = f.blks.len()
+    let dom_kids: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    for _ in 0u64..nb { dom_kids.push([]) }
+    for b in rpo {
+        let p: u32 = idom[b.to_u64()]
+        if p != HIR_NONE && p != b { dom_kids[p.to_u64()].push(b) }
+    }
+
+    let blk_eff: Vec<u32> = std.Vec.filled(nb, EFF_NONE)
+    for b in rpo {
+        let eff: u32 = EFF_NONE
+        for nid in f.blks[b.to_u64()].ins {
+            eff |= hir_op_effects(f.nodes[nid.to_u64()].op)
+        }
+        blk_eff[b.to_u64()] = eff
+    }
+    let loop_eff: Vec<u32> = std.Vec.filled(nb, EFF_NONE)
+    for b in rpo {
+        let br: u32 = blk_rpo[b.to_u64()]
+        for s in f.blks[b.to_u64()].succs {
+            let sr: u32 = blk_rpo[s.to_u64()]
+            if sr != HIR_NONE && sr <= br {
+                let in_l: Vec<bool> = std.Vec.filled(nb, false)
+                in_l[s.to_u64()] = true
+                let work: Vec<u32> = []
+                if b != s { in_l[b.to_u64()] = true; work.push(b) }
+                while !work.is_empty() {
+                    let cur: u32 = work.pop() ?? 0u32
+                    for p in f.blks[cur.to_u64()].preds {
+                        if blk_rpo[p.to_u64()] != HIR_NONE && !in_l[p.to_u64()] {
+                            in_l[p.to_u64()] = true
+                            work.push(p)
+                        }
+                    }
+                }
+                let mask: u32 = EFF_NONE
+                for li in 0u64..nb { if in_l[li] { mask |= blk_eff[li] } }
+                loop_eff[s.to_u64()] |= mask
+            }
+        }
+    }
+
+    // Step 1: Annotate LoadField nodes from Shape.field_reps & record HirFieldDeps.
+    if !field_reps.entries.is_empty() {
+        annotate_field_reps_dom(
+            mut f,
+            field_reps,
+            0u32,
+            dom_kids.view_of(),
+            blk_eff.view_of(),
+            loop_eff.view_of(),
+            idom.view_of(),
+            blk_rpo.view_of(),
+            [],
+            mut res,
+        )
+    }
+
+    // Step 2: Count & eliminate checks directly fed by field-rep-typed LoadFields,
+    // and run extended Tagged -> Int32 / Uint32 / Float64 Phi narrowing.
+    narrow_phis_peak(mut f, rpo.view_of(), mut res.stats)
+
+    let nn: u64 = f.nodes.len()
+    let subst: Vec<u32> = Vec.with_capacity(nn)
+    for i in 0u64..nn { subst.push(i.to_u32()) }
+
+    // Seed known_smi / known_num / known_not_hole for field-rep specialized LoadFields so
+    // `visit_dom_tree` eliminates every dominated `CheckSmi` / `CheckNumber` / `CheckNotHole`!
+    let seed_smi: Vec<(u32, u32)> = []
+    let seed_num: Vec<(u32, u32)> = []
+    let seed_nh: Vec<(u32, u32)> = []
+    let pre_checks_on_spec: u32 = 0u32
+    for bi in rpo {
+        for nid in f.blks[bi.to_u64()].ins {
+            let n: HirNode = f.nodes[nid.to_u64()]
+            if n.op == .LoadField {
+                if n.ty == .Int32 {
+                    seed_smi.push((nid, nid))
+                    seed_num.push((nid, nid))
+                    seed_nh.push((nid, nid))
+                } else if n.ty == .Number || n.ty == .Float64 {
+                    seed_num.push((nid, nid))
+                    seed_nh.push((nid, nid))
+                } else if n.ty == .Object {
+                    seed_nh.push((nid, nid))
+                }
+            } else if n.op == .CheckSmi && n.a != HIR_NONE && f.nodes[n.a.to_u64()].op == .LoadField && f.nodes[n.a.to_u64()].ty == .Int32 {
+                pre_checks_on_spec += 1u32
+            } else if n.op == .CheckNumber && n.a != HIR_NONE && f.nodes[n.a.to_u64()].op == .LoadField && hir_type_is_numeric(f.nodes[n.a.to_u64()].ty) {
+                pre_checks_on_spec += 1u32
+            } else if n.op == .CheckNotHole && n.a != HIR_NONE && f.nodes[n.a.to_u64()].op == .LoadField
+                && (hir_type_is_numeric(f.nodes[n.a.to_u64()].ty) || f.nodes[n.a.to_u64()].ty == .Object) {
+                pre_checks_on_spec += 1u32
+            }
+        }
+    }
+
+    let ctx: FastOptCtx = FastOptCtx {
+        subst: move subst,
+        const_bool: std.Vec.filled(nn, -1i8),
+        known_smi: move seed_smi,
+        known_num: move seed_num,
+        known_not_hole: move seed_nh,
+        known_callee: [],
+        dom_kids: move dom_kids,
+        blk_eff: move blk_eff,
+        loop_eff: move loop_eff,
+        idom: move idom,
+        blk_rpo: move blk_rpo,
+        stats: res.stats,
+        folded_any_branch: false,
+    }
+
+    ctx.visit_dom_tree(mut f, 0u32, [], [])
+    res.field_rep_elided_checks = pre_checks_on_spec
+
+    for bi in 0u64..f.blks.len() {
+        for pid in f.blks[bi].phis {
+            let pn: HirNode = f.nodes[pid.to_u64()]
+            let end: u64 = pn.extra_start.to_u64() + pn.extra_len.to_u64()
+            for k in pn.extra_start.to_u64()..end {
+                f.args[k] = resolve_subst(mut ctx.subst, f.args[k])
+            }
+        }
+    }
+    for fi in 0u64..f.deopt.frame_states.len() {
+        f.deopt.frame_states[fi].this_loc = simplify_deopt_loc(f, mut ctx.subst, f.deopt.frame_states[fi].this_loc)
+        f.deopt.frame_states[fi].closure_loc = simplify_deopt_loc(f, mut ctx.subst, f.deopt.frame_states[fi].closure_loc)
+    }
+    for k in 0u64..f.deopt.fs_values.len() {
+        f.deopt.fs_values[k].loc = simplify_deopt_loc(f, mut ctx.subst, f.deopt.fs_values[k].loc)
+    }
+    for k in 0u64..f.deopt.vo_fields.len() {
+        f.deopt.vo_fields[k] = simplify_deopt_loc(f, mut ctx.subst, f.deopt.vo_fields[k])
+    }
+
+    let final_rpo: Vec<u32> = if ctx.folded_any_branch {
+        let _ = prune_trivial_phis(mut f)
+        let (nr, _) = f.compute_rpo()
+        move nr
+    } else {
+        move rpo
+    }
+    sink_loop_boxes(mut f, final_rpo.view_of())
+    compact_dead_pure_nodes(mut f, final_rpo.view_of())
+
+    res.stats = ctx.stats
+    res
+}
