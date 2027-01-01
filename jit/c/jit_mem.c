@@ -3159,14 +3159,32 @@ static uint64_t bjs_jit_str_char_op(uint64_t st_ptr, uint64_t a, uint64_t b, uin
     uint64_t sid = a & 0xFFFFFFFFULL;
     uint64_t tab_n = st[BJS_ST_STR_TAB_N];
     const uint64_t *tab = (const uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB];
-    if (sid >= tab_n || tab[2 * sid] == 0) {
+    uint64_t sp = (tab != NULL && sid < tab_n) ? tab[2 * sid] : 0ULL;
+    uint64_t slen = (tab != NULL && sid < tab_n) ? tab[2 * sid + 1] : 0ULL;
+    if (sp == 0ULL) {
+        const BjsStrMeta *meta = (const BjsStrMeta *)(uintptr_t)st[BJS_ST_STR_META];
+        const uint32_t *u16 = (const uint32_t *)(uintptr_t)st[BJS_ST_STR_U16];
+        uint64_t u16_n = st[BJS_ST_STR_U16_N];
+        if (meta != NULL && u16 != NULL && tab != NULL && sid < u16_n && meta[sid].kind == 2u) {
+            uint64_t par = (uint64_t)meta[sid].a;
+            uint64_t base = (uint64_t)meta[sid].b;
+            uint64_t sub_len = (uint64_t)u16[sid];
+            if (par < tab_n) {
+                uint64_t pptr = tab[2 * par];
+                uint64_t plen = tab[2 * par + 1];
+                if (pptr > 2ULL && base + sub_len <= plen) {
+                    sp = pptr + base;
+                    slen = sub_len;
+                }
+            }
+        }
+    }
+    if (sp == 0ULL) {
         st[BJS_ST_TAV] = a;
         return BJS_VAL_TDZ;
     }
-    uint64_t sp = tab[2 * sid];
     uint32_t cu;
     if (sp >= 2ULL) {
-        uint64_t slen = tab[2 * sid + 1];
         if ((uint64_t)idx >= slen) {
             return mode == 1ULL ? tiny[128] : BJS_CANON_NAN;
         }
@@ -3198,8 +3216,45 @@ uint64_t bjs_jit_str_char_op_at(void) { return (uint64_t)(uintptr_t)bjs_jit_str_
 uint64_t bjs_jit_add_lookup_at(void) { return (uint64_t)(uintptr_t)bjs_jit_add_lookup; }
 uint64_t bjs_jit_table_has_at(void)  { return (uint64_t)(uintptr_t)bjs_jit_table_has; }
 uint64_t bjs_jit_map_get_at(void)    { return (uint64_t)(uintptr_t)bjs_jit_map_get; }
-// Hit an exact cached slice or handle pure-ASCII slices (empty, 1-char, full-string,
-// or zero-ask STR_SLICE from ST_STR_POOL) directly in C without a VM ask.
+// Exact ES ToIntegerOrInfinity clamped for String.prototype.slice indices.
+// Returns 1 on success (writing value into *out), 0 on non-numeric (bail to VM).
+static inline int bjs_slice_idx_arg(uint64_t v, int64_t total_len, int64_t def_val, int64_t *out) {
+    if ((v >> 32) == (BJS_TAG_INT >> 32)) {
+        *out = (int64_t)(int32_t)(uint32_t)v;
+        return 1;
+    }
+    if (v == BJS_VAL_UNDEFINED) {
+        *out = def_val;
+        return 1;
+    }
+    if (v < BJS_TAG_BASE) {
+        double d;
+        memcpy(&d, &v, sizeof d);
+        if (isnan(d)) {
+            *out = 0;
+            return 1;
+        }
+        if (isinf(d)) {
+            *out = d > 0.0 ? total_len : 0;
+            return 1;
+        }
+        double t = trunc(d);
+        if (t >= (double)total_len) {
+            *out = total_len;
+        } else if (t <= -(double)total_len - 1.0) {
+            *out = -total_len - 1;
+        } else {
+            *out = (int64_t)t;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+// Hit an exact cached slice or handle pure-ASCII slices (empty, 1-char via ST_TINY_STRS,
+// full-string, 2..256B slices from any small or large parent with GC-time detachment via
+// STR_FLAG_DETACH=16u to prevent large-parent retention, and >=257B STR_SLICE with parent-retention
+// guard) directly in C without a VM ask.
 static uint64_t bjs_jit_slice_key(uint64_t st_ptr, uint64_t text, uint64_t start, uint64_t end) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     if (st[BJS_ST_APPEND] == text) return BJS_VAL_TDZ;
@@ -3214,22 +3269,9 @@ static uint64_t bjs_jit_slice_key(uint64_t st_ptr, uint64_t text, uint64_t start
     uint8_t sk = meta[sid].kind;
     if (sk != 0u && sk != 2u) return BJS_VAL_TDZ;
     int64_t total_len = (int64_t)u16[sid];
-    int64_t s;
-    if ((start >> 32) == (BJS_TAG_INT >> 32)) {
-        s = (int64_t)(int32_t)(uint32_t)start;
-    } else if (start == BJS_VAL_UNDEFINED) {
-        s = 0;
-    } else {
-        return BJS_VAL_TDZ;
-    }
-    int64_t en;
-    if ((end >> 32) == (BJS_TAG_INT >> 32)) {
-        en = (int64_t)(int32_t)(uint32_t)end;
-    } else if (end == BJS_VAL_UNDEFINED) {
-        en = total_len;
-    } else {
-        return BJS_VAL_TDZ;
-    }
+    int64_t s = 0, en = total_len;
+    if (!bjs_slice_idx_arg(start, total_len, 0, &s)) return BJS_VAL_TDZ;
+    if (!bjs_slice_idx_arg(end, total_len, total_len, &en)) return BJS_VAL_TDZ;
     if (s < 0) { s += total_len; if (s < 0) s = 0; } else if (s > total_len) s = total_len;
     if (en < 0) { en += total_len; if (en < 0) en = 0; } else if (en > total_len) en = total_len;
     const uint64_t *tiny = (const uint64_t *)(uintptr_t)st[BJS_ST_TINY_STRS];
@@ -3239,10 +3281,22 @@ static uint64_t bjs_jit_slice_key(uint64_t st_ptr, uint64_t text, uint64_t start
         meta[sid].flags |= 2u;
         return text;
     }
+    uint32_t par = (sk == 2u) ? meta[sid].a : sid;
+    uint32_t base = (sk == 2u) ? meta[sid].b : 0u;
+    if ((uint64_t)par >= u16_n) return BJS_VAL_TDZ;
+    uint64_t par_len = (uint64_t)u16[par];
     uint64_t tab_n = st[BJS_ST_STR_TAB_N];
     uint64_t *tab = (uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB];
     uint64_t sptr = (tab != NULL && (uint64_t)sid < tab_n) ? tab[2ULL * sid] : 0ULL;
     uint64_t slen = (tab != NULL && (uint64_t)sid < tab_n) ? tab[2ULL * sid + 1ULL] : 0ULL;
+    if (sk == 2u && sptr <= 2ULL && tab != NULL && (uint64_t)par < tab_n) {
+        uint64_t pptr = tab[2ULL * par];
+        uint64_t plen = tab[2ULL * par + 1ULL];
+        if (pptr > 2ULL && (uint64_t)base + (uint64_t)total_len <= plen) {
+            sptr = pptr + (uint64_t)base;
+            slen = (uint64_t)total_len;
+        }
+    }
     // Require proven pure-ASCII backing (STR_SLICE is always ASCII; STR_FLAT verified via ST_STR_TAB).
     int is_ascii = (sk == 2u) || (sptr > 2ULL && slen == (uint64_t)total_len);
     if (!is_ascii) return BJS_VAL_TDZ;
@@ -3253,11 +3307,9 @@ static uint64_t bjs_jit_slice_key(uint64_t st_ptr, uint64_t text, uint64_t start
         }
         return BJS_VAL_TDZ;
     }
-    uint32_t par = (sk == 2u) ? meta[sid].a : sid;
-    uint32_t base = (sk == 2u) ? meta[sid].b : 0u;
-    if ((uint64_t)par >= u16_n) return BJS_VAL_TDZ;
-    uint64_t par_len = (uint64_t)u16[par];
-    if ((uint64_t)out_len >= 16ULL && par_len >= 24ULL && !(par_len > 1024ULL && par_len > (uint64_t)out_len * 16ULL)) {
+    int oversized_parent = (par_len > 1024ULL && par_len > (uint64_t)out_len * 16ULL)
+        && ((meta[par].flags & 32u) == 0u);
+    if (!oversized_parent || (uint64_t)out_len <= 256ULL) {
         uint64_t have = st[BJS_ST_STR_POOL_HAVE];
         const uint32_t *pool = (const uint32_t *)(uintptr_t)st[BJS_ST_STR_POOL_LIST];
         if (have > 0ULL && pool != NULL) {
@@ -3269,7 +3321,7 @@ static uint64_t bjs_jit_slice_key(uint64_t st_ptr, uint64_t text, uint64_t start
             meta[nsid].b = base + (uint32_t)s;
             meta[nsid].kind = 2u;   // STR_SLICE
             meta[nsid].mark = 0u;   // GC_NEW
-            meta[nsid].flags = 0u;
+            meta[nsid].flags = oversized_parent ? 16u : 0u; // STR_FLAG_DETACH when par >> out_len
             meta[nsid].alive = 1u;
             meta[par].flags |= 2u;  // STR_FLAG_FROZEN
             if ((uint64_t)nsid < tab_n && tab != NULL) {
@@ -3706,9 +3758,28 @@ static uint64_t bjs_jit_code_point_at(uint64_t st_ptr, uint64_t str_val, uint64_
     }
     if (idx < 0) return BJS_VAL_UNDEFINED;
     uint32_t id = (uint32_t)str_val;
-    if (id >= st[BJS_ST_STR_TAB_N]) return BJS_VAL_TDZ;
+    uint64_t tab_n = st[BJS_ST_STR_TAB_N];
     const uint64_t *tab = (const uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB];
-    uint64_t ptr = tab[2ULL * id];
+    uint64_t ptr = (tab != NULL && (uint64_t)id < tab_n) ? tab[2ULL * id] : 0ULL;
+    uint64_t len = (tab != NULL && (uint64_t)id < tab_n) ? tab[2ULL * id + 1ULL] : 0ULL;
+    if (ptr == 0ULL) {
+        const BjsStrMeta *meta = (const BjsStrMeta *)(uintptr_t)st[BJS_ST_STR_META];
+        const uint32_t *u16 = (const uint32_t *)(uintptr_t)st[BJS_ST_STR_U16];
+        uint64_t u16_n = st[BJS_ST_STR_U16_N];
+        if (meta != NULL && u16 != NULL && tab != NULL && (uint64_t)id < u16_n && meta[id].kind == 2u) {
+            uint64_t par = (uint64_t)meta[id].a;
+            uint64_t base = (uint64_t)meta[id].b;
+            uint64_t sub_len = (uint64_t)u16[id];
+            if (par < tab_n) {
+                uint64_t pptr = tab[2ULL * par];
+                uint64_t plen = tab[2ULL * par + 1ULL];
+                if (pptr > 2ULL && base + sub_len <= plen) {
+                    ptr = pptr + base;
+                    len = sub_len;
+                }
+            }
+        }
+    }
     if (ptr == 0) return BJS_VAL_TDZ;
     if (ptr == 2) return BJS_VAL_UNDEFINED;
     if (ptr == 1) {
@@ -3718,7 +3789,6 @@ static uint64_t bjs_jit_code_point_at(uint64_t st_ptr, uint64_t str_val, uint64_
         if (cp1 == 0) return BJS_VAL_TDZ;
         return BJS_TAG_INT | (uint64_t)(cp1 - 1u);
     }
-    uint64_t len = tab[2ULL * id + 1ULL];
     if ((uint64_t)idx >= len) return BJS_VAL_UNDEFINED;
     uint8_t ch = ((const uint8_t *)(uintptr_t)ptr)[idx];
     return BJS_TAG_INT | (uint64_t)ch;

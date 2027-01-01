@@ -83,6 +83,11 @@ pub struct Vm {
     pub str_is_interned: Vec<bool>
     pub str_u16: Vec<u32>             // length in UTF-16 code units (== byte length iff ASCII)
     pub str_meta: Vec<StrMeta> = []   // compact 12-byte metadata (a, b, kind, mark, flags, alive)
+    pub str_slab_sid: u32 = NO_PID    // active internal short-string byte slab (`STR_FLAG_SLAB`)
+    pub str_slab_cap: u64 = 0u64      // byte capacity reserved for `str_slab_sid` (never reallocated)
+    pub str_slab_count: u64 = 0u64    // number of alive internal short-string byte slabs
+    pub str_arena_epoch: u64 = 0u64   // bumped whenever full-GC slab compaction moves live slices
+    priv gc_detach_slices: Vec<u32> = [] // deferred `--max-mem` detach candidates during GC marking
     text_position: TextPosition = TextPosition {}
     pub str_muts: u64                 // incremented whenever a string's buffer is mutated in place
     pub str_moved: Vec<u32> = []      // which strings that were since the JIT looked last; `STR_MOVED` of them are too many to tell
@@ -738,6 +743,11 @@ pub fn Vm.swap(mut a: Vm, mut b: Vm) {
     std.mem.swap(mut a.str_is_interned, mut b.str_is_interned)
     std.mem.swap(mut a.str_u16, mut b.str_u16)
     std.mem.swap(mut a.str_meta, mut b.str_meta)
+    std.mem.swap(mut a.str_slab_sid, mut b.str_slab_sid)
+    std.mem.swap(mut a.str_slab_cap, mut b.str_slab_cap)
+    std.mem.swap(mut a.str_slab_count, mut b.str_slab_count)
+    std.mem.swap(mut a.str_arena_epoch, mut b.str_arena_epoch)
+    std.mem.swap(mut a.gc_detach_slices, mut b.gc_detach_slices)
     std.mem.swap(mut a.text_position, mut b.text_position)
     std.mem.swap(mut a.str_muts, mut b.str_muts)
     std.mem.swap(mut a.str_moved, mut b.str_moved)
@@ -1489,10 +1499,15 @@ priv fn part_in_loop(mut vm: Vm, sid: u64, lo: u64, hi: u64) -> u64 {
     }
     if lo == 0u64 && n == vm.str_u16[sid].to_u64() { return val_str(sid.to_u32()) }
     let par_len: u64 = vm.strings[par].len()
-    if n >= SLICE_MIN_BYTES && par_len >= SLICE_MIN_PARENT && !(par_len > 1024u64 && par_len > n * SLICE_MAX_RATIO) {
+    let retain_ok: bool = !(par_len > 1024u64 && par_len > n * SLICE_MAX_RATIO)
+    if n >= SLICE_MIN_BYTES && par_len >= SLICE_MIN_PARENT && retain_ok {
         if !str_room(vm) || !vm.has_room(24u64) { return VAL_TDZ }
         vm.memory_used += 24u64
         return val_str(place_slice_str(mut vm, par.to_u32(), (base + lo).to_u32(), n.to_u32()))
+    }
+    if n >= STR_SLAB_MIN && n <= STR_SLAB_MAX {
+        let slab_v: u64 = try_alloc_slab_ascii_in_loop(mut vm, par, base + lo, n)
+        if slab_v != VAL_TDZ { return slab_v }
     }
     if n >= 128u64 || !str_room(vm) || !vm.has_room(n + 24u64) { return VAL_TDZ }
     vm.memory_used += n + 24u64
@@ -1586,9 +1601,154 @@ pub const STR_CONS: u8 = 1u8
 pub const STR_SLICE: u8 = 2u8
 
 priv const CONS_MIN_BYTES: u64 = 24u64
+priv const CONS_MAX_DEPTH: u8 = 14u8
+priv const CONS_SPINE_FLATTEN_MAX: u64 = 256u64
 priv const SLICE_MIN_BYTES: u64 = 16u64
 priv const SLICE_MIN_PARENT: u64 = 24u64
 priv const SLICE_MAX_RATIO: u64 = 16u64
+priv const STR_SLAB_MIN: u64 = 24u64
+priv const STR_SLAB_MAX: u64 = 63u64
+priv const STR_SLAB_BYTES: u64 = 16_384u64
+
+@inline(always)
+priv fn str_slab_cap(vm: Vm) -> u64 {
+    if vm.gc_stress || vm.no_fast_paths { return 0u64 }
+    if vm.memory_limit == 0u64 { return STR_SLAB_BYTES }
+    let cap: u64 = std.num.min(STR_SLAB_BYTES, vm.memory_limit / 64u64)
+    if cap < 512u64 { 0u64 } else { cap }
+}
+
+/// True when `vm.str_slab_sid` is alive, valid for allocation in the current GC phase, and can fit `need` more bytes
+/// without reallocating its backing buffer.
+@inline(always)
+priv fn active_slab_has_room(vm: Vm, need: u64) -> bool {
+    if vm.str_slab_sid == NO_PID { return false }
+    let si: u64 = vm.str_slab_sid.to_u64()
+    if si >= vm.str_meta.len() || !vm.str_meta[si].alive || !vm.str_meta[si].is_slab() { return false }
+    if vm.gc_phase == GC_SWEEP && vm.str_meta[si].mark != vm.gc_epoch { return false }
+    vm.strings[si].len() + need <= vm.str_slab_cap
+}
+
+/// Open a fresh fixed-capacity internal `STR_FLAT` slab string (caller already charged 24 bytes for its slot).
+@inline(never)
+priv fn open_str_slab_charged(mut vm: Vm, cap: u64, mark: u8) -> u32 {
+    let buf: str = std.text.with_capacity(cap)
+    vm.allocs_since_gc += 1u64
+    let id: u32 = place_str(mut vm, move buf, 0u64)
+    let si: u64 = id.to_u64()
+    vm.str_meta[si].mark = mark
+    vm.str_meta[si].set_slab(true)
+    vm.str_meta[si].set_frozen(true)
+    if vm.gc_phase == GC_MARK && mark == vm.gc_epoch { bm_set(mut vm.str_mark_bits, si) }
+    vm.gc_young.push(val_str(id))
+    vm.str_slab_sid = id
+    vm.str_slab_cap = cap
+    vm.str_slab_count += 1u64
+    id
+}
+
+/// Append `bytes` (`STR_SLAB_MIN..=STR_SLAB_MAX` pure ASCII) into active slab `si` and return a `STR_SLICE`.
+/// Caller guarantees `si` is alive with `len + bytes.len() <= cap` and `bytes.len() + 24` already charged.
+@inline(always)
+priv fn append_to_slab_charged(mut vm: Vm, si: u64, bytes: [u8]) -> u32 {
+    let n: u64 = bytes.len()
+    let slab_off: u32 = vm.strings[si].len().to_u32()
+    let slab_txt: str = std.mem.take(mut vm.strings[si])
+    push_ascii_bytes(mut slab_txt, bytes)
+    vm.strings[si] = move slab_txt
+    vm.str_u16[si] += n.to_u32()
+    place_slice_str(mut vm, si.to_u32(), slab_off, n.to_u32())
+}
+
+/// Non-failing in-loop short-string byte-slab allocation from `vm.strings[par][off..off+len]`.
+/// Returns `VAL_TDZ` when slab allocation is unavailable or memory/pool room is tight.
+@inline(never)
+priv fn try_alloc_slab_ascii_in_loop(mut vm: Vm, par: u64, off: u64, len: u64) -> u64 {
+    if len < STR_SLAB_MIN || len > STR_SLAB_MAX { return VAL_TDZ }
+    let have_slab: bool = active_slab_has_room(vm, len)
+    let need_slots: u64 = if have_slab { 1u64 } else { 2u64 }
+    let need_bytes: u64 = len + need_slots * 24u64
+    if !str_room_n(vm, need_slots) || !vm.has_room(need_bytes) { return VAL_TDZ }
+    let si: u64 = if have_slab {
+        vm.str_slab_sid.to_u64()
+    } else {
+        let cap: u64 = str_slab_cap(vm)
+        if cap == 0u64 { return VAL_TDZ }
+        vm.memory_used += 24u64
+        open_str_slab_charged(mut vm, cap, GC_NEW).to_u64()
+    }
+    let tmp: [u8; 64] = [0u8; 64]
+    let src_bs: [u8] = vm.strings[par]
+    for k in 0u64..len { tmp[k] = src_bs[off + k] }
+    vm.memory_used += len + 24u64
+    val_str(append_to_slab_charged(mut vm, si, tmp[0u64..len]))
+}
+
+/// Allocate a `STR_SLAB_MIN..=STR_SLAB_MAX` pure-ASCII string copied from `vm.strings[par][off..off+len]`
+/// into the pooled short-string byte slab (`STR_SLICE` into `vm.str_slab_sid`), or fall back to flat `STR_FLAT`.
+@inline(never)
+priv fn alloc_slab_ascii_from(mut vm: Vm, par: u64, off: u64, len: u64) -> u64 fails { JsError } {
+    let cap: u64 = str_slab_cap(vm)
+    if cap == 0u64 || len < STR_SLAB_MIN || len > STR_SLAB_MAX {
+        let out: str = vm.strings[par][off..off + len].clone()
+        return val_str(vm.alloc_dyn_str_units(move out, len)?)
+    }
+    let mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(val_str(par.to_u32()))
+    defer vm.temp_roots.truncate(mark)
+    let need: u64 = if active_slab_has_room(vm, len) { len + 24u64 } else { len + 48u64 }
+    vm.charge_mem(need)?
+    let si: u64 = if active_slab_has_room(vm, len) {
+        if need > len + 24u64 { release_mem(mut vm, 24u64) }
+        vm.str_slab_sid.to_u64()
+    } else {
+        if need == len + 24u64 {
+            let extra: Result<(), JsError> = try vm.charge_mem(24u64)
+            if extra is .Err(_) {
+                release_mem(mut vm, need)
+                let out: str = vm.strings[par][off..off + len].clone()
+                return val_str(vm.alloc_dyn_str_units(move out, len)?)
+            }
+        }
+        open_str_slab_charged(mut vm, cap, GC_NEW).to_u64()
+    }
+    let tmp: [u8; 64] = [0u8; 64]
+    let src_bs: [u8] = vm.strings[par]
+    for k in 0u64..len { tmp[k] = src_bs[off + k] }
+    val_str(append_to_slab_charged(mut vm, si, tmp[0u64..len]))
+}
+
+/// Allocate a `STR_SLAB_MIN..=STR_SLAB_MAX` pure-ASCII string from a borrowed byte slice into the short-string slab.
+@inline(never)
+priv fn alloc_slab_ascii_bytes(mut vm: Vm, bytes: [u8]) -> u64 fails { JsError } {
+    let len: u64 = bytes.len()
+    let cap: u64 = str_slab_cap(vm)
+    if cap == 0u64 || len < STR_SLAB_MIN || len > STR_SLAB_MAX {
+        let out: str = ""
+        push_ascii_bytes(mut out, bytes)
+        return val_str(vm.alloc_dyn_str_units(move out, len)?)
+    }
+    let tmp: [u8; 64] = [0u8; 64]
+    for k in 0u64..len { tmp[k] = bytes[k] }
+    let need: u64 = if active_slab_has_room(vm, len) { len + 24u64 } else { len + 48u64 }
+    vm.charge_mem(need)?
+    let si: u64 = if active_slab_has_room(vm, len) {
+        if need > len + 24u64 { release_mem(mut vm, 24u64) }
+        vm.str_slab_sid.to_u64()
+    } else {
+        if need == len + 24u64 {
+            let extra: Result<(), JsError> = try vm.charge_mem(24u64)
+            if extra is .Err(_) {
+                release_mem(mut vm, need)
+                let out: str = ""
+                push_ascii_bytes(mut out, tmp[0u64..len])
+                return val_str(vm.alloc_dyn_str_units(move out, len)?)
+            }
+        }
+        open_str_slab_charged(mut vm, cap, GC_NEW).to_u64()
+    }
+    val_str(append_to_slab_charged(mut vm, si, tmp[0u64..len]))
+}
 
 @inline(always)
 pub fn Vm.str_is_ascii(vm: Vm, sid: u64) -> bool {
@@ -1700,6 +1860,7 @@ priv fn publish_flat_str(mut vm: Vm, sid: u64, move out: str) {
     vm.str_meta[sid].kind = STR_FLAT
     vm.str_meta[sid].a = 0u32
     vm.str_meta[sid].b = 0u32
+    vm.str_meta[sid].flags &= 0x0Fu8
     if vm.text_position.sid == sid { vm.text_position.sid = 0xFFFF_FFFFu64 }
     note_str_moved(mut vm, sid)
 }
@@ -1808,13 +1969,17 @@ priv fn str_unit_at_in_loop(mut vm: Vm, sid: u64, idx: u64) -> i32 {
     -1i32
 }
 
-priv fn place_cons_str(mut vm: Vm, left: u32, right: u32, units: u32) -> u32 {
+/// Allocate one `STR_CONS` node with explicit clamped depth (`1..=15`) in the upper 4 bits of `flags`.
+/// Caller already charged 24 bytes for this string slot.
+priv fn place_cons_raw(mut vm: Vm, left: u32, right: u32, units: u32, depth: u8) -> u32 {
     vm.str_meta[left.to_u64()].set_frozen(true)
     vm.str_meta[right.to_u64()].set_frozen(true)
     if vm.own_loop_len > 0u8 {
         clear_own_loop_sid(mut vm, left.to_u64())
         clear_own_loop_sid(mut vm, right.to_u64())
     }
+    let d: u8 = if depth > 15u8 { 15u8 } else { depth }
+    let flags: u8 = d << 4u8
     vm.allocs_since_gc += 1
     let id: u32 = if vm.free_strings.len() > 0 {
         let last: u64 = vm.free_strings.len() - 1
@@ -1824,18 +1989,226 @@ priv fn place_cons_str(mut vm: Vm, left: u32, right: u32, units: u32) -> u32 {
         vm.str_u16[si] = units
         vm.strings[si] = ""
         vm.str_is_interned[si] = false
-        vm.str_meta[si] = StrMeta { a: left, b: right, kind: STR_CONS, mark: GC_NEW, flags: 0u8, alive: true }
+        vm.str_meta[si] = StrMeta { a: left, b: right, kind: STR_CONS, mark: GC_NEW, flags, alive: true }
         slot
     } else {
         let slot: u32 = vm.strings.len().to_u32()
         vm.str_u16.push(units)
         vm.strings.push("")
         vm.str_is_interned.push(false)
-        vm.str_meta.push(StrMeta { a: left, b: right, kind: STR_CONS, mark: GC_NEW, flags: 0u8, alive: true })
+        vm.str_meta.push(StrMeta { a: left, b: right, kind: STR_CONS, mark: GC_NEW, flags, alive: true })
         slot
     }
     vm.gc_young.push(val_str(id))
     id
+}
+
+/// Append string `sid` (flat, slice, or rope) onto `out`, preserving UTF-16 surrogate fusion.
+priv fn append_str_piece_into(vm: Vm, sid: u64, mut out: str) {
+    let k: u8 = vm.str_meta[sid].kind
+    if k == STR_CONS {
+        let _ = stream_cons_into(vm, sid, mut out)
+    } else if k == STR_SLICE {
+        out.push(vm.str_flat_view(sid))
+    } else {
+        let piece: view str = vm.strings[sid]
+        if !piece.is_empty() {
+            if !out.is_empty() && can_fuse_surrogates(out, piece) {
+                out = concat_js_str(out, piece)
+            } else {
+                out.push(piece)
+            }
+        }
+    }
+}
+
+/// Exact UTF-8 byte upper bound of string `sid` (flat, slice, or rope).
+priv fn str_utf8_bytes_bound(vm: Vm, sid: u64) -> u64 {
+    let k: u8 = vm.str_meta[sid].kind
+    if k == STR_CONS { measure_cons_join(vm, sid).0 }
+    else if k == STR_SLICE { vm.str_u16[sid].to_u64() }
+    else { vm.strings[sid].len() }
+}
+
+/// Build a balanced binary `STR_CONS` tree over `pieces[0..cnt]` (`cnt >= 2`).
+/// Caller guarantees `str_room_n(vm, cnt - 1)` and `vm.has_room((cnt - 1) * 24)` when `charge_first` is true,
+/// or `(cnt - 2) * 24` when `charge_first` is false (one slot already charged by caller).
+priv fn build_balanced_cons(mut vm: Vm, mut pieces: [u32; 16], cnt: u64, charge_all: bool) -> u32 {
+    let n: u64 = cnt
+    let extra: u64 = if charge_all { n - 1u64 } else { n - 2u64 }
+    vm.memory_used += extra * 24u64
+    while n > 1u64 {
+        let out_i: u64 = 0u64
+        let i: u64 = 0u64
+        while i + 1u64 < n {
+            let a: u32 = pieces[i]
+            let b: u32 = pieces[i + 1u64]
+            let u: u32 = vm.str_u16[a.to_u64()] + vm.str_u16[b.to_u64()]
+            let da: u8 = vm.str_meta[a.to_u64()].cons_depth()
+            let db: u8 = vm.str_meta[b.to_u64()].cons_depth()
+            let d: u8 = (if da >= db { da } else { db }) + 1u8
+            pieces[out_i] = place_cons_raw(mut vm, a, b, u, d)
+            out_i += 1u64
+            i += 2u64
+        }
+        if i < n {
+            pieces[out_i] = pieces[i]
+            out_i += 1u64
+        }
+        n = out_i
+    }
+    pieces[0]
+}
+
+/// Rebalance or flatten a deep `STR_CONS` creation (`depth > CONS_MAX_DEPTH`) so repeated left- or right-skewed
+/// concatenations maintain O(log N) depth without O(N^2) prefix copying. Caller already charged 24 bytes for the result.
+@inline(never)
+priv fn place_cons_bounded(mut vm: Vm, left: u32, right: u32, units: u32, dL: u8, dR: u8) -> u32 {
+    // 1. Small deep ropes (<= 256 UTF-16 units) flatten directly into a single flat string (depth 0).
+    if units.to_u64() <= CONS_SPINE_FLATTEN_MAX && !vm.gc_stress {
+        let bound: u64 = str_utf8_bytes_bound(vm, left.to_u64()) + str_utf8_bytes_bound(vm, right.to_u64())
+        if vm.has_room(bound) {
+            let out: str = if bound <= INLINE_TEXT { "" } else { vm.text_buffer(bound) }
+            append_str_piece_into(vm, left.to_u64(), mut out)
+            append_str_piece_into(vm, right.to_u64(), mut out)
+            let actual: u64 = out.len()
+            vm.memory_used += actual
+            let id: u32 = vm.take_str(move out, units.to_u64())
+            vm.str_meta[id.to_u64()].set_frozen(true)
+            return id
+        }
+    }
+
+    // 2. Left-skewed deep spine: peel up to 15 right-hand leaves/subtrees from `left` plus `right`.
+    if dL >= CONS_MAX_DEPTH && dL > dR + 1u8 && !vm.gc_stress {
+        let rev: [u32; 16] = [0u32; 16]
+        rev[0] = right
+        let cnt: u64 = 1u64
+        let cur: u32 = left
+        let suffix_u16: u64 = vm.str_u16[right.to_u64()].to_u64()
+        let max_pd: u8 = dR
+        while cnt < 15u64 && vm.str_meta[cur.to_u64()].kind == STR_CONS {
+            let ca: u32 = vm.str_meta[cur.to_u64()].a
+            let cb: u32 = vm.str_meta[cur.to_u64()].b
+            let dca: u8 = vm.str_meta[ca.to_u64()].cons_depth()
+            let dcb: u8 = vm.str_meta[cb.to_u64()].cons_depth()
+            if dcb > dca { break }
+            rev[cnt] = cb
+            cnt += 1u64
+            suffix_u16 += vm.str_u16[cb.to_u64()].to_u64()
+            if dcb > max_pd { max_pd = dcb }
+            cur = ca
+        }
+        if cnt >= 4u64 {
+            let rem_d: u8 = vm.str_meta[cur.to_u64()].cons_depth()
+            // 2a. Collapse tiny suffix chunks (<= 256 UTF-16 units) into one flat leaf (zero prefix copy!).
+            if suffix_u16 <= CONS_SPINE_FLATTEN_MAX {
+                let sbytes: u64 = 0u64
+                for k in 0u64..cnt { sbytes += str_utf8_bytes_bound(vm, rev[k].to_u64()) }
+                if str_room_n(vm, 2u64) && vm.has_room(sbytes + 24u64) {
+                    let out: str = if sbytes <= INLINE_TEXT { "" } else { vm.text_buffer(sbytes) }
+                    let k: u64 = cnt
+                    while k > 0u64 {
+                        k -= 1u64
+                        append_str_piece_into(vm, rev[k].to_u64(), mut out)
+                    }
+                    let actual: u64 = out.len()
+                    vm.memory_used += actual + 24u64
+                    let chunk: u32 = vm.take_str(move out, suffix_u16)
+                    vm.str_meta[chunk.to_u64()].set_frozen(true)
+                    return place_cons_raw(mut vm, cur, chunk, units, rem_d + 1u8)
+                }
+            }
+            // 2b. Rebuild peeled spine as a balanced binary tree (depth drops from 15 -> <= max_pd + 4).
+            let include_rem: bool = rem_d <= max_pd + 2u8
+            let total_cnt: u64 = if include_rem { cnt + 1u64 } else { cnt }
+            let extra_nodes: u64 = if include_rem { total_cnt - 2u64 } else { cnt - 1u64 }
+            if str_room_n(vm, extra_nodes + 1u64) && vm.has_room(extra_nodes * 24u64) {
+                let pieces: [u32; 16] = [0u32; 16]
+                let p_i: u64 = 0u64
+                if include_rem {
+                    pieces[0] = cur
+                    p_i = 1u64
+                }
+                let k: u64 = cnt
+                while k > 0u64 {
+                    k -= 1u64
+                    pieces[p_i] = rev[k]
+                    p_i += 1u64
+                }
+                if include_rem {
+                    return build_balanced_cons(mut vm, mut pieces, total_cnt, false)
+                }
+                let bal: u32 = build_balanced_cons(mut vm, mut pieces, cnt, true)
+                let bd: u8 = vm.str_meta[bal.to_u64()].cons_depth()
+                let td: u8 = (if rem_d >= bd { rem_d } else { bd }) + 1u8
+                return place_cons_raw(mut vm, cur, bal, units, td)
+            }
+        }
+    }
+
+    // 3. Right-skewed deep spine: symmetric mirror of Case 2 for prepend chains (`s = "x" + s`).
+    if dR >= CONS_MAX_DEPTH && dR > dL + 1u8 && !vm.gc_stress {
+        let pieces: [u32; 16] = [0u32; 16]
+        pieces[0] = left
+        let cnt: u64 = 1u64
+        let cur: u32 = right
+        let prefix_u16: u64 = vm.str_u16[left.to_u64()].to_u64()
+        let max_pd: u8 = dL
+        while cnt < 15u64 && vm.str_meta[cur.to_u64()].kind == STR_CONS {
+            let ca: u32 = vm.str_meta[cur.to_u64()].a
+            let cb: u32 = vm.str_meta[cur.to_u64()].b
+            let dca: u8 = vm.str_meta[ca.to_u64()].cons_depth()
+            let dcb: u8 = vm.str_meta[cb.to_u64()].cons_depth()
+            if dca > dcb { break }
+            pieces[cnt] = ca
+            cnt += 1u64
+            prefix_u16 += vm.str_u16[ca.to_u64()].to_u64()
+            if dca > max_pd { max_pd = dca }
+            cur = cb
+        }
+        if cnt >= 4u64 {
+            let rem_d: u8 = vm.str_meta[cur.to_u64()].cons_depth()
+            if prefix_u16 <= CONS_SPINE_FLATTEN_MAX {
+                let pbytes: u64 = 0u64
+                for k in 0u64..cnt { pbytes += str_utf8_bytes_bound(vm, pieces[k].to_u64()) }
+                if str_room_n(vm, 2u64) && vm.has_room(pbytes + 24u64) {
+                    let out: str = if pbytes <= INLINE_TEXT { "" } else { vm.text_buffer(pbytes) }
+                    for k in 0u64..cnt { append_str_piece_into(vm, pieces[k].to_u64(), mut out) }
+                    let actual: u64 = out.len()
+                    vm.memory_used += actual + 24u64
+                    let chunk: u32 = vm.take_str(move out, prefix_u16)
+                    vm.str_meta[chunk.to_u64()].set_frozen(true)
+                    return place_cons_raw(mut vm, chunk, cur, units, rem_d + 1u8)
+                }
+            }
+            let include_rem: bool = rem_d <= max_pd + 2u8
+            let total_cnt: u64 = if include_rem { cnt + 1u64 } else { cnt }
+            let extra_nodes: u64 = if include_rem { total_cnt - 2u64 } else { cnt - 1u64 }
+            if str_room_n(vm, extra_nodes + 1u64) && vm.has_room(extra_nodes * 24u64) {
+                if include_rem {
+                    pieces[cnt] = cur
+                    return build_balanced_cons(mut vm, mut pieces, total_cnt, false)
+                }
+                let bal: u32 = build_balanced_cons(mut vm, mut pieces, cnt, true)
+                let bd: u8 = vm.str_meta[bal.to_u64()].cons_depth()
+                let td: u8 = (if rem_d >= bd { rem_d } else { bd }) + 1u8
+                return place_cons_raw(mut vm, bal, cur, units, td)
+            }
+        }
+    }
+
+    place_cons_raw(mut vm, left, right, units, 15u8)
+}
+
+priv fn place_cons_str(mut vm: Vm, left: u32, right: u32, units: u32) -> u32 {
+    let dL: u8 = vm.str_meta[left.to_u64()].cons_depth()
+    let dR: u8 = vm.str_meta[right.to_u64()].cons_depth()
+    let depth: u8 = (if dL >= dR { dL } else { dR }) + 1u8
+    if depth > CONS_MAX_DEPTH {
+        return place_cons_bounded(mut vm, left, right, units, dL, dR)
+    }
+    place_cons_raw(mut vm, left, right, units, depth)
 }
 
 priv fn place_slice_str(mut vm: Vm, parent: u32, off: u32, len: u32) -> u32 {
@@ -1910,12 +2283,16 @@ pub fn Vm.alloc_slice_str(mut vm: Vm, sid: u64, st: u64, en: u64) -> u64 fails {
     if out_len == 1u64 { return tiny_str(mut vm, vm.strings[par].byte(base + st).to_u64())? }
     if st == 0u64 && out_len == vm.str_u16[sid].to_u64() { return val_str(sid.to_u32()) }
     let par_len: u64 = vm.strings[par].len()
-    if out_len >= SLICE_MIN_BYTES && par_len >= SLICE_MIN_PARENT && !(par_len > 1024u64 && par_len > out_len * SLICE_MAX_RATIO) {
+    let retain_ok: bool = !(par_len > 1024u64 && par_len > out_len * SLICE_MAX_RATIO)
+    if out_len >= SLICE_MIN_BYTES && par_len >= SLICE_MIN_PARENT && retain_ok {
         let mark: u64 = vm.temp_roots.len()
         vm.temp_roots.push(val_str(par.to_u32()))
         defer vm.temp_roots.truncate(mark)
         vm.charge_mem(24u64)?
         return val_str(place_slice_str(mut vm, par.to_u32(), (base + st).to_u32(), out_len.to_u32()))
+    }
+    if out_len >= STR_SLAB_MIN && out_len <= STR_SLAB_MAX {
+        return alloc_slab_ascii_from(mut vm, par, base + st, out_len)?
     }
     let out: str = vm.strings[par][base + st..base + en].clone()
     val_str(vm.alloc_dyn_str_units(move out, out_len)?)
@@ -5897,7 +6274,8 @@ priv fn i32_dec_len(n: i32) -> u64 {
     sign + d
 }
 
-/// Direct-buffer fast path for `Array.prototype.join` when all elements are safe primitives.
+/// Direct-buffer fast path for `Array.prototype.join` when all elements are safe primitives
+/// (including `STR_FLAT`, `STR_SLICE` / short-string slab slices, and `STR_CONS` ropes).
 /// Returns `.Some((out, all_ascii))` on success, `.None` to fall back to the general path,
 /// or fails with `MemoryLimitExceeded` when exact primitive output exceeds `max_bytes`.
 priv fn array_join_prim(vm: Vm, aid: u64, sep: str, sep_ascii: bool, max_bytes: u64) -> Option<(str, bool)> fails { JsError } {
@@ -5908,6 +6286,7 @@ priv fn array_join_prim(vm: Vm, aid: u64, sep: str, sep_ascii: bool, max_bytes: 
     let sep_len: u64 = sep.len()
     let all_ascii: bool = sep_ascii
     let all_str: bool = true
+    let any_non_flat: bool = false
     let has_float: bool = false
     let total: u64 = if sep_len == 0u64 || len <= 1u64 {
         0u64
@@ -5920,10 +6299,20 @@ priv fn array_join_prim(vm: Vm, aid: u64, sep: str, sep_ascii: bool, max_bytes: 
         let ev: u64 = elems[i]
         if is_str(ev) {
             let sid: u64 = as_id(ev).to_u64()
-            if vm.str_meta[sid].kind != STR_FLAT { return .None }
-            let slen: u64 = strs[sid].len()
-            if all_ascii && u16s[sid].to_u64() != slen { all_ascii = false }
-            total = sat_add_u64(total, slen)
+            let sk: u8 = vm.str_meta[sid].kind
+            if sk == STR_FLAT {
+                let slen: u64 = strs[sid].len()
+                if all_ascii && u16s[sid].to_u64() != slen { all_ascii = false }
+                total = sat_add_u64(total, slen)
+            } else if sk == STR_SLICE {
+                any_non_flat = true
+                total = sat_add_u64(total, u16s[sid].to_u64())
+            } else {
+                any_non_flat = true
+                let (cbytes, cascii) = measure_cons_join(vm, sid)
+                if !cascii { all_ascii = false }
+                total = sat_add_u64(total, cbytes)
+            }
         } else {
             all_str = false
             if is_int(ev) {
@@ -5948,21 +6337,38 @@ priv fn array_join_prim(vm: Vm, aid: u64, sep: str, sep_ascii: bool, max_bytes: 
         }
     }
     if total > max_bytes {
-        if has_float { return .None }
+        if has_float || (!all_ascii && any_non_flat) { return .None }
         fail JsError.MemoryLimitExceeded { limit: vm.memory_limit, requested: sat_add_u64(vm.memory_used, total) }
     }
     let out: str = std.text.with_capacity(total)
     if all_str {
         if len > 0u64 {
-            out.push(strs[as_id(elems[0u64]).to_u64()])
-            if sep_len == 0u64 {
-                for i in 1u64..len {
-                    out.push(strs[as_id(elems[i]).to_u64()])
+            if !any_non_flat {
+                out.push(strs[as_id(elems[0u64]).to_u64()])
+                if sep_len == 0u64 {
+                    for i in 1u64..len {
+                        out.push(strs[as_id(elems[i]).to_u64()])
+                    }
+                } else {
+                    for i in 1u64..len {
+                        out.push(sep)
+                        out.push(strs[as_id(elems[i]).to_u64()])
+                    }
                 }
             } else {
-                for i in 1u64..len {
-                    out.push(sep)
-                    out.push(strs[as_id(elems[i]).to_u64()])
+                let s0: u64 = as_id(elems[0u64]).to_u64()
+                if vm.str_meta[s0].kind == STR_CONS { let _ = stream_cons_into(vm, s0, mut out) } else { out.push(vm.str_flat_view(s0)) }
+                if sep_len == 0u64 {
+                    for i in 1u64..len {
+                        let si: u64 = as_id(elems[i]).to_u64()
+                        if vm.str_meta[si].kind == STR_CONS { let _ = stream_cons_into(vm, si, mut out) } else { out.push(vm.str_flat_view(si)) }
+                    }
+                } else {
+                    for i in 1u64..len {
+                        out.push(sep)
+                        let si: u64 = as_id(elems[i]).to_u64()
+                        if vm.str_meta[si].kind == STR_CONS { let _ = stream_cons_into(vm, si, mut out) } else { out.push(vm.str_flat_view(si)) }
+                    }
                 }
             }
         }
@@ -5971,7 +6377,8 @@ priv fn array_join_prim(vm: Vm, aid: u64, sep: str, sep_ascii: bool, max_bytes: 
             if i > 0u64 && sep_len > 0u64 { out.push(sep) }
             let ev: u64 = elems[i]
             if is_str(ev) {
-                out.push(strs[as_id(ev).to_u64()])
+                let si: u64 = as_id(ev).to_u64()
+                if vm.str_meta[si].kind == STR_CONS { let _ = stream_cons_into(vm, si, mut out) } else { out.push(vm.str_flat_view(si)) }
             } else if is_int(ev) {
                 std.text.push_i64(mut out, as_i32_raw(ev).to_i64())
             } else if ev == VAL_TRUE {
@@ -5980,7 +6387,7 @@ priv fn array_join_prim(vm: Vm, aid: u64, sep: str, sep_ascii: bool, max_bytes: 
                 out.push("false")
             } else if ev < TAG_BASE {
                 let f: f64 = as_f64_raw(ev)
-                if f == 0.0 { out.push("0") } else { out.push(num_to_js_str(f)) }
+                if f == 0.0 { out.push("0") } else { push_js_f64(mut out, f) }
             }
         }
     }
@@ -6105,7 +6512,11 @@ priv fn call_own_method(mut vm: Vm, recv: u64, key_id: u32, arg_base: u64, argc:
                 vm.flatten_str(sid)?
                 if ascii_substr_method(mut vm, recv, key_id, arg_base, argc)? is .Some(r) { return .Some(r) }
             } else if key_id != vm.wk.slice && key_id != vm.wk.substring && vm.strings[key_id.to_u64()] != "substr"
-                && key_id != vm.wk.match_str && key_id != vm.wk.replace && key_id != vm.wk.replace_all {
+                && key_id != vm.wk.match_str && key_id != vm.wk.replace && key_id != vm.wk.replace_all
+                && key_id != vm.wk.index_of && key_id != vm.wk.last_index_of && key_id != vm.wk.includes
+                && key_id != vm.wk.starts_with && key_id != vm.wk.ends_with && key_id != vm.wk.split
+                && key_id != vm.wk.trim && key_id != vm.wk.trim_start && key_id != vm.wk.trim_end
+                && key_id != vm.wk.to_lower_case && key_id != vm.wk.to_upper_case {
                 vm.flatten_str(sid)?
             }
         }
