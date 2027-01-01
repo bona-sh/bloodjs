@@ -1,0 +1,995 @@
+namespace bloodjs_jit
+
+// Comprehensive P4-6 test suite: General Live-Range Splitting & Profile-Weighted Register Allocation
+// on both ARM64 and x86-64.
+
+priv fn p46_emit_arch(f: Ir, al: Alloc, helpers: Vec<u64>, sub_als: Vec<Alloc> = []) -> Vec<u32> fails { bloodjs.JsError } {
+    if f.x64 {
+        let bytes: Vec<u8> = emit_x64(f, al, helpers, sub_als)?
+        return as_words(bytes)
+    }
+    emit_arm64_unit(f, al, helpers, sub_als)?
+}
+
+/// Independent strict allocation verifier: checks that at every instruction position in every
+/// reachable block, no two simultaneously live values share a physical register or stack slot,
+/// no reserved register is allocated, and `al.used` covers every allocated register (global & split).
+priv fn p46_verify_alloc(f: Ir, al: Alloc) {
+    let nv: u64 = f.ins.len()
+    assert al.reg.len() == nv
+    assert al.slot.len() == nv
+    assert al.used.len() == 64u64
+    let ssa: SsaLive = compute_ssa_live(f, al.order.view_of())
+    let ops: Vec<u32> = []
+    for b in al.order {
+        let bi: u64 = b.to_u64()
+        let blk: view Blk = f.blks[bi]
+        // Collect SSA values live-out of block `b`
+        let live: Set<u32> = Set.new()
+        for s in [blk.s1, if blk.s2 == blk.s1 { NONE } else { blk.s2 }] {
+            if s == NONE { continue }
+            let su: u64 = s.to_u64()
+            if ssa.words > 0u64 {
+                let base_s: u64 = su * ssa.words
+                for k in 0u64..ssa.words {
+                    let x: u64 = ssa.alive[base_s + k]
+                    while x != 0u64 {
+                        let bit: u64 = x.trailing_zeros()
+                        x = x & (x - 1u64)
+                        live.insert(ssa.wide[k * 64u64 + bit])
+                    }
+                }
+            }
+            for pi in 0u64..f.blks[su].preds.len() {
+                if f.blks[su].preds[pi] != b { continue }
+                for p in f.blks[su].phis {
+                    live.insert(f.args[f.at(p).c.to_u64()][pi])
+                }
+            }
+        }
+        if blk.a != NONE { live.insert(blk.a) }
+        if blk.b != NONE && !term_contained(f, blk) { live.insert(blk.b) }
+        // Check non-interference at block exit, then walk backward through every instruction
+        p46_check_live_set(f, al, b, live)
+        let k: u64 = blk.ins.len()
+        while k > 0u64 {
+            k -= 1u64
+            let v: u32 = blk.ins[k]
+            let x: Ins = f.at(v)
+            // Definition point: `v` must not interfere with any value live across `v`
+            if x.ty != .No && live.contains(v) {
+                p46_check_live_set(f, al, b, live)
+            }
+            let _ = live.remove(v)
+            operands(f, v, mut ops)
+            for o in ops { live.insert(o) }
+            p46_check_live_set(f, al, b, live)
+        }
+        // Check phi definitions at block entry simultaneously
+        for p in blk.phis {
+            if f.at(p).ty != .No { live.insert(p) }
+        }
+        p46_check_live_set(f, al, b, live)
+    }
+}
+
+priv fn p46_check_live_set(f: Ir, al: Alloc, b: u32, live: Set<u32>) {
+    let gpr_seen: u64 = 0u64
+    let fp_seen: u64 = 0u64
+    let slots_seen: Set<u32> = Set.new()
+    for v in live.items_view() {
+        let ty: Ty = f.at(v).ty
+        if ty == .No { continue }
+        let r: u32 = al.reg_at(v, b)
+        let fp: bool = is_fp(ty)
+        if r != NONE {
+            if f.x64 {
+                if fp {
+                    assert r < 14u32
+                    assert al.used[32u64 + r.to_u64()]
+                    assert (fp_seen & (1u64 << r.to_u64())) == 0u64
+                    fp_seen |= 1u64 << r.to_u64()
+                } else {
+                    assert r < 16u32 && r != 4u32 && r != 10u32 && r != 11u32
+                    assert al.used[r.to_u64()]
+                    assert (gpr_seen & (1u64 << r.to_u64())) == 0u64
+                    gpr_seen |= 1u64 << r.to_u64()
+                }
+            } else if fp {
+                assert r < 28u32
+                assert al.used[32u64 + r.to_u64()]
+                assert (fp_seen & (1u64 << r.to_u64())) == 0u64
+                fp_seen |= 1u64 << r.to_u64()
+            } else {
+                // Never allocate scratch x14..x17, Darwin-reserved x18, FP x29, LR x30, SP x31
+                assert r <= 13u32 || (r >= 19u32 && r <= 28u32)
+                assert al.used[r.to_u64()]
+                assert (gpr_seen & (1u64 << r.to_u64())) == 0u64
+                gpr_seen |= 1u64 << r.to_u64()
+            }
+        } else {
+            let s: u32 = al.slot[v.to_u64()]
+            if s != NONE {
+                assert s < al.slots
+                assert !slots_seen.contains(s)
+                slots_seen.insert(s)
+            } else {
+                assert is_const(f, v)
+            }
+        }
+    }
+}
+
+/// Build Test 1A IR: 16 live GPRs + 14 live FPs across a hot inner loop (`depth = 1`) AND an outer
+/// depth-0 call (`H_SIN`), forcing massive spills under whole-range allocation on both x64 and ARM64.
+priv fn p46_build_high_pressure_outer_call(x64: bool) -> Ir fails { bloodjs.JsError } {
+    let f: Ir = Ir.new()
+    f.x64 = x64
+    let st: u32 = f.append(0u32, ins(.ParI, .I))?
+    let n_iters: u32 = f.append(0u32, Ins { a: st, cc: MK_I64, imm: 0i64, ..ins(.Load, .I) })?
+    let xs: Vec<u32> = []
+    for i in 0u64..16u64 {
+        xs.push(f.append(0u32, Ins { a: st, cc: MK_I64, imm: (8u64 + i * 8u64).to_i64(), ..ins(.Load, .I) })?)
+    }
+    let fs: Vec<u32> = []
+    for i in 0u64..14u64 {
+        fs.push(f.append(0u32, Ins { a: st, cc: MK_F64, imm: (136u64 + i * 8u64).to_i64(), ..ins(.Load, .F) })?)
+    }
+    let c0: u32 = f.const_i(0i64)?
+    let c1: u32 = f.const_i(1i64)?
+    let f0: u32 = f.const_f(0.0)?
+    let head: u32 = f.new_blk()
+    let exit: u32 = f.new_blk()
+    f.blks[0].t = .Jump
+    f.blks[0].s1 = head
+    f.blks[head.to_u64()].preds = [0u32, head]
+    f.blks[head.to_u64()].depth = 1u32
+    let iv: u32 = f.phi(head, .I, [c0, c0])?
+    let acc_i: u32 = f.phi(head, .I, [c0, c0])?
+    let acc_f: u32 = f.phi(head, .F, [f0, f0])?
+    let cur_i: u32 = acc_i
+    for i in 0u64..16u64 {
+        cur_i = f.append(head, Ins { a: cur_i, b: xs[i], ..ins(.Add, .I) })?
+    }
+    let cur_f: u32 = acc_f
+    for i in 0u64..14u64 {
+        cur_f = f.append(head, Ins { a: cur_f, b: fs[i], ..ins(.FAdd, .F) })?
+    }
+    let next_iv: u32 = f.append(head, Ins { a: iv, b: c1, ..ins(.Add, .I) })?
+    f.args[f.at(iv).c.to_u64()][1] = next_iv
+    f.args[f.at(acc_i).c.to_u64()][1] = cur_i
+    f.args[f.at(acc_f).c.to_u64()][1] = cur_f
+    f.blks[head.to_u64()].t = .BrI
+    f.blks[head.to_u64()].cc = CC_LT
+    f.blks[head.to_u64()].a = next_iv
+    f.blks[head.to_u64()].b = n_iters
+    f.blks[head.to_u64()].s1 = head
+    f.blks[head.to_u64()].s2 = exit
+    f.blks[exit.to_u64()].preds = [head]
+    f.blks[exit.to_u64()].t = .Ret
+    // Outer depth-0 C call while ALL 16 GPRs and ALL 14 FPs remain live past the call!
+    let cargs: u32 = f.args.len().to_u32()
+    f.args.push([cur_f])
+    let sin_v: u32 = f.append(exit, Ins { c: cargs, imm: H_SIN.to_i64(), ..ins(.Call, .F) })?
+    let _ = f.append(exit, Ins { a: st, b: cur_i, cc: MK_I64, imm: 256i64, ..ins(.Store, .No) })?
+    let _ = f.append(exit, Ins { a: st, b: cur_f, cc: MK_F64, imm: 264i64, ..ins(.Store, .No) })?
+    let _ = f.append(exit, Ins { a: st, b: sin_v, cc: MK_F64, imm: 272i64, ..ins(.Store, .No) })?
+    for i in 0u64..16u64 {
+        let _ = f.append(exit, Ins { a: st, b: xs[i], cc: MK_I64, imm: (280u64 + i * 8u64).to_i64(), ..ins(.Store, .No) })?
+    }
+    for i in 0u64..14u64 {
+        let _ = f.append(exit, Ins { a: st, b: fs[i], cc: MK_F64, imm: (408u64 + i * 8u64).to_i64(), ..ins(.Store, .No) })?
+    }
+    f
+}
+
+/// Build Test 1B IR: Two sequential hot loops with 16+16 = 32 simultaneously live GPRs across Loop 2
+/// (exceeding BOTH x64's 13 GPRs AND ARM64's 24 GPRs!), triggering genuine loop-boundary eviction + promotion splits.
+priv fn p46_build_two_loop_split(x64: bool) -> Ir fails { bloodjs.JsError } {
+    let f: Ir = Ir.new()
+    f.x64 = x64
+    let st: u32 = f.append(0u32, ins(.ParI, .I))?
+    let n_iters: u32 = f.append(0u32, Ins { a: st, cc: MK_I64, imm: 0i64, ..ins(.Load, .I) })?
+    let a_vals: Vec<u32> = []
+    let b_vals: Vec<u32> = []
+    for i in 0u64..16u64 {
+        a_vals.push(f.append(0u32, Ins { a: st, cc: MK_I64, imm: (8u64 + i * 8u64).to_i64(), ..ins(.Load, .I) })?)
+    }
+    for i in 0u64..16u64 {
+        b_vals.push(f.append(0u32, Ins { a: st, cc: MK_I64, imm: (136u64 + i * 8u64).to_i64(), ..ins(.Load, .I) })?)
+    }
+    let c0: u32 = f.const_i(0i64)?
+    let c1: u32 = f.const_i(1i64)?
+    let l1: u32 = f.new_blk()
+    let l2: u32 = f.new_blk()
+    let exit: u32 = f.new_blk()
+    f.blks[0].t = .Jump
+    f.blks[0].s1 = l1
+
+    // Loop 1: heavily uses a0..a15 (2 uses each per iter); b0..b15 are live-through unused!
+    f.blks[l1.to_u64()].preds = [0u32, l1]
+    f.blks[l1.to_u64()].depth = 1u32
+    let i1: u32 = f.phi(l1, .I, [c0, c0])?
+    let acc1: u32 = f.phi(l1, .I, [c0, c0])?
+    let cur1: u32 = acc1
+    for i in 0u64..16u64 {
+        let t: u32 = f.append(l1, Ins { a: a_vals[i], b: i1, ..ins(.Xor, .I) })?
+        cur1 = f.append(l1, Ins { a: cur1, b: t, ..ins(.Add, .I) })?
+        cur1 = f.append(l1, Ins { a: cur1, b: a_vals[i], ..ins(.Add, .I) })?
+    }
+    let ni1: u32 = f.append(l1, Ins { a: i1, b: c1, ..ins(.Add, .I) })?
+    f.args[f.at(i1).c.to_u64()][1] = ni1
+    f.args[f.at(acc1).c.to_u64()][1] = cur1
+    f.blks[l1.to_u64()].t = .BrI
+    f.blks[l1.to_u64()].cc = CC_LT
+    f.blks[l1.to_u64()].a = ni1
+    f.blks[l1.to_u64()].b = n_iters
+    f.blks[l1.to_u64()].s1 = l1
+    f.blks[l1.to_u64()].s2 = l2
+
+    // Loop 2: heavily uses b0..b15 (2 uses each per iter); a0..a15 are live-through unused!
+    f.blks[l2.to_u64()].preds = [l1, l2]
+    f.blks[l2.to_u64()].depth = 1u32
+    let i2: u32 = f.phi(l2, .I, [c0, c0])?
+    let acc2: u32 = f.phi(l2, .I, [cur1, c0])?
+    let cur2: u32 = acc2
+    for i in 0u64..16u64 {
+        let t: u32 = f.append(l2, Ins { a: b_vals[i], b: i2, ..ins(.Xor, .I) })?
+        cur2 = f.append(l2, Ins { a: cur2, b: t, ..ins(.Add, .I) })?
+        cur2 = f.append(l2, Ins { a: cur2, b: b_vals[i], ..ins(.Add, .I) })?
+    }
+    let ni2: u32 = f.append(l2, Ins { a: i2, b: c1, ..ins(.Add, .I) })?
+    f.args[f.at(i2).c.to_u64()][1] = ni2
+    f.args[f.at(acc2).c.to_u64()][1] = cur2
+    f.blks[l2.to_u64()].t = .BrI
+    f.blks[l2.to_u64()].cc = CC_LT
+    f.blks[l2.to_u64()].a = ni2
+    f.blks[l2.to_u64()].b = n_iters
+    f.blks[l2.to_u64()].s1 = l2
+    f.blks[l2.to_u64()].s2 = exit
+
+    // Exit: store cur2 and all 32 live values so every value stays live across both loops!
+    f.blks[exit.to_u64()].preds = [l2]
+    f.blks[exit.to_u64()].t = .Ret
+    let _ = f.append(exit, Ins { a: st, b: cur2, cc: MK_I64, imm: 264i64, ..ins(.Store, .No) })?
+    for i in 0u64..16u64 {
+        let _ = f.append(exit, Ins { a: st, b: a_vals[i], cc: MK_I64, imm: (272u64 + i * 8u64).to_i64(), ..ins(.Store, .No) })?
+        let _ = f.append(exit, Ins { a: st, b: b_vals[i], cc: MK_I64, imm: (400u64 + i * 8u64).to_i64(), ..ins(.Store, .No) })?
+    }
+    f
+}
+
+test "p46: Test 1 — high-pressure inner loop (14+ live values + outer call) cuts hot-loop spills >=30% on ARM64 and x64" {
+    provide { JitMem } {
+        let host: i32 = JitMem.cpu()
+        let area: CodeArea = CodeArea.new()
+        defer area.release()
+
+        // 1A: 16 GPRs + 14 FPs live across inner loop AND outer C call — verify >=30% spill reduction on BOTH arches!
+        for x64 in [false, true] {
+            let f: Ir = p46_build_high_pressure_outer_call(x64)?
+            let al_whole: Alloc = allocate_whole_range(f)?
+            let al_split: Alloc = allocate(f)?
+            p46_verify_alloc(f, al_whole)
+            p46_verify_alloc(f, al_split)
+            let st_whole: AllocStats = alloc_stats(f, al_whole)
+            let st_split: AllocStats = alloc_stats(f, al_split)
+            assert st_whole.hot_loop_spills > 0u32
+            // Require >= 30% reduction in hot-loop spills AND weighted spills!
+            assert st_split.hot_loop_spills * 10u32 <= st_whole.hot_loop_spills * 7u32
+            assert st_split.weighted_spills <= st_whole.weighted_spills * 0.7f32
+            let words: Vec<u32> = p46_emit_arch(f, al_split, math_addrs())?
+            assert !words.is_empty()
+            let on_host: bool = (x64 && host == CPU_X64) || (!x64 && (host == CPU_ARM64 || host == CPU_ARM64_JS))
+            if on_host {
+                let code: JitCode = area.publish(words)?
+                let state: Vec<u64> = std.Vec.filled(70u64, 0u64)
+                state[0] = 25u64
+                let want_i: i64 = 0i64
+                let want_f: f64 = 0.0
+                for i in 0u64..16u64 {
+                    let v: i64 = (i.to_i64() + 1i64) * 17i64 - 5i64
+                    state[1u64 + i] = v.to_u64()
+                    want_i += v
+                }
+                for i in 0u64..14u64 {
+                    let v: f64 = (i.to_f64() + 1.0) * 0.125
+                    state[17u64 + i] = std.f64.to_bits(v)
+                    want_f += v
+                }
+                JitMem.run_words(code.addr, mut state)
+                assert state[32].to_i64() == want_i * 25i64
+                assert (std.f64.from_bits(state[33]) - want_f * 25.0).abs() < 1e-9
+                let want_sin: f64 = (want_f * 25.0).sin()
+                assert (std.f64.from_bits(state[34]) - want_sin).abs() < 1e-12
+                for i in 0u64..16u64 { assert state[35u64 + i] == state[1u64 + i] }
+                for i in 0u64..14u64 { assert state[51u64 + i] == state[17u64 + i] }
+            }
+        }
+
+        // 1B: Two-phase 32-GPR pressure loop-boundary splitting — verify genuine splits + >=30% reduction on BOTH arches!
+        for x64 in [false, true] {
+            let f: Ir = p46_build_two_loop_split(x64)?
+            let al_whole: Alloc = allocate_whole_range(f)?
+            let al_split: Alloc = allocate(f)?
+            p46_verify_alloc(f, al_whole)
+            p46_verify_alloc(f, al_split)
+            let st_whole: AllocStats = alloc_stats(f, al_whole)
+            let st_split: AllocStats = alloc_stats(f, al_split)
+            assert al_split.has_splits()
+            assert st_split.split_vals > 0u32 && st_split.split_segments > 0u32
+            assert st_whole.hot_loop_spills > 0u32
+            assert st_split.hot_loop_spills * 10u32 <= st_whole.hot_loop_spills * 7u32
+            assert st_split.weighted_spills <= st_whole.weighted_spills * 0.7f32
+            let words: Vec<u32> = p46_emit_arch(f, al_split, math_addrs())?
+            assert !words.is_empty()
+            let on_host: bool = (x64 && host == CPU_X64) || (!x64 && (host == CPU_ARM64 || host == CPU_ARM64_JS))
+            if on_host {
+                let code: JitCode = area.publish(words)?
+                let state: Vec<u64> = std.Vec.filled(70u64, 0u64)
+                let iters: u64 = 12u64
+                state[0] = iters
+                for i in 0u64..16u64 {
+                    state[1u64 + i] = 100u64 + i * 7u64
+                    state[17u64 + i] = 500u64 + i * 13u64
+                }
+                let want: u64 = 0u64
+                for t in 0u64..iters {
+                    for i in 0u64..16u64 { want = want.wrapping_add((state[1u64 + i] ^ t).wrapping_add(state[1u64 + i])) }
+                }
+                for t in 0u64..iters {
+                    for i in 0u64..16u64 { want = want.wrapping_add((state[17u64 + i] ^ t).wrapping_add(state[17u64 + i])) }
+                }
+                JitMem.run_words(code.addr, mut state)
+                assert state[33] == want
+                for i in 0u64..16u64 {
+                    assert state[34u64 + i] == state[1u64 + i]
+                    assert state[50u64 + i] == state[17u64 + i]
+                }
+            }
+        }
+
+        // 1C: End-to-end JS interpreter-vs-JIT parity under 16-variable inner loop pressure + outer Math.sin call
+        if makes_units() {
+            let src: str = """
+                function highPressure(n, seed) {
+                    const a0 = seed + 1, a1 = seed + 2, a2 = seed + 3, a3 = seed + 4;
+                    const a4 = seed + 5, a5 = seed + 6, a6 = seed + 7, a7 = seed + 8;
+                    const a8 = seed + 9, a9 = seed + 10, a10 = seed + 11, a11 = seed + 12;
+                    const a12 = seed + 13, a13 = seed + 14, a14 = seed + 15, a15 = seed + 16;
+                    let s1 = 0, s2 = 0;
+                    for (let i = 0; i < n; i++) {
+                        s1 = (s1 + (a0 ^ i) + a1 + a2 + a3 + a4 + a5 + a6 + a7) | 0;
+                        s2 = (s2 + (a8 ^ i) + a9 + a10 + a11 + a12 + a13 + a14 + a15) | 0;
+                    }
+                    const m = Math.sin(s1 * 0.001 + s2 * 0.0005);
+                    return (s1 + s2 + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15) + m;
+                }
+                let out = 0;
+                for (let k = 0; k < 40; k++) out += highPressure(64, k);
+                Math.round(out * 1000)
+            """
+            let limits: bloodjs.SandboxOptions = bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 256u64 }
+            let plain: bloodjs.SandboxHost = new_sandbox(limits)
+            let want: u64 = plain.vm.eval_bytecode(bloodjs.compile_module("p46_t1", src)?)?
+            let h: bloodjs.SandboxHost = new_sandbox(limits)
+            h.vm.jit_threshold = 2u32
+            let d: Driver = Driver.new(false)
+            let got: u64 = d.eval(mut h.vm, "p46_t1", src)?
+            assert d.enters > 0u64
+            d.release(mut h.vm)
+            assert bloodjs.val_to_f64(got) == bloodjs.val_to_f64(want)
+            assert h.vm.steps_used == plain.vm.steps_used
+            assert bloodjs.gc_check(mut h.vm) == 0u64
+        }
+    }
+}
+
+/// Build Test 2 IR: Hot loop with 12 live GPRs + 12 live FPs and a cold slow-path `Ask` block
+/// (or cold C `Call` block when `use_ask == false`) that rejoins the hot latch.
+priv fn p46_build_cold_slow_loop(x64: bool, use_ask: bool) -> Ir fails { bloodjs.JsError } {
+    let f: Ir = Ir.new()
+    f.x64 = x64
+    let st: u32 = f.append(0u32, ins(.ParI, .I))?
+    let n_iters: u32 = f.append(0u32, Ins { a: st, cc: MK_I64, imm: 0i64, ..ins(.Load, .I) })?
+    let flag: u32 = f.append(0u32, Ins { a: st, cc: MK_I64, imm: 8i64, ..ins(.Load, .I) })?
+    // 10 live GPRs (+ st + n_iters + flag + iv + acc = 15 live values total; >6 x64 callee-saved and >10 ARM64 callee-saved)
+    let gs: Vec<u32> = []
+    for i in 0u64..10u64 {
+        gs.push(f.append(0u32, Ins { a: st, cc: MK_I64, imm: (16u64 + i * 8u64).to_i64(), ..ins(.Load, .I) })?)
+    }
+    // 12 live FPs (>0 x64 callee-saved and >8 ARM64 callee-saved)
+    let fs: Vec<u32> = []
+    for i in 0u64..12u64 {
+        fs.push(f.append(0u32, Ins { a: st, cc: MK_F64, imm: (96u64 + i * 8u64).to_i64(), ..ins(.Load, .F) })?)
+    }
+    let c0: u32 = f.const_i(0i64)?
+    let c1: u32 = f.const_i(1i64)?
+    let f0: u32 = f.const_f(0.0)?
+    let head: u32 = f.new_blk()
+    let cold_b: u32 = f.new_blk()
+    let latch: u32 = f.new_blk()
+    let done: u32 = f.new_blk()
+
+    f.blks[0].t = .Jump
+    f.blks[0].s1 = head
+
+    f.blks[head.to_u64()].preds = [0u32, latch]
+    f.blks[head.to_u64()].depth = 1u32
+    let iv: u32 = f.phi(head, .I, [c0, c0])?
+    let acc_i: u32 = f.phi(head, .I, [c0, c0])?
+    let acc_f: u32 = f.phi(head, .F, [f0, f0])?
+    // Trigger cold block when `(flag != 0) && ((iv & 3) == 1)` (or simply `flag != 0` when testing cold exec)
+    let masked: u32 = f.append(head, Ins { a: iv, b: flag, ..ins(.And, .I) })?
+    f.blks[head.to_u64()].t = .BrI
+    f.blks[head.to_u64()].cc = CC_NE
+    f.blks[head.to_u64()].a = masked
+    f.blks[head.to_u64()].b = c0
+    f.blks[head.to_u64()].s1 = cold_b
+    f.blks[head.to_u64()].s2 = latch
+
+    // Cold slow-path block with Ask or C Call!
+    f.blks[cold_b.to_u64()].cold = true
+    f.blks[cold_b.to_u64()].preds = [head]
+    if use_ask {
+        let what: u32 = f.const_i(7i64)?
+        let _ = f.append(cold_b, Ins { a: st, b: what, cc: MK_I64, imm: (ASKS * 8u64).to_i64(), ..ins(.Store, .No) })?
+        let _ = f.append(cold_b, Ins { a: st, b: iv, cc: MK_I64, imm: ((ASKS + 1u64) * 8u64).to_i64(), ..ins(.Store, .No) })?
+        let area_p: u32 = f.append(cold_b, Ins { a: st, b: f.const_i((ASKS * 8u64).to_i64())?, ..ins(.Add, .I) })?
+        let a_idx: u32 = f.args.len().to_u32()
+        f.args.push([area_p])
+        let ans: u32 = f.append(cold_b, Ins { c: a_idx, imm: H_ASK.to_i64(), ..ins(.Ask, .I) })?
+        let _ = f.append(cold_b, Ins { a: st, b: ans, cc: MK_I64, imm: 200i64, ..ins(.Store, .No) })?
+    } else {
+        let c_idx: u32 = f.args.len().to_u32()
+        f.args.push([fs[0]])
+        let sv: u32 = f.append(cold_b, Ins { c: c_idx, imm: H_SIN.to_i64(), ..ins(.Call, .F) })?
+        let _ = f.append(cold_b, Ins { a: st, b: sv, cc: MK_F64, imm: 200i64, ..ins(.Store, .No) })?
+    }
+    f.blks[cold_b.to_u64()].t = .Jump
+    f.blks[cold_b.to_u64()].s1 = latch
+
+    // Hot latch: accumulates using all live GPRs and FPs!
+    f.blks[latch.to_u64()].preds = [head, cold_b]
+    f.blks[latch.to_u64()].depth = 1u32
+    let ci: u32 = acc_i
+    for i in 0u64..10u64 { ci = f.append(latch, Ins { a: ci, b: gs[i], ..ins(.Add, .I) })? }
+    let cf: u32 = acc_f
+    for i in 0u64..12u64 { cf = f.append(latch, Ins { a: cf, b: fs[i], ..ins(.FAdd, .F) })? }
+    let niv: u32 = f.append(latch, Ins { a: iv, b: c1, ..ins(.Add, .I) })?
+    f.args[f.at(iv).c.to_u64()][1] = niv
+    f.args[f.at(acc_i).c.to_u64()][1] = ci
+    f.args[f.at(acc_f).c.to_u64()][1] = cf
+    f.blks[latch.to_u64()].t = .BrI
+    f.blks[latch.to_u64()].cc = CC_LT
+    f.blks[latch.to_u64()].a = niv
+    f.blks[latch.to_u64()].b = n_iters
+    f.blks[latch.to_u64()].s1 = head
+    f.blks[latch.to_u64()].s2 = done
+
+    f.blks[done.to_u64()].preds = [latch]
+    f.blks[done.to_u64()].t = .Ret
+    let _ = f.append(done, Ins { a: st, b: ci, cc: MK_I64, imm: 208i64, ..ins(.Store, .No) })?
+    let _ = f.append(done, Ins { a: st, b: cf, cc: MK_F64, imm: 216i64, ..ins(.Store, .No) })?
+    for i in 0u64..10u64 {
+        let _ = f.append(done, Ins { a: st, b: gs[i], cc: MK_I64, imm: (224u64 + i * 8u64).to_i64(), ..ins(.Store, .No) })?
+    }
+    for i in 0u64..12u64 {
+        let _ = f.append(done, Ins { a: st, b: fs[i], cc: MK_F64, imm: (304u64 + i * 8u64).to_i64(), ..ins(.Store, .No) })?
+    }
+    f
+}
+
+test "p46: Test 2 — hot loop with cold Ask/Call keeps all loop-hot values in registers (zero hot-loop spills) and survives cold execution" {
+    provide { JitMem } {
+        let host: i32 = JitMem.cpu()
+        let area: CodeArea = CodeArea.new()
+        defer area.release()
+
+        for use_ask in [true, false] {
+            for x64 in [false, true] {
+                let f: Ir = p46_build_cold_slow_loop(x64, use_ask)?
+                let al_whole: Alloc = allocate_whole_range(f)?
+                let al_split: Alloc = allocate(f)?
+                p46_verify_alloc(f, al_split)
+                let st_whole: AllocStats = alloc_stats(f, al_whole)
+                let st_split: AllocStats = alloc_stats(f, al_split)
+                assert st_split.cold_call_sites == 1u32
+                // Under whole-range allocation, cold call forces spills in the hot loop on BOTH arches!
+                assert st_whole.hot_loop_spills > 0u32
+                // On ARM64 (24 GPRs + 28 FPs), ALL 15 GPRs + 13 FPs fit in registers -> ZERO hot-loop spills!
+                // On x64 (13 GPRs + 14 FPs), all 13 FPs fit in registers (0 FP spills) and total spills drop sharply!
+                if !x64 {
+                    assert st_split.hot_loop_spills == 0u32
+                } else {
+                    assert st_split.hot_loop_spills * 10u32 <= st_whole.hot_loop_spills * 4u32
+                }
+                let words: Vec<u32> = p46_emit_arch(f, al_split, math_addrs())?
+                let on_host: bool = (x64 && host == CPU_X64) || (!x64 && (host == CPU_ARM64 || host == CPU_ARM64_JS))
+                if on_host {
+                    let code: JitCode = area.publish(words)?
+                    let spoil: JitCode = area.publish(spoiler(x64)?)?
+                    // Test BOTH cold-not-taken (`flag = 0`) AND cold-taken on odd iterations (`flag = 1`)!
+                    for flag_v in [0u64, 1u64] {
+                        let s: Vec<u64> = std.Vec.filled(ASKS + ASK_WORDS, 0u64)
+                        let iters: u64 = 10u64
+                        s[0] = iters
+                        s[1] = flag_v
+                        let sum_g: i64 = 0i64
+                        let sum_f: f64 = 0.0
+                        for i in 0u64..10u64 {
+                            let v: i64 = (i.to_i64() + 1i64) * 11i64
+                            s[2u64 + i] = v.to_u64()
+                            sum_g += v
+                        }
+                        for i in 0u64..12u64 {
+                            let v: f64 = (i.to_f64() + 1.0) * 0.25
+                            s[12u64 + i] = std.f64.to_bits(v)
+                            sum_f += v
+                        }
+                        if use_ask {
+                            let asks_seen: u64 = converse(code, spoil, mut s, 0u64)
+                            assert asks_seen == (if flag_v == 0u64 { 0u64 } else { 5u64 })
+                            if flag_v != 0u64 { assert s[25] == answer_to(7u64, 9u64) }
+                            JitMem.ask_free(JitMem.addr_of(mut s) + ASKS * 8u64)
+                        } else {
+                            JitMem.run_words(code.addr, mut s)
+                            if flag_v != 0u64 {
+                                assert (std.f64.from_bits(s[25]) - (0.25f64).sin()).abs() < 1e-12
+                            }
+                        }
+                        assert s[26].to_i64() == sum_g * iters.to_i64()
+                        assert (std.f64.from_bits(s[27]) - sum_f * iters.to_f64()).abs() < 1e-9
+                        for i in 0u64..10u64 { assert s[28u64 + i] == s[2u64 + i] }
+                        for i in 0u64..12u64 { assert s[38u64 + i] == s[12u64 + i] }
+                    }
+                }
+            }
+        }
+
+        // End-to-end JS: hot loop with cold IC / string slow path firing occasionally
+        if makes_units() {
+            let src: str = """
+                function coldSlowLoop(n) {
+                    let a0 = 1.5, a1 = 2.5, a2 = 3.5, a3 = 4.5, a4 = 5.5, a5 = 6.5;
+                    let a6 = 7.5, a7 = 8.5, a8 = 9.5, a9 = 10.5;
+                    let acc = 0;
+                    for (let i = 0; i < n; i++) {
+                        if (i === 50) {
+                            acc += ("cold:" + i).split(":")[1].length;
+                        }
+                        a0 += 0.125; a1 += 0.25; a2 += 0.125; a3 += 0.25;
+                        a4 += 0.125; a5 += 0.25; a6 += 0.125; a7 += 0.25;
+                        a8 += 0.125; a9 += 0.25;
+                        acc += a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9;
+                    }
+                    return Math.round(acc * 100);
+                }
+                let tot = 0;
+                for (let k = 0; k < 25; k++) tot += coldSlowLoop(64);
+                tot
+            """
+            let limits: bloodjs.SandboxOptions = bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 256u64 }
+            let plain: bloodjs.SandboxHost = new_sandbox(limits)
+            let want: u64 = plain.vm.eval_bytecode(bloodjs.compile_module("p46_t2", src)?)?
+            let h: bloodjs.SandboxHost = new_sandbox(limits)
+            h.vm.jit_threshold = 2u32
+            let d: Driver = Driver.new(false)
+            let got: u64 = d.eval(mut h.vm, "p46_t2", src)?
+            assert d.enters > 0u64
+            d.release(mut h.vm)
+            assert bloodjs.val_to_f64(got) == bloodjs.val_to_f64(want)
+            assert h.vm.steps_used == plain.vm.steps_used
+            assert bloodjs.gc_check(mut h.vm) == 0u64
+        }
+    }
+}
+
+test "p46: Test 3 — cycle-forming parallel moves at split boundaries (3-cycles, 6-cycles, mixed reg-slot) preserve exact values" {
+    provide { JitMem } {
+        let host: i32 = JitMem.cpu()
+        let area: CodeArea = CodeArea.new()
+        defer area.release()
+
+        // 3A: High-pressure 2-loop IR where Loop 1 rotates 6 GPRs + 6 FPs in simultaneous 6-cycles
+        // AND splits 16 live-through GPRs across Loop 1 -> Loop 2 -> Exit!
+        for x64 in [false, true] {
+            let f: Ir = Ir.new()
+            f.x64 = x64
+            let st: u32 = f.append(0u32, ins(.ParI, .I))?
+            let turns: u32 = f.append(0u32, Ins { a: st, cc: MK_I64, imm: 0i64, ..ins(.Load, .I) })?
+            let rot_i: Vec<u32> = []
+            for i in 0u64..6u64 {
+                rot_i.push(f.append(0u32, Ins { a: st, cc: MK_I64, imm: (8u64 + i * 8u64).to_i64(), ..ins(.Load, .I) })?)
+            }
+            let rot_f: Vec<u32> = []
+            for i in 0u64..6u64 {
+                rot_f.push(f.append(0u32, Ins { a: st, cc: MK_F64, imm: (56u64 + i * 8u64).to_i64(), ..ins(.Load, .F) })?)
+            }
+            let extra: Vec<u32> = []
+            for i in 0u64..16u64 {
+                extra.push(f.append(0u32, Ins { a: st, cc: MK_I64, imm: (104u64 + i * 8u64).to_i64(), ..ins(.Load, .I) })?)
+            }
+            let c0: u32 = f.const_i(0i64)?
+            let c1: u32 = f.const_i(1i64)?
+            let l1: u32 = f.new_blk()
+            let l2: u32 = f.new_blk()
+            let done: u32 = f.new_blk()
+            f.blks[0].t = .Jump
+            f.blks[0].s1 = l1
+
+            // Loop 1: 6-way cyclic rotation of both integer and FP phis under pressure
+            f.blks[l1.to_u64()].preds = [0u32, l1]
+            f.blks[l1.to_u64()].depth = 1u32
+            let iv1: u32 = f.phi(l1, .I, [c0, c0])?
+            let pi: Vec<u32> = []
+            let pf: Vec<u32> = []
+            for i in 0u64..6u64 { pi.push(f.phi(l1, .I, [rot_i[i], c0])?) }
+            for i in 0u64..6u64 { pf.push(f.phi(l1, .F, [rot_f[i], rot_f[0]])?) }
+            for i in 0u64..6u64 {
+                f.args[f.at(pi[i]).c.to_u64()][1] = pi[(i + 1u64) % 6u64]
+                f.args[f.at(pf[i]).c.to_u64()][1] = pf[(i + 1u64) % 6u64]
+            }
+            let niv1: u32 = f.append(l1, Ins { a: iv1, b: c1, ..ins(.Add, .I) })?
+            f.args[f.at(iv1).c.to_u64()][1] = niv1
+            f.blks[l1.to_u64()].t = .BrI
+            f.blks[l1.to_u64()].cc = CC_LT
+            f.blks[l1.to_u64()].a = niv1
+            f.blks[l1.to_u64()].b = turns
+            f.blks[l1.to_u64()].s1 = l1
+            f.blks[l1.to_u64()].s2 = l2
+
+            // Loop 2: 3-way cyclic rotation of extra[0..3] while using extra[0..16] heavily (forces splits of pi/pf!)
+            f.blks[l2.to_u64()].preds = [l1, l2]
+            f.blks[l2.to_u64()].depth = 1u32
+            let iv2: u32 = f.phi(l2, .I, [c0, c0])?
+            let acc2: u32 = f.phi(l2, .I, [c0, c0])?
+            let q0: u32 = f.phi(l2, .I, [extra[0], c0])?
+            let q1: u32 = f.phi(l2, .I, [extra[1], c0])?
+            let q2: u32 = f.phi(l2, .I, [extra[2], c0])?
+            f.args[f.at(q0).c.to_u64()][1] = q1
+            f.args[f.at(q1).c.to_u64()][1] = q2
+            f.args[f.at(q2).c.to_u64()][1] = q0
+            let cur2: u32 = acc2
+            for i in 0u64..16u64 {
+                cur2 = f.append(l2, Ins { a: cur2, b: extra[i], ..ins(.Add, .I) })?
+            }
+            cur2 = f.append(l2, Ins { a: cur2, b: q0, ..ins(.Add, .I) })?
+            let niv2: u32 = f.append(l2, Ins { a: iv2, b: c1, ..ins(.Add, .I) })?
+            f.args[f.at(iv2).c.to_u64()][1] = niv2
+            f.args[f.at(acc2).c.to_u64()][1] = cur2
+            f.blks[l2.to_u64()].t = .BrI
+            f.blks[l2.to_u64()].cc = CC_LT
+            f.blks[l2.to_u64()].a = niv2
+            f.blks[l2.to_u64()].b = turns
+            f.blks[l2.to_u64()].s1 = l2
+            f.blks[l2.to_u64()].s2 = done
+
+            // Done: store all rotated values + extra values + acc2
+            f.blks[done.to_u64()].preds = [l2]
+            f.blks[done.to_u64()].t = .Ret
+            for i in 0u64..6u64 {
+                let _ = f.append(done, Ins { a: st, b: pi[i], cc: MK_I64, imm: (256u64 + i * 8u64).to_i64(), ..ins(.Store, .No) })?
+                let _ = f.append(done, Ins { a: st, b: pf[i], cc: MK_F64, imm: (304u64 + i * 8u64).to_i64(), ..ins(.Store, .No) })?
+            }
+            let _ = f.append(done, Ins { a: st, b: q0, cc: MK_I64, imm: 352i64, ..ins(.Store, .No) })?
+            let _ = f.append(done, Ins { a: st, b: q1, cc: MK_I64, imm: 360i64, ..ins(.Store, .No) })?
+            let _ = f.append(done, Ins { a: st, b: q2, cc: MK_I64, imm: 368i64, ..ins(.Store, .No) })?
+            let _ = f.append(done, Ins { a: st, b: cur2, cc: MK_I64, imm: 376i64, ..ins(.Store, .No) })?
+            for i in 0u64..16u64 {
+                let _ = f.append(done, Ins { a: st, b: extra[i], cc: MK_I64, imm: (384u64 + i * 8u64).to_i64(), ..ins(.Store, .No) })?
+            }
+
+            let al: Alloc = allocate(f)?
+            p46_verify_alloc(f, al)
+            let words: Vec<u32> = p46_emit_arch(f, al, math_addrs())?
+            let on_host: bool = (x64 && host == CPU_X64) || (!x64 && (host == CPU_ARM64 || host == CPU_ARM64_JS))
+            if on_host {
+                let code: JitCode = area.publish(words)?
+                for n_turns in [1u64, 2u64, 3u64, 7u64, 25u64] {
+                    let s: Vec<u64> = std.Vec.filled(70u64, 0u64)
+                    s[0] = n_turns
+                    for i in 0u64..6u64 {
+                        s[1u64 + i] = 1000u64 + i * 111u64
+                        s[7u64 + i] = std.f64.to_bits((i.to_f64() + 1.0) * 3.25)
+                    }
+                    let sum_extra: u64 = 0u64
+                    for i in 0u64..16u64 {
+                        s[13u64 + i] = 50u64 + i * 9u64
+                        sum_extra += s[13u64 + i]
+                    }
+                    let want_acc2: u64 = 0u64
+                    for t in 0u64..n_turns {
+                        want_acc2 += sum_extra + s[13u64 + (t % 3u64)]
+                    }
+                    JitMem.run_words(code.addr, mut s)
+                    let shift6: u64 = (n_turns - 1u64) % 6u64
+                    for i in 0u64..6u64 {
+                        assert s[32u64 + i] == s[1u64 + (i + shift6) % 6u64]
+                        assert s[38u64 + i] == s[7u64 + (i + shift6) % 6u64]
+                    }
+                    let shift3: u64 = (n_turns - 1u64) % 3u64
+                    assert s[44] == s[13u64 + shift3 % 3u64]
+                    assert s[45] == s[13u64 + (1u64 + shift3) % 3u64]
+                    assert s[46] == s[13u64 + (2u64 + shift3) % 3u64]
+                    assert s[47] == want_acc2
+                    for i in 0u64..16u64 { assert s[48u64 + i] == s[13u64 + i] }
+                }
+            }
+        }
+
+        // 3B: Explicit combined Phi + live-through split cycle (v0: R0->R1, v1: R1->R2, v2: R2->R0, plus slot<->reg swap!)
+        for x64 in [false, true] {
+            let f: Ir = Ir.new()
+            f.x64 = x64
+            let st: u32 = f.append(0u32, ins(.ParI, .I))?
+            let v0: u32 = f.append(0u32, Ins { a: st, cc: MK_I64, imm: 0i64, ..ins(.Load, .I) })?
+            let v1: u32 = f.append(0u32, Ins { a: st, cc: MK_I64, imm: 8i64, ..ins(.Load, .I) })?
+            let v2: u32 = f.append(0u32, Ins { a: st, cc: MK_I64, imm: 16i64, ..ins(.Load, .I) })?
+            let v3: u32 = f.append(0u32, Ins { a: st, cc: MK_I64, imm: 24i64, ..ins(.Load, .I) })?
+            let b1: u32 = f.new_blk()
+            f.blks[0].t = .Jump
+            f.blks[0].s1 = b1
+            f.blks[b1.to_u64()].preds = [0u32]
+            f.blks[b1.to_u64()].t = .Ret
+            let _ = f.append(b1, Ins { a: st, b: v0, cc: MK_I64, imm: 32i64, ..ins(.Store, .No) })?
+            let _ = f.append(b1, Ins { a: st, b: v1, cc: MK_I64, imm: 40i64, ..ins(.Store, .No) })?
+            let _ = f.append(b1, Ins { a: st, b: v2, cc: MK_I64, imm: 48i64, ..ins(.Store, .No) })?
+            let _ = f.append(b1, Ins { a: st, b: v3, cc: MK_I64, imm: 56i64, ..ins(.Store, .No) })?
+            let al: Alloc = allocate(f)?
+            // Hand-construct an exact 3-reg cycle + reg<->slot cycle across edge 0 -> 1 to stress `in_order`!
+            let r_st: u32 = if x64 { 12u32 } else { 19u32 }
+            let r_a: u32 = if x64 { 0u32 } else { 0u32 }
+            let r_b: u32 = if x64 { 1u32 } else { 1u32 }
+            let r_c: u32 = if x64 { 2u32 } else { 2u32 }
+            let r_d: u32 = if x64 { 6u32 } else { 3u32 }
+            al.reg[st.to_u64()] = r_st
+            al.reg[v0.to_u64()] = r_a; al.slot[v0.to_u64()] = NONE
+            al.reg[v1.to_u64()] = r_b; al.slot[v1.to_u64()] = NONE
+            al.reg[v2.to_u64()] = r_c; al.slot[v2.to_u64()] = 0u32
+            al.reg[v3.to_u64()] = NONE; al.slot[v3.to_u64()] = 1u32
+            al.slots = 2u32
+            al.used[r_st.to_u64()] = true; al.used[r_a.to_u64()] = true; al.used[r_b.to_u64()] = true
+            al.used[r_c.to_u64()] = true; al.used[r_d.to_u64()] = true
+            // In block 1: v0 -> r_b, v1 -> r_c, v2 -> slot 0 (was r_c), v3 -> r_a (was slot 1) => combined cycle!
+            al.split_off = [0u32, 0u32, 4u32]
+            al.split_locs = [
+                SplitLoc { val: v0, reg: r_b },
+                SplitLoc { val: v1, reg: r_c },
+                SplitLoc { val: v2, reg: NONE },
+                SplitLoc { val: v3, reg: r_a },
+            ]
+            al.split_edge_off = [0u32, 0u32, 4u32]
+            al.split_live_in = [v0, v1, v2, v3]
+            al.slot_at_def = std.Vec.filled(f.ins.len(), false)
+            al.slot_at_def[v3.to_u64()] = true
+            p46_verify_alloc(f, al)
+            let words: Vec<u32> = p46_emit_arch(f, al, math_addrs())?
+            let on_host: bool = (x64 && host == CPU_X64) || (!x64 && (host == CPU_ARM64 || host == CPU_ARM64_JS))
+            if on_host {
+                let code: JitCode = area.publish(words)?
+                let s: Vec<u64> = [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64, 0x9999_AAAA_BBBB_CCCCu64, 0xDDDD_EEEE_FFFF_0123u64, 0u64, 0u64, 0u64, 0u64]
+                JitMem.run_words(code.addr, mut s)
+                assert s[4] == s[0] && s[5] == s[1] && s[6] == s[2] && s[7] == s[3]
+            }
+        }
+    }
+}
+
+test "p46: Test 4 — forced GC stress inside call safepoints with 14+ live split boxed objects, arrays, and strings" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let src: str = """
+            function gcSplitPressure(seed) {
+                const o0 = { x: seed + 1, y: seed * 2 + 1 };
+                const o1 = { x: seed + 2, y: seed * 2 + 2 };
+                const o2 = { x: seed + 3, y: seed * 2 + 3 };
+                const o3 = { x: seed + 4, y: seed * 2 + 4 };
+                const o4 = { x: seed + 5, y: seed * 2 + 5 };
+                const o5 = { x: seed + 6, y: seed * 2 + 6 };
+                const o6 = { x: seed + 7, y: seed * 2 + 7 };
+                const o7 = { x: seed + 8, y: seed * 2 + 8 };
+                const a0 = [seed + 10, seed + 20, seed + 30];
+                const a1 = [seed + 11, seed + 21, seed + 31];
+                const a2 = [seed + 12, seed + 22, seed + 32];
+                const s0 = "p" + seed;
+                const s1 = "q" + (seed + 1);
+                const s2 = "r" + (seed + 2);
+                let acc = 0;
+                for (let i = 0; i < 16; i++) {
+                    const tmp = { k: i, ref: o0 };
+                    const parts = (s0 + "," + s1 + "," + s2 + "," + i).split(",");
+                    acc = (acc + o0.x + o1.x + o2.x + o3.x + o4.x + o5.x + o6.x + o7.x) & 65535;
+                    acc = (acc + a0[i % 3] + a1[i % 3] + a2[i % 3] + parts.length + tmp.k + tmp.ref.y) & 65535;
+                    o0.x = (o0.x + 1) & 1023;
+                    o7.y = (o7.y + parts[0].length) & 1023;
+                    a0[0] = (a0[0] + 1) & 1023;
+                }
+                return (acc + o0.x + o1.y + o2.y + o3.y + o4.y + o5.y + o6.y + o7.y + a0[0] + a1[1] + a2[2] + s0.length + s1.length + s2.length) & 65535;
+            }
+            let total = 0;
+            for (let k = 0; k < 35; k++) total = (total + gcSplitPressure(k)) & 65535;
+            total
+        """
+        let limits: bloodjs.SandboxOptions = bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 512u64 }
+        let plain: bloodjs.SandboxHost = new_sandbox(limits)
+        let want: u64 = plain.vm.eval_bytecode(bloodjs.compile_module("p46_t4", src)?)?
+
+        for stress in [false, true] {
+            let h: bloodjs.SandboxHost = new_sandbox(limits)
+            h.vm.jit_threshold = 2u32
+            h.vm.gc_stress = stress
+            let d: Driver = Driver.new(false)
+            d.gc_exits = stress
+            let got: u64 = d.eval(mut h.vm, "p46_t4", src)?
+            let enters: u64 = d.enters
+            d.release(mut h.vm)
+            h.vm.gc_collect()
+            assert got == want
+            assert enters > 0u64
+            assert h.vm.native_frame_top == 0u64
+            assert h.vm.memory_used == h.vm.count_memory()
+            assert bloodjs.gc_check(mut h.vm) == 0u64
+        }
+    }
+}
+
+test "p46: Test 5 — ARM64 and x64 f.subs sub-routines and NEON/AVX2 .W/.V vectors interact cleanly with split ranges" {
+    provide { JitMem } {
+        let host: i32 = JitMem.cpu()
+        let area: CodeArea = CodeArea.new()
+        defer area.release()
+
+        for x64 in [false, true] {
+            // Sub-routine 0: pure_sub(st, depth, n, k0, k1, k2) -> (0, sum) with inner loop & recursive self-call
+            let sub: Ir = Ir.new()
+            sub.x64 = x64
+            sub.pure_sub = true
+            let s_st: u32 = sub.append(0u32, Ins { imm: 0i64, ..ins(.ParI, .I) })?
+            let s_dep: u32 = sub.append(0u32, Ins { imm: 1i64, ..ins(.ParI, .I) })?
+            let s_n: u32 = sub.append(0u32, Ins { imm: 2i64, ..ins(.ParI, .I) })?
+            let s_k0: u32 = sub.append(0u32, Ins { imm: 3i64, ..ins(.ParI, .I) })?
+            let s_k1: u32 = sub.append(0u32, Ins { imm: 4i64, ..ins(.ParI, .I) })?
+            let s_k2: u32 = sub.append(0u32, Ins { imm: 5i64, ..ins(.ParI, .I) })?
+            let s_lim: u32 = sub.append(0u32, Ins { a: s_st, cc: MK_I64, imm: 0i64, ..ins(.Load, .I) })?
+            let sc0: u32 = sub.const_i(0i64)?
+            let sc1: u32 = sub.const_i(1i64)?
+            let s_mis: u32 = sub.const_i(X_MISFIT.to_i64())?
+            let sb_ok: u32 = sub.new_blk()
+            let sb_fail: u32 = sub.new_blk()
+            let sb_base: u32 = sub.new_blk()
+            let sb_rec: u32 = sub.new_blk()
+            let sb_done: u32 = sub.new_blk()
+            sub.blks[0].t = .BrI; sub.blks[0].cc = CC_LO; sub.blks[0].a = s_dep; sub.blks[0].b = s_lim; sub.blks[0].s1 = sb_ok; sub.blks[0].s2 = sb_fail
+            sub.blks[sb_ok.to_u64()].preds = [0u32]
+            sub.blks[sb_fail.to_u64()].cold = true; sub.blks[sb_fail.to_u64()].preds = [0u32, sb_rec]; sub.blks[sb_fail.to_u64()].t = .Ret; sub.blks[sb_fail.to_u64()].a = NONE; sub.blks[sb_fail.to_u64()].b = s_mis
+            sub.blks[sb_ok.to_u64()].t = .BrI; sub.blks[sb_ok.to_u64()].cc = CC_EQ; sub.blks[sb_ok.to_u64()].a = s_n; sub.blks[sb_ok.to_u64()].b = sc0; sub.blks[sb_ok.to_u64()].s1 = sb_base; sub.blks[sb_ok.to_u64()].s2 = sb_rec
+            sub.blks[sb_base.to_u64()].preds = [sb_ok]; sub.blks[sb_base.to_u64()].t = .Ret; sub.blks[sb_base.to_u64()].a = sc0; sub.blks[sb_base.to_u64()].b = sc0
+            sub.blks[sb_rec.to_u64()].preds = [sb_ok]
+            let sd1: u32 = sub.append(sb_rec, Ins { a: s_dep, b: sc1, ..ins(.Add, .I) })?
+            let sn1: u32 = sub.append(sb_rec, Ins { a: s_n, b: sc1, ..ins(.Sub, .I) })?
+            let sa_id: u32 = sub.args.len().to_u32()
+            sub.args.push([s_st, sd1, sn1, s_k0, s_k1, s_k2])
+            let sst: u32 = sub.append(sb_rec, Ins { c: sa_id, imm: -1i64, ..ins(.Call, .I) })?
+            let srv: u32 = sub.append(sb_rec, Ins { a: sst, imm: 1i64, ..ins(.ParI, .I) })?
+            sub.blks[sb_rec.to_u64()].t = .BrI; sub.blks[sb_rec.to_u64()].cc = CC_EQ; sub.blks[sb_rec.to_u64()].a = sst; sub.blks[sb_rec.to_u64()].b = sc0; sub.blks[sb_rec.to_u64()].s1 = sb_done; sub.blks[sb_rec.to_u64()].s2 = sb_fail
+            sub.blks[sb_done.to_u64()].preds = [sb_rec]
+            let t0: u32 = sub.append(sb_done, Ins { a: srv, b: s_n, ..ins(.Add, .I) })?
+            let t1: u32 = sub.append(sb_done, Ins { a: t0, b: s_k0, ..ins(.Add, .I) })?
+            let t2: u32 = sub.append(sb_done, Ins { a: t1, b: s_k1, ..ins(.Add, .I) })?
+            let t3: u32 = sub.append(sb_done, Ins { a: t2, b: s_k2, ..ins(.Add, .I) })?
+            sub.blks[sb_done.to_u64()].t = .Ret; sub.blks[sb_done.to_u64()].a = t3; sub.blks[sb_done.to_u64()].b = sc0
+
+            // Main unit: high-pressure loop with live `.W` vectors (2xf64 on ARM64 NEON / 4xf64 on x64 AVX2)
+            // + live GPRs across BOTH a cold `H_SIN` call inside the loop AND a `f.subs[0]` call after the loop!
+            let f: Ir = Ir.new()
+            f.x64 = x64
+            f.subs.push(move sub)
+            let st: u32 = f.append(0u32, ins(.ParI, .I))?
+            let n_iters: u32 = f.append(0u32, Ins { a: st, cc: MK_I64, imm: 8i64, ..ins(.Load, .I) })?
+            let flag: u32 = f.append(0u32, Ins { a: st, cc: MK_I64, imm: 16i64, ..ins(.Load, .I) })?
+            let k0: u32 = f.append(0u32, Ins { a: st, cc: MK_I64, imm: 24i64, ..ins(.Load, .I) })?
+            let k1: u32 = f.append(0u32, Ins { a: st, cc: MK_I64, imm: 32i64, ..ins(.Load, .I) })?
+            let k2: u32 = f.append(0u32, Ins { a: st, cc: MK_I64, imm: 40i64, ..ins(.Load, .I) })?
+            let rec_n: u32 = f.append(0u32, Ins { a: st, cc: MK_I64, imm: 48i64, ..ins(.Load, .I) })?
+            // Load 4 `.W` vectors (32 bytes each stride so both 128-bit ARM64 & 256-bit x64 stay disjoint!)
+            let ws: Vec<u32> = []
+            for i in 0u64..4u64 {
+                ws.push(f.append(0u32, Ins { a: st, cc: MK_W, imm: (64u64 + i * 32u64).to_i64(), ..ins(.Load, .W) })?)
+            }
+            let c0: u32 = f.const_i(0i64)?
+            let c1: u32 = f.const_i(1i64)?
+            let head: u32 = f.new_blk()
+            let cold_b: u32 = f.new_blk()
+            let latch: u32 = f.new_blk()
+            let exit: u32 = f.new_blk()
+
+            f.blks[0].t = .Jump
+            f.blks[0].s1 = head
+            f.blks[head.to_u64()].preds = [0u32, latch]
+            f.blks[head.to_u64()].depth = 1u32
+            let iv: u32 = f.phi(head, .I, [c0, c0])?
+            let wacc: u32 = f.phi(head, .W, [ws[0], ws[0]])?
+            let mflag: u32 = f.append(head, Ins { a: iv, b: flag, ..ins(.And, .I) })?
+            f.blks[head.to_u64()].t = .BrI; f.blks[head.to_u64()].cc = CC_NE; f.blks[head.to_u64()].a = mflag; f.blks[head.to_u64()].b = c0
+            f.blks[head.to_u64()].s1 = cold_b; f.blks[head.to_u64()].s2 = latch
+
+            // Cold call inside the .W loop — forces full 128-bit (ARM64) / 256-bit (x64) vector preservation across cold call!
+            f.blks[cold_b.to_u64()].cold = true
+            f.blks[cold_b.to_u64()].preds = [head]
+            let lane0: u32 = f.append(cold_b, Ins { a: ws[1], imm: 0i64, ..ins(.VLane, .F) })?
+            let c_idx: u32 = f.args.len().to_u32()
+            f.args.push([lane0])
+            let sv: u32 = f.append(cold_b, Ins { c: c_idx, imm: H_SIN.to_i64(), ..ins(.Call, .F) })?
+            let _ = f.append(cold_b, Ins { a: st, b: sv, cc: MK_F64, imm: 192i64, ..ins(.Store, .No) })?
+            f.blks[cold_b.to_u64()].t = .Jump
+            f.blks[cold_b.to_u64()].s1 = latch
+
+            // Hot latch: vector arithmetic on .W
+            f.blks[latch.to_u64()].preds = [head, cold_b]
+            f.blks[latch.to_u64()].depth = 1u32
+            let w1: u32 = f.append(latch, Ins { a: wacc, b: ws[1], ..ins(.FAdd, .W) })?
+            let w2: u32 = f.append(latch, Ins { a: w1, b: ws[2], ..ins(.FAdd, .W) })?
+            let w3: u32 = f.append(latch, Ins { a: w2, b: ws[3], ..ins(.FSub, .W) })?
+            let niv: u32 = f.append(latch, Ins { a: iv, b: c1, ..ins(.Add, .I) })?
+            f.args[f.at(iv).c.to_u64()][1] = niv
+            f.args[f.at(wacc).c.to_u64()][1] = w3
+            f.blks[latch.to_u64()].t = .BrI; f.blks[latch.to_u64()].cc = CC_LT; f.blks[latch.to_u64()].a = niv; f.blks[latch.to_u64()].b = n_iters
+            f.blks[latch.to_u64()].s1 = head; f.blks[latch.to_u64()].s2 = exit
+
+            // Exit: call f.subs[0] while `.W` vectors (`w3`, `ws[1]`) remain live across the sub-routine call!
+            f.blks[exit.to_u64()].preds = [latch]
+            f.blks[exit.to_u64()].t = .Ret
+            let sub_args: u32 = f.args.len().to_u32()
+            f.args.push([st, c0, rec_n, k0, k1, k2])
+            let sub_st: u32 = f.append(exit, Ins { c: sub_args, imm: -2i64, ..ins(.Call, .I) })?
+            let sub_rv: u32 = f.append(exit, Ins { a: sub_st, imm: 1i64, ..ins(.ParI, .I) })?
+            let w_final: u32 = f.append(exit, Ins { a: w3, b: ws[1], ..ins(.FAdd, .W) })?
+            let _ = f.append(exit, Ins { a: st, b: sub_st, cc: MK_I64, imm: 200i64, ..ins(.Store, .No) })?
+            let _ = f.append(exit, Ins { a: st, b: sub_rv, cc: MK_I64, imm: 208i64, ..ins(.Store, .No) })?
+            let _ = f.append(exit, Ins { a: st, b: w_final, cc: MK_W, imm: 224i64, ..ins(.Store, .No) })?
+
+            let al_main: Alloc = allocate(f)?
+            let al_sub: Alloc = allocate(f.subs[0])?
+            p46_verify_alloc(f, al_main)
+            p46_verify_alloc(f.subs[0], al_sub)
+            let st_main: AllocStats = alloc_stats(f, al_main)
+            assert st_main.cold_call_sites == 1u32
+            assert st_main.hot_loop_spills == 0u32
+
+            let words: Vec<u32> = p46_emit_arch(f, al_main, math_addrs(), [al_sub])?
+            let on_host: bool = (x64 && host == CPU_X64) || (!x64 && (host == CPU_ARM64 || host == CPU_ARM64_JS))
+            if on_host {
+                let code: JitCode = area.publish(words)?
+                let lanes: u64 = if x64 { 4u64 } else { 2u64 }
+                let s: Vec<u64> = std.Vec.filled(40u64, 0u64)
+                s[0] = 32u64 // rec depth limit
+                s[1] = 8u64  // n_iters
+                s[2] = 1u64  // trigger cold call on odd iterations
+                s[3] = 3u64  // k0
+                s[4] = 5u64  // k1
+                s[5] = 7u64  // k2
+                s[6] = 6u64  // rec_n
+                for v_i in 0u64..4u64 {
+                    for l in 0u64..lanes {
+                        let val: f64 = (v_i.to_f64() + 1.0) * 1.5 + l.to_f64() * 0.25
+                        s[8u64 + v_i * 4u64 + l] = std.f64.to_bits(val)
+                    }
+                }
+                JitMem.run_words(code.addr, mut s)
+                assert s[25] == 0u64
+                // sub(6, 3, 5, 7) = sum_{j=1..6}(j + 3 + 5 + 7) = 21 + 6 * 15 = 111
+                assert s[26] == 111u64
+                assert (std.f64.from_bits(s[24]) - (3.0f64).sin()).abs() < 1e-12
+                for l in 0u64..lanes {
+                    let w0: f64 = 1.5 + l.to_f64() * 0.25
+                    let w1: f64 = 3.0 + l.to_f64() * 0.25
+                    let w2: f64 = 4.5 + l.to_f64() * 0.25
+                    let w3: f64 = 6.0 + l.to_f64() * 0.25
+                    let want: f64 = w0 + 8.0 * (w1 + w2 - w3) + w1
+                    assert (std.f64.from_bits(s[28u64 + l]) - want).abs() < 1e-12
+                }
+            }
+        }
+    }
+}
