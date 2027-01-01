@@ -878,6 +878,7 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_ST_LAY_SP_OFF     4561
 #define BJS_ST_LAY_SP_LEN     4566
 #define BJS_ST_LAY_SP_CAP     4602
+#define BJS_ST_NAMES          4604
 #define BJS_ST_MISSING        4880
 #define BJS_ST_FIELDS         5904
 #define BJS_ST_DATE           6928
@@ -1764,6 +1765,32 @@ static inline uint64_t bjs_cached_slot(uint64_t *st, uintptr_t sh, uint32_t sid,
     return slot;
 }
 
+static inline int bjs_is_known_non_plain_obj(const uint64_t *st, uint64_t obj_val) {
+    for (int i = 0; i < 5; i++) if (st[BJS_ST_CTORS + i] == obj_val) return 1;
+    for (int i = 1; i < 8; i++) if (st[BJS_ST_NAMES + i] == obj_val) return 1;
+    return 0;
+}
+
+static inline int bjs_key_is_internal_or_proto(const uint64_t *st, uint64_t kid, int reject_proto_name) {
+    if (st[BJS_ST_STR_TAB] != 0 && kid < st[BJS_ST_STR_TAB_N]) {
+        const uint64_t *stab = (const uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB];
+        uint64_t sptr = stab[2ULL * kid];
+        if (sptr > 2ULL) {
+            const uint8_t *bytes = (const uint8_t *)(uintptr_t)sptr;
+            if (bytes[0] == 0x01u) return 1;
+            if (reject_proto_name && stab[2ULL * kid + 1ULL] == 9ULL && memcmp(bytes, "__proto__", 9) == 0) return 1;
+        } else if (sptr == 1ULL && st[BJS_ST_CP0] != 0 && kid < st[BJS_ST_CP0_N]) {
+            uint32_t cp1 = ((const uint32_t *)(uintptr_t)st[BJS_ST_CP0])[kid];
+            if (cp1 == 2u) return 1; // first code point == 0x01
+        }
+    }
+    return 0;
+}
+
+// Property lookup / membership helper:
+//   has == 0: value read (walks own + prototype chain)
+//   has == 1: `in` operator (walks own + prototype chain)
+//   has == 2: own-only check (`Object.hasOwn` / `hasOwnProperty.call`, never walks prototype chain)
 uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, uint64_t has) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     if ((obj_val >> 32) != (BJS_TAG_OBJ >> 32)) return BJS_VAL_TDZ;
@@ -1781,6 +1808,58 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
     }
     uintptr_t obj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)(oid * st[BJS_ST_LAY_OBJ_SIZE]);
     uint8_t kind = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_KIND]);
+    if (has == 2ULL) {
+        // Own-only check on plain (OBJ_PLAIN = 0) and null-prototype (OBJ_NULL_PROTO = 6) objects.
+        if (kind != 0u && kind != 6u) return BJS_VAL_TDZ;
+        if (bjs_is_known_non_plain_obj(st, obj_val)) return BJS_VAL_TDZ;
+        if (!is_sym && bjs_key_is_internal_or_proto(st, kid, 0)) return BJS_VAL_TDZ;
+        uint32_t sid = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
+        if (sid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
+        uintptr_t sh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)sid * st[BJS_ST_LAY_SH_SIZE]);
+        if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return BJS_VAL_TDZ;
+        if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0) return BJS_VAL_TDZ;
+        uint64_t slot = bjs_cached_slot(st, sh, sid, kid);
+        if (slot == UINT64_MAX) return BJS_VAL_TDZ;
+        if (slot < UINT64_MAX - 1) {
+            uint64_t icnt = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & BJS_OBJ_BITS_COUNT;
+            if (slot < BJS_OBJ_INLINE) {
+                return (slot < icnt) ? BJS_VAL_TRUE : BJS_VAL_TDZ;
+            }
+            uint32_t spill = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SPILL]);
+            if (spill == UINT32_MAX || st[BJS_ST_SPILLS] == 0) return BJS_VAL_TDZ;
+            uintptr_t sp = (uintptr_t)st[BJS_ST_SPILLS] + (uintptr_t)((uint64_t)spill * st[BJS_ST_LAY_SPILL_SIZE]);
+            if (slot - BJS_OBJ_INLINE >= (uint64_t)*(const uint32_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_LEN])) return BJS_VAL_TDZ;
+            return BJS_VAL_TRUE;
+        }
+        // Definite own miss: never walk the prototype chain.
+        // If ST_CTORS and ST_NAMES are both unpopulated, guard against the 4 OBJ_PLAIN
+        // built-in constructor objects (Array, Object, Promise, Date) whose virtual own
+        // properties ("name", "length", "prototype", Symbol.species) do not live in slots.
+        if (kind == 0u && sid != 0u &&
+            st[BJS_ST_CTORS + 5] == 0 && st[BJS_ST_NAMES + 3] == 0 &&
+            *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_PROTO]) == UINT32_MAX) {
+            if (is_sym || kid == st[BJS_ST_WK_PROTOTYPE]) return BJS_VAL_TDZ;
+            uint32_t u16len = (st[BJS_ST_STR_U16] != 0 && kid < st[BJS_ST_STR_U16_N])
+                ? ((const uint32_t *)(uintptr_t)st[BJS_ST_STR_U16])[kid]
+                : 0u;
+            if (u16len == 4u || u16len == 6u) {
+                uint64_t fn_nl = st[BJS_ST_FN_META + 2];
+                if (fn_nl != 0) {
+                    if ((uint32_t)kid == (uint32_t)fn_nl || (uint32_t)kid == (uint32_t)(fn_nl >> 32)) return BJS_VAL_TDZ;
+                } else if (st[BJS_ST_STR_TAB] != 0 && kid < st[BJS_ST_STR_TAB_N] &&
+                           ((const uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB])[2ULL * kid] > 2ULL) {
+                    const uint64_t *stab = (const uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB];
+                    const uint8_t *bytes = (const uint8_t *)(uintptr_t)stab[2ULL * kid];
+                    uint64_t blen = stab[2ULL * kid + 1ULL];
+                    if ((blen == 4ULL && memcmp(bytes, "name", 4) == 0) ||
+                        (blen == 6ULL && memcmp(bytes, "length", 6) == 0)) return BJS_VAL_TDZ;
+                } else {
+                    return BJS_VAL_TDZ;
+                }
+            }
+        }
+        return BJS_VAL_FALSE;
+    }
     if (kind != 0 && kind != 2 && kind != 6) return BJS_VAL_TDZ; // OBJ_PLAIN (0), OBJ_DATE (2), or OBJ_NULL_PROTO (6)
     if (kind == 2) {
         if (is_sym || kid == (uint32_t)st[BJS_ST_DATE] || kid >= st[BJS_ST_STR_TAB_N]) return BJS_VAL_TDZ;
@@ -1895,11 +1974,15 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
     return has ? BJS_VAL_FALSE : BJS_VAL_UNDEFINED;
 }
 
+uint64_t bjs_jit_has_own(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val) {
+    return bjs_jit_obj_get(st_ptr, obj_val, key_val, 2ULL);
+}
+uint64_t bjs_jit_has_own_at(void) { return (uint64_t)(uintptr_t)bjs_jit_has_own; }
+
 // The list of names that `for (k in obj_val)` visits, from Vm.loop_names. An
 // entry holds for ordinary objects of its shape without an explicit prototype
 // while Object.prototype has the shape it had. The words after the address of
 // the table are the objects that answer to more names than their shape has.
-#define BJS_ST_NAMES 4604
 static uint64_t bjs_jit_loop_names(uint64_t st_ptr, uint64_t obj_val) {
     const uint64_t *st = (const uint64_t *)(uintptr_t)st_ptr;
     const uint64_t *table = (const uint64_t *)(uintptr_t)st[BJS_ST_NAMES];
@@ -2522,65 +2605,309 @@ static uint64_t bjs_jit_arr_index_of(uint64_t st_ptr, uint64_t arr_val, uint64_t
 }
 uint64_t bjs_jit_arr_index_of_at(void) { return (uint64_t)(uintptr_t)bjs_jit_arr_index_of; }
 
-// Zero-.Ask Object.assign(dst, src) / { ...src } fast path for an empty plain dst (shape 0)
-// and a plain inline src (kind == 0, inline slots <= 6, shared unmarked OPEN shape, no spill).
-static uint64_t bjs_jit_obj_assign_plain(uint64_t st_ptr, uint64_t dst_val, uint64_t src_val) {
+// Zero-.Ask Object.assign(dst, src) / { ...src } fast path for plain extensible dst
+// (empty or non-empty, inline or pre-spilled) and plain src (inline or SpillBlock-backed).
+// Pre-validates prototype chains, transitions, capacity, memory room, and GC dirty buffer
+// BEFORE mutating a single byte of dst.
+uint64_t bjs_jit_obj_assign_plain(uint64_t st_ptr, uint64_t dst_val, uint64_t src_val) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     if ((dst_val >> 32) != (BJS_TAG_OBJ >> 32)) return BJS_VAL_TDZ;
     uint64_t doid = dst_val & 0xFFFFFFFFULL;
-    if (doid >= st[BJS_ST_OBJS_N] || doid == st[BJS_ST_GLOBAL_OID]) return BJS_VAL_TDZ;
+    uint64_t objs_n = st[BJS_ST_OBJS_N];
+    uint64_t global_oid = st[BJS_ST_GLOBAL_OID];
+    if (doid >= objs_n || doid == global_oid) return BJS_VAL_TDZ;
     if (src_val == BJS_VAL_NULL || src_val == BJS_VAL_UNDEFINED) return dst_val;
     if ((src_val >> 32) != (BJS_TAG_OBJ >> 32)) return BJS_VAL_TDZ;
     uint64_t soid = src_val & 0xFFFFFFFFULL;
-    if (soid >= st[BJS_ST_OBJS_N] || soid == st[BJS_ST_GLOBAL_OID]) return BJS_VAL_TDZ;
-    if (doid == soid) return dst_val;
+    if (soid >= objs_n || soid == global_oid) return BJS_VAL_TDZ;
+    if (bjs_is_known_non_plain_obj(st, dst_val) || bjs_is_known_non_plain_obj(st, src_val)) return BJS_VAL_TDZ;
 
     uintptr_t objs = (uintptr_t)st[BJS_ST_OBJS];
     uint64_t obj_sz = st[BJS_ST_LAY_OBJ_SIZE];
     uintptr_t dobj = objs + (uintptr_t)(doid * obj_sz);
     uintptr_t sobj = objs + (uintptr_t)(soid * obj_sz);
 
-    if (*(const uint8_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_KIND]) != 0) return BJS_VAL_TDZ;
-    if (*(const uint32_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]) != 0u) return BJS_VAL_TDZ;
-    uint8_t dbits = *(const uint8_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_BITS]);
-    if (dbits != 0u) return BJS_VAL_TDZ; // must have 0 inline slots and not be a prototype
-    if (*(const uint32_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_SPILL]) != UINT32_MAX) return BJS_VAL_TDZ;
-    for (int i = 0; i < 5; i++) if (st[BJS_ST_CTORS + i] == dst_val) return BJS_VAL_TDZ;
+    intptr_t off_o_kind  = (intptr_t)st[BJS_ST_LAY_O_KIND];
+    intptr_t off_o_shape = (intptr_t)st[BJS_ST_LAY_O_SHAPE];
+    intptr_t off_o_bits  = (intptr_t)st[BJS_ST_LAY_O_BITS];
+    intptr_t off_o_spill = (intptr_t)st[BJS_ST_LAY_O_SPILL];
+    intptr_t off_o_proto = (intptr_t)st[BJS_ST_LAY_O_PROTO];
+    intptr_t off_o_mark  = (intptr_t)st[BJS_ST_LAY_O_MARK];
 
-    if (*(const uint8_t *)(sobj + (intptr_t)st[BJS_ST_LAY_O_KIND]) != 0) return BJS_VAL_TDZ;
-    if (*(const uint32_t *)(sobj + (intptr_t)st[BJS_ST_LAY_O_SPILL]) != UINT32_MAX) return BJS_VAL_TDZ;
-    uint32_t sshape = *(const uint32_t *)(sobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
-    if (sshape >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
-    uint64_t icnt = *(const uint8_t *)(sobj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & BJS_OBJ_BITS_COUNT;
-    if (icnt == 0) return dst_val;
-    if (icnt > BJS_OBJ_INLINE) return BJS_VAL_TDZ;
+    uint8_t dkind = *(const uint8_t *)(dobj + off_o_kind);
+    if (dkind != 0u && dkind != 6u) return BJS_VAL_TDZ;
+    uint8_t skind = *(const uint8_t *)(sobj + off_o_kind);
+    if (skind != 0u && skind != 6u) return BJS_VAL_TDZ;
 
-    uintptr_t sh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)sshape * st[BJS_ST_LAY_SH_SIZE]);
-    if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEVEL]) != 0) return BJS_VAL_TDZ;
-    if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return BJS_VAL_TDZ;
-    if (*(const uint32_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_OWNER]) != UINT32_MAX) return BJS_VAL_TDZ;
-    if (*(const uint64_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEN]) != icnt) return BJS_VAL_TDZ;
+    uint64_t shapes_n = st[BJS_ST_SHAPES_N];
+    uintptr_t shapes_base = (uintptr_t)st[BJS_ST_KEYS];
+    uint64_t sh_sz = st[BJS_ST_LAY_SH_SIZE];
+    intptr_t off_s_level   = (intptr_t)st[BJS_ST_LAY_S_LEVEL];
+    intptr_t off_s_marked  = (intptr_t)st[BJS_ST_LAY_S_MARKED];
+    intptr_t off_s_has_acc = (intptr_t)st[BJS_ST_LAY_S_HAS_ACC];
+    intptr_t off_s_owner   = (intptr_t)st[BJS_ST_LAY_S_OWNER];
+    intptr_t off_s_keys    = (intptr_t)st[BJS_ST_LAY_S_KEYS];
+    intptr_t off_s_len     = (intptr_t)st[BJS_ST_LAY_S_LEN];
 
-    uint64_t bytes = icnt * 8ULL;
-    uint64_t room = st[BJS_ST_MAP_ORDER + 11];
-    if (room < bytes || st[BJS_ST_GROWN] > room - bytes) return BJS_VAL_TDZ;
+    uint32_t dshape = *(const uint32_t *)(dobj + off_o_shape);
+    uint32_t sshape = *(const uint32_t *)(sobj + off_o_shape);
+    if (dshape >= shapes_n || sshape >= shapes_n) return BJS_VAL_TDZ;
 
-    uint8_t *dmp = (uint8_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_MARK]);
-    if (*dmp == (uint8_t)st[BJS_ST_EPOCH]) {
+    uintptr_t sh_d = shapes_base + (uintptr_t)((uint64_t)dshape * sh_sz);
+    if (*(const uint8_t *)(sh_d + off_s_level) != 0u) return BJS_VAL_TDZ;   // must be OPEN (extensible)
+    if (*(const uint8_t *)(sh_d + off_s_marked) != 0u) return BJS_VAL_TDZ;  // no readonly/hidden/fixed attrs
+    if (*(const uint8_t *)(sh_d + off_s_has_acc) != 0u) return BJS_VAL_TDZ; // no own getters/setters
+    if (*(const uint32_t *)(sh_d + off_s_owner) != UINT32_MAX) return BJS_VAL_TDZ;
+
+    uintptr_t sh_s = shapes_base + (uintptr_t)((uint64_t)sshape * sh_sz);
+    if (*(const uint8_t *)(sh_s + off_s_level) != 0u) return BJS_VAL_TDZ;
+    if (*(const uint8_t *)(sh_s + off_s_marked) != 0u) return BJS_VAL_TDZ;
+    if (*(const uint8_t *)(sh_s + off_s_has_acc) != 0u) return BJS_VAL_TDZ;
+
+    uint8_t dbits = *(const uint8_t *)(dobj + off_o_bits);
+    uint64_t d_icnt = dbits & BJS_OBJ_BITS_COUNT;
+    int d_is_proto = (dbits & BJS_OBJ_BITS_PROTO) != 0u;
+    if (d_icnt > BJS_OBJ_INLINE) return BJS_VAL_TDZ;
+
+    uint32_t dspill = *(const uint32_t *)(dobj + off_o_spill);
+    uintptr_t dsp = 0;
+    uint64_t d_splen = 0, d_spcap = 0;
+    uint64_t *dst_spill = NULL;
+    if (dspill != UINT32_MAX) {
+        if (st[BJS_ST_SPILLS] == 0 || st[BJS_ST_SPILL_VALUES] == 0) return BJS_VAL_TDZ;
+        dsp = (uintptr_t)st[BJS_ST_SPILLS] + (uintptr_t)((uint64_t)dspill * st[BJS_ST_LAY_SPILL_SIZE]);
+        d_splen = (uint64_t)*(const uint32_t *)(dsp + (intptr_t)st[BJS_ST_LAY_SP_LEN]);
+        d_spcap = (uint64_t)*(const uint32_t *)(dsp + (intptr_t)st[BJS_ST_LAY_SP_CAP]);
+        if (d_splen > d_spcap || (d_splen > 0 && d_icnt != BJS_OBJ_INLINE)) return BJS_VAL_TDZ;
+        uint32_t doff = *(const uint32_t *)(dsp + (intptr_t)st[BJS_ST_LAY_SP_OFF]);
+        dst_spill = (uint64_t *)(uintptr_t)st[BJS_ST_SPILL_VALUES] + (uint64_t)doff;
+    }
+    uint64_t d_len = d_icnt + d_splen;
+    if (*(const uint64_t *)(sh_d + off_s_len) != d_len) return BJS_VAL_TDZ;
+
+    uint64_t s_icnt = *(const uint8_t *)(sobj + off_o_bits) & BJS_OBJ_BITS_COUNT;
+    if (s_icnt > BJS_OBJ_INLINE) return BJS_VAL_TDZ;
+    uint32_t sspill = *(const uint32_t *)(sobj + off_o_spill);
+    uint64_t s_splen = 0;
+    const uint64_t *src_spill = NULL;
+    if (sspill != UINT32_MAX) {
+        if (st[BJS_ST_SPILLS] == 0 || st[BJS_ST_SPILL_VALUES] == 0) return BJS_VAL_TDZ;
+        uintptr_t ssp = (uintptr_t)st[BJS_ST_SPILLS] + (uintptr_t)((uint64_t)sspill * st[BJS_ST_LAY_SPILL_SIZE]);
+        s_splen = (uint64_t)*(const uint32_t *)(ssp + (intptr_t)st[BJS_ST_LAY_SP_LEN]);
+        if (s_splen > 0 && s_icnt != BJS_OBJ_INLINE) return BJS_VAL_TDZ;
+        uint32_t soff = *(const uint32_t *)(ssp + (intptr_t)st[BJS_ST_LAY_SP_OFF]);
+        src_spill = (const uint64_t *)(uintptr_t)st[BJS_ST_SPILL_VALUES] + (uint64_t)soff;
+    }
+    uint64_t s_len = s_icnt + s_splen;
+    if (s_len == 0) return dst_val;
+    if (s_len > 64ULL) return BJS_VAL_TDZ;
+    if (*(const uint64_t *)(sh_s + off_s_len) != s_len) return BJS_VAL_TDZ;
+
+    // Verify dst's prototype chain (including Object.prototype) has no setters, readonly props,
+    // frozen prototypes, built-in getters, or exotic objects.
+    int inherits_root = (dkind == 0u);
+    uint32_t cur_proto = *(const uint32_t *)(dobj + off_o_proto);
+    int phops = 0;
+    while (cur_proto != UINT32_MAX && phops < 8) {
+        if ((uint64_t)cur_proto >= objs_n) return BJS_VAL_TDZ;
+        uintptr_t pobj = objs + (uintptr_t)((uint64_t)cur_proto * obj_sz);
+        uint8_t pkind = *(const uint8_t *)(pobj + off_o_kind);
+        if (pkind != 0u && pkind != 3u && pkind != 4u && pkind != 6u) return BJS_VAL_TDZ;
+        if (pkind == 6u) inherits_root = 0;
+        uint32_t psid = *(const uint32_t *)(pobj + off_o_shape);
+        if (psid >= shapes_n) return BJS_VAL_TDZ;
+        uintptr_t psh = shapes_base + (uintptr_t)((uint64_t)psid * sh_sz);
+        if (*(const uint8_t *)(psh + off_s_level) == 3u ||
+            *(const uint8_t *)(psh + off_s_marked) != 0u ||
+            *(const uint8_t *)(psh + off_s_has_acc) != 0u)
+            return BJS_VAL_TDZ;
+        cur_proto = *(const uint32_t *)(pobj + off_o_proto);
+        phops++;
+    }
+    if (cur_proto != UINT32_MAX) return BJS_VAL_TDZ;
+    if (inherits_root && st[BJS_ST_ROOT] != 0) {
+        const char *top = (const char *)(uintptr_t)st[BJS_ST_ROOT];
+        uint32_t rsid = *(const uint32_t *)top;
+        if (rsid != UINT32_MAX) {
+            if (rsid >= shapes_n) return BJS_VAL_TDZ;
+            uint32_t rproto = *(const uint32_t *)(top - off_o_shape + off_o_proto);
+            if (rproto != UINT32_MAX) return BJS_VAL_TDZ;
+            uintptr_t rsh = shapes_base + (uintptr_t)((uint64_t)rsid * sh_sz);
+            if (*(const uint8_t *)(rsh + off_s_level) == 3u ||
+                *(const uint8_t *)(rsh + off_s_marked) != 0u ||
+                *(const uint8_t *)(rsh + off_s_has_acc) != 0u)
+                return BJS_VAL_TDZ;
+        }
+    }
+
+    // Self-assign on a verified open unmarked non-accessor plain object is a no-op.
+    if (doid == soid) return dst_val;
+
+    const uint32_t *skeys = *(const uint32_t *const *)(sh_s + off_s_keys);
+    if (skeys == NULL) return BJS_VAL_TDZ;
+
+    uint64_t *dst_slots = (uint64_t *)dobj;
+    const uint64_t *src_slots = (const uint64_t *)sobj;
+
+    // Guard against cached internal (\x01) keys, "__proto__", and (when ST_CTORS/ST_NAMES
+    // are both cold) OBJ_PLAIN built-in ctors whose KEY_HIDDEN_END hides static methods.
+    int ctors_unknown = (st[BJS_ST_CTORS + 5] == 0 && st[BJS_ST_NAMES + 3] == 0);
+    int check_hidden_ctor = ctors_unknown && skind == 0u && *(const uint32_t *)(sobj + off_o_proto) == UINT32_MAX;
+    const uint32_t *u16 = (const uint32_t *)(uintptr_t)st[BJS_ST_STR_U16];
+    uint64_t u16_n = st[BJS_ST_STR_U16_N];
+    for (uint64_t j = 0; j < s_len; ++j) {
+        uint32_t k = skeys[j];
+        if (bjs_key_is_internal_or_proto(st, (uint64_t)k, 1)) return BJS_VAL_TDZ;
+        if (check_hidden_ctor && u16 != NULL && (uint64_t)k < u16_n && u16[k] == 7u) {
+            uint64_t sv = (j < BJS_OBJ_INLINE) ? src_slots[j] : src_spill[j - BJS_OBJ_INLINE];
+            if (sv == BJS_VAL_TRUE) {
+                int confirmed_normal = 0;
+                if (st[BJS_ST_STR_TAB] != 0 && (uint64_t)k < st[BJS_ST_STR_TAB_N]) {
+                    uint64_t sptr = ((const uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB])[2ULL * k];
+                    if (sptr > 2ULL && *(const uint8_t *)(uintptr_t)sptr != 0x01u) confirmed_normal = 1;
+                }
+                if (!confirmed_normal) return BJS_VAL_TDZ;
+            }
+        }
+    }
+
+    uint8_t *dmp = (uint8_t *)(dobj + off_o_mark);
+    uint8_t cur_epoch = (uint8_t)st[BJS_ST_EPOCH];
+
+    // Fast path A: empty dst adopting a shared src shape directly (inline or pre-spilled dst).
+    if (dshape == 0u && d_len == 0ULL && !d_is_proto && *(const uint32_t *)(sh_s + off_s_owner) == UINT32_MAX) {
+        if (s_splen > 0 && (dsp == 0 || d_spcap < s_splen)) return BJS_VAL_TDZ;
+        uint64_t bytes = s_len * 8ULL;
+        uint64_t room = st[BJS_ST_MAP_ORDER + 11];
+        if (room < bytes || st[BJS_ST_GROWN] > room - bytes) return BJS_VAL_TDZ;
+        int need_barrier = 0;
+        for (uint64_t k = 0; k < s_icnt; ++k) if (src_slots[k] >= BJS_TAG_STR) { need_barrier = 1; break; }
+        if (!need_barrier) {
+            for (uint64_t k = 0; k < s_splen; ++k) if (src_spill[k] >= BJS_TAG_STR) { need_barrier = 1; break; }
+        }
+        int do_dirty = need_barrier && (*dmp == cur_epoch);
+        if (do_dirty && (st[BJS_ST_DIRTY_BUF] == 0 || st[BJS_ST_DIRTY_LEN] >= 4096ULL)) return BJS_VAL_TDZ;
+
+        if (do_dirty) {
+            uint64_t cnt = st[BJS_ST_DIRTY_LEN];
+            ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = dst_val;
+            st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
+            *dmp = BJS_GC_DIRTY;
+        }
+        for (uint64_t k = 0; k < s_icnt; ++k) dst_slots[k] = src_slots[k];
+        if (s_splen > 0) {
+            for (uint64_t k = 0; k < s_splen; ++k) dst_spill[k] = src_spill[k];
+            *(uint32_t *)(dsp + (intptr_t)st[BJS_ST_LAY_SP_LEN]) = (uint32_t)s_splen;
+        }
+        st[BJS_ST_GROWN] += bytes;
+        *(uint32_t *)(dobj + off_o_shape) = sshape;
+        *(uint8_t *)(dobj + off_o_bits) = (uint8_t)((dbits & ~BJS_OBJ_BITS_COUNT) | s_icnt);
+        return dst_val;
+    }
+
+    // Fast path B: same-shape full overwrite (no shape transition, works for inline & spilled).
+    if (dshape == sshape && d_len == s_len) {
+        int need_barrier = 0;
+        for (uint64_t k = 0; k < s_icnt; ++k) if (src_slots[k] >= BJS_TAG_STR) { need_barrier = 1; break; }
+        if (!need_barrier) {
+            for (uint64_t k = 0; k < s_splen; ++k) if (src_spill[k] >= BJS_TAG_STR) { need_barrier = 1; break; }
+        }
+        int do_dirty = need_barrier && (*dmp == cur_epoch);
+        if (do_dirty && (st[BJS_ST_DIRTY_BUF] == 0 || st[BJS_ST_DIRTY_LEN] >= 4096ULL)) return BJS_VAL_TDZ;
+
+        if (do_dirty) {
+            uint64_t cnt = st[BJS_ST_DIRTY_LEN];
+            ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = dst_val;
+            st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
+            *dmp = BJS_GC_DIRTY;
+        }
+        for (uint64_t k = 0; k < s_icnt; ++k) dst_slots[k] = src_slots[k];
+        for (uint64_t k = 0; k < s_splen; ++k) dst_spill[k] = src_spill[k];
+        return dst_val;
+    }
+
+    // Fast path C: non-empty dst (or empty dst when src has owned shape) key-by-key update/transition.
+    // Phase 1: pre-validate every target slot, shape transition, capacity, budget, and dirty barrier.
+    uint32_t plan_slot[64];
+    uint32_t cur_shape = dshape;
+    uint64_t cur_len = d_len;
+    uint64_t add_count = 0ULL;
+    int need_barrier = 0;
+    const uint64_t *ttab = (st[BJS_ST_TRANSITIONS + 1] != 0) ? (const uint64_t *)(uintptr_t)st[BJS_ST_TRANSITIONS] : NULL;
+
+    for (uint64_t j = 0; j < s_len; ++j) {
+        uint32_t k = skeys[j];
+        uintptr_t sh_cur = shapes_base + (uintptr_t)((uint64_t)cur_shape * sh_sz);
+        uint64_t sl = bjs_cached_slot(st, sh_cur, cur_shape, (uint64_t)k);
+        if (sl == UINT64_MAX) return BJS_VAL_TDZ;
+        if (sl < UINT64_MAX - 1) {
+            if (sl >= cur_len) return BJS_VAL_TDZ;
+            plan_slot[j] = (uint32_t)sl;
+        } else {
+            if (d_is_proto || ttab == NULL) return BJS_VAL_TDZ;
+            uint64_t want = (uint64_t)cur_shape | (((uint64_t)k + 1ULL) << 32);
+            uint32_t th = ((cur_shape * 0x9E3779B1u) ^ ((k + 1u) * 0x85EBCA6Bu)) >> 21;
+            uint64_t ti = (uint64_t)th * 2ULL;
+            if (ttab[ti] != want) {
+                ti = (uint64_t)(th ^ 1u) * 2ULL;
+                if (ttab[ti] != want) return BJS_VAL_TDZ;
+            }
+            uint32_t next = (uint32_t)ttab[ti + 1ULL];
+            if (!next || next >= shapes_n) return BJS_VAL_TDZ;
+            uintptr_t sh_next = shapes_base + (uintptr_t)((uint64_t)next * sh_sz);
+            const uint32_t *nkeys = *(const uint32_t *const *)(sh_next + off_s_keys);
+            if (*(const uint8_t *)(sh_next + off_s_level) != 0u ||
+                *(const uint8_t *)(sh_next + off_s_marked) != 0u ||
+                *(const uint8_t *)(sh_next + off_s_has_acc) != 0u ||
+                *(const uint32_t *)(sh_next + off_s_owner) != UINT32_MAX ||
+                *(const uint64_t *)(sh_next + off_s_len) != cur_len + 1ULL ||
+                nkeys == NULL || nkeys[cur_len] != k)
+                return BJS_VAL_TDZ;
+            if (cur_len >= BJS_OBJ_INLINE) {
+                if (dsp == 0 || (cur_len - BJS_OBJ_INLINE) >= d_spcap) return BJS_VAL_TDZ;
+            }
+            plan_slot[j] = (uint32_t)cur_len;
+            cur_shape = next;
+            cur_len += 1ULL;
+            add_count += 1ULL;
+        }
+        uint64_t sv = (j < BJS_OBJ_INLINE) ? src_slots[j] : src_spill[j - BJS_OBJ_INLINE];
+        if (sv >= BJS_TAG_STR) need_barrier = 1;
+    }
+
+    if (add_count > 0ULL) {
+        uint64_t bytes = add_count * 8ULL;
+        uint64_t room = st[BJS_ST_MAP_ORDER + 11];
+        if (room < bytes || st[BJS_ST_GROWN] > room - bytes) return BJS_VAL_TDZ;
+    }
+    int do_dirty = need_barrier && (*dmp == cur_epoch);
+    if (do_dirty && (st[BJS_ST_DIRTY_BUF] == 0 || st[BJS_ST_DIRTY_LEN] >= 4096ULL)) return BJS_VAL_TDZ;
+
+    // Phase 2: infallible commit.
+    if (do_dirty) {
         uint64_t cnt = st[BJS_ST_DIRTY_LEN];
-        if (cnt >= 4096ULL) return BJS_VAL_TDZ;
         ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = dst_val;
         st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
         *dmp = BJS_GC_DIRTY;
     }
-
-    uint64_t *dst_slots = (uint64_t *)dobj;
-    const uint64_t *src_slots = (const uint64_t *)sobj;
-    for (uint64_t k = 0; k < icnt; ++k) dst_slots[k] = src_slots[k];
-
-    st[BJS_ST_GROWN] += bytes;
-    *(uint32_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]) = sshape;
-    *(uint8_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_BITS]) = (uint8_t)icnt;
+    for (uint64_t j = 0; j < s_len; ++j) {
+        uint64_t sv = (j < BJS_OBJ_INLINE) ? src_slots[j] : src_spill[j - BJS_OBJ_INLINE];
+        uint32_t sl = plan_slot[j];
+        if (sl < BJS_OBJ_INLINE) {
+            dst_slots[sl] = sv;
+        } else {
+            dst_spill[sl - BJS_OBJ_INLINE] = sv;
+        }
+    }
+    if (add_count > 0ULL) {
+        st[BJS_ST_GROWN] += add_count * 8ULL;
+        *(uint32_t *)(dobj + off_o_shape) = cur_shape;
+        uint64_t new_icnt = cur_len < BJS_OBJ_INLINE ? cur_len : BJS_OBJ_INLINE;
+        *(uint8_t *)(dobj + off_o_bits) = (uint8_t)((dbits & ~BJS_OBJ_BITS_COUNT) | new_icnt);
+        if (cur_len > BJS_OBJ_INLINE) {
+            *(uint32_t *)(dsp + (intptr_t)st[BJS_ST_LAY_SP_LEN]) = (uint32_t)(cur_len - BJS_OBJ_INLINE);
+        }
+    }
     return dst_val;
 }
 uint64_t bjs_jit_obj_assign_plain_at(void) { return (uint64_t)(uintptr_t)bjs_jit_obj_assign_plain; }
