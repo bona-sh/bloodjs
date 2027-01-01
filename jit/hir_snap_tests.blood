@@ -1,0 +1,903 @@
+namespace bloodjs_jit
+
+// Comprehensive verification suite for Task P4-2 (Off-Thread HIR Snapshot, Binary Wire Codec,
+// 100% VM-Free Dual-Arch Compiler, Epoch Validation, and Bounded Background Compile Controller):
+//
+// Test 1: HirCompileInput lossless binary word codec round-trip + corruption/truncation rejection.
+// Test 2: Owner-thread snapshot pack latency (< 20 us target) across 50 representative <= 128-op fns.
+// Test 3: 100% VM-free off-thread compile on BOTH ARM64 and x86-64 + live host W^X execution parity
+//         (arithmetic, loops, polymorphic objects/fields, arrays, switches, and forced-deopt ST_FAIL sweep).
+// Test 4: Stale epoch rejection (proto_epoch, layout_epoch, global_epoch, generation, math_clean)
+//         and cancel_pid / invalidate_epoch proving ZERO W^X installation of stale/cancelled outputs.
+// Test 5: Bounded HirBgQueue stress test (deduplication, max_inflight backpressure, real JitMem
+//         worker handle lifecycle, PoolTasks parallel snapshot compile, clean release_all, gc_check == 0).
+
+// ---------------------------------------------------------------------------
+// Local Test Helpers
+// ---------------------------------------------------------------------------
+
+priv fn snap_val_exact_eq(a: u64, b: u64) -> bool {
+    if a == b { return true }
+    if bloodjs.is_number(a) && bloodjs.is_number(b) {
+        let fa: f64 = bloodjs.val_to_f64(a)
+        let fb: f64 = bloodjs.val_to_f64(b)
+        if fa.is_nan() && fb.is_nan() { return true }
+        if fa == 0.0 && fb == 0.0 {
+            let sa: bool = bloodjs.is_f64(a) && (std.f64.to_bits(fa) >> 63u64) != 0u64
+            let sb: bool = bloodjs.is_f64(b) && (std.f64.to_bits(fb) >> 63u64) != 0u64
+            return sa == sb
+        }
+        return fa == fb
+    }
+    false
+}
+
+priv fn snap_host_is_supported() -> bool needs { JitMem } {
+    let cpu: i32 = JitMem.cpu()
+    cpu == CPU_ARM64 || cpu == CPU_ARM64_JS || cpu == CPU_X64
+}
+
+priv fn snap_host_lay(base: Lay) -> Lay needs { JitMem } {
+    let cpu: i32 = JitMem.cpu()
+    Lay {
+        x64: cpu == CPU_X64,
+        jscvt: cpu == CPU_ARM64_JS,
+        ..base
+    }
+}
+
+priv struct SnapRunRes {
+    exited: bool
+    ret_val: u64
+    deopt_id: u32
+    reconstructed: Option<ReconstructedDeopt>
+}
+
+priv fn run_installed_hir(
+    mut vm: bloodjs.Vm,
+    code: JitCode,
+    deopt_tab: DeoptTable,
+    fn_val: u64,
+    this_val: u64,
+    args: [u64],
+    fail_at: u64 = 0u64,
+    step_budget: u64 = 0u64,
+) -> SnapRunRes needs { JitMem } fails { bloodjs.JsError } {
+    let cid: u32 = bloodjs.as_id(fn_val)
+    let pid: u64 = vm.closures[cid.to_u64()].proto_id.to_u64()
+    let max_regs: u64 = std.num.max(vm.protos[pid].max_regs.to_u64(), args.len())
+    let regs: Vec<u64> = std.Vec.filled(std.num.max(max_regs, 1u64), bloodjs.VAL_UNDEFINED)
+    for i in 0u64..args.len() { regs[i] = args[i] }
+
+    let state: Vec<u64> = std.Vec.filled(ST_WORDS, 0u64)
+    state[(ST_REGS / 8i64).to_u64()] = JitMem.addr_of(mut regs)
+    state[ST_THIS] = this_val
+    state[(ST_CUR_CID / 8i64).to_u64()] = fn_val
+    state[(ST_OBJS / 8i64).to_u64()] = objs_at(mut vm.objects, 0u64)
+    state[(ST_ARRAYS / 8i64).to_u64()] = arrs_at(mut vm.arrays, 0u64)
+    state[(ST_STEPS / 8i64).to_u64()] = 0u64
+    state[(ST_BUDGET / 8i64).to_u64()] = step_budget
+    state[(ST_FAIL / 8i64).to_u64()] = fail_at
+
+    JitMem.run_words(code.addr, mut state)
+    let _ = std.u64.black_box(regs[0])
+    let exit_code: u64 = state[0]
+    if exit_code == 0u64 {
+        return SnapRunRes {
+            exited: false,
+            ret_val: state[1],
+            deopt_id: DEOPT_NONE,
+            reconstructed: .None,
+        }
+    }
+    let did: u32 = (exit_code - 1u64).to_u32()
+    let out_slice: Vec<u64> = state.slice(ST_OUT, ST_OUT_END)
+    let rec: ReconstructedDeopt = deopt_tab.reconstruct(did, out_slice.view_of())?
+    SnapRunRes {
+        exited: true,
+        ret_val: bloodjs.VAL_UNDEFINED,
+        deopt_id: did,
+        reconstructed: .Some(move rec),
+    }
+}
+
+priv fn resume_snap_deopt(
+    mut vm: bloodjs.Vm,
+    fn_val: u64,
+    this_val: u64,
+    args: [u64],
+    rec: ReconstructedDeopt,
+) -> u64 fails { bloodjs.JsError } {
+    assert rec.frames.len() == 1u64
+    let rf: view ReconstructedFrame = rec.frames[0]
+    assert vm.prepare_call_val(fn_val, this_val, args)?.is_none()
+    let base: u64 = vm.frames[0].base
+    vm.frames[0].pc = rf.pc.to_u64()
+    for r in 0u64..rf.regs.len() {
+        vm.regs[base + r] = rf.regs[r]
+    }
+    vm.exec_plainly(0u64)?
+}
+
+/// Pure VM-free helper: takes ONLY encoded snapshot words + math helper addresses (ZERO Vm!)
+/// and compiles for both ARM64 (`x64 = false`) and x86-64 (`x64 = true`), returning `(arm_out, x64_out)`.
+priv fn compile_both_arches_vm_free(
+    wire_words: [u64],
+    helpers: Vec<u64>,
+) -> (HirCompileOutput, HirCompileOutput) fails { bloodjs.JsError } {
+    let inp_arm: HirCompileInput = decode_hir_input_words(wire_words)?
+    inp_arm.lay.x64 = false
+    let out_arm: HirCompileOutput = compile_hir_from_snapshot(inp_arm, helpers)?
+    assert !out_arm.x64
+    assert !out_arm.code_words.is_empty()
+    assert out_arm.code_bytes.len() == out_arm.code_words.len() * 4u64
+    assert out_arm.ir_ins_count > 0u32
+    let _ = DeoptTable.decode_words(out_arm.deopt_words.view_of())?
+
+    let inp_x64: HirCompileInput = decode_hir_input_words(wire_words)?
+    inp_x64.lay.x64 = true
+    inp_x64.lay.jscvt = false
+    let out_x64: HirCompileOutput = compile_hir_from_snapshot(inp_x64, helpers)?
+    assert out_x64.x64
+    assert !out_x64.code_bytes.is_empty()
+    assert !out_x64.code_words.is_empty()
+    assert out_x64.ir_ins_count > 0u32
+    let _ = DeoptTable.decode_words(out_x64.deopt_words.view_of())?
+
+    (move out_arm, move out_x64)
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Lossless Binary Word Codec Round-Trip & Corruption Rejection
+// ---------------------------------------------------------------------------
+
+test "hir_snap codec: lossless binary word round-trip for full HirCompileInput and corrupted/truncated rejection" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let bundle: u64 = vm.eval("codec_fixture.js", """
+            function leafA(x) { return x + 1; }
+            function leafB(x) { return x * 2; }
+            function leafC(x) { return x - 3; }
+            function leafD(x) { return x ^ 5; }
+            function leafE(x) { return x + 7; }
+            function bigCallee(x) {
+                let s = x;
+                s += 1; s += 2; s += 3; s += 4; s += 5; s += 6; s += 7; s += 8;
+                s += 9; s += 10; s += 11; s += 12; s += 13; s += 14; s += 15; s += 16;
+                s += 17; s += 18; s += 19; s += 20; s += 21; s += 22; s += 23; s += 24;
+                s += 25; s += 26; s += 27; s += 28; s += 29; s += 30; s += 31; s += 32;
+                s += 33; s += 34; s += 35; s += 36; s += 37; s += 38; s += 39; s += 40;
+                return s;
+            }
+            function hot(p, k) {
+                let a = leafA(p.x + k);
+                let b = leafB(p.y + 1.5);
+                let c = leafC(a);
+                let d = leafD(b);
+                let e = leafE(c);
+                let f = bigCallee(d);
+                let obj = { u: a, v: b };
+                return obj.u + obj.v + e + f;
+            }
+            const p1 = { x: 3, y: 4 };
+            const p2 = { x: 5, y: 6, z: 7 };
+            hot(p1, 2);
+            hot(p2, 3);
+            [hot, leafA, leafB, leafC, leafD, leafE, bigCallee, p1, p2];
+        """)?
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_hot: u64 = items[0]
+        let fn_leaf_a: u64 = items[1]
+        let fn_leaf_b: u64 = items[2]
+        let fn_leaf_c: u64 = items[3]
+        let fn_leaf_d: u64 = items[4]
+        let fn_leaf_e: u64 = items[5]
+        let fn_big: u64 = items[6]
+        let p1: u64 = items[7]
+        let p2: u64 = items[8]
+        let pid_hot: u64 = vm.closures[bloodjs.as_id(fn_hot).to_u64()].proto_id.to_u64()
+        let pid_a: u32 = vm.closures[bloodjs.as_id(fn_leaf_a).to_u64()].proto_id
+        let pid_b: u32 = vm.closures[bloodjs.as_id(fn_leaf_b).to_u64()].proto_id
+        let pid_c: u32 = vm.closures[bloodjs.as_id(fn_leaf_c).to_u64()].proto_id
+        let pid_d: u32 = vm.closures[bloodjs.as_id(fn_leaf_d).to_u64()].proto_id
+        let pid_e: u32 = vm.closures[bloodjs.as_id(fn_leaf_e).to_u64()].proto_id
+        let pid_big: u32 = vm.closures[bloodjs.as_id(fn_big).to_u64()].proto_id
+        assert vm.protos[pid_big.to_u64()].code.len() > HIR_SNAP_MAX_CALLEE_OPS
+
+        // Populate rich feedback sites + call targets + 4-way BaselinePicTable.
+        assert vm.ensure_proto_feedback(pid_hot)
+        let call_seen: u64 = 0u64
+        for pc in 0u64..vm.protos[pid_hot].code.len() {
+            let op: u8 = bloodjs.dec_op(vm.protos[pid_hot].code[pc])
+            if op == bloodjs.OP_ADD || op == bloodjs.OP_ADD_RK {
+                vm.feedback_record_arith(pid_hot, pc, bloodjs.FB_TYPE_INT, bloodjs.FB_TYPE_INT, bloodjs.FB_TYPE_INT, false)
+            } else if op == bloodjs.OP_CALL || op == bloodjs.OP_CALL_UV1 {
+                if call_seen == 0u64 {
+                    vm.feedback_record_call(pid_hot, pc, pid_a)
+                } else if call_seen == 1u64 {
+                    vm.feedback_record_call(pid_hot, pc, pid_b)
+                } else if call_seen == 2u64 {
+                    vm.feedback_record_call(pid_hot, pc, pid_c)
+                } else if call_seen == 3u64 {
+                    vm.feedback_record_call(pid_hot, pc, pid_d)
+                } else if call_seen == 4u64 {
+                    vm.feedback_record_call(pid_hot, pc, pid_e)
+                } else {
+                    vm.feedback_record_call(pid_hot, pc, pid_big)
+                }
+                call_seen += 1u64
+            }
+        }
+
+        let pic: BaselinePicTable = BaselinePicTable.for_proto(vm, pid_hot)
+        pic.seed_from_vm(vm, pid_hot)
+        let sh1: u32 = vm.objects[bloodjs.as_id(p1).to_u64()].shape_id
+        let sh2: u32 = vm.objects[bloodjs.as_id(p2).to_u64()].shape_id
+        if pic.site_count() > 0u64 {
+            let _ = pic.install_get_prop(0u64, sh1, 0u32, vm.proto_epoch)
+            let _ = pic.install_get_prop(0u64, sh2, 0u32, vm.proto_epoch)
+        }
+
+        vm.step_budget = 5000u64
+        let inp: HirCompileInput = pack_hir_compile_input(vm, pid_hot, lay, .Some(pic), 7u32, 3u64)
+        assert inp.epoch.pid == pid_hot
+        assert inp.epoch.math_clean
+        assert inp.fail_at == 7u32
+        assert inp.budgeted
+        assert inp.osr_pc == 3u64
+        assert !inp.proto.code.is_empty()
+        assert !inp.proto.consts.is_empty()
+        assert !inp.proto.str_ids.is_empty()
+        assert !inp.feedback.sites.is_empty()
+        assert !inp.feedback.prop_shapes.is_empty()
+        assert !inp.shapes.is_empty()
+        // Capped at HIR_SNAP_MAX_CALLEES == 4 small monomorphic callees; 5th small & bigCallee (>64 ops) excluded!
+        assert inp.callees.len() == HIR_SNAP_MAX_CALLEES
+        for c in inp.callees {
+            assert c.pid != pid_big.to_u64()
+            assert c.code.len() <= HIR_SNAP_MAX_CALLEE_OPS
+        }
+
+        // Lossless binary word round-trip!
+        let words: Vec<u64> = encode_hir_input_words(inp)
+        assert words.len() > 80u64
+        assert words[0] == HIR_SNAP_WIRE_MAGIC
+        assert words[1] == HIR_SNAP_WIRE_VERSION
+        let decoded: HirCompileInput = decode_hir_input_words(words.view_of())?
+        assert hir_compile_input_eq(inp, decoded)
+        let reencoded: Vec<u64> = encode_hir_input_words(decoded)
+        assert reencoded == words
+
+        // Negative tests: empty, bad magic, bad version, trailing garbage, truncation, huge lengths!
+        assert (try decode_hir_input_words([])).is_err()
+
+        let bad_magic: Vec<u64> = words.clone()
+        bad_magic[0] = 0xDEAD_BEEFu64
+        assert (try decode_hir_input_words(bad_magic.view_of())).is_err()
+
+        let bad_ver: Vec<u64> = words.clone()
+        bad_ver[1] = 99u64
+        assert (try decode_hir_input_words(bad_ver.view_of())).is_err()
+
+        let with_trailing: Vec<u64> = words.clone()
+        with_trailing.push(0u64)
+        assert (try decode_hir_input_words(with_trailing.view_of())).is_err()
+
+        for cut in [1u64, 2u64, 6u64, 12u64, 75u64, words.len() / 2u64, words.len() - 1u64] {
+            let trunc: Vec<u64> = words.slice(0u64, cut)
+            assert (try decode_hir_input_words(trunc.view_of())).is_err()
+        }
+
+        // Corrupted huge length field in proto.code_len (right after header 9 + lay 70 + pid + hdr = word 81).
+        let huge_len: Vec<u64> = words.clone()
+        huge_len[81] = 0xFFFF_FFFF_FFFF_FFFFu64
+        assert (try decode_hir_input_words(huge_len.view_of())).is_err()
+
+        assert bloodjs.gc_check(mut vm) == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Owner-Thread Snapshot Pack Latency (< 20 us Target Across 50 Functions)
+// ---------------------------------------------------------------------------
+
+test "hir_snap latency: pack_hir_compile_input stays fast across 50 representative <= 128-op functions" {
+    provide { JitMem, std.sys.Host } {
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        // Generate 50 diverse, realistic <= 128-op JS functions covering loops, objects, arrays, switches, & calls.
+        let src: str = "function helper(v) { return (v * 3 + 1) | 0; }\nconst fns = [];\n"
+        for i in 0u64..50u64 {
+            let kind: u64 = i % 5u64
+            let k: u64 = i + 1u64
+            if kind == 0u64 {
+                src.push("fns.push(function arith_${i}(a, b) { let x = a + ${k}; let y = b * 3 - x; return ((x ^ y) + (a * b)) | 0; });\n")
+            } else if kind == 1u64 {
+                src.push("fns.push(function loop_${i}(n) { let s = 0; for (let j = 0; j < n; j++) { s += j + ${k}; } return s; });\n")
+            } else if kind == 2u64 {
+                src.push("fns.push(function obj_${i}(p, d) { let t = p.x + p.y + d + ${k}; p.x = t; return p.x + p.y; });\n")
+            } else if kind == 3u64 {
+                src.push("fns.push(function arr_${i}(a, n) { let s = 0; for (let j = 0; j < n; j++) { s += a[j] + ${k}; } return s; });\n")
+            } else {
+                src.push("fns.push(function sw_${i}(x) { switch (x & 3) { case 0: return helper(x + ${k}); case 1: return x * 5; case 2: return x - ${k}; default: return x ^ 7; } });\n")
+            }
+        }
+        src.push("const pt = { x: 2, y: 3 }; const ar = [1, 2, 3, 4];\n")
+        src.push("for (let i = 0; i < fns.length; i++) { const m = i % 5; if (m === 0) fns[i](3, 4); else if (m === 1) fns[i](4); else if (m === 2) fns[i](pt, 1); else if (m === 3) fns[i](ar, 4); else fns[i](0); }\n")
+        src.push("fns;")
+
+        let arr_v: u64 = vm.eval("pack_bench.js", src)?
+        let elems: Vec<u64> = vm.arrays[bloodjs.as_id(arr_v).to_u64()].elems.clone()
+        assert elems.len() == 50u64
+
+        let pids: Vec<u64> = Vec.with_capacity(50u64)
+        for fv in elems {
+            let pid: u64 = vm.closures[bloodjs.as_id(fv).to_u64()].proto_id.to_u64()
+            let clen: u64 = vm.protos[pid].code.len()
+            assert clen > 0u64 && clen <= 128u64
+            let _ = vm.ensure_proto_feedback(pid)
+            pids.push(pid)
+        }
+
+        // Snapshot VM invariants to prove ZERO VM mutation during packing.
+        let proto_ep0: u32 = vm.proto_epoch
+        let lay_ep0: u64 = vm.layout_epoch
+        let glob_ep0: u64 = vm.global_epoch
+        let objs_n0: u64 = vm.objects.len()
+        let shapes_n0: u64 = vm.shapes.len()
+        let gc0: u64 = vm.gc_runs
+
+        // Brief warmup pass so allocator caches are warm.
+        for pid in pids {
+            let warm: HirCompileInput = pack_hir_compile_input(vm, pid, lay, .None)
+            let _ = std.u64.black_box(warm.proto.code.len())
+        }
+
+        // Time pack_hir_compile_input AND pack+encode_hir_input_words across all 50 functions.
+        let pack_ns_samples: Vec<u64> = Vec.with_capacity(50u64)
+        let pack_enc_ns_samples: Vec<u64> = Vec.with_capacity(50u64)
+        let total_ns: u64 = 0u64
+        for pid in pids {
+            let t0: u64 = std.perf.now_ns()
+            for _ in 0u64..4u64 {
+                let inp: HirCompileInput = pack_hir_compile_input(vm, pid, lay, .None)
+                let _ = std.u64.black_box(inp.proto.code.len() + inp.shapes.len() + inp.callees.len())
+            }
+            let per_fn_ns: u64 = (std.perf.now_ns() - t0) / 4u64
+            pack_ns_samples.push(per_fn_ns)
+            total_ns += per_fn_ns
+
+            let t1: u64 = std.perf.now_ns()
+            for _ in 0u64..4u64 {
+                let inp: HirCompileInput = pack_hir_compile_input(vm, pid, lay, .None)
+                let w: Vec<u64> = encode_hir_input_words(inp)
+                let _ = std.u64.black_box(w.len())
+            }
+            pack_enc_ns_samples.push((std.perf.now_ns() - t1) / 4u64)
+        }
+        pack_ns_samples.sort()
+        pack_enc_ns_samples.sort()
+        let median_ns: u64 = pack_ns_samples[25]
+        let p95_ns: u64 = pack_ns_samples[47]
+        let max_ns: u64 = pack_ns_samples[49]
+        let mean_ns: u64 = total_ns / 50u64
+        let pe_median_us: f64 = pack_enc_ns_samples[25].to_f64() / 1000.0
+        let pe_p95_us: f64 = pack_enc_ns_samples[47].to_f64() / 1000.0
+
+        let median_us: f64 = median_ns.to_f64() / 1000.0
+        let p95_us: f64 = p95_ns.to_f64() / 1000.0
+        let mean_us: f64 = mean_ns.to_f64() / 1000.0
+        let max_us: f64 = max_ns.to_f64() / 1000.0
+        std.sys.Stdio.eprintln("P4-2 pack_hir_compile_input (50 <=128-op fns): median=${median_us}us mean=${mean_us}us p95=${p95_us}us max=${max_us}us | pack+encode: median=${pe_median_us}us p95=${pe_p95_us}us")
+
+        // Prove zero VM mutation and tiny owner-thread pack latency.
+        assert vm.proto_epoch == proto_ep0
+        assert vm.layout_epoch == lay_ep0
+        assert vm.global_epoch == glob_ep0
+        assert vm.objects.len() == objs_n0
+        assert vm.shapes.len() == shapes_n0
+        assert vm.gc_runs == gc0
+        assert median_us < 20.0
+        assert p95_us < 50.0
+        assert pe_median_us < 20.0
+        assert bloodjs.gc_check(mut vm) == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: 100% VM-Free Off-Thread Compile (ARM64 + x86-64) & Host Differential Parity
+// ---------------------------------------------------------------------------
+
+test "hir_snap compile: 100% VM-free dual-arch compile (ARM64 + x86-64), W^X install, parity, and ST_FAIL sweep" {
+    provide { JitMem } {
+        let assert .Some(base_lay) = measure()
+        let host_lay: Lay = snap_host_lay(base_lay)
+        let helpers: Vec<u64> = math_addrs()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        let bundle: u64 = vm.eval("parity_suite.js", """
+            function arith(a, b) {
+                let x = (a + b) * 3 - (a - b);
+                let y = ((a & 0xFF) | (b << 2)) ^ (~a);
+                return x + y;
+            }
+            function loopFib(n) {
+                if (n <= 1) return n;
+                let a = 0; let b = 1; let i = 2;
+                while (i <= n) { let t = a + b; a = b; b = t; i++; }
+                return b;
+            }
+            function objSum(p, dx) {
+                let s = p.x + p.y + dx;
+                p.x = s;
+                return p.x + p.y;
+            }
+            function arrSum(arr, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += arr[i];
+                return s;
+            }
+            function swDispatch(x) {
+                let acc = 5;
+                switch (x) {
+                    case -1: acc += 10; break;
+                    case 0: acc += 20; break;
+                    case 1: acc += 30;
+                    case 2: acc += 40; break;
+                    case 3: acc += 50; break;
+                    default: acc += 99; break;
+                }
+                return acc;
+            }
+            function sweepTarget(a, b, n) {
+                let acc = a * 2 + b;
+                for (let i = 0; i < n; i++) {
+                    if ((i & 1) === 0) acc = acc + i * 3 + b;
+                    else acc = acc - i + a;
+                }
+                return acc;
+            }
+            const pWarmA = { x: 1, y: 2 };
+            const pWarmB = { x: 1, y: 2, z: 3 };
+            objSum(pWarmA, 1);
+            objSum(pWarmB, 1);
+            const pRunA1 = { x: 10, y: 20 };
+            const pRunA2 = { x: 10, y: 20 };
+            const pRunB1 = { x: 7, y: 9, z: 99 };
+            const pRunB2 = { x: 7, y: 9, z: 99 };
+            const pMiss = { y: 20, x: 10 };
+            const dense = [3, 5, 7, 11, 13];
+            const holey = [1, , 3];
+            [arith, loopFib, objSum, arrSum, swDispatch, sweepTarget, pRunA1, pRunA2, pRunB1, pRunB2, pMiss, dense, holey];
+        """)?
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_arith: u64 = items[0]
+        let fn_fib: u64 = items[1]
+        let fn_obj: u64 = items[2]
+        let fn_arr: u64 = items[3]
+        let fn_sw: u64 = items[4]
+        let fn_sweep: u64 = items[5]
+        let p_run_a1: u64 = items[6]
+        let p_run_a2: u64 = items[7]
+        let p_run_b1: u64 = items[8]
+        let p_run_b2: u64 = items[9]
+        let p_miss: u64 = items[10]
+        let dense: u64 = items[11]
+        let holey: u64 = items[12]
+
+        // 1. Arithmetic: dual-arch VM-free compile + host parity
+        let pid_arith: u64 = vm.closures[bloodjs.as_id(fn_arith).to_u64()].proto_id.to_u64()
+        let inp_arith: HirCompileInput = pack_hir_compile_input(vm, pid_arith, host_lay, .None)
+        let (arm_a, x64_a) = compile_both_arches_vm_free(encode_hir_input_words(inp_arith).view_of(), helpers)?
+        if snap_host_is_supported() {
+            let host_out: HirCompileOutput = if host_lay.x64 { move x64_a } else { move arm_a }
+            let assert .Some((code, dtab)) = install_hir_output(host_out, capture_compile_epoch(vm, pid_arith))?
+            defer code.release()
+            for pair in [(0i32, 0i32), (10i32, 20i32), (-7i32, 13i32), (42i32, -19i32)] {
+                let args: [u64; 2] = [bloodjs.val_int(pair.0), bloodjs.val_int(pair.1)]
+                let want: u64 = vm.call_val(fn_arith, bloodjs.VAL_UNDEFINED, args)?
+                let got: SnapRunRes = run_installed_hir(mut vm, code, dtab, fn_arith, bloodjs.VAL_UNDEFINED, args)?
+                assert !got.exited && snap_val_exact_eq(got.ret_val, want)
+            }
+        }
+
+        // 2. Loops (Fibonacci): dual-arch VM-free compile + host parity + budgeted StepCheck deopt!
+        let pid_fib: u64 = vm.closures[bloodjs.as_id(fn_fib).to_u64()].proto_id.to_u64()
+        vm.step_budget = 1000u64
+        let inp_fib: HirCompileInput = pack_hir_compile_input(vm, pid_fib, host_lay, .None)
+        assert inp_fib.budgeted
+        vm.step_budget = 0u64
+        let (arm_f, x64_f) = compile_both_arches_vm_free(encode_hir_input_words(inp_fib).view_of(), helpers)?
+        if snap_host_is_supported() {
+            let host_out: HirCompileOutput = if host_lay.x64 { move x64_f } else { move arm_f }
+            let assert .Some((code, dtab)) = install_hir_output(host_out, capture_compile_epoch(vm, pid_fib))?
+            defer code.release()
+            for n in [0i32, 1i32, 2i32, 10i32, 30i32] {
+                let args: [u64; 1] = [bloodjs.val_int(n)]
+                let want: u64 = vm.call_val(fn_fib, bloodjs.VAL_UNDEFINED, args)?
+                let got: SnapRunRes = run_installed_hir(mut vm, code, dtab, fn_fib, bloodjs.VAL_UNDEFINED, args)?
+                assert !got.exited && snap_val_exact_eq(got.ret_val, want)
+            }
+            // Enforce step_budget mid-loop -> DEOPT_REASON_STEP_BUDGET and clean resume!
+            let b_args: [u64; 1] = [bloodjs.val_int(25i32)]
+            let b_want: u64 = vm.call_val(fn_fib, bloodjs.VAL_UNDEFINED, b_args)?
+            let b_got: SnapRunRes = run_installed_hir(mut vm, code, dtab, fn_fib, bloodjs.VAL_UNDEFINED, b_args, 0u64, 5u64)?
+            assert b_got.exited
+            let .Some(brec) = b_got.reconstructed else { assert false; return }
+            assert brec.site.reason == DEOPT_REASON_STEP_BUDGET
+            let b_res: u64 = resume_snap_deopt(mut vm, fn_fib, bloodjs.VAL_UNDEFINED, b_args, brec)?
+            assert snap_val_exact_eq(b_res, b_want)
+        }
+
+        // 3. Polymorphic Objects / Fields (2-way inline CheckShapeSet via BaselinePicTable + HirShapeFieldSnap!)
+        let pid_obj: u64 = vm.closures[bloodjs.as_id(fn_obj).to_u64()].proto_id.to_u64()
+        let pic_obj: BaselinePicTable = BaselinePicTable.for_proto(vm, pid_obj)
+        pic_obj.seed_from_vm(vm, pid_obj)
+        let inp_obj: HirCompileInput = pack_hir_compile_input(vm, pid_obj, host_lay, .Some(pic_obj))
+        assert inp_obj.shapes.len() >= 2u64
+        let hir_obj_check: HirFunc = build_hir_from_snapshot(inp_obj)?
+        let has_poly_chk: bool = for n in hir_obj_check.nodes {
+            if n.op == .CheckShapeSet && n.extra_len >= 2u16 { break true }
+        } else { false }
+        assert has_poly_chk
+        let (arm_o, x64_o) = compile_both_arches_vm_free(encode_hir_input_words(inp_obj).view_of(), helpers)?
+        if snap_host_is_supported() {
+            let host_out: HirCompileOutput = if host_lay.x64 { move x64_o } else { move arm_o }
+            let assert .Some((code, dtab)) = install_hir_output(host_out, capture_compile_epoch(vm, pid_obj))?
+            defer code.release()
+            // Shape A ({x, y}) runs natively
+            let want_a: u64 = vm.call_val(fn_obj, bloodjs.VAL_UNDEFINED, [p_run_a1, bloodjs.val_int(5i32)])?
+            let got_a: SnapRunRes = run_installed_hir(mut vm, code, dtab, fn_obj, bloodjs.VAL_UNDEFINED, [p_run_a2, bloodjs.val_int(5i32)])?
+            assert !got_a.exited && snap_val_exact_eq(got_a.ret_val, want_a)
+            // Shape B ({x, y, z}) ALSO hits polymorphic CheckShapeSet natively!
+            let want_b: u64 = vm.call_val(fn_obj, bloodjs.VAL_UNDEFINED, [p_run_b1, bloodjs.val_int(3i32)])?
+            let got_b: SnapRunRes = run_installed_hir(mut vm, code, dtab, fn_obj, bloodjs.VAL_UNDEFINED, [p_run_b2, bloodjs.val_int(3i32)])?
+            assert !got_b.exited && snap_val_exact_eq(got_b.ret_val, want_b)
+            // Mismatched shape ({y, x}) cleanly deopts with DEOPT_REASON_SHAPE and resumes in VM!
+            let miss_got: SnapRunRes = run_installed_hir(mut vm, code, dtab, fn_obj, bloodjs.VAL_UNDEFINED, [p_miss, bloodjs.val_int(4i32)])?
+            assert miss_got.exited
+            let .Some(mrec) = miss_got.reconstructed else { assert false; return }
+            assert mrec.site.reason == DEOPT_REASON_SHAPE
+            let mres: u64 = resume_snap_deopt(mut vm, fn_obj, bloodjs.VAL_UNDEFINED, [p_miss, bloodjs.val_int(4i32)], mrec)?
+            assert snap_val_exact_eq(mres, bloodjs.val_int(54i32))
+        }
+
+        // 4. Arrays (dense native + OOB & holey deopt)
+        let pid_arr: u64 = vm.closures[bloodjs.as_id(fn_arr).to_u64()].proto_id.to_u64()
+        let inp_arr: HirCompileInput = pack_hir_compile_input(vm, pid_arr, host_lay, .None)
+        let (arm_r, x64_r) = compile_both_arches_vm_free(encode_hir_input_words(inp_arr).view_of(), helpers)?
+        if snap_host_is_supported() {
+            let host_out: HirCompileOutput = if host_lay.x64 { move x64_r } else { move arm_r }
+            let assert .Some((code, dtab)) = install_hir_output(host_out, capture_compile_epoch(vm, pid_arr))?
+            defer code.release()
+            let want_arr: u64 = vm.call_val(fn_arr, bloodjs.VAL_UNDEFINED, [dense, bloodjs.val_int(5i32)])?
+            let got_arr: SnapRunRes = run_installed_hir(mut vm, code, dtab, fn_arr, bloodjs.VAL_UNDEFINED, [dense, bloodjs.val_int(5i32)])?
+            assert !got_arr.exited && snap_val_exact_eq(got_arr.ret_val, want_arr)
+            let oob: SnapRunRes = run_installed_hir(mut vm, code, dtab, fn_arr, bloodjs.VAL_UNDEFINED, [dense, bloodjs.val_int(7i32)])?
+            assert oob.exited
+            let .Some(orec) = oob.reconstructed else { assert false; return }
+            assert orec.site.reason == DEOPT_REASON_BOUNDS
+            let hole: SnapRunRes = run_installed_hir(mut vm, code, dtab, fn_arr, bloodjs.VAL_UNDEFINED, [holey, bloodjs.val_int(3i32)])?
+            assert hole.exited
+            let .Some(hrec) = hole.reconstructed else { assert false; return }
+            assert hrec.site.reason == DEOPT_REASON_HOLE
+        }
+
+        // 5. Switches (SwitchTable with negative min, fallthrough, default)
+        let pid_sw: u64 = vm.closures[bloodjs.as_id(fn_sw).to_u64()].proto_id.to_u64()
+        let inp_sw: HirCompileInput = pack_hir_compile_input(vm, pid_sw, host_lay, .None)
+        let (arm_s, x64_s) = compile_both_arches_vm_free(encode_hir_input_words(inp_sw).view_of(), helpers)?
+        if snap_host_is_supported() {
+            let host_out: HirCompileOutput = if host_lay.x64 { move x64_s } else { move arm_s }
+            let assert .Some((code, dtab)) = install_hir_output(host_out, capture_compile_epoch(vm, pid_sw))?
+            defer code.release()
+            for x in [-5i32, -1i32, 0i32, 1i32, 2i32, 3i32, 42i32] {
+                let args: [u64; 1] = [bloodjs.val_int(x)]
+                let want: u64 = vm.call_val(fn_sw, bloodjs.VAL_UNDEFINED, args)?
+                let got: SnapRunRes = run_installed_hir(mut vm, code, dtab, fn_sw, bloodjs.VAL_UNDEFINED, args)?
+                assert !got.exited && snap_val_exact_eq(got.ret_val, want)
+            }
+        }
+
+        // 6. Forced-deopt ST_FAIL sweep reconstructing exact pc/regs from decoded DeoptTable!
+        let pid_swp: u64 = vm.closures[bloodjs.as_id(fn_sweep).to_u64()].proto_id.to_u64()
+        let inp_swp: HirCompileInput = pack_hir_compile_input(vm, pid_swp, host_lay, .None, 1u32)
+        let (arm_p, x64_p) = compile_both_arches_vm_free(encode_hir_input_words(inp_swp).view_of(), helpers)?
+        if snap_host_is_supported() {
+            let host_out: HirCompileOutput = if host_lay.x64 { move x64_p } else { move arm_p }
+            assert host_out.deopt_site_count > 0u32
+            let assert .Some((code, dtab)) = install_hir_output(host_out, capture_compile_epoch(vm, pid_swp))?
+            defer code.release()
+            let args: [u64; 3] = [bloodjs.val_int(7i32), bloodjs.val_int(11i32), bloodjs.val_int(6i32)]
+            let want: u64 = vm.call_val(fn_sweep, bloodjs.VAL_UNDEFINED, args)?
+            let normal: SnapRunRes = run_installed_hir(mut vm, code, dtab, fn_sweep, bloodjs.VAL_UNDEFINED, args, 0u64)?
+            assert !normal.exited && snap_val_exact_eq(normal.ret_val, want)
+
+            let forced: u64 = 0u64
+            let k: u64 = 1u64
+            while k <= 256u64 {
+                let res: SnapRunRes = run_installed_hir(mut vm, code, dtab, fn_sweep, bloodjs.VAL_UNDEFINED, args, k)?
+                if !res.exited {
+                    assert snap_val_exact_eq(res.ret_val, want)
+                    break
+                }
+                let .Some(rec) = res.reconstructed else { assert false; return }
+                assert rec.frames.len() == 1u64
+                assert rec.frames[0].proto_id.to_u64() == pid_swp
+                assert rec.frames[0].pc.to_u64() < vm.protos[pid_swp].code.len()
+                let resumed: u64 = resume_snap_deopt(mut vm, fn_sweep, bloodjs.VAL_UNDEFINED, args, rec)?
+                assert snap_val_exact_eq(resumed, want)
+                forced += 1u64
+                k += 1u64
+            }
+            assert forced >= 12u64
+        }
+
+        assert bloodjs.gc_check(mut vm) == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Stale Epoch Rejection (All 5 Drift Dimensions) & cancel_pid
+// ---------------------------------------------------------------------------
+
+test "hir_snap epochs: stale epoch rejection (proto/layout/global/gen/math_clean) and cancel_pid discard with zero W^X install" {
+    provide { JitMem } {
+        let assert .Some(base_lay) = measure()
+        let lay: Lay = snap_host_lay(base_lay)
+        let helpers: Vec<u64> = math_addrs()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        let pair_v: u64 = vm.eval("epoch_test.js", """
+            function f1(x) { return x * 3 + 7; }
+            function f2(x) { let s = 0; for (let i = 0; i < x; i++) s += i; return s; }
+            [f1, f2];
+        """)?
+        let elems: Vec<u64> = vm.arrays[bloodjs.as_id(pair_v).to_u64()].elems.clone()
+        let pid1: u64 = vm.closures[bloodjs.as_id(elems[0]).to_u64()].proto_id.to_u64()
+        let pid2: u64 = vm.closures[bloodjs.as_id(elems[1]).to_u64()].proto_id.to_u64()
+
+        // (a) Direct install_hir_output rejects every single CompileEpoch field drift with .None!
+        let ep0: CompileEpoch = capture_compile_epoch(vm, pid1)
+        let inp0: HirCompileInput = pack_hir_compile_input(vm, pid1, lay, .None)
+        let out0: HirCompileOutput = compile_hir_from_snapshot(inp0, helpers)?
+        let drifted_list: [CompileEpoch; 6] = [
+            CompileEpoch { pid: ep0.pid + 1u64, ..ep0 },
+            CompileEpoch { generation: ep0.generation + 1u32, ..ep0 },
+            CompileEpoch { proto_epoch: ep0.proto_epoch + 1u64, ..ep0 },
+            CompileEpoch { layout_epoch: ep0.layout_epoch + 1u64, ..ep0 },
+            CompileEpoch { global_epoch: ep0.global_epoch + 1u64, ..ep0 },
+            CompileEpoch { math_clean: !ep0.math_clean, ..ep0 },
+        ]
+        for dep in drifted_list {
+            let res: Option<(JitCode, DeoptTable)> = install_hir_output(out0, dep)?
+            assert res.is_none()
+        }
+
+        // (b) HirBgQueue sync path: all 5 drift dimensions cleanly discard completed output (discarded_stale > 0, installed == 0)!
+        let q: HirBgQueue = HirBgQueue.new(4u64)
+        defer q.release_all()
+        let drift_cases: [CompileEpoch; 5] = [
+            CompileEpoch { proto_epoch: ep0.proto_epoch + 1u64, ..ep0 },
+            CompileEpoch { layout_epoch: ep0.layout_epoch + 1u64, ..ep0 },
+            CompileEpoch { global_epoch: ep0.global_epoch + 1u64, ..ep0 },
+            CompileEpoch { generation: ep0.generation + 1u32, ..ep0 },
+            CompileEpoch { math_clean: !ep0.math_clean, ..ep0 },
+        ]
+        for k in 0u64..5u64 {
+            let inp: HirCompileInput = pack_hir_compile_input(vm, pid1, lay, .None)
+            assert q.submit(inp, ep0)
+            assert q.run_pending_sync(helpers) == 1u64
+            let units: Vec<InstalledHirUnit> = q.poll_install(drift_cases[k])?
+            assert units.is_empty()
+            assert q.stats.installed == 0u64
+            assert q.stats.discarded_stale == k + 1u64
+            assert q.inflight_count() == 0u64
+        }
+
+        // (c) Threaded JitMem.job_new path + REAL VM epoch mutations (Object.prototype & Math protector)!
+        let inp_th: HirCompileInput = pack_hir_compile_input(vm, pid1, lay, .None)
+        assert q.submit(inp_th, capture_compile_epoch(vm, pid1))
+        assert q.dispatch_pending_threaded(helpers) == 1u64
+        let _ = q.wait_threaded()
+        // Mutate Object.prototype -> bumps real vm.proto_epoch!
+        let _ = vm.eval("bump_proto.js", "Object.prototype.__p42_epoch_bump = 1;")?
+        let ep_after_proto: CompileEpoch = capture_compile_epoch(vm, pid1)
+        assert ep_after_proto.proto_epoch != ep0.proto_epoch
+        let stale_units: Vec<InstalledHirUnit> = q.poll_install(ep_after_proto)?
+        assert stale_units.is_empty()
+        assert q.stats.installed == 0u64
+        assert q.stats.discarded_stale == 6u64
+        assert q.active_job_handles() == 0u64
+
+        // Mutate Math.sin -> flips real vm.jit_math_clean() from true to false!
+        let inp_math: HirCompileInput = pack_hir_compile_input(vm, pid2, lay, .None)
+        assert inp_math.epoch.math_clean
+        assert q.submit(inp_math, capture_compile_epoch(vm, pid2))
+        assert q.run_pending_sync(helpers) == 1u64
+        let _ = vm.eval("dirty_math.js", "Math.sin = function(x) { return x; };")?
+        let ep_after_math: CompileEpoch = capture_compile_epoch(vm, pid2)
+        assert !ep_after_math.math_clean
+        let stale_math_units: Vec<InstalledHirUnit> = q.poll_install(ep_after_math)?
+        assert stale_math_units.is_empty()
+        assert q.stats.installed == 0u64
+        assert q.stats.discarded_stale == 7u64
+
+        // (d) cancel_pid across pending, ready, and threaded running states!
+        // Pending cancel
+        assert q.submit_from_vm(vm, pid1, lay)
+        assert q.cancel_pid(pid1) == 1u64
+        assert q.run_pending_sync(helpers) == 0u64
+        assert q.poll_install(capture_compile_epoch(vm, pid1))?.is_empty()
+
+        // Ready cancel
+        assert q.submit_from_vm(vm, pid1, lay)
+        assert q.run_pending_sync(helpers) == 1u64
+        assert q.cancel_pid(pid1) == 1u64
+        assert q.poll_install(capture_compile_epoch(vm, pid1))?.is_empty()
+
+        // Threaded cancel
+        assert q.submit_from_vm(vm, pid2, lay)
+        assert q.dispatch_pending_threaded(helpers) == 1u64
+        assert q.active_job_handles() == 1u64
+        assert q.cancel_pid(pid2) == 1u64
+        assert q.active_job_handles() == 0u64
+        assert q.poll_install(capture_compile_epoch(vm, pid2))?.is_empty()
+        assert q.stats.installed == 0u64
+        assert q.stats.cancelled >= 3u64
+
+        // (e) invalidate_epoch cancels stale pending jobs while preserving non-stale pids!
+        let ep1_now: CompileEpoch = capture_compile_epoch(vm, pid1)
+        let ep2_now: CompileEpoch = capture_compile_epoch(vm, pid2)
+        assert q.submit(pack_hir_compile_input(vm, pid1, lay, .None), ep1_now)
+        assert q.submit(pack_hir_compile_input(vm, pid2, lay, .None), ep2_now)
+        assert q.inflight_count() == 2u64
+        // Bump generation ONLY for pid1 -> pid1 invalidated, pid2 survives!
+        let inv1: u64 = q.invalidate_epoch(CompileEpoch { generation: ep1_now.generation + 1u32, ..ep1_now })
+        assert inv1 == 1u64
+        assert q.inflight_count() == 1u64
+        assert !q.has_inflight(pid1, ep1_now.generation)
+        assert q.has_inflight(pid2, ep2_now.generation)
+        // Bump global_epoch -> remaining pid2 invalidated too!
+        let inv2: u64 = q.invalidate_epoch(CompileEpoch { global_epoch: ep2_now.global_epoch + 1u64, ..ep2_now })
+        assert inv2 == 1u64
+        assert q.inflight_count() == 0u64
+
+        assert bloodjs.gc_check(mut vm) == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Bounded HirBgQueue Stress Test, JitMem Worker Handles, PoolTasks, & Zero Leaks
+// ---------------------------------------------------------------------------
+
+test "hir_snap queue: bounded max_inflight, deduplication, JitMem job lifecycle, PoolTasks parallel compile, release_all, gc_check == 0" {
+    provide { JitMem, std.tasks.PoolTasks } {
+        let assert .Some(base_lay) = measure()
+        let lay: Lay = snap_host_lay(base_lay)
+        let helpers: Vec<u64> = math_addrs()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        let src: str = "const ks = [];\n"
+        for i in 0u64..8u64 {
+            let k: u64 = i + 2u64
+            src.push("ks.push(function k_${i}(n) { let s = ${k}; for (let j = 0; j < n; j++) s += j * ${k}; return s; });\n")
+        }
+        src.push("ks;")
+        let arr_v: u64 = vm.eval("queue_stress.js", src)?
+        let fns: Vec<u64> = vm.arrays[bloodjs.as_id(arr_v).to_u64()].elems.clone()
+        assert fns.len() == 8u64
+        let pids: Vec<u64> = []
+        for fv in fns {
+            pids.push(vm.closures[bloodjs.as_id(fv).to_u64()].proto_id.to_u64())
+        }
+
+        let q: HirBgQueue = HirBgQueue.new(4u64)
+        defer q.release_all()
+
+        // 1. Fill to max_inflight == 4
+        for i in 0u64..4u64 {
+            assert q.submit_from_vm(vm, pids[i], lay)
+        }
+        assert q.inflight_count() == 4u64
+        assert q.stats.submitted == 4u64
+        assert q.stats.pack_ns_total > 0u64
+        assert q.stats.pack_ns_max > 0u64
+
+        // 2. Deduplication by (pid, generation)
+        for i in 0u64..4u64 {
+            assert !q.submit_from_vm(vm, pids[i], lay)
+        }
+        assert q.stats.deduped == 4u64
+        assert q.stats.queue_full == 0u64
+
+        // 3. Backpressure when queue is full (pids 4..7 rejected cleanly)
+        for i in 4u64..8u64 {
+            assert !q.submit_from_vm(vm, pids[i], lay)
+        }
+        assert q.stats.queue_full == 4u64
+        assert q.inflight_count() == 4u64
+
+        // 4. Real JitMem.job_new / job_read / job_done / job_state / job_drop worker handle lifecycle!
+        assert q.dispatch_pending_threaded(helpers) == 4u64
+        assert q.active_job_handles() == 4u64
+        // Verify JitMem.job_read returns exact non-empty packed word stream from a live handle.
+        let h0: u64 = q.jobs[0].job_handle
+        assert h0 != 0u64
+        let sz0: u64 = JitMem.job_size(h0)
+        assert sz0 > 0u64
+        let readback: Vec<u64> = std.Vec.filled(sz0, 0u64)
+        JitMem.job_read(h0, mut readback)
+        assert readback[0] == helpers.len()
+
+        assert q.wait_threaded() == 4u64
+        let installed1: Vec<InstalledHirUnit> = q.poll_install(capture_compile_epoch(vm, pids[0]))?
+        assert installed1.len() == 4u64
+        assert q.inflight_count() == 0u64
+        assert q.active_job_handles() == 0u64
+        assert q.stats.completed == 4u64
+        assert q.stats.installed == 4u64
+        assert q.stats.worker_ns_total > 0u64
+
+        // Execute every threaded-installed unit natively and verify 100% parity with bloodjs.Vm!
+        for idx in 0u64..installed1.len() {
+            let pid: u64 = installed1[idx].pid
+            let fn_idx: u64 = for j in 0u64..4u64 { if pids[j] == pid { break j } } else { 0u64 }
+            let fv: u64 = fns[fn_idx]
+            if snap_host_is_supported() {
+                let args: [u64; 1] = [bloodjs.val_int(12i32)]
+                let want: u64 = vm.call_val(fv, bloodjs.VAL_UNDEFINED, args)?
+                let got: SnapRunRes = run_installed_hir(mut vm, installed1[idx].code, installed1[idx].deopt, fv, bloodjs.VAL_UNDEFINED, args)?
+                assert !got.exited && snap_val_exact_eq(got.ret_val, want)
+            }
+            installed1[idx].code.release()
+        }
+
+        // 5. True multi-threaded PoolTasks parallel off-thread snapshot compile for pids 4..7!
+        for i in 4u64..8u64 {
+            assert q.submit_from_vm(vm, pids[i], lay)
+        }
+        assert q.run_pending_parallel(helpers) == 4u64
+        let installed2: Vec<InstalledHirUnit> = q.poll_install(capture_compile_epoch(vm, pids[4]))?
+        assert installed2.len() == 4u64
+        assert q.stats.completed == 8u64
+        assert q.stats.installed == 8u64
+        for idx in 0u64..installed2.len() {
+            let pid: u64 = installed2[idx].pid
+            let fn_idx: u64 = for j in 4u64..8u64 { if pids[j] == pid { break j } } else { 4u64 }
+            let fv: u64 = fns[fn_idx]
+            if snap_host_is_supported() {
+                let args: [u64; 1] = [bloodjs.val_int(15i32)]
+                let want: u64 = vm.call_val(fv, bloodjs.VAL_UNDEFINED, args)?
+                let got: SnapRunRes = run_installed_hir(mut vm, installed2[idx].code, installed2[idx].deopt, fv, bloodjs.VAL_UNDEFINED, args)?
+                assert !got.exited && snap_val_exact_eq(got.ret_val, want)
+            }
+            installed2[idx].code.release()
+        }
+
+        // 6. Churn & immediate mid-flight release_all() proving ZERO leaked native job handles!
+        for round in 0u64..8u64 {
+            for i in 0u64..4u64 {
+                assert q.submit_from_vm(vm, pids[(round + i) % 8u64], lay)
+            }
+            assert q.dispatch_pending_threaded(helpers) == 4u64
+            assert q.active_job_handles() == 4u64
+            // Half the rounds cancel/release mid-flight; half wait & discard stale.
+            if round % 2u64 == 0u64 {
+                q.release_all()
+            } else {
+                let _ = q.wait_threaded()
+                let ep: CompileEpoch = capture_compile_epoch(vm, pids[0])
+                let _ = q.poll_install(CompileEpoch { proto_epoch: ep.proto_epoch + 1u64, ..ep })?
+            }
+            assert q.inflight_count() == 0u64
+            assert q.active_job_handles() == 0u64
+        }
+
+        assert q.stats.cancelled >= 16u64
+        assert q.stats.discarded_stale >= 16u64
+        assert bloodjs.gc_check(mut vm) == 0u64
+    }
+}
