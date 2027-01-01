@@ -717,8 +717,15 @@ _Static_assert(offsetof(jit_fiber, host_sp) == 0 && offsetof(jit_fiber, own_sp) 
 #define BJS_FIBER_MAX_SIZE     (2u * 1024u * 1024u)
 
 static size_t bjs_fiber_page_size(void) {
+    // Independent VM threads may initialize this concurrently. Only the
+    // immutable page size is shared; no mapping depends on publication order.
+    static atomic_size_t cached = 0;
+    size_t c = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (c != 0u) return c;
     long p = sysconf(_SC_PAGESIZE);
-    return (p > 0 && (p & (p - 1)) == 0) ? (size_t)p : 4096u;
+    c = (p > 0 && (p & (p - 1)) == 0) ? (size_t)p : 4096u;
+    atomic_store_explicit(&cached, c, memory_order_relaxed);
+    return c;
 }
 
 static size_t bjs_fiber_round(size_t min_usable, size_t page) {
@@ -741,10 +748,10 @@ uint64_t bjs_jit_fiber_size(uint64_t depth) {
 static jit_fiber *bjs_fiber_alloc_or_grow(jit_ask *q, size_t min_usable) {
     jit_fiber *f = (jit_fiber *)(uintptr_t)q->room;
     if (f && f->usable_bytes >= min_usable) return f;
+    if (f && f->active) return NULL;
     size_t page = bjs_fiber_page_size();
     size_t usable = bjs_fiber_round(min_usable, page);
     if (f && f->usable_bytes >= usable) return f;
-    if (f && f->active) return NULL;
     size_t guard = page;
     size_t total = guard + usable;
     void *mem = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
