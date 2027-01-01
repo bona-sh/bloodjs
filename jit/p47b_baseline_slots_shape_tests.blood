@@ -1,0 +1,993 @@
+namespace bloodjs_jit
+
+// Task P4-7B Dual-Arch Test Suite (ARM64 + x86-64):
+// 1. Baseline inline `OP_GET_SLOT` & `OP_SET_SLOT` (reads, writes, named TDZ ReferenceError,
+//    unnamed TDZ -> undefined, `elems_kind` widening preserving `EK_HOLEY`, and P3-2 card-bitmap
+//    write barrier across 2 minor GCs & incremental full GC).
+// 2. Baseline 4-way inherited prototype-chain PICs in `OP_GET_PROP` (depth 1..3, same-shape
+//    different-proto, own-shape >40-method prototype, mixed own+inherited, live value updates,
+//    and dynamic prototype mutation invalidation via `ST_PROTO_EPOCH` + `o_proto`).
+// 3. Tier-2 `Hot.add_prop` & `Hot.by_key` `proto_epoch`-guarded own-shape prototype transitions
+//    (>40 methods on prototype & own-shape `Object.prototype`, `0 -> {a} -> {a,b} -> {a,b,c}` and
+//    SpillBlock `>6` keys, zero `ASK_WRITE`, and setter/readonly/getter-only/freeze invalidation).
+
+priv fn p47b_card_dirty(bits: [u64], id: u64) -> bool {
+    let card: u64 = id >> 6u64
+    let w: u64 = card >> 6u64
+    w < bits.len() && (bits[w] & (1u64 << (card & 63u64))) != 0u64
+}
+
+priv fn p47b_interp_eval(src: str) -> u64 fails { bloodjs.JsError } {
+    let vm: bloodjs.Vm = bloodjs.Vm.new()
+    vm.jit_threshold = 0u32
+    vm.eval("p47b_ref.js", src)?
+}
+
+priv fn p47b_proto_has_op(proto: bloodjs.RuntimeProto, want_op: u8) -> bool {
+    for ins in proto.code {
+        if bloodjs.dec_op(ins) == want_op { return true }
+    }
+    false
+}
+
+/// Generate `n` (> MAX_REG_NAMES = 100) `let` declarations so the bytecode compiler allocates
+/// a block scope array (`OP_NEW_SCOPE`) and accesses bindings via `OP_GET_SLOT` / `OP_SET_SLOT`.
+priv fn p47b_scope_decls(n: u64) -> str {
+    let s: str = ""
+    for i in 0u64..n {
+        s.push("let s${i} = ${i + 1u64}; ")
+    }
+    s
+}
+
+priv fn p47b_count_ask_writes(d: Driver) -> u64 {
+    let n: u64 = 0u64
+    for a in d.asked {
+        if a.what == bloodjs.ASK_WRITE { n += 1u64 }
+    }
+    n
+}
+
+priv fn p47b_run_minor(mut vm: bloodjs.Vm) {
+    vm.gc_held.clear()
+    vm.gc_held_at = 0u64
+    let before: u64 = vm.gc_minor_runs
+    vm.gc_step()
+    assert vm.gc_minor_runs == before + 1u64
+}
+
+priv fn p47b_churn(mut vm: bloodjs.Vm, count: u64) fails { bloodjs.JsError } {
+    let _ = vm.eval("p47b_churn.js", """
+        (() => {
+            let s = 0;
+            for (let i = 0; i < ${count}; i++) {
+                const o = { x: i, y: i + 1, z: [i, i + 2] };
+                s += o.x + o.z[1];
+            }
+            return s;
+        })();
+    """)?
+    vm.gc_held.clear()
+    vm.gc_held_at = 0u64
+}
+
+/// Compile `pid` directly via `compile_baseline_native` (works on BOTH ARM64 and x86-64)
+/// and invoke it once at `pc` via `JitMem.call_i64_6`. Returns `(exit_code, exit_pc, ret_val)`.
+priv fn p47b_exec_baseline_once(
+    mut d: Driver,
+    mut vm: bloodjs.Vm,
+    pid: u64,
+    cid: u32,
+    base: u64,
+    pc: u64,
+) -> (u32, u64, u64) needs { JitMem } fails { bloodjs.JsError } {
+    let .Some(lay) = d.lay else { fail bloodjs.js_runtime_err("p47b: missing layout") }
+    if d.pool_tab == 0u64 && !bl_arm64_setup(mut d) { fail bloodjs.js_runtime_err("p47b: driver setup failed") }
+    if !d.baseline_units.contains(pid) {
+        let pool_spares: Vec<Spare> = Vec.with_capacity(d.pools.len())
+        for p in d.pools { pool_spares.push(p.want) }
+        let .Some(compiled) = compile_baseline_native(mut vm, pid, lay, vm.wk.length, vm.wk.prototype, mut pool_spares) else {
+            fail bloodjs.js_runtime_err("p47b: compile_baseline_native failed")
+        }
+        for pi in d.pools.len()..pool_spares.len() {
+            d.pools.push(Pool {
+                want: pool_spares[pi],
+                buf: std.Vec.filled(64u64, 0u32),
+                list: 0u64,
+                have: 0u64,
+                filled: 0u64,
+                size: 64u64,
+                gc: std.u64.MAX,
+                capacity: 0u32,
+                direct_reserve: 0u64,
+            })
+        }
+        d.baseline_units.insert(pid, move compiled)
+    }
+    let (code_addr, entry_off, uses_props) = if d.baseline_units.get_view(pid) is .Some(bv) {
+        (bv.code.addr, bv.pc_offs[pc].to_u64(), bv.uses_props)
+    } else {
+        fail bloodjs.js_runtime_err("p47b: missing baseline unit")
+    }
+    let room: u64 = base + vm.protos[pid].max_regs.to_u64() + 16u64
+    if vm.regs.len() < room { vm.ensure_regs_for_jit(room)? }
+    let needs: UnitNeeds = UnitNeeds {
+        ctx: uses_props,
+        maps: false,
+        sets: false,
+        regexes: false,
+        tiny: false,
+        room: uses_props,
+        still_fast: true,
+        uses_this: true,
+        names: false,
+        add_cache: false,
+        concat_bytes: 0u32,
+    }
+    d.bases(mut vm, needs)
+    d.words[ST_FIBER_LIMIT] = 0u64
+    d.words[ST_STEPS.to_u64() / 8u64] = vm.steps_used
+    d.words[ST_GROWN.to_u64() / 8u64] = 0u64
+    d.words[ST_BUDGET.to_u64() / 8u64] = std.u64.MAX
+    d.words[ST_EXIT.to_u64() / 8u64] = 0u64
+    d.words[ST_RET.to_u64() / 8u64] = bloodjs.VAL_UNDEFINED
+    d.words[ST_CARDS_DIRTY] = 0u64
+    d.words[ST_REC_EXITED.to_u64() / 8u64] = 0u64
+    let regs_addr: u64 = JitMem.addr_of(mut vm.regs.items.slice_mut(base, base + 1u64))
+    d.words[ST_REGS.to_u64() / 8u64] = regs_addr
+    d.words[ST_REGS_END.to_u64() / 8u64] = regs_addr + (vm.regs.len() - base) * 8u64
+    d.words[ST_BL_REGS_BASE] = JitMem.addr_of(mut vm.regs.items.slice_mut(0u64, 1u64))
+    let upvals_addr: u64 = if !vm.closures[cid.to_u64()].upvals.is_empty() {
+        JitMem.addr_u32(mut vm.closures[cid.to_u64()].upvals.items.slice_mut(0u64, 1u64))
+    } else { 0u64 }
+    let raw_this: u64 = vm.frames[vm.frames.len() - 1u64].this_val
+    let this_val: u64 = vm.jit_this(cid, raw_this)
+    let saved_native_top: u64 = vm.native_frame_top
+    let packed: u64 = JitMem.call_i64_6(
+        code_addr,
+        d.st.to_i64(),
+        regs_addr.to_i64(),
+        entry_off.to_i64(),
+        this_val.to_i64(),
+        upvals_addr.to_i64(),
+        (bloodjs.TAG_FN | cid.to_u64()).to_i64(),
+    ).to_u64()
+    if d.words[ST_CARDS_DIRTY] != 0u64 {
+        vm.obj_card_any = true
+        d.words[ST_CARDS_DIRTY] = 0u64
+    }
+    vm.native_frame_top = d.words[ST_NATIVE_TOP]
+    while vm.native_frame_top > saved_native_top { vm.native_pop_frame() }
+    d.words[ST_NATIVE_TOP] = vm.native_frame_top
+    let exit_code: u32 = (packed >> 32u64).to_u32()
+    let exit_pc: u64 = packed & 0xFFFF_FFFFu64
+    let ret_val: u64 = d.words[ST_RET.to_u64() / 8u64]
+    (exit_code, exit_pc, ret_val)
+}
+
+// ===========================================================================
+// 1. Baseline Inline OP_GET_SLOT & OP_SET_SLOT (ARM64 + x86-64)
+// ===========================================================================
+
+test "p4-7b: baseline inline OP_GET_SLOT and OP_SET_SLOT execute natively with zero bails" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        // >100 bindings in one block force OP_NEW_SCOPE + OP_GET_UPVAL + OP_GET_SLOT / OP_SET_SLOT.
+        let decls: str = p47b_scope_decls(105u64)
+        let src: str = """
+            (() => {
+                ${decls}
+                let acc = 100;
+                let flt = 1.5;
+                let tag = "init";
+                let obj = { v: 7 };
+                function stepSlots(n, nextTag, nextObj) {
+                    acc = acc + n + s0 + s15 + s31;
+                    flt = flt + 0.25;
+                    tag = nextTag;
+                    obj = nextObj;
+                    return acc + flt + obj.v + tag.length;
+                }
+                return [stepSlots];
+            })();
+        """
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 2u32
+        let d: Driver = Driver.new(false, UnitPolicy { max_units: 0u64 })
+        defer d.release(mut vm)
+
+        let bundle: u64 = d.eval(mut vm, "slots_setup.js", src)?
+        vm.pin_root(bundle)
+        let fn_val: u64 = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems[0]
+        let cid: u32 = bloodjs.as_id(fn_val)
+        let pid: u64 = vm.closures[cid.to_u64()].proto_id.to_u64()
+        assert p47b_proto_has_op(vm.protos[pid], bloodjs.OP_GET_SLOT)
+        assert p47b_proto_has_op(vm.protos[pid], bloodjs.OP_SET_SLOT)
+
+        // Execute directly in native Baseline at pc=0 (starts with OP_GET_UPVAL) and verify ZERO bails!
+        let tag_v: u64 = vm.eval("tag.js", "\"hello\"")?
+        let obj_v: u64 = vm.eval("obj.js", "({ v: 13 })")?
+        vm.pin_root(tag_v)
+        vm.pin_root(obj_v)
+
+        for i in 1i32..6i32 {
+            assert vm.prepare_call_val(fn_val, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(i), tag_v, obj_v])?.is_none()
+            let base: u64 = vm.frames[vm.frames.len() - 1u64].base
+            let (ec, epc, rv) = p47b_exec_baseline_once(mut d, mut vm, pid, cid, base, 0u64)?
+            let _ = vm.frames.pop()?
+            assert ec == BL_X64_RET // zero bails on OP_GET_SLOT & OP_SET_SLOT!
+            let _ = epc
+            // acc starts at 100, adds (i + 1 + 16 + 32) = i + 49 each call
+            // call 1: acc=150, flt=1.75 -> 150 + 1.75 + 13 + 5 = 169.75
+            // call 2: acc=201, flt=2.00 -> 201 + 2.00 + 13 + 5 = 221.00
+            // call 3: acc=253, flt=2.25 -> 253 + 2.25 + 13 + 5 = 273.25
+            // call 4: acc=306, flt=2.50 -> 306 + 2.50 + 13 + 5 = 326.50
+            // call 5: acc=360, flt=2.75 -> 360 + 2.75 + 13 + 5 = 380.75
+            let expected: f64 = match i {
+                1i32 => 169.75,
+                2i32 => 221.0,
+                3i32 => 273.25,
+                4i32 => 326.5,
+                _ => 380.75,
+            }
+            assert bloodjs.val_to_f64(rv) == expected
+        }
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+test "p4-7b: baseline OP_GET_SLOT named TDZ ReferenceError and unnamed TDZ -> undefined parity" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        // Part A: Named TDZ (`imm != NO_NAME`) must bail cleanly to interpreter and throw exact ReferenceError.
+        let decls: str = p47b_scope_decls(105u64)
+        let tdz_src: str = """
+            (() => {
+                ${decls}
+                function touchSecret() {
+                    return secret + s0 + s15 + s31;
+                }
+                let errMsg = "none";
+                try {
+                    touchSecret();
+                } catch (e) {
+                    errMsg = e.name + ":" + e.message;
+                }
+                let secret = 42;
+                return errMsg + "|" + touchSecret();
+            })();
+        """
+        let ref_vm: bloodjs.Vm = bloodjs.Vm.new()
+        ref_vm.jit_threshold = 0u32
+        let ref_res: u64 = ref_vm.eval("tdz_ref.js", tdz_src)?
+        let ref_s: str = ref_vm.val_to_str(ref_res)
+        assert ref_s.starts_with("ReferenceError:Cannot access 'secret' before initialization|")
+
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 1u32
+        let d: Driver = Driver.new(false, UnitPolicy { max_units: 0u64 })
+        defer d.release(mut vm)
+
+        // Direct native execution of named-TDZ `OP_GET_SLOT` bails at exact PC, then interpreter throws exact error.
+        let tdz_bundle: u64 = d.eval(mut vm, "tdz_direct.js", """
+            (() => {
+                ${decls}
+                function readSecret() {
+                    return secret + s0 + s15 + s31;
+                }
+                let out = [readSecret];
+                let r = "ok";
+                try { out[0](); } catch (e) { r = e.name + ":" + e.message; }
+                let secret = 100;
+                return [readSecret, r];
+            })();
+        """)?
+        vm.pin_root(tdz_bundle)
+        let got_tdz: u64 = d.eval(mut vm, "tdz_run.js", tdz_src)?
+        assert vm.val_to_str(got_tdz) == ref_s
+
+        // Verify named-TDZ direct bail vs unnamed (`NO_NAME`) TDZ -> `VAL_UNDEFINED` inline return!
+        // Build a fresh scope holding `VAL_TDZ` in slot 0 and execute a function with both variants.
+        let reader_v: u64 = vm.arrays[bloodjs.as_id(tdz_bundle).to_u64()].elems[0]
+        let r_cid: u32 = bloodjs.as_id(reader_v)
+        let r_pid: u64 = vm.closures[r_cid.to_u64()].proto_id.to_u64()
+        assert p47b_proto_has_op(vm.protos[r_pid], bloodjs.OP_GET_SLOT)
+        // Find the scope array captured in upval 0 and reset the slot read by the first OP_GET_SLOT to VAL_TDZ.
+        let cell_id: u64 = vm.closures[r_cid.to_u64()].upvals[0].to_u64()
+        let scope_val: u64 = vm.cells[cell_id]
+        assert bloodjs.is_arr(scope_val)
+        let scope_aid: u64 = bloodjs.as_id(scope_val).to_u64()
+        let first_slot: u64 = 0u64
+        let first_slot_pc: u64 = 0u64
+        for pc in 0u64..vm.protos[r_pid].code.len() {
+            let ins: u64 = vm.protos[r_pid].code[pc]
+            if bloodjs.dec_op(ins) == bloodjs.OP_GET_SLOT && bloodjs.dec_imm(ins) != bloodjs.NO_NAME {
+                first_slot = bloodjs.dec_c(ins)
+                first_slot_pc = pc
+                break
+            }
+        }
+        let saved_val: u64 = vm.arrays[scope_aid].elems[first_slot]
+        vm.arrays[scope_aid].elems[first_slot] = bloodjs.VAL_TDZ
+        assert vm.prepare_call_val(reader_v, bloodjs.VAL_UNDEFINED, [])?.is_none()
+        let b0: u64 = vm.frames[vm.frames.len() - 1u64].base
+        let (ec_named, epc_named, _) = p47b_exec_baseline_once(mut d, mut vm, r_pid, r_cid, b0, 0u64)?
+        let _ = vm.frames.pop()?
+        assert ec_named == BL_X64_BAIL
+        assert epc_named == first_slot_pc
+        vm.arrays[scope_aid].elems[first_slot] = saved_val
+
+        // Part B: Non-TDZ `OP_GET_SLOT` with `imm == NO_NAME` reading a `VAL_TDZ` slot returns `VAL_UNDEFINED` inline!
+        // `for (let i = 0; ...)` or const-hoisted / var scope reads emit `OP_GET_SLOT` with `NO_NAME`;
+        // clone a small prototype containing `OP_GET_UPVAL r0, u0; OP_GET_SLOT r1, r0, c=0, imm=NO_NAME; OP_RET r1`
+        // and verify native Baseline returns `VAL_UNDEFINED` with `BL_X64_RET` (ZERO bail!).
+        let no_tdz_fn: u64 = vm.eval("notdz.js", """
+            (() => {
+                ${decls}
+                function readUnchecked() {
+                    return s0;
+                }
+                return readUnchecked;
+            })();
+        """)?
+        vm.pin_root(no_tdz_fn)
+        let u_cid: u32 = bloodjs.as_id(no_tdz_fn)
+        let u_pid: u64 = vm.closures[u_cid.to_u64()].proto_id.to_u64()
+        // Patch the OP_GET_SLOT imm to NO_NAME and set that scope slot to VAL_TDZ.
+        let u_slot: u64 = 0u64
+        let patched: bool = false
+        for pc in 0u64..vm.protos[u_pid].code.len() {
+            let ins: u64 = vm.protos[u_pid].code[pc]
+            if bloodjs.dec_op(ins) == bloodjs.OP_GET_SLOT {
+                u_slot = bloodjs.dec_c(ins)
+                vm.protos[u_pid].code[pc] = bloodjs.enc_op(
+                    bloodjs.OP_GET_SLOT,
+                    bloodjs.dec_a(ins).to_u8(),
+                    bloodjs.dec_b(ins).to_u8(),
+                    u_slot.to_u8(),
+                    bloodjs.NO_NAME,
+                )
+                patched = true
+                break
+            }
+        }
+        assert patched
+        let u_cell: u64 = vm.closures[u_cid.to_u64()].upvals[0].to_u64()
+        let u_scope_aid: u64 = bloodjs.as_id(vm.cells[u_cell]).to_u64()
+        vm.arrays[u_scope_aid].elems[u_slot] = bloodjs.VAL_TDZ
+
+        assert vm.prepare_call_val(no_tdz_fn, bloodjs.VAL_UNDEFINED, [])?.is_none()
+        let b1: u64 = vm.frames[vm.frames.len() - 1u64].base
+        let (ec_undef, _, rv_undef) = p47b_exec_baseline_once(mut d, mut vm, u_pid, u_cid, b1, 0u64)?
+        let _ = vm.frames.pop()?
+        assert ec_undef == BL_X64_RET
+        assert rv_undef == bloodjs.VAL_UNDEFINED
+
+        // Verify parity with interpreter on the exact same patched closure!
+        let interp_u: u64 = vm.call_val(no_tdz_fn, bloodjs.VAL_UNDEFINED, [])?
+        assert interp_u == bloodjs.VAL_UNDEFINED
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+test "p4-7b: baseline OP_SET_SLOT GC card-bitmap write barrier survives 2 minor GCs and preserves elems_kind" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 2u32
+        let d: Driver = Driver.new(false, UnitPolicy { max_units: 0u64 })
+        defer d.release(mut vm)
+
+        let decls: str = p47b_scope_decls(105u64)
+        let bundle: u64 = d.eval(mut vm, "slot_gc_setup.js", """
+            (() => {
+                ${decls}
+                let box = null;
+                function setBox(v) { box = v; return 1; }
+                function getBox() { return box; }
+                return [setBox, getBox];
+            })();
+        """)?
+        vm.pin_root(bundle)
+        let set_fn: u64 = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems[0]
+        let get_fn: u64 = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems[1]
+        let set_cid: u32 = bloodjs.as_id(set_fn)
+        let set_pid: u64 = vm.closures[set_cid.to_u64()].proto_id.to_u64()
+        let get_cid: u32 = bloodjs.as_id(get_fn)
+        let get_pid: u64 = vm.closures[get_cid.to_u64()].proto_id.to_u64()
+        assert p47b_proto_has_op(vm.protos[set_pid], bloodjs.OP_SET_SLOT)
+        assert p47b_proto_has_op(vm.protos[get_pid], bloodjs.OP_GET_SLOT)
+
+        // Locate the captured scope array and promote it firmly into the OLD generation.
+        let scope_cell: u64 = vm.closures[set_cid.to_u64()].upvals[0].to_u64()
+        let scope_val: u64 = vm.cells[scope_cell]
+        assert bloodjs.is_arr(scope_val)
+        let scope_aid: u64 = bloodjs.as_id(scope_val).to_u64()
+        assert vm.arrays[scope_aid].elems_kind == bloodjs.EK_HOLEY
+
+        vm.gc_collect()
+        assert vm.arrays[scope_aid].mark == vm.gc_epoch
+        assert !p47b_card_dirty(vm.arr_card_dirty.view_of(), scope_aid)
+        assert bloodjs.gc_check(mut vm) == 0u64
+
+        // Allocate a fresh age-0 YOUNG object (unreachable from anywhere else!) and store it
+        // into the OLD scope array via native Baseline OP_SET_SLOT!
+        vm.gc_threshold = 1_000_000u64
+        vm.gc_next = 1_000_000u64
+        let young_obj: u64 = vm.eval("young.js", "({ secret: 98765, nested: [11, 22, 33] })")?
+        let young_oid: u64 = bloodjs.as_id(young_obj).to_u64()
+        assert vm.objects[young_oid].mark != vm.gc_epoch
+
+        assert vm.prepare_call_val(set_fn, bloodjs.VAL_UNDEFINED, [young_obj])?.is_none()
+        let b_set: u64 = vm.frames[vm.frames.len() - 1u64].base
+        let (ec_s, _, rv_s) = p47b_exec_baseline_once(mut d, mut vm, set_pid, set_cid, b_set, 0u64)?
+        let _ = vm.frames.pop()?
+        assert ec_s == BL_X64_RET
+        assert rv_s == bloodjs.val_int(1)
+        // Card bit for old scope array MUST be dirty and EK_HOLEY must be preserved!
+        assert p47b_card_dirty(vm.arr_card_dirty.view_of(), scope_aid)
+        assert vm.arrays[scope_aid].elems_kind == bloodjs.EK_HOLEY
+
+        // Minor GC #1 (young -> survivor age 1) + churn + Minor GC #2 (survivor -> promoted old)!
+        p47b_run_minor(mut vm)
+        assert vm.objects[young_oid].alive
+        assert bloodjs.gc_check(mut vm) == 0u64
+        p47b_churn(mut vm, 200u64)?
+        p47b_run_minor(mut vm)
+        assert vm.objects[young_oid].alive
+        assert vm.objects[young_oid].mark == vm.gc_epoch
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+
+        // Read back via native Baseline OP_GET_SLOT and verify object + nested array are intact!
+        assert vm.prepare_call_val(get_fn, bloodjs.VAL_UNDEFINED, [])?.is_none()
+        let b_get: u64 = vm.frames[vm.frames.len() - 1u64].base
+        let (ec_g, _, rv_g) = p47b_exec_baseline_once(mut d, mut vm, get_pid, get_cid, b_get, 0u64)?
+        let _ = vm.frames.pop()?
+        assert ec_g == BL_X64_RET
+        assert rv_g == young_obj
+        let k_secret: u32 = vm.intern("secret")
+        assert vm.get_prop(rv_g, k_secret)? == bloodjs.val_int(98765)
+
+        // Also verify `elems_kind` widening from EK_PACKED_SMI -> EK_PACKED_ANY when writing a non-int.
+        vm.arrays[scope_aid].elems_kind = bloodjs.EK_PACKED_SMI
+        assert vm.prepare_call_val(set_fn, bloodjs.VAL_UNDEFINED, [young_obj])?.is_none()
+        let b_w: u64 = vm.frames[vm.frames.len() - 1u64].base
+        let (ec_w, _, _) = p47b_exec_baseline_once(mut d, mut vm, set_pid, set_cid, b_w, 0u64)?
+        let _ = vm.frames.pop()?
+        assert ec_w == BL_X64_RET
+        assert vm.arrays[scope_aid].elems_kind == bloodjs.EK_PACKED_ANY
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+
+        // Incremental full GC (`GC_MARK`) black->white write barrier via Baseline OP_SET_SLOT:
+        // start an incremental mark cycle, allocate a white object, store it into the black
+        // scope array via native Baseline OP_SET_SLOT, then finish the full GC cycle!
+        let white_obj: u64 = vm.eval("white.js", "({ secret: 54321, arr: [7, 8, 9] })")?
+        let white_oid: u64 = bloodjs.as_id(white_obj).to_u64()
+        vm.gc_promoted = vm.gc_full_at + 1u64
+        vm.gc_step()
+        for _ in 0u64..128u64 {
+            if vm.arrays[scope_aid].mark == vm.gc_epoch || vm.gc_phase == 0u8 { break }
+            vm.gc_step()
+        }
+        assert vm.prepare_call_val(set_fn, bloodjs.VAL_UNDEFINED, [white_obj])?.is_none()
+        let b_inc: u64 = vm.frames[vm.frames.len() - 1u64].base
+        let (ec_inc, _, _) = p47b_exec_baseline_once(mut d, mut vm, set_pid, set_cid, b_inc, 0u64)?
+        let _ = vm.frames.pop()?
+        assert ec_inc == BL_X64_RET
+        while vm.gc_phase != 0u8 { vm.gc_step() }
+        assert vm.objects[white_oid].alive
+        assert vm.get_prop(white_obj, k_secret)? == bloodjs.val_int(54321)
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+// ===========================================================================
+// 2. Baseline 4-Way Inherited Prototype-Chain PICs in OP_GET_PROP (ARM64 + x86-64)
+// ===========================================================================
+
+test "p4-7b: baseline OP_GET_PROP 4-way inherited prototype-chain PICs and dynamic invalidation" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 2u32
+        let d: Driver = Driver.new(false, UnitPolicy { max_units: 0u64 })
+        defer d.release(mut vm)
+
+        // Build 4 distinct prototype chains:
+        // - o1: depth-1 prototype p1 (shape A)
+        // - o2: depth-2 prototype grand2 -> mid2 (shape B)
+        // - o3: same shape as o1 (empty shape!) with DIFFERENT proto p3 (verifies o_proto guard!)
+        // - o4: own-shape prototype (>40 methods) with inline slot < 6 (`val` defined first!)
+        let setup_src: str = """
+            globalThis.p1 = { val: 10 };
+            globalThis.grand2 = { val: 20 };
+            globalThis.mid2 = Object.create(grand2);
+            globalThis.p3 = { val: 30 };
+            globalThis.bigProto = { val: 40 };
+            for (let i = 0; i < 520; i++) bigProto["m" + i] = i;
+
+            globalThis.o1 = Object.create(p1);
+            globalThis.o2 = Object.create(mid2); o2.extra = 1;
+            globalThis.o3 = Object.create(p3);
+            globalThis.o4 = Object.create(bigProto); o4.a = 1; o4.b = 2;
+
+            globalThis.readVal = function readVal(o) {
+                return o.val;
+            };
+            globalThis.sumAll = function sumAll(arr, iters) {
+                let s = 0;
+                for (let k = 0; k < iters; k++) {
+                    for (let i = 0; i < 4; i++) s += arr[i].val;
+                }
+                return s;
+            };
+            globalThis.OBJS4 = [o1, o2, o3, o4];
+        """
+        let _ = vm.eval("proto_pic_setup.js", setup_src)?
+
+        // Confirm bigProto really has an own-shape!
+        let big_v: u64 = vm.eval("bp.js", "bigProto")?
+        assert vm.shapes[vm.objects[bloodjs.as_id(big_v).to_u64()].shape_id.to_u64()].owner != bloodjs.NO_PID
+
+        // Warm up with Driver active (high jit_threshold so interpreter runs all 4 receivers and populates vm.jit_methods!).
+        vm.jit_threshold = 100u32
+        let warm_r: u64 = d.eval(mut vm, "warm_proto_pic.js", """
+            let w = 0;
+            for (let i = 0; i < 4; i++) w += readVal(OBJS4[i]);
+            w + sumAll(OBJS4, 3);
+        """)?
+        assert bloodjs.val_to_f64(warm_r) == 400.0
+        vm.jit_threshold = 2u32
+
+        // Run hot loop through Tier-1 Baseline (`max_units: 0u64`) and verify ZERO Cat-B yields!
+        let sv_before: u64 = d.bl_svc_prop_gets
+        let loop_r: u64 = d.eval(mut vm, "run_proto_pic.js", "sumAll(OBJS4, 200);")?
+        assert bloodjs.val_to_f64(loop_r) == 20000.0
+        assert d.baseline_enters > 0u64
+        assert d.bl_svc_prop_gets == sv_before
+
+        // Also compile & invoke `readVal` directly via `p47b_exec_baseline_once` on all 4 objects:
+        let rv_fn: u64 = vm.eval("rv_fn.js", "readVal")?
+        let rv_cid: u32 = bloodjs.as_id(rv_fn)
+        let rv_pid: u64 = vm.closures[rv_cid.to_u64()].proto_id.to_u64()
+        let o1_v: u64 = vm.eval("o1.js", "o1")?
+        let o2_v: u64 = vm.eval("o2.js", "o2")?
+        let o3_v: u64 = vm.eval("o3.js", "o3")?
+        let o4_v: u64 = vm.eval("o4.js", "o4")?
+        let expected4: [i32; 4] = [10i32, 20i32, 30i32, 40i32]
+        let objs4: [u64; 4] = [o1_v, o2_v, o3_v, o4_v]
+        for idx in 0u64..4u64 {
+            assert vm.prepare_call_val(rv_fn, bloodjs.VAL_UNDEFINED, [objs4[idx]])?.is_none()
+            let base: u64 = vm.frames[vm.frames.len() - 1u64].base
+            let (ec, _, got) = p47b_exec_baseline_once(mut d, mut vm, rv_pid, rv_cid, base, 0u64)?
+            let _ = vm.frames.pop()?
+            assert ec == BL_X64_RET
+            assert got == bloodjs.val_int(expected4[idx])
+        }
+
+        // Dynamic mutation 1: live value overwrite on prototype is immediately observed!
+        let _ = vm.eval("mut1.js", "p1.val = 111; bigProto.val = 444;")?
+        let m1_r: u64 = d.eval(mut vm, "run_mut1.js", "sumAll(OBJS4, 10);")?
+        assert bloodjs.val_to_f64(m1_r) == 6050.0 // (111 + 20 + 30 + 444) * 10
+
+        // Dynamic mutation 2: intermediate shadowing (`mid2.val = 222`) bumps proto_epoch -> invalidates PIC!
+        let ep_before_m2: u32 = vm.proto_epoch
+        let _ = vm.eval("mut2.js", "mid2.val = 222;")?
+        assert vm.proto_epoch != ep_before_m2
+        let m2_r: u64 = d.eval(mut vm, "run_mut2.js", "sumAll(OBJS4, 10);")?
+        assert bloodjs.val_to_f64(m2_r) == 8070.0 // (111 + 222 + 30 + 444) * 10
+
+        // Dynamic mutation 3: redefine p3.val into a getter -> bumps proto_epoch -> getter runs!
+        let ep_before_m3: u32 = vm.proto_epoch
+        let _ = vm.eval("mut3.js", "Object.defineProperty(p3, 'val', { get() { return 333; }, configurable: true });")?
+        assert vm.proto_epoch != ep_before_m3
+        let m3_r: u64 = d.eval(mut vm, "run_mut3.js", "readVal(o3) + sumAll(OBJS4, 5);")?
+        assert bloodjs.val_to_f64(m3_r) == 333.0 + 5.0 * (111.0 + 222.0 + 333.0 + 444.0)
+
+        // Dynamic mutation 4: delete p1.val -> bumps proto_epoch -> returns undefined!
+        let _ = vm.eval("mut4.js", "delete p1.val;")?
+        let m4_r: u64 = d.eval(mut vm, "run_mut4.js", "readVal(o1) === undefined ? 1 : 0;")?
+        assert m4_r == bloodjs.val_int(1)
+
+        // Dynamic mutation 5: Object.setPrototypeOf(o1, grand2) -> misses o_proto guard -> returns grand2.val (20)!
+        let _ = vm.eval("mut5.js", "Object.setPrototypeOf(o1, grand2);")?
+        let m5_r: u64 = d.eval(mut vm, "run_mut5.js", "readVal(o1);")?
+        assert m5_r == bloodjs.val_int(20)
+
+        // Mixed own + inherited 4-way PIC at one OP_GET_PROP site:
+        // oOwn has own `val`, while oA, oB, oC inherit `val` from 3 distinct prototypes.
+        vm.jit_threshold = 100u32
+        let _ = d.eval(mut vm, "mix_setup.js", """
+            globalThis.mp1 = { val: 101 };
+            globalThis.mp2 = { val: 202 };
+            globalThis.mp3 = { val: 303 };
+            globalThis.mOwn = { val: 50 };
+            globalThis.mA = Object.create(mp1); mA.k = 1;
+            globalThis.mB = Object.create(mp2); mB.k = 2; mB.q = 3;
+            globalThis.mC = Object.create(mp3);
+            globalThis.readMix = function readMix(o) { return o.val; };
+            globalThis.MIX4 = [mOwn, mA, mB, mC];
+            let ms = 0;
+            for (let i = 0; i < 4; i++) ms += readMix(MIX4[i]);
+            ms;
+        """)?
+        vm.jit_threshold = 2u32
+        let rm_fn: u64 = vm.eval("rm_fn.js", "readMix")?
+        let rm_cid: u32 = bloodjs.as_id(rm_fn)
+        let rm_pid: u64 = vm.closures[rm_cid.to_u64()].proto_id.to_u64()
+        let mix_vals: [u64; 4] = [
+            vm.eval("mo.js", "mOwn")?,
+            vm.eval("ma.js", "mA")?,
+            vm.eval("mb.js", "mB")?,
+            vm.eval("mc.js", "mC")?,
+        ]
+        let mix_exp: [i32; 4] = [50i32, 101i32, 202i32, 303i32]
+        for idx in 0u64..4u64 {
+            assert vm.prepare_call_val(rm_fn, bloodjs.VAL_UNDEFINED, [mix_vals[idx]])?.is_none()
+            let base: u64 = vm.frames[vm.frames.len() - 1u64].base
+            let (ec, _, got) = p47b_exec_baseline_once(mut d, mut vm, rm_pid, rm_cid, base, 0u64)?
+            let _ = vm.frames.pop()?
+            assert ec == BL_X64_RET
+            assert got == bloodjs.val_int(mix_exp[idx])
+        }
+
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+// ===========================================================================
+// 3. Tier-2 Hot.add_prop & Hot.by_key Own-Shape Prototype Transitions
+// ===========================================================================
+
+test "p4-7b: Tier-2 Hot.add_prop own-shape prototype (>40 methods) transitions inline with zero ASK_WRITE" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 2u32
+        let d: Driver = Driver.new(true, UnitPolicy { baseline_first: false })
+        d.lag = 5u64
+        d.keep_asks = true
+        defer d.release(mut vm)
+
+        // Parser-like prototype with 45 methods -> forces own-shape (`owner != NO_PID`).
+        let _ = d.eval(mut vm, "p47b_parser_setup.js", """
+            globalThis.Parser = function Parser(a, b, c) {
+                this.a = a;
+                this.b = b;
+                this.c = c;
+            };
+            for (let i = 0; i < 520; i++) {
+                Parser.prototype["parseRule" + i] = function(x) { return this.a + this.b + this.c + x + i; };
+            }
+            globalThis.buildBatch = function buildBatch(n) {
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    const p = new Parser(i, i + 1, i + 2);
+                    sum += p.a + p.b + p.c;
+                }
+                return sum;
+            };
+            globalThis.buildWide = function buildWide(n) {
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    const o = Object.create(Parser.prototype);
+                    o.a = i;
+                    o.b = i + 1;
+                    o.c = i + 2;
+                    o.d = i + 3;
+                    o.e = i + 4;
+                    o.f = i + 5;
+                    o.g = i + 6;
+                    o.h = i + 7;
+                    sum += o.a + o.f + o.h;
+                }
+                return sum;
+            };
+        """)?
+
+        let proto_v: u64 = vm.eval("pp.js", "Parser.prototype")?
+        let proto_oid: u64 = bloodjs.as_id(proto_v).to_u64()
+        assert vm.shapes[vm.objects[proto_oid].shape_id.to_u64()].owner != bloodjs.NO_PID
+
+        // Warm up & run hot in Tier-2: verify ZERO ASK_WRITE calls!
+        for _ in 0u64..8u64 {
+            let r: u64 = d.eval(mut vm, "warm_batch.js", "buildBatch(20);")?
+            assert bloodjs.val_to_f64(r) == 630.0
+        }
+        d.asked.clear()
+        let hot_r: u64 = d.eval(mut vm, "hot_batch.js", "buildBatch(2000);")?
+        assert bloodjs.val_to_f64(hot_r) == 6003000.0
+        assert d.units.len() > 0u64
+        assert d.enters > 0u64
+        assert p47b_count_ask_writes(d) == 0u64
+
+        // Verify constructed instance actually has clean shared shape {a, b, c}!
+        let sample_p: u64 = d.eval(mut vm, "sample_p.js", "new Parser(10, 20, 30);")?
+        let sp_oid: u64 = bloodjs.as_id(sample_p).to_u64()
+        let sp_sh: u64 = vm.objects[sp_oid].shape_id.to_u64()
+        assert vm.shapes[sp_sh].owner == bloodjs.NO_PID
+        assert vm.shapes[sp_sh].keys.len() == 3u64
+        assert vm.slot_at(sp_oid, 0u64) == bloodjs.val_int(10)
+        assert vm.slot_at(sp_oid, 1u64) == bloodjs.val_int(20)
+        assert vm.slot_at(sp_oid, 2u64) == bloodjs.val_int(30)
+
+        // Also test SpillBlock path (>6 properties: a..h) on own-shape prototype!
+        for _ in 0u64..8u64 {
+            let w: u64 = d.eval(mut vm, "warm_wide.js", "buildWide(10);")?
+            assert bloodjs.val_to_f64(w) == 255.0
+        }
+        let wide_r: u64 = d.eval(mut vm, "hot_wide.js", "buildWide(500);")?
+        assert bloodjs.val_to_f64(wide_r) == 380250.0
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+test "p4-7b: Tier-2 Hot.add_prop own-shape prototype invalidates cleanly on setter, readonly, getter-only, and freeze" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 2u32
+        let d: Driver = Driver.new(true, UnitPolicy { baseline_first: false })
+        d.lag = 5u64
+        d.keep_asks = true
+        defer d.release(mut vm)
+
+        let _ = d.eval(mut vm, "p47b_inv_setup.js", """
+            globalThis.Big = function Big(a, b, c) {
+                "use strict";
+                this.a = a;
+                this.b = b;
+                this.c = c;
+            };
+            for (let i = 0; i < 520; i++) Big.prototype["fn" + i] = function() { return i; };
+            globalThis.makeMany = function makeMany(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const x = new Big(i, i + 10, i + 20);
+                    s += x.a + (x.b || 0) + (x.c || 0);
+                }
+                return s;
+            };
+        """)?
+
+        let bp_v: u64 = vm.eval("bp2.js", "Big.prototype")?
+        assert vm.shapes[vm.objects[bloodjs.as_id(bp_v).to_u64()].shape_id.to_u64()].owner != bloodjs.NO_PID
+
+        // Warm into Tier-2 and confirm zero ASK_WRITE before mutation.
+        for _ in 0u64..8u64 {
+            let _ = d.eval(mut vm, "inv_w.js", "makeMany(15);")?
+        }
+        d.asked.clear()
+        let before_r: u64 = d.eval(mut vm, "inv_hot.js", "makeMany(100);")?
+        assert bloodjs.val_to_f64(before_r) == 17850.0
+        assert p47b_count_ask_writes(d) == 0u64
+
+        // Mutation 1: install a setter for `b` on the own-shape prototype -> MUST bump proto_epoch and fire setter!
+        let ep1: u32 = vm.proto_epoch
+        let _ = d.eval(mut vm, "inv_m1.js", """
+            globalThis.setterSum = 0;
+            Object.defineProperty(Big.prototype, "b", {
+                set(v) { globalThis.setterSum += v; },
+                get() { return 0; },
+                configurable: true
+            });
+        """)?
+        assert vm.proto_epoch != ep1
+        let after_setter: u64 = d.eval(mut vm, "inv_m1_run.js", "makeMany(50);")?
+        let setter_sum: u64 = vm.eval("ss.js", "setterSum")?
+        // sum(i=0..49) of (i + 10) = 1225 + 500 = 1725
+        assert bloodjs.val_to_f64(setter_sum) == 1725.0
+        // x.a = i, x.b = 0 (getter), x.c = i + 20 -> sum(2i + 20) for i=0..49 = 2450 + 1000 = 3450
+        assert bloodjs.val_to_f64(after_setter) == 3450.0
+
+        // Mutation 2: restore `b`, install readonly `c` -> MUST throw TypeError in strict mode!
+        let ep2: u32 = vm.proto_epoch
+        let _ = d.eval(mut vm, "inv_m2.js", """
+            delete Big.prototype.b;
+            Object.defineProperty(Big.prototype, "c", {
+                value: 99,
+                writable: false,
+                configurable: true
+            });
+        """)?
+        assert vm.proto_epoch != ep2
+        let ro_err: u64 = d.eval(mut vm, "inv_m2_run.js", """
+            let msg = "none";
+            try { makeMany(5); } catch (e) { msg = e.name; }
+            msg;
+        """)?
+        assert vm.val_to_str(ro_err) == "TypeError"
+
+        // Mutation 3: restore `c`, install getter-only `a` -> MUST throw TypeError in strict mode!
+        let ep3: u32 = vm.proto_epoch
+        let _ = d.eval(mut vm, "inv_m3.js", """
+            delete Big.prototype.c;
+            Object.defineProperty(Big.prototype, "a", {
+                get() { return 777; },
+                configurable: true
+            });
+        """)?
+        assert vm.proto_epoch != ep3
+        let go_err: u64 = d.eval(mut vm, "inv_m3_run.js", """
+            let msg = "none";
+            try { makeMany(5); } catch (e) { msg = e.name; }
+            msg;
+        """)?
+        assert vm.val_to_str(go_err) == "TypeError"
+
+        // Mutation 4: own-shape prototype with writable data default `d = 0`, then Object.freeze(proto)!
+        let _ = d.eval(mut vm, "inv_m4_setup.js", """
+            globalThis.Def = function Def(v) { "use strict"; this.d = v; };
+            for (let i = 0; i < 520; i++) Def.prototype["k" + i] = i;
+            Def.prototype.d = 0;
+            globalThis.makeDefs = function makeDefs(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += (new Def(i)).d;
+                return s;
+            };
+        """)?
+        for _ in 0u64..8u64 {
+            let _ = d.eval(mut vm, "inv_m4_w.js", "makeDefs(10);")?
+        }
+        d.asked.clear()
+        let def_ok: u64 = d.eval(mut vm, "inv_m4_hot.js", "makeDefs(100);")?
+        assert bloodjs.val_to_f64(def_ok) == 4950.0
+        assert p47b_count_ask_writes(d) == 0u64
+        let ep4: u32 = vm.proto_epoch
+        let _ = d.eval(mut vm, "inv_m4_freeze.js", "Object.freeze(Def.prototype);")?
+        assert vm.proto_epoch != ep4
+        let frz_err: u64 = d.eval(mut vm, "inv_m4_run.js", """
+            let msg = "none";
+            try { makeDefs(3); } catch (e) { msg = e.name; }
+            msg;
+        """)?
+        assert vm.val_to_str(frz_err) == "TypeError"
+
+        // Deep 6-hop prototype chain (> CHAIN_MAX_DEPTH = 4) also transitions inline via jit_add_spot with zero ASK_WRITE!
+        let _ = d.eval(mut vm, "deep6_setup.js", """
+            globalThis.dp0 = { base: 1 };
+            globalThis.dp1 = Object.create(dp0);
+            globalThis.dp2 = Object.create(dp1);
+            globalThis.dp3 = Object.create(dp2);
+            globalThis.dp4 = Object.create(dp3);
+            globalThis.dp5 = Object.create(dp4);
+            globalThis.DeepCtor = function DeepCtor(a, b) {
+                "use strict";
+                this.a = a;
+                this.b = b;
+            };
+            DeepCtor.prototype = dp5;
+            globalThis.runDeep6 = function runDeep6(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const o = new DeepCtor(i, i + 1);
+                    s += o.a + o.b;
+                }
+                return s;
+            };
+        """)?
+        for _ in 0u64..8u64 {
+            let _ = d.eval(mut vm, "deep6_w.js", "runDeep6(10);")?
+        }
+        d.asked.clear()
+        let d6_r: u64 = d.eval(mut vm, "deep6_hot.js", "runDeep6(200);")?
+        assert bloodjs.val_to_f64(d6_r) == 40000.0
+        assert p47b_count_ask_writes(d) == 0u64
+        let ep_d6: u32 = vm.proto_epoch
+        let _ = d.eval(mut vm, "deep6_mut.js", """
+            globalThis.d6Hits = 0;
+            Object.defineProperty(dp0, "b", {
+                set(v) { globalThis.d6Hits += v; },
+                get() { return 0; },
+                configurable: true
+            });
+        """)?
+        assert vm.proto_epoch != ep_d6
+        let _ = d.eval(mut vm, "deep6_after.js", "runDeep6(10);")?
+        assert bloodjs.val_to_f64(vm.eval("d6h.js", "d6Hits")?) == 55.0
+
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+test "p4-7b: Tier-2 Hot.add_prop works with own-shape Object.prototype and Hot.by_key polymorphic own-shape writes" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 2u32
+        let d: Driver = Driver.new(true, UnitPolicy { baseline_first: false })
+        d.lag = 5u64
+        d.keep_asks = true
+        defer d.release(mut vm)
+
+        // Force Object.prototype into own-shape (>40 keys) AND test polymorphic overwrite+add in Hot.by_key.
+        let _ = d.eval(mut vm, "own_root_setup.js", """
+            for (let i = 0; i < 520; i++) Object.prototype["op_extra_" + i] = i;
+            globalThis.makePlain = function makePlain(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const o = {};
+                    o.px = i;
+                    o.py = i + 2;
+                    s += o.px + o.py;
+                }
+                return s;
+            };
+            globalThis.polyWrite = function polyWrite(arr) {
+                let s = 0;
+                for (let i = 0; i < arr.length; i++) {
+                    arr[i].tag = i + 1;
+                    s += arr[i].tag;
+                }
+                return s;
+            };
+        """)?
+
+        let root_oid: u64 = vm.jit_root().to_u64()
+        assert vm.shapes[vm.objects[root_oid].shape_id.to_u64()].owner != bloodjs.NO_PID
+
+        for _ in 0u64..8u64 {
+            let _ = d.eval(mut vm, "own_root_w.js", "makePlain(15);")?
+        }
+        d.asked.clear()
+        let plain_r: u64 = d.eval(mut vm, "own_root_hot.js", "makePlain(500);")?
+        assert bloodjs.val_to_f64(plain_r) == 250500.0
+        assert p47b_count_ask_writes(d) == 0u64
+
+        // Now install a setter for `py` on Object.prototype -> MUST invalidate via proto_epoch!
+        let ep_root: u32 = vm.proto_epoch
+        let _ = d.eval(mut vm, "own_root_mut.js", """
+            globalThis.rootHits = 0;
+            Object.defineProperty(Object.prototype, "py", {
+                set(v) { globalThis.rootHits += v; },
+                get() { return 1; },
+                configurable: true
+            });
+        """)?
+        assert vm.proto_epoch != ep_root
+        let after_root: u64 = d.eval(mut vm, "own_root_after.js", "makePlain(20);")?
+        let root_hits: u64 = vm.eval("rh.js", "rootHits")?
+        // sum(i=0..19) of (i + 2) = 190 + 40 = 230; sum(o.px + 1) = 190 + 20 = 210
+        assert bloodjs.val_to_f64(root_hits) == 230.0
+        assert bloodjs.val_to_f64(after_root) == 210.0
+
+        // Clean up Object.prototype.py and test polymorphic mixed overwrite+add with own-shape protos
+        let _ = d.eval(mut vm, "poly_setup.js", """
+            delete Object.prototype.py;
+            globalThis.BigA = function BigA() {};
+            globalThis.BigB = function BigB() {};
+            for (let i = 0; i < 520; i++) {
+                BigA.prototype["a" + i] = i;
+                BigB.prototype["b" + i] = i;
+            }
+            globalThis.runPoly = function runPoly() {
+                const items = [];
+                for (let i = 0; i < 40; i++) {
+                    const o = (i & 1) === 0 ? new BigA() : new BigB();
+                    if ((i & 2) === 0) o.tag = 0;
+                    items.push(o);
+                }
+                return polyWrite(items);
+            };
+        """)?
+        let ref_poly: u64 = p47b_interp_eval("""
+            let s = 0;
+            for (let i = 0; i < 40; i++) s += i + 1;
+            s;
+        """)?
+        for _ in 0u64..12u64 {
+            let r: u64 = d.eval(mut vm, "poly_run.js", "runPoly();")?
+            assert r == ref_poly
+        }
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
