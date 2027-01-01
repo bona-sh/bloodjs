@@ -472,6 +472,7 @@ pub struct Driver {
     fiber_root_base: u64 = 0u64
     fiber_root_unit: u64 = std.u64.MAX
     baseline_units: Map<u64, BaselineUnit> = Map.new()
+    baseline_pool_ids: Vec<u64> = []
     baseline_off: std.Set<u64> = std.Set.new()
     baseline_stalls: Map<u64, u32> = Map.new()
 }
@@ -4919,6 +4920,7 @@ priv fn baseline_op_supported(op: u8) -> bool {
 
 /// Copy the entry metadata once before publication can move the code map.
 /// The unit retains ownership of the code and the PC table.
+@derive(Copy)
 priv struct BaselineEntry {
     code_addr: u64
     entry_off: u64
@@ -4929,17 +4931,16 @@ priv struct BaselineEntry {
     uses_typeof: bool
     direct_callable: bool
     needs: UnitNeeds
-    pools: Vec<u64>
 }
 
-priv fn BaselineUnit.entry_at(b: BaselineUnit, pc: u64) -> Option<BaselineEntry> {
+priv fn BaselineUnit.entry_at(b: BaselineUnit, pc: u64, mut pools: Vec<u64>) -> Option<BaselineEntry> {
     if pc >= b.pc_offs.len() || b.pc_offs[pc] == std.u32.MAX { return .None }
+    if b.uses_pools { for id in b.pool_ids { pools.push(id) } }
     .Some(BaselineEntry {
         code_addr: b.code.addr, entry_off: b.pc_offs[pc].to_u64(),
         fiber_entry_off: if b.may_suspend { b.fiber_entry_off } else { std.u32.MAX },
         uses_props: b.uses_props, uses_str_cmp: b.uses_str_cmp, uses_calls: b.uses_calls,
         uses_typeof: b.uses_typeof, direct_callable: b.direct_callable, needs: b.needs,
-        pools: if b.uses_pools { b.pool_ids.clone() } else { [] },
     })
 }
 
@@ -4966,6 +4967,11 @@ priv fn Driver.run_baseline_slice(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, c
     let key: u64 = (pid << 24u64) | pc
     if !d.baseline_off.is_empty() && d.baseline_off.contains(key) { return .None }
     if !baseline_pc_supported(vm, pid, pc) { return .None }
+    // This activation owns its list until all native debits are settled,
+    // even if an answer suspends and re-enters the driver.
+    let pools = std.mem.take(mut d.baseline_pool_ids)
+    pools.clear()
+    defer std.mem.swap(mut d.baseline_pool_ids, mut pools)
     let entry: Option<BaselineEntry> = .None
     let need_compile = true
     if d.baseline_units.get_view(pid) is .Some(bv) {
@@ -4978,13 +4984,13 @@ priv fn Driver.run_baseline_slice(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, c
             if d.baseline_units.remove(pid) is .Some(old_b) {
                 if ok {
                     old_b.global_epoch = vm.global_epoch
-                    entry = old_b.entry_at(pc)
+                    entry = old_b.entry_at(pc, mut pools)
                     need_compile = false
                     d.baseline_units.insert(pid, move old_b)
                 } else { old_b.release() }
             }
         } else {
-            entry = bv.entry_at(pc)
+            entry = bv.entry_at(pc, mut pools)
             need_compile = false
         }
     }
@@ -5004,7 +5010,7 @@ priv fn Driver.run_baseline_slice(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, c
         d.baseline_compile_ns += std.perf.now_ns() - t0
         d.baseline_code_bytes += compiled.code.code_bytes
         d.register_baseline_pools(vm, pool_spares.view_of())
-        entry = compiled.entry_at(pc)
+        entry = compiled.entry_at(pc, mut pools)
         d.baseline_units.insert(pid, move compiled)
         if d.baseline_first(vm) { let _ = d.publish_feedback(mut vm, pid) }
     }
@@ -5026,7 +5032,7 @@ priv fn Driver.run_baseline_slice(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, c
     let has_direct: bool = bl.uses_calls && !d.code_tab_active.is_empty()
     // Both tiers can allocate. Prepare this caller's own sites even if it
     // could not publish itself to the direct-call table.
-    if !bl.pools.is_empty() && !d.fill_pool_slice(mut vm, bl.pools.view_of()) { return .None }
+    if !pools.is_empty() && !d.fill_pool_slice(mut vm, pools.view_of()) { return .None }
     if has_direct && !d.fill_direct_pools(mut vm) { return .None }
     let extra_regs: u64 = if has_direct { 384u64 } else { 16u64 }
     let room: u64 = base + vm.protos[pid].max_regs.to_u64() + extra_regs
@@ -5147,7 +5153,7 @@ priv fn Driver.run_baseline_slice(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, c
     if has_direct && take_pool_counts(mut vm, mut d.pools, d.pool_tab_words.view_of(), d.direct_pools.view_of(), d.direct_recursive) {
         d.direct_pools_ready_gc = std.u64.MAX
     }
-    if !bl.pools.is_empty() && take_pool_counts(mut vm, mut d.pools, d.pool_tab_words.view_of(), bl.pools.view_of(), d.direct_recursive) {
+    if !pools.is_empty() && take_pool_counts(mut vm, mut d.pools, d.pool_tab_words.view_of(), pools.view_of(), d.direct_recursive) {
         d.direct_pools_ready_gc = std.u64.MAX
     }
     d.settle_growth(mut vm)
@@ -5724,27 +5730,40 @@ pub fn Driver.drain(mut d: Driver, mut vm: bloodjs.Vm) needs { JitMem } fails { 
     vm.drain_microtasks_with(1u64) { _, v, at => try d.exec(mut v, at) }?
 }
 
+/// A native callback can bypass the interpreter's entry check for an
+/// installed unit. Return frame coordinates only: `start` may retire or
+/// replace code, and `run` must still check the live entry guards.
+priv fn Driver.ready_entry(d: Driver, vm: bloodjs.Vm, depth: u64) -> Option<(u64, u32, u64, u64)> {
+    if d.shapes == 0u64 || !vm.jit_gone.is_empty() || !vm.jit_can_enter_direct(depth) { return .None }
+    let f: view bloodjs.CallFrame = vm.frames[depth]
+    let pid = f.proto_id.to_u64()
+    let key = (pid << 24u64) | f.pc
+    let h = near_at(key)
+    let si = if d.near[h].0 == key { d.near[h].1 } else { d.sites.lookup(key) ?? std.u64.MAX }
+    if si != std.u64.MAX && !d.list[si].off {
+        let ui = d.list[si].unit
+        if ui != std.u64.MAX && d.units[ui].job == 0u64 { return .Some((pid, f.closure_id, f.base, f.pc)) }
+    }
+    if d.baseline_first(vm) && !vm.jit_never(pid) {
+        if d.policy.hir_fast && d.hir_fast_units.contains(key) { return .Some((pid, f.closure_id, f.base, f.pc)) }
+        if !d.baseline_off.contains(key) && (f.pc != 0u64 || !vm.jit_ready_inside(pid)) {
+            if d.baseline_units.get_view(pid) is .Some(b) && f.pc < b.pc_offs.len() && b.pc_offs[f.pc] != std.u32.MAX {
+                return .Some((pid, f.closure_id, f.base, f.pc))
+            }
+        }
+    }
+    .None
+}
+
 /// Run the frame on top until the call that ends at `depth` returns: the `exec` of `bloodjs.SandboxHost.eval_sync_with`.
 pub fn Driver.exec(mut d: Driver, mut vm: bloodjs.Vm, depth: u64) -> u64 needs { JitMem } fails { bloodjs.JsError } {
     if depth == bloodjs.TREE_RUN { d.run_tree(mut vm); return 0u64 }
     if depth == bloodjs.REGEX_RUN { d.run_regex(mut vm); return 0u64 }
-    // Most of what native functions call back is over before a unit would be worth it
-    if depth > 0u64 { if vm.exec_small(depth)? is .Some(val) { return val } }
+    let direct: Option<(u64, u32, u64, u64)> = if depth > 0u64 { d.ready_entry(vm, depth) } else { .None }
+    if depth > 0u64 && direct.is_none() { if vm.exec_small(depth)? is .Some(val) { return val } }
     d.start(mut vm, depth)
     let tries: u64 = vm.frames[depth].try_base
-    let direct: Option<(u64, u32, u64, u64)> = .None
-    if d.shapes != 0u64 && vm.jit_can_enter_direct(depth) {
-        let f: view bloodjs.CallFrame = vm.frames[depth]
-        let key: u64 = (f.proto_id.to_u64() << 24u64) | f.pc
-        let h: u64 = near_at(key)
-        let si: u64 = if d.near[h].0 == key { d.near[h].1 } else { d.sites.lookup(key) ?? std.u64.MAX }
-        if si != std.u64.MAX && !d.list[si].off {
-            let ui: u64 = d.list[si].unit
-            if ui != std.u64.MAX && d.units[ui].job == 0u64 {
-                direct = .Some((f.proto_id.to_u64(), f.closure_id, f.base, f.pc))
-            }
-        }
-    }
+    if direct.is_none() { direct = d.ready_entry(vm, depth) }
     if direct is .Some((pid, _, _, 0u64)) { vm.jit_note_baseline_work(pid, 1u32, 0u32) }
     loop {
         let first: Option<(u64, u32, u64, u64)> = direct
