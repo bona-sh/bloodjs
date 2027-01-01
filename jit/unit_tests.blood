@@ -582,19 +582,20 @@ test "hot functions: a forwarded call takes the steps of the native functions on
     }
 }
 
-test "hot functions: a step budget keeps nested calls in the interpreter" {
+test "hot functions: metered nested calls use only the exact baseline and stop at the interpreter's step" {
     provide { std.tasks.PoolTasks, JitMem } {
         for w in 0u64..14u64 {
             let src: str = "${NEST} const f = n => { let a = 0; for (let i = 0; i < n; i++) a += i; return a; }; for (let k = 0; k < 30; k++) ways[$w](f, 50); console.log('before'); ways[$w](n => { for (;;) n++; }, 1); console.log('after');"
             let (plain, none, steps): (str, u64, u64) = nested_calls_run(src, 200_000u64, false, false)
             let (got, entries, taken): (str, u64, u64) = nested_calls_run(src, 200_000u64, true, false)
             assert got.starts_with("before\n") && !got.contains("after") && got == plain
-            assert none == 0u64 && entries == 0u64 && steps == taken
+            assert none == 0u64 && steps == taken
+            if makes_units() { assert entries > 0u64 }
         }
     }
 }
 
-test "hot functions: a step budget bypasses units even for a hot recursive script" {
+test "hot functions: a step budget bypasses optimizing units even for a hot recursive script" {
     provide { std.tasks.PoolTasks, JitMem } {
         if !makes_units() { return }
         let src: str = "function sum(n){return n===0?0:n+sum(n-1)} let s=0;for(let i=0;i<500;i++)s+=sum(12);console.log(s)"
@@ -604,7 +605,7 @@ test "hot functions: a step budget bypasses units even for a hot recursive scrip
         for budget in [1000000u64, required, required - 1u64] {
             let (want, _, steps) = nested_calls_run(src, budget, false, false)
             let (got, entries, used) = nested_calls_run(src, budget, true, false)
-            assert entries == 0u64
+            assert entries > 0u64
             assert got == want && used == steps
             if budget == 1000000u64 { assert got == hot }
         }
@@ -707,6 +708,9 @@ priv fn nested_calls_of(src: str, budget: u64, jit: bool, threaded: bool, ms: u6
     let out: str = ""
     for l in h.vm.console_out { out.push(l); out.push("\n") }
     if run is .Err(e) { out.push(bloodjs.classify_js_error(e).formatted) }
+    // Boxed drivers report all native entries and only optimizing units.
+    // A fresh metered host must never compile an optimizing unit.
+    if budget > 0u64 { assert h.vm.jit_stats.units == 0u64 }
     (out, h.vm.jit_stats.entries, h.vm.steps_used, own)
 }
 
@@ -4778,13 +4782,48 @@ priv fn Driver.private_entry(mut d: Driver, vm: bloodjs.Vm, name: str) {
     assert found
 }
 
-// Establish that the default x64 run actually entered a recursive unit
+// Establish that the run actually entered a recursive unit
 // with the public ABI. Its native callers bypass the driver counters.
 priv fn Driver.ran_direct_recursion(d: Driver, vm: bloodjs.Vm, name: str) -> bool {
     for u in d.units {
         if u.hot.direct_entry && u.hot.self_calls && u.runs > 0u64 && vm.protos[u.pid].name == name { return true }
     }
     false
+}
+
+test "hot recursion: a register entry reloads both changed formals at every method self call" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let src = """
+            function fold(n, v) {
+                if (!n) return v;
+                return this.fold(n - 1, v + this.delta) + n;
+            }
+            const obj = {fold, delta: 3};
+            let total = 0;
+            for (let i = 0; i < 400; ++i) {
+                if (i === 360) obj.delta = 0.5;
+                total += obj.fold(8, i);
+            }
+            total
+        """
+        let plain = bloodjs.Vm.new()
+        let want = plain.eval_bytecode(bloodjs.compile_module("fold.js", src)?)?
+        // sum(i) + 400 * sum(1..8) + 8 * (360 * 3 + 40 * 0.5).
+        assert bloodjs.val_to_f64(want) == 103000.0
+        let vm = bloodjs.Vm.new()
+        vm.jit_threshold = 2u32
+        let d = coverage_driver(true)
+        defer d.release(mut vm)
+        let got = d.eval(mut vm, "fold.js", src)?
+        assert bloodjs.val_to_f64(got) == 103000.0
+        assert vm.steps_used == plain.steps_used
+        let ran = for u in d.units {
+            if u.hot.reg_args && u.hot.self_calls && u.runs > 0u64 && vm.protos[u.pid].name == "fold" { break true }
+        } else { false }
+        assert ran
+        assert bloodjs.gc_check(mut vm) == 0u64
+    }
 }
 
 test "hot recursion: private argument across deep exits" {
@@ -4913,7 +4952,14 @@ test "hot recursion: uncertain results resume at arithmetic after both calls" {
                 d.gc_exits = true
                 h.vm.jit_threshold = 2u32
                 let depth: u64 = h.vm.prepare_eval_bytecode(bloodjs.compile_module("m", src)?)?
-                if private_abi { d.private_entry(h.vm, "fold") }
+                if private_abi {
+                    d.private_entry(h.vm, "fold")
+                    // A compiled outer loop or after-call continuation can
+                    // bypass this private entry via the published baseline.
+                    d.policy.returns = 0u32
+                    let outer = h.vm.frames[h.vm.frames.len() - 1u64].proto_id.to_u64()
+                    for at in h.vm.jit_places(outer) { h.vm.jit_give_up(outer, at) }
+                }
                 x_even(mut h.vm)
                 let _ = d.finish_run(mut h.vm, depth)?
                 let got: str = ""
@@ -5224,7 +5270,8 @@ test "hot recursion: private frames keep values across VM requests" {
         let opt: bloodjs.SandboxOptions = bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 512u64 }
         let h: bloodjs.SandboxHost = new_sandbox(opt)
         h.vm.jit_threshold = 2u32
-        let d: Driver = coverage_driver(false)
+        let d: Driver = coverage_driver(true)
+        d.keep_asks = true
         defer d.release(mut h.vm)
         let got: u64 = d.eval(mut h.vm, "m", """
             function walk(n,s) {
@@ -5242,6 +5289,12 @@ test "hot recursion: private frames keep values across VM requests" {
             if u.runs > 0u64 && u.hot.asks && u.hot.self_calls && h.vm.protos[u.pid].name == "walk" { break true }
         } else { false }
         assert ran
+        let nested = for i in 0u64..d.asked.len() {
+            let (frames, roots) = d.ask_depths[i]
+            if frames >= 3u64 && roots >= 3u64 && h.vm.protos[d.asked[i].key >> 24u64].name == "walk" { break true }
+        } else { false }
+        assert nested
+        assert h.vm.native_frame_top == 0u64 && d.words[ST_NATIVE_ROOTS_TOP] == 0u64
     }
 }
 
@@ -7053,6 +7106,10 @@ test "hot functions: the tables of texts, names and typed arrays count as memory
             bytes += (d.words[ST_CANON_N] + d.words[ST_CP0_N]) * 4u64
             bytes += d.words[ST_CODE_TAB_N] * 32u64
             bytes += d.words[ST_FEEDBACK_TAB_N] * 16u64
+            bytes += d.words[ST_LEAF_WORK + 1u64] * LEAF_WORK_BYTES
+            // Invalidating the published entries keeps their backing store.
+            bytes += d.transitions.len() * 8u64
+            bytes += JitMem.fiber_bytes(d.st + ST_ASK * 8u64)
             for no in 0u64..TABLES { bytes += d.words[table_at(no) + 1u64] * 16u64 }
             assert bytes > 0u64 && h.vm.jit_bytes == bytes
             assert h.vm.memory_used == h.vm.count_memory()
@@ -7173,7 +7230,10 @@ test "hot recursion: sparse growing arrays stay in machine code without steady-s
         let opt: bloodjs.SandboxOptions = bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 512u64 }
         let h: bloodjs.SandboxHost = new_sandbox(opt)
         h.vm.jit_threshold = 2u32
-        let d: Driver = Driver.new(true)
+        // Measure steady state after compiling the recursive entry. A
+        // deferred compile can otherwise leave the inner loop running alone
+        // for part of the measured calls on a busy machine.
+        let d: Driver = coverage_driver(true)
         d.threaded = false
         defer d.release(mut h.vm)
         let f: u64 = d.eval(mut h.vm, "m", """
@@ -7375,7 +7435,9 @@ test "hot pools: recursive tree allocation collects cleanly at entry boundaries,
         // 1. Steady recursive allocation (depth 11 = 4095 nodes/tree): minimal side exits, bounded memory, gc_check == 0
         let h1: bloodjs.SandboxHost = new_sandbox(bloodjs.SandboxOptions { step_budget: 0u64, memory_limit: 0u64, deadline_ms: 0u64, max_call_depth: 512u64 })
         h1.vm.jit_threshold = 2u32
-        let d1: Driver = Driver.new(false)
+        // Admit the outer loops too: their calls can enter make directly
+        // and must prepare its recursive allocation pool before each entry.
+        let d1: Driver = coverage_driver(false)
         defer d1.release(mut h1.vm)
         let _ = d1.eval(mut h1.vm, "bt_def", tree_src)?
         let _ = d1.eval(mut h1.vm, "bt_warm", "run(11, 1)")?
@@ -7389,6 +7451,7 @@ test "hot pools: recursive tree allocation collects cleanly at entry boundaries,
         // 16 reps total = 64 trees = 262,080 objects (~21 MB); heap stays bounded and full collection reclaims all trees
         let v1b: u64 = d1.eval(mut h1.vm, "bt2", "run(11, 8)")?
         assert bloodjs.val_to_f64(v1b) == 131040.0
+        assert d1.ran_direct_recursion(h1.vm, "make")
         assert h1.vm.memory_used == h1.vm.count_memory()
         assert h1.vm.memory_used <= mem_base + 5_000_000u64
         assert bloodjs.gc_check(mut h1.vm) == 0u64

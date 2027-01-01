@@ -111,22 +111,31 @@ test('scripts that Node refuses are refused, with and without an older output', 
   }
 });
 
-test('plain AOT: a parser limitation is not a proven syntax error', (t) => {
+const parsedSlashes = [
+  '"use strict"; var x = ({default: 12}).default / 2 / 3;',
+  '"use strict"; var x = function() {} / 2 / 3;',
+  '"use strict"; for (const x of /abc/) {}', '"use strict"; for (const x of /[)]/) {}', '"use strict"; for (const x of /`/) {}',
+  '"use strict"; var x = {} / 2 / 3, y = ({if: 1}).if / (2) / 3;',
+  '"use strict"; var x = (({default: 12}).default / 2) / 3;', '"use strict"; for (const x of /let a; let a;/) {}',
+];
+const awaitDivision = '"use strict"; var await = 8; var x = await / 2 / (3);';
+
+test('plain AOT: distinguish unsupported scripts from parser limitations and proven syntax errors', (t) => {
   const dir = folder(t, {});
-  for (const src of [
-    '"use strict"; var x = ({default: 12}).default / 2 / 3;',
-    '"use strict"; var x = function() {} / 2 / 3;',
-    '"use strict"; var await = 8; var x = await / 2 / (3);',
-    '"use strict"; for (const x of /[)]/) {}',
-    `"use strict"; var x = ${'('.repeat(400)}1${')'.repeat(400)};`,
-    'var eval = 1;', 'var n = 010;', 'function f(x, x) {}',
-  ]) {
+  const unsupported = [...parsedSlashes, awaitDivision, 'var eval = 1;', 'var n = 010;'];
+  const unclear = [
+    `"use strict"; var x = ${'('.repeat(400)}1${')'.repeat(400)};`, 'function f(x, x) {}',
+    'with ({}) {} console.log(1)', '"use strict"; console.log(1) <!-- comment',
+  ];
+  for (const src of [...unsupported, ...unclear]) {
     assert.ok(isScript(src), src);
     writeFileSync(join(dir, 'in.js'), src);
     for (const older of [false, true]) {
       if (older) writeFileSync(join(dir, 'out.blood'), 'older');
       const err = refuses(dir, '--aot-program', 'in.js', '-o', 'out.blood');
-      assert.match(err, /^bloodjs error: .*cannot tell if this script is valid/, src);
+      assert.match(err, unclear.includes(src)
+        ? /^bloodjs error: .*cannot tell if this script is valid/
+        : /^bloodjs error: JsError\.Compile .*cannot be a standalone program/, src);
       assert.doesNotMatch(err, /JsError\.Syntax|syntax error|AOT_[A-Z]+/i, src);
       if (older) rmSync(join(dir, 'out.blood'));
     }
@@ -261,16 +270,28 @@ test('--fresh-node: the fixture scripts print what Node prints, or are refused a
   for (const name of REQUIRED_NATIVE) assert.ok(native.includes(name), name);
 });
 
+const tail = 'var r = {}; r.a = function () { return 7 }; console.log(r.a())';
+const timedOnly = [`'use strict'; ${tail}; function f() { return new (g())() }`, awaitDivision, `function g(x) {} g(010); ${tail}`];
+
+for (const option of ['--fresh-node', '--fresh-node-timed']) test(`${option}: supported literals and script expressions build and match Node`, (t) => {
+  const dir = project(t);
+  for (const src of ['console.log("text")', 'console.log("text", 1)', `var n = 010; ${tail}`, ...(option === '--fresh-node-timed' ? timedOnly : [])]) {
+    assert.ok(isScript(src), src);
+    writeFileSync(join(dir, 'script.js'), src);
+    sameAsNode(dir, src, option);
+  }
+});
+
 for (const option of ['--fresh-node', '--fresh-node-timed']) test(`${option}: the first word on stderr says why there is no program`, (t) => {
-  const tail = 'var r = {}; r.a = function () { return 7 }; console.log(r.a())';
   const strict = `'use strict'; ${tail}`;
   const deep = (n) => `'use strict'; var x = ${'('.repeat(n)}1${')'.repeat(n)}; ${tail}`;
   for (const [word, valid, sources] of [
     ['AOT_UNSUPPORTED', true, [
-      'console.log("text")', `while (true) {} ${tail}`, `globalThis.x = 1; ${tail}`,
+      'console.log({text: 1})', `while (true) {} ${tail}`, `globalThis.x = 1; ${tail}`,
       'var r = {}; r.a = function () { return Math.random() }; console.log(r.a())', '"use strict"; throw "a\\nb"',
       'var \u00fc = missing; console.log(1)', `console.log(1, 2); ${tail}`, `function f() { return f() } f(); ${tail}`, `'use strict'; var x = /[a--b]/v; ${tail}`,
-      ...(option === '--fresh-node' ? ['', `console.log(1); ${tail}`, `${tail}; console.log(2)`, `console.error(1); ${tail}`] : [
+      ...parsedSlashes, `var eval = 1; ${tail}`, `var a = 1; var a = 2; function f() { return new (g())() } ${tail}`,
+      ...(option === '--fresh-node' ? [...timedOnly, '', `console.log(1); ${tail}`, `${tail}; console.log(2)`, `console.error(1); ${tail}`] : [
         `var c = console; c.error(1); ${tail}`, `console.error("text"); ${tail}`, `performance.now = 1; ${tail}`, `var n = performance.now; n(); ${tail}`,
         `function f(x) { if (x > 1) throw Error("a"); return x } var Error = 1; f(1); ${tail}`, `process.on("exit", 1); ${tail}`, `function f() { console.log(1) } f(); ${tail}`,
         `function f(x) { if (x > 1) throw new TypeError("a"); return x } f(1); ${tail}`, `try { console.log(1) } catch { console.log(2) }`,
@@ -278,14 +299,7 @@ for (const option of ['--fresh-node', '--fresh-node-timed']) test(`${option}: th
     ]],
     // Valid, whatever the parser thinks of them
     ['AOT_UNCLASSIFIED', true, [
-      `var eval = 1; ${tail}`, `var n = 010; ${tail}`, `function f(x, x) {} ${tail}`, `<!-- note )\n${tail}`, `${strict}\n--> note )`,
-      `${strict}; function f() { return new (g())() }`, deep(400),
-      // Where a `/` divides, and where it starts a pattern
-      '"use strict"; var x = ({default: 12}).default / 2 / 3;', '"use strict"; var x = function() {} / 2 / 3;',
-      '"use strict"; for (const x of /abc/) {}', '"use strict"; for (const x of /[)]/) {}', '"use strict"; for (const x of /`/) {}',
-      '"use strict"; var x = {} / 2 / 3, y = ({if: 1}).if / (2) / 3;', '"use strict"; var await = 8; var x = await / 2 / (3);',
-      '"use strict"; var x = (({default: 12}).default / 2) / 3;', '"use strict"; for (const x of /let a; let a;/) {}',
-      `function g(x) {} g(010); ${tail}`, `var a = 1; var a = 2; function f() { return new (g())() } ${tail}`,
+      `function f(x, x) {} ${tail}`, `with ({}) {} ${tail}`, `<!-- note )\n${tail}`, `${strict}\n--> note )`, deep(400),
     ]],
     // Wrong, but nothing proves it
     ['AOT_UNCLASSIFIED', false, [
@@ -762,18 +776,31 @@ test('recursive search: backtracking, sparse keys and continue steps match Node'
   }
 });
 
+function searchScript(change) {
+  return `var r={};r.solve=function(){
+    function f(n,a,b){if(n===2)return 1;${change};return f(n+1,a,b)}
+    return f(0,[],[])
+  };console.log(r.solve())`;
+}
+
+test('recursive search: numeric zero and one behave like boolean flags', (t) => {
+  const dir = project(t);
+  for (const change of ['a[n]=1', 'a[n]=b[n]=0', 'a[n]=1;if(!a[n])return 0', 'a[n]=b[n]=0;if(a[n]||b[n])return 0']) {
+    const src = searchScript(change);
+    writeFileSync(join(dir, 'script.js'), src);
+    for (const option of ['--fresh-node', '--fresh-node-timed']) assert.equal(sameAsNode(dir, src, option), '1\n');
+  }
+});
+
 test('recursive search: refuse observable holes, aliases, effects and unsafe keys', (t) => {
   for (const change of [
     'var x=a[0]', 'if(a[0]===false)return 1', 'if(a[0]===0)return 1', 'var x=a.length', 'return a',
     'var z=a', 'return f(n+1,a,a)', 'return f(n+1,b,a)', 'return f(n+1,[],b)',
-    'a[n]=1', 'a[n]=b[n]=0', 'return a[n]=true', 'a[n++]=true', 'a[n-1]=true',
+    'a[n]=2', 'a[n]=b[n]=-1', 'return a[n]=true', 'a[n++]=true', 'a[n-1]=true',
     'a[1.5]=true', 'a[n+65535]=true', 'a[0]=true;console.log(1)',
     'for(var i=0;i<4;i++){i++;a[i]=true}', 'for(var i=0;i<4;i++){}a[i]=true',
   ]) {
-    const src = `var r={};r.solve=function(){
-      function f(n,a,b){if(n===2)return 1;${change};return f(n+1,a,b)}
-      return f(0,[],[])
-    };console.log(r.solve())`;
+    const src = searchScript(change);
     assert.ok(isScript(src), change);
     const dir = folder(t, { 'script.js': src });
     for (const option of ['--fresh-node', '--fresh-node-timed']) {

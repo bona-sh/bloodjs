@@ -1,11 +1,15 @@
 // Render the same report on CI and when inspecting a saved standard run.
 import { readFileSync } from "node:fs";
 
-const { suites, d8, smoke } = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const { suites, d8, smoke, mode, officialScoring, diagnostic, bloodjsFlags } = JSON.parse(readFileSync(process.argv[2], "utf8"));
 const compare = process.env.RUNNER_OS
   ? process.env.RUNNER_OS === "Linux" && process.env.RUNNER_ARCH === "X64"
   : !!d8;
-if (smoke) throw Error("A smoke run cannot provide benchmark timings");
+if (smoke || mode === "smoke") throw Error("A smoke run cannot provide benchmark timings");
+if (mode === "diagnostic" || officialScoring === false || diagnostic?.active ||
+    diagnostic?.flags?.length || bloodjsFlags?.some(f => f === "--jit-explain" || f === "--jit-stats")) {
+  throw Error("Diagnostic runs cannot provide benchmark timings");
+}
 if (compare && d8?.version !== "15.8.62") throw Error("Missing verified d8 results");
 console.log(`## Standard benchmarks: ${compare ? "BloodJS and d8" : "BloodJS only"}\n`);
 console.log("JetStream subsets and local app workloads are reported separately. See the JSON artifact for individual measurements.\n");

@@ -56,6 +56,8 @@ For whole-suite Octane comparisons, use `suites.octane.fullSuiteGeomean` in the 
 
 The runner saves the requested JSON before exiting with status 1 for missing scores, invalid samples, failed processes, timeouts or an empty selection. Individual rows retain error messages, timing samples and any requested JIT diagnostics. Use `--smoke` for correctness checks and run without diagnostics for timing.
 
+`overall.official99GeomeanSpeedPercent` requires all 99 paired results from a scoring run. A win means strictly above 100%. `scorecards` also reports coverage for first iterations, estimated cold starts, peak resident memory and variation across passes. The cold start estimate includes process startup through the first iteration where available. Kraken measures a single run per process, and Octane subtracts its timed suite run from process wall time. Diagnostic runs retain measurements for investigation and leave official scores and `fullSuiteGeomean` empty.
+
 ### Options
 
 - `--suite octane|sunspider|ares6|kraken|jetstream-js|web-tooling|react-apps|all` — suite(s) to run (comma-separated supported; default `all`)
@@ -64,7 +66,9 @@ The runner saves the requested JSON before exiting with status 1 for missing sco
 - `--d8 <path>` — standalone `d8` binary path (default `$D8`, or auto-installed via `benchmarks/install-d8.sh` on Linux x86-64)
 - `--no-d8` — run BloodJS without `d8` comparison
 - `--smoke` — fast correctness smoke gate (`--no-d8`, 0 warmups, 1 iteration/pass, exits non-zero if any workload fails)
-- `--passes <N>` — fresh-process passes for Kraken 1.1 (default `3`)
+- `--canary` — select nine canaries and five regression checks across the seven groups; can be combined with `--suite` or `--filter`
+- `--strict-scoring` — reject smoke and JIT diagnostic flags before running workloads
+- `--passes <N>` — fresh-process passes for each workload (default `3` for Kraken and `1` elsewhere)
 - `--warmups <N>` — override warmup iterations for SunSpider / ARES-6 / JetStream-JS / Web Tooling / React Apps
 - `--iterations <N>` — override measured iterations for SunSpider / ARES-6 / JetStream-JS / Web Tooling / React Apps
 - `--timeout <ms>` — per-process timeout in milliseconds (default `180000`)

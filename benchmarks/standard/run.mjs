@@ -71,7 +71,7 @@ const EXPECTED_SUITE_COUNTS = {
 
 const TOTAL_EXPECTED_WORKLOADS = Object.values(EXPECTED_SUITE_COUNTS).reduce((a, b) => a + b, 0);
 
-// Council's 9 weakest Canary Set + 5 Regression Guards (14 workloads spanning all 7 suites).
+// Nine canaries and five regression checks across all seven groups.
 const CANARY_PRESET = [
   { suite: "web-tooling", name: "prettier", role: "canary" },
   { suite: "jetstream-js", name: "typescript-lib", role: "canary" },
@@ -98,14 +98,12 @@ const CANARY_BY_KEY = new Map(CANARY_PRESET.map((entry) => [`${entry.suite}:${en
 function parseArgs(argv) {
   const opts = {
     suites: ["all"],
-    suitesExplicit: false,
     canary: false,
     bloodjs: resolve(root, "bloodjs"),
     d8: process.env.D8 || null,
     noD8: false,
     filter: null,
     passes: null,
-    passesExplicit: false,
     warmups: null,
     iterations: null,
     timeoutMs: 180_000,
@@ -120,7 +118,6 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "--suite" && argv[i + 1]) {
       opts.suites = argv[++i].split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
-      opts.suitesExplicit = true;
     } else if (arg === "--canary") {
       opts.canary = true;
     } else if (arg === "--bloodjs" && argv[i + 1]) {
@@ -137,7 +134,6 @@ function parseArgs(argv) {
       opts.filter = argv[++i].toLowerCase();
     } else if (arg === "--passes" && argv[i + 1]) {
       opts.passes = Number(argv[++i]);
-      opts.passesExplicit = true;
     } else if (arg === "--warmups" && argv[i + 1]) {
       opts.warmups = Number(argv[++i]);
     } else if (arg === "--iterations" && argv[i + 1]) {
@@ -354,6 +350,9 @@ function resolveD8(opts) {
     return { path: null, version: null };
   }
   const version = execFileSync(d8Path, ["-e", "print(version())"], { encoding: "utf8" }).trim();
+  if (opts.officialScoring && version !== "15.8.62") {
+    throw new Error(`Expected standalone d8 15.8.62 for scoring, got ${version || "no version"}`);
+  }
   return { path: d8Path, version };
 }
 
@@ -465,14 +464,15 @@ function runEngine(bin, args, scriptPath, timeoutMs, rssTool = null, workDir = n
 function median(values) {
   const s = [...values].sort((a, b) => a - b);
   const mid = Math.floor(s.length / 2);
-  return s.length % 2 === 1 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+  return s.length % 2 === 1 ? s[mid] : s[mid - 1] + (s[mid] - s[mid - 1]) / 2;
 }
 
+const positive = (n) => Number.isFinite(n) && n > 0;
+
 function geomean(values) {
-  const valid = values.filter((v) => Number.isFinite(v) && v > 0);
-  if (!valid.length) return null;
-  const sumLog = valid.reduce((acc, v) => acc + Math.log(v), 0);
-  return Math.exp(sumLog / valid.length);
+  if (!values.length || !values.every(positive)) return null;
+  const sumLog = values.reduce((acc, v) => acc + Math.log(v), 0);
+  return Math.exp(sumLog / values.length);
 }
 
 function computeStats(values) {
@@ -509,9 +509,11 @@ function fmtRatioX(r) {
 }
 
 function parseNumericLine(lines, prefix) {
-  const line = lines.find((l) => l.startsWith(prefix));
-  if (!line) return null;
-  const v = Number(line.slice(prefix.length).trim());
+  const matches = lines.filter((l) => l.startsWith(prefix));
+  if (matches.length !== 1) return null;
+  const raw = matches[0].slice(prefix.length).trim();
+  if (!raw) return null;
+  const v = Number(raw);
   return Number.isFinite(v) && v >= 0 ? v : null;
 }
 
@@ -561,14 +563,15 @@ function measureIterations(suite, name, warmups, iterations, scriptPath, engines
       }
       const lines = out.stdout.split("\n");
       const error = lines.find((l) => l.startsWith("JS_ERROR "));
-      const times = lines.find((l) => l.startsWith("JS_TIMES "));
-      if (error || !times) {
-        row[`${eng.id}Error`] = error?.slice("JS_ERROR ".length) || "missing JS_TIMES output";
+      const times = lines.filter((l) => l.startsWith("JS_TIMES "));
+      if (error || times.length !== 1) {
+        row[`${eng.id}Error`] = error?.slice("JS_ERROR ".length) ||
+          (times.length > 1 ? "duplicate JS_TIMES output" : "missing JS_TIMES output");
         break;
       }
       let samples;
       try {
-        samples = JSON.parse(times.slice("JS_TIMES ".length));
+        samples = JSON.parse(times[0].slice("JS_TIMES ".length));
       } catch {
         row[`${eng.id}Error`] = "malformed JS_TIMES output";
         break;
@@ -589,14 +592,10 @@ function measureIterations(suite, name, warmups, iterations, scriptPath, engines
       }
       lastSamples = samples;
       passMedians.push(median(samples));
-      const firstMs = parseNumericLine(lines, "JS_FIRST_MS ") ?? samples[0];
+      const firstMs = parseNumericLine(lines, "JS_FIRST_MS ");
       if (Number.isFinite(firstMs) && firstMs > 0) passFirstIters.push(firstMs);
       const afterFirstMs = parseNumericLine(lines, "JS_AFTER_FIRST_MS ");
-      let coldStartMs = out.wallMs;
-      if (afterFirstMs != null) {
-        if (out.wallMs > afterFirstMs) coldStartMs = out.wallMs - afterFirstMs;
-        else if (Number.isFinite(firstMs) && firstMs > 0) coldStartMs = firstMs;
-      }
+      const coldStartMs = afterFirstMs != null ? out.wallMs - afterFirstMs : null;
       if (Number.isFinite(coldStartMs) && coldStartMs > 0) passColdStarts.push(coldStartMs);
       if (Number.isFinite(out.peakRssBytes) && out.peakRssBytes > 0) passRss.push(out.peakRssBytes);
       if (Number.isFinite(out.wallMs) && out.wallMs > 0) passWall.push(out.wallMs);
@@ -609,9 +608,9 @@ function measureIterations(suite, name, warmups, iterations, scriptPath, engines
     if (!row[`${eng.id}Error`] && passMedians.length === passes) {
       row[eng.id] = median(passMedians);
       if (passes > 1) row[`${eng.id}PassVariance`] = computeStats(passMedians);
-      if (passFirstIters.length) row[`${eng.id}FirstIter`] = median(passFirstIters);
-      if (passColdStarts.length) row[`${eng.id}ColdStart`] = median(passColdStarts);
-      if (passRss.length) row[`${eng.id}PeakRssBytes`] = median(passRss);
+      if (passFirstIters.length === passes) row[`${eng.id}FirstIter`] = median(passFirstIters);
+      if (passColdStarts.length === passes) row[`${eng.id}ColdStart`] = median(passColdStarts);
+      if (passRss.length === passes) row[`${eng.id}PeakRssBytes`] = median(passRss);
       if (passWall.length) row[`${eng.id}WallMs`] = median(passWall);
     }
   }
@@ -633,11 +632,16 @@ function reportSuite(key, title, engines, suite, opts = null) {
   const { results, higherIsBetter, total } = suite;
   const hasD8 = engines.some((e) => e.id === "d8");
   const digits = higherIsBetter ? 0 : 2;
-  const speed = (ratio) => ratio > 0 ? (higherIsBetter ? 100 * ratio : 100 / ratio) : null;
+  const speed = (ratio) => {
+    if (!positive(ratio)) return null;
+    const percent = higherIsBetter ? 100 * ratio : 100 / ratio;
+    return positive(percent) ? percent : null;
+  };
   for (const row of results) {
-    row.ratio = hasD8 && !row.bloodjsError && !row.d8Error && row.bloodjs > 0 && row.d8 > 0
+    row.ratio = hasD8 && !row.bloodjsError && !row.d8Error && positive(row.bloodjs) && positive(row.d8)
       ? row.bloodjs / row.d8 : null;
     row.speedPercent = speed(row.ratio);
+    if (row.speedPercent == null) row.ratio = null;
     row.firstIterSpeedPercent = hasD8 && !row.bloodjsError && !row.d8Error && row.bloodjsFirstIter > 0 && row.d8FirstIter > 0
       ? (100 * row.d8FirstIter) / row.bloodjsFirstIter : null;
     row.coldStartSpeedPercent = hasD8 && !row.bloodjsError && !row.d8Error && row.bloodjsColdStart > 0 && row.d8ColdStart > 0
@@ -645,7 +649,7 @@ function reportSuite(key, title, engines, suite, opts = null) {
     row.peakRssRatio = hasD8 && !row.bloodjsError && !row.d8Error && row.bloodjsPeakRssBytes > 0 && row.d8PeakRssBytes > 0
       ? row.bloodjsPeakRssBytes / row.d8PeakRssBytes : null;
   }
-  const complete = results.filter((r) => hasD8 ? r.ratio != null : !r.bloodjsError && r.bloodjs > 0);
+  const complete = results.filter((r) => hasD8 ? r.ratio != null : !r.bloodjsError && positive(r.bloodjs));
   const ratio = geomean(complete.map((r) => r.ratio));
   const mean = {
     count: complete.length,
@@ -915,7 +919,7 @@ __log("OCTANE_RUN_MS " + (__oct_now() - __oct_t0));
           }
         }
         const runMs = parseNumericLine(lines, "OCTANE_RUN_MS ");
-        const coldMs = runMs != null && out.wallMs > runMs ? out.wallMs - runMs : out.wallMs;
+        const coldMs = runMs != null ? out.wallMs - runMs : null;
         if (Number.isFinite(coldMs) && coldMs > 0) coldStarts.push(coldMs);
         if (Number.isFinite(out.peakRssBytes) && out.peakRssBytes > 0) peakRss.push(out.peakRssBytes);
         if (Number.isFinite(out.wallMs) && out.wallMs > 0) walls.push(out.wallMs);
@@ -926,8 +930,8 @@ __log("OCTANE_RUN_MS " + (__oct_now() - __oct_t0));
         scoreSamples,
         errors,
         stderr: lastStderr,
-        coldStart: coldStarts.length ? median(coldStarts) : null,
-        peakRssBytes: peakRss.length ? median(peakRss) : null,
+        coldStart: coldStarts.length === passes ? median(coldStarts) : null,
+        peakRssBytes: peakRss.length === passes ? median(peakRss) : null,
         wallMs: walls.length ? median(walls) : null,
       };
     }
@@ -1766,12 +1770,12 @@ function runKraken(opts, engines, workDir, rssTool) {
           entry[`${eng.id}Error`] = out.error;
           continue;
         }
-        const line = out.stdout.split("\n").find((l) => l.startsWith("KRAKEN_MS "));
-        if (!line) {
-          entry[`${eng.id}Error`] = "missing KRAKEN_MS output";
+        const lines = out.stdout.split("\n").filter((l) => l.startsWith("KRAKEN_MS "));
+        if (lines.length !== 1) {
+          entry[`${eng.id}Error`] = lines.length ? "duplicate KRAKEN_MS output" : "missing KRAKEN_MS output";
           continue;
         }
-        const value = Number(line.slice("KRAKEN_MS ".length));
+        const value = Number(lines[0].slice("KRAKEN_MS ".length));
         if (Number.isFinite(value) && value > 0) {
           entry[eng.id].push(value);
           if (Number.isFinite(out.wallMs) && out.wallMs > 0) entry[`${eng.id}Wall`].push(out.wallMs);
@@ -1803,8 +1807,8 @@ function runKraken(opts, engines, workDir, rssTool) {
       d8FirstIter: dVal,
       bloodjsColdStart: bOk && e.bloodjsWall.length ? median(e.bloodjsWall) : null,
       d8ColdStart: dOk && e.d8Wall.length ? median(e.d8Wall) : null,
-      bloodjsPeakRssBytes: bOk && e.bloodjsRss.length ? median(e.bloodjsRss) : null,
-      d8PeakRssBytes: dOk && e.d8Rss.length ? median(e.d8Rss) : null,
+      bloodjsPeakRssBytes: bOk && e.bloodjsRss.length === passes ? median(e.bloodjsRss) : null,
+      d8PeakRssBytes: dOk && e.d8Rss.length === passes ? median(e.d8Rss) : null,
       bloodjsWallMs: bOk && e.bloodjsWall.length ? median(e.bloodjsWall) : null,
       d8WallMs: dOk && e.d8Wall.length ? median(e.d8Wall) : null,
       ...(passes > 1 && bOk ? { bloodjsPassVariance: computeStats(e.bloodjs) } : {}),
@@ -2372,19 +2376,19 @@ function buildOverallAndScorecards(summary, opts, engines) {
   }
 
   const totalWorkloads = allRows.length;
-  const bloodjsPassed = allRows.filter((x) => !x.row.bloodjsError && x.row.bloodjs > 0).length;
-  const d8Passed = hasD8 ? allRows.filter((x) => !x.row.d8Error && x.row.d8 > 0).length : null;
-  const paired = allRows.filter((x) =>
-    hasD8
-      ? x.row.speedPercent != null && Number.isFinite(x.row.speedPercent) && x.row.speedPercent > 0
-      : !x.row.bloodjsError && x.row.bloodjs > 0,
-  );
+  const passed = (row, id) => !row[`${id}Error`] && positive(row[id]);
+  const complete = (row) => passed(row, "bloodjs") && (!hasD8 || (passed(row, "d8") && positive(row.speedPercent)));
+  const bloodjsPassed = allRows.filter((x) => passed(x.row, "bloodjs")).length;
+  const d8Passed = hasD8 ? allRows.filter((x) => passed(x.row, "d8")).length : null;
+  const paired = allRows.filter((x) => complete(x.row));
 
   const overallSpeedPercent = hasD8 ? geomean(paired.map((x) => x.row.speedPercent)) : null;
   const isFull99 =
+    opts.officialScoring && hasD8 &&
     !opts.canary &&
     !opts.filter &&
     ALL_SUITE_KEYS.every((k) => summary.suites[k]?.results.length === EXPECTED_SUITE_COUNTS[k]) &&
+    suiteEntries.every(([, suite]) => new Set(suite.results.map(r => r.name)).size === suite.results.length) &&
     totalWorkloads === TOTAL_EXPECTED_WORKLOADS &&
     paired.length === TOTAL_EXPECTED_WORKLOADS;
 
@@ -2405,26 +2409,24 @@ function buildOverallAndScorecards(summary, opts, engines) {
   const minWorkload = sortedBySpeed.length ? toSpeedItem(sortedBySpeed[0]) : null;
   const below80 = sortedBySpeed.filter((x) => x.row.speedPercent < 80).map(toSpeedItem);
   const below66_7 = sortedBySpeed.filter((x) => x.row.speedPercent < (200 / 3)).map(toSpeedItem);
-  const wins = hasD8 ? paired.filter((x) => x.row.speedPercent >= 100).length : null;
+  const wins = hasD8 ? paired.filter((x) => x.row.speedPercent > 100).length : null;
   const ge80 = hasD8 ? paired.filter((x) => x.row.speedPercent >= 80).length : null;
 
   const perSuite = {};
   for (const [suiteKey, suite] of suiteEntries) {
     const sRows = suite.results;
-    const sPaired = sRows.filter((r) =>
-      hasD8 ? r.speedPercent != null && r.speedPercent > 0 : !r.bloodjsError && r.bloodjs > 0,
-    );
+    const sPaired = sRows.filter(complete);
     const sSorted = hasD8 ? [...sPaired].sort((a, b) => a.speedPercent - b.speedPercent) : [];
     perSuite[suiteKey] = {
       expected: EXPECTED_SUITE_COUNTS[suiteKey] ?? sRows.length,
       selected: sRows.length,
       complete: sPaired.length,
-      bloodjsPassed: sRows.filter((r) => !r.bloodjsError && r.bloodjs > 0).length,
-      d8Passed: hasD8 ? sRows.filter((r) => !r.d8Error && r.d8 > 0).length : null,
+      bloodjsPassed: sRows.filter((r) => passed(r, "bloodjs")).length,
+      d8Passed: hasD8 ? sRows.filter((r) => passed(r, "d8")).length : null,
       geomeanSpeedPercent: hasD8 ? suite.geomean.speedPercent : null,
       minSpeedPercent: sSorted.length ? sSorted[0].speedPercent : null,
       minWorkload: sSorted.length ? sSorted[0].name : null,
-      wins: hasD8 ? sPaired.filter((r) => r.speedPercent >= 100).length : null,
+      wins: hasD8 ? sPaired.filter((r) => r.speedPercent > 100).length : null,
       below80Count: hasD8 ? sPaired.filter((r) => r.speedPercent < 80).length : null,
       below66_7Count: hasD8 ? sPaired.filter((r) => r.speedPercent < (200 / 3)).length : null,
     };
@@ -2434,16 +2436,11 @@ function buildOverallAndScorecards(summary, opts, engines) {
   function buildTimeScorecard(fieldPrefix, speedField) {
     const bKey = `bloodjs${fieldPrefix}`;
     const dKey = `d8${fieldPrefix}`;
-    const valid = allRows.filter((x) =>
-      hasD8
-        ? x.row[bKey] > 0 && x.row[dKey] > 0 && !x.row.bloodjsError && !x.row.d8Error
-        : x.row[bKey] > 0 && !x.row.bloodjsError,
-    );
+    const measured = (r) => complete(r) && positive(r[bKey]) && (!hasD8 || (positive(r[dKey]) && positive(r[speedField])));
+    const valid = paired.filter((x) => measured(x.row));
     const bySuite = {};
     for (const [suiteKey, suite] of suiteEntries) {
-      const sv = suite.results.filter((r) =>
-        hasD8 ? r[bKey] > 0 && r[dKey] > 0 && !r.bloodjsError && !r.d8Error : r[bKey] > 0 && !r.bloodjsError,
-      );
+      const sv = suite.results.filter(measured);
       bySuite[suiteKey] = {
         count: sv.length,
         total: suite.results.length,
@@ -2478,18 +2475,11 @@ function buildOverallAndScorecards(summary, opts, engines) {
   const firstIteration = buildTimeScorecard("FirstIter", "firstIterSpeedPercent");
 
   // Peak RSS scorecard (lower is better).
-  const rssValid = allRows.filter((x) =>
-    hasD8
-      ? x.row.bloodjsPeakRssBytes > 0 && x.row.d8PeakRssBytes > 0 && !x.row.bloodjsError && !x.row.d8Error
-      : x.row.bloodjsPeakRssBytes > 0 && !x.row.bloodjsError,
-  );
+  const measuredRss = (r) => complete(r) && positive(r.bloodjsPeakRssBytes) && (!hasD8 || positive(r.d8PeakRssBytes));
+  const rssValid = paired.filter((x) => measuredRss(x.row));
   const rssPerSuite = {};
   for (const [suiteKey, suite] of suiteEntries) {
-    const sv = suite.results.filter((r) =>
-      hasD8
-        ? r.bloodjsPeakRssBytes > 0 && r.d8PeakRssBytes > 0 && !r.bloodjsError && !r.d8Error
-        : r.bloodjsPeakRssBytes > 0 && !r.bloodjsError,
-    );
+    const sv = suite.results.filter(measuredRss);
     rssPerSuite[suiteKey] = {
       count: sv.length,
       total: suite.results.length,
@@ -2524,7 +2514,7 @@ function buildOverallAndScorecards(summary, opts, engines) {
   };
 
   // Pass variance scorecard (populated whenever any workload ran > 1 fresh-process pass).
-  const multiPassRows = allRows.filter((x) => x.row.bloodjsPassVariance != null);
+  const multiPassRows = paired.filter((x) => x.row.bloodjsPassVariance && (!hasD8 || x.row.d8PassVariance));
   const bloodjsCvs = multiPassRows.map((x) => x.row.bloodjsPassVariance.cvPercent);
   const d8Cvs = hasD8
     ? multiPassRows.filter((x) => x.row.d8PassVariance != null).map((x) => x.row.d8PassVariance.cvPercent)
@@ -2612,7 +2602,7 @@ function buildOverallAndScorecards(summary, opts, engines) {
       : "";
 
   const suiteTableHeaders = hasD8
-    ? ["Suite", "Pass", "Geomean %V8", "Min %V8", "Wins (>=100%)", "<80%", "<66.7%"]
+    ? ["Suite", "Pass", "Geomean %V8", "Min %V8", "Wins (>100%)", "<80%", "<66.7%"]
     : ["Suite", "Pass"];
   const suiteTableRows = suiteEntries.map(([suiteKey]) => {
     const s = perSuite[suiteKey];
@@ -2662,7 +2652,7 @@ function buildOverallAndScorecards(summary, opts, engines) {
 
   if (hasD8 && paired.length > 0) {
     console.log(
-      `\nHeadline: ${overallLabel} geomean = ${fmtSpeed(overallSpeedPercent)} | min = ${minWorkload ? `${fmtSpeed(minWorkload.speedPercent)} (${minWorkload.suite}/${minWorkload.name})` : "-"} | wins >=100%: ${wins}/${paired.length} | >=80%: ${ge80}/${paired.length} | <80%: ${below80.length} | <66.7%: ${below66_7.length}`,
+      `\n${overallLabel}${diagBanner} geomean = ${fmtSpeed(overallSpeedPercent)} | min = ${minWorkload ? `${fmtSpeed(minWorkload.speedPercent)} (${minWorkload.suite}/${minWorkload.name})` : "-"} | wins >100%: ${wins}/${paired.length} | >=80%: ${ge80}/${paired.length} | <80%: ${below80.length} | <66.7%: ${below66_7.length}`,
     );
     if (below66_7.length > 0) {
       console.log(`\nWorkloads < 66.7% of V8 (${below66_7.length}):`);

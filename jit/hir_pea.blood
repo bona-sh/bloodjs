@@ -18,7 +18,7 @@ namespace bloodjs_jit
 //              paths perform ZERO allocation), two-phase cyclic materialization (`a.next = b;
 //              b.next = a`), and exact `DeoptLoc.VirtualObj` snapshots on every `DeoptSite`
 //              so guard exits never force escape on the hot path.
-// - Runtime materialization helpers (`handle_pea_ask`, `materialize_deopt_virtual_objs`) enforce
+// - Runtime materialization helpers (`handle_pea_ask`, `reconstruct_peak_deopt`) enforce
 //   `vm.memory_limit` (`--max-mem`), `vm.memory_used == vm.count_memory()`, `Shape.field_reps`,
 //   exact shared identity, cyclic graphs, and `gc_check == 0`.
 
@@ -26,10 +26,11 @@ pub const PEA_MAX_FIELDS: u64 = 64u64
 pub const HIR_PEA_OFF: u8 = 0u8
 pub const HIR_PEA_NO_ASK: u8 = 1u8
 pub const HIR_PEA_FULL: u8 = 2u8
-pub const PEA_ASK_AREA: u64 = 3700u64 // 56 words [3700..3756], disjoint from ST_OUT[0..3300], ST_POOLS[3776], ST_FAIL[3950]
+pub const PEA_ASK_AREA: u64 = ST_ASK
 pub const PEA_ASK_MAT_OBJ: u64 = 0x5045_4101u64
 pub const PEA_ASK_MAT_ARR: u64 = 0x5045_4102u64
 pub const PEA_ASK_PUT_SLOT: u64 = 0x5045_4103u64
+pub const PEA_ASK_PUT_ELEM: u64 = 0x5045_4104u64
 
 const PEA_NO_VID: u32 = std.u32.MAX
 const PEA_MAX_FIXPOINT_ITERS: u32 = 16u32
@@ -139,6 +140,7 @@ priv struct PeaAllocCand {
 /// Owned, 100% VM-free shape/prototype/template environment shared by live-VM
 /// `optimize_hir_pea` AND off-thread `optimize_hir_pea_snap`.
 pub struct PeaEnv {
+    pub live_in: Map<u32, Vec<[u64; 4]>> = Map.new()
     pub shapes: Vec<HirShapeMetaSnap> = []
     pub proto_chains: Vec<HirProtoChainSnap> = []
     pub arr_templates: Vec<HirArrTplSnap> = []
@@ -165,7 +167,7 @@ priv fn PeaEnv.shape_key_count(env: PeaEnv, shape_id: u32) -> u64 {
 
 priv fn PeaEnv.shape_find_slot(env: PeaEnv, shape_id: u32, key_id: u32) -> Option<u32> {
     let idx: u64 = env.find_shape_idx(shape_id)
-    if idx == std.u64.MAX { return .None }
+    if idx == std.u64.MAX || !env.shapes[idx].clean { return .None }
     let keys: view Vec<u32> = env.shapes[idx].keys
     for k in 0u64..keys.len() {
         if keys[k] == key_id { return .Some(k.to_u32()) }
@@ -206,7 +208,8 @@ priv fn PeaEnv.find_transition(env: PeaEnv, shape_id: u32, key_id: u32) -> u32 {
     for tr in env.shapes[idx].transitions {
         if tr.0 == key_id {
             let ns: u32 = tr.1
-            if env.shape_is_clean(ns) && env.shape_key_count(ns) == want_len {
+            if env.shape_is_clean(ns) && env.shape_key_count(ns) == want_len
+                && env.shape_key_at(ns, want_len - 1u64) == key_id {
                 return ns
             }
             return bloodjs.NO_PID
@@ -232,6 +235,11 @@ priv fn PeaEnv.find_ret_reg(env: PeaEnv, pid: u32, ret_pc: u32) -> Option<u16> {
 pub fn PeaEnv.from_peak_snap(inp: HirCompileInput) -> PeaEnv {
     let ret_regs: Vec<(u32, u32, u16)> = []
     let p_pid: u32 = inp.proto.pid.to_u32()
+    let live_in: Map<u32, Vec<[u64; 4]>> = Map.new()
+    live_in.insert(p_pid, snapshot_liveness(inp.proto))
+    for p in inp.callees {
+        live_in.insert(p.pid.to_u32(), snapshot_liveness(p))
+    }
     for pc in 0u64..inp.proto.code.len() {
         let ins: u64 = inp.proto.code[pc]
         if bloodjs.dec_op(ins) == bloodjs.OP_RET {
@@ -244,6 +252,7 @@ pub fn PeaEnv.from_peak_snap(inp: HirCompileInput) -> PeaEnv {
         bloodjs.VAL_TDZ
     }
     PeaEnv {
+        live_in: move live_in,
         shapes: inp.peak.shape_metas.clone(),
         proto_chains: inp.peak.proto_chains.clone(),
         arr_templates: inp.peak.arr_templates.clone(),
@@ -261,7 +270,7 @@ pub fn pea_snapshot_proto_chain(vm: bloodjs.Vm, proto_oid: u32) -> HirProtoChain
         let oi: u64 = cur.to_u64()
         if oi >= vm.objects.len() || !vm.objects[oi].alive { clean = false; break }
         let o: bloodjs.JsObject = vm.objects[oi]
-        if o.kind == bloodjs.OBJ_PROXY || o.kind >= bloodjs.OBJ_HOST { clean = false; break }
+        if !peak_plain_proto(o.kind) || cur == vm.global_this_oid { clean = false; break }
         if o.shape_id.to_u64() >= vm.shapes.len() { clean = false; break }
         for k in vm.shapes[o.shape_id.to_u64()].keys {
             if !blocked.contains(k) { blocked.push(k) }
@@ -270,18 +279,18 @@ pub fn pea_snapshot_proto_chain(vm: bloodjs.Vm, proto_oid: u32) -> HirProtoChain
         hops += 1u32
     }
     if hops >= 16u32 { clean = false }
-    if clean && vm.lib_protos.len() > 7u64 {
-        let op: u32 = vm.lib_protos[7u64]
-        if op != bloodjs.NO_PID && op.to_u64() < vm.objects.len() && vm.objects[op.to_u64()].alive {
+    let op = vm.jit_root()
+    if clean && op != bloodjs.NO_PID {
+        if op.to_u64() < vm.objects.len() && vm.objects[op.to_u64()].alive {
             let oo: bloodjs.JsObject = vm.objects[op.to_u64()]
-            if oo.kind == bloodjs.OBJ_PROXY || oo.kind >= bloodjs.OBJ_HOST || oo.shape_id.to_u64() >= vm.shapes.len() {
+            if !peak_plain_proto(oo.kind) || oo.shape_id.to_u64() >= vm.shapes.len() {
                 clean = false
             } else {
                 for k in vm.shapes[oo.shape_id.to_u64()].keys {
                     if !blocked.contains(k) { blocked.push(k) }
                 }
             }
-        }
+        } else { clean = false }
     }
     HirProtoChainSnap { proto_oid, blocked_keys: move blocked, clean }
 }
@@ -308,8 +317,11 @@ pub fn pea_snapshot_shape_closure(vm: bloodjs.Vm, seed_shapes: [u32], max_shapes
         if clean && sh.keys.len() < PEA_MAX_FIELDS {
             for tr in sh.transitions {
                 let ns: u32 = tr.next_shape
+                if tr.key_id.to_u64() >= vm.strings.len() || !vm.str_meta[tr.key_id.to_u64()].alive
+                    || vm.jit_private_name(tr.key_id) || vm.strings[tr.key_id.to_u64()] == "__proto__" { continue }
                 if ns.to_u64() < vm.shapes.len() && pea_shape_is_clean(vm, ns)
-                    && vm.shapes[ns.to_u64()].keys.len() == sh.keys.len() + 1u64 {
+                    && vm.shapes[ns.to_u64()].keys.len() == sh.keys.len() + 1u64
+                    && vm.shapes[ns.to_u64()].keys[sh.keys.len()] == tr.key_id {
                     trans.push((tr.key_id, ns))
                     if !seen.contains(ns) && seen.len() < max_shapes {
                         seen.push(ns)
@@ -331,7 +343,7 @@ pub fn pea_snapshot_shape_closure(vm: bloodjs.Vm, seed_shapes: [u32], max_shapes
 
 priv fn pea_shape_is_clean(vm: bloodjs.Vm, shape_id: u32) -> bool {
     let si: u64 = shape_id.to_u64()
-    if si >= vm.shapes.len() { return false }
+    if !vm.feedback_shape_is_live(shape_id) { return false }
     let sh: view bloodjs.Shape = vm.shapes[si]
     !sh.has_acc && !sh.marked && sh.level == bloodjs.OPEN && sh.owner == bloodjs.NO_PID
 }
@@ -339,7 +351,8 @@ priv fn pea_shape_is_clean(vm: bloodjs.Vm, shape_id: u32) -> bool {
 /// True iff adding property `key_id` onto an object inheriting from `proto_oid` cannot invoke
 /// a prototype setter or hit a non-writable inherited property (also checking `Object.prototype`).
 priv fn pea_proto_chain_clean_for_add(vm: bloodjs.Vm, proto_oid: u32, key_id: u32) -> bool {
-    if key_id == 0u32 || key_id == bloodjs.NO_PID { return false }
+    if key_id == 0u32 || key_id.to_u64() >= vm.strings.len() || !vm.str_meta[key_id.to_u64()].alive
+        || vm.jit_private_name(key_id) || vm.strings[key_id.to_u64()] == "__proto__" { return false }
     let cur: u32 = proto_oid
     let hops: u32 = 0u32
     while cur != bloodjs.NO_PID && hops < 16u32 {
@@ -353,14 +366,13 @@ priv fn pea_proto_chain_clean_for_add(vm: bloodjs.Vm, proto_oid: u32, key_id: u3
         hops += 1u32
     }
     if hops >= 16u32 { return false }
-    if vm.lib_protos.len() > 7u64 {
-        let op: u32 = vm.lib_protos[7u64]
-        if op != bloodjs.NO_PID && op.to_u64() < vm.objects.len() && vm.objects[op.to_u64()].alive {
-            let oo: bloodjs.JsObject = vm.objects[op.to_u64()]
-            if oo.kind == bloodjs.OBJ_PROXY || oo.kind >= bloodjs.OBJ_HOST { return false }
-            if oo.shape_id.to_u64() >= vm.shapes.len() { return false }
-            if vm.shape_find_slot(oo.shape_id, key_id).is_some() { return false }
-        }
+    let op = vm.jit_root()
+    if op != bloodjs.NO_PID {
+        if op.to_u64() >= vm.objects.len() || !vm.objects[op.to_u64()].alive { return false }
+        let oo: bloodjs.JsObject = vm.objects[op.to_u64()]
+        if oo.kind == bloodjs.OBJ_PROXY || oo.kind >= bloodjs.OBJ_HOST { return false }
+        if oo.shape_id.to_u64() >= vm.shapes.len() { return false }
+        if vm.shape_find_slot(oo.shape_id, key_id).is_some() { return false }
     }
     true
 }
@@ -379,7 +391,9 @@ priv fn pea_find_or_add_transition(mut vm: bloodjs.Vm, shape_id: u32, key_id: u3
             return bloodjs.NO_PID
         }
     }
-    if vm.memory_limit > 0u64 && !vm.has_room(128u64) { return bloodjs.NO_PID }
+    // Optional compilation cannot collect while holding shape and closure
+    // identities. Allow for both a full key row and its lookup entries.
+    if vm.gc_stress || !vm.has_room(48u64 + PEA_MAX_FIELDS * 52u64) { return bloodjs.NO_PID }
     let res: Result<u32, bloodjs.JsError> = try vm.shape_transition_checked(shape_id, key_id)
     let .Ok(ns) = res else { return bloodjs.NO_PID }
     if pea_shape_is_clean(vm, ns) && vm.shapes[ns.to_u64()].keys.len() == vm.shapes[si].keys.len() + 1u64 {
@@ -545,7 +559,12 @@ priv fn PeaEnv.from_vm(mut vm: bloodjs.Vm, f: HirFunc) -> PeaEnv {
     }
     let shapes: Vec<HirShapeMetaSnap> = pea_snapshot_shape_closure(vm, seed_shapes.view_of(), 512u64)
     let typeof_obj_val: u64 = vm.jit_typeof(bloodjs.VAL_NULL)
+    let live_in: Map<u32, Vec<[u64; 4]>> = Map.new()
+    for fs in f.deopt.frame_states {
+        if !live_in.contains(fs.proto_id) { live_in.insert(fs.proto_id, deopt_liveness(vm, fs.proto_id)) }
+    }
     PeaEnv {
+        live_in: move live_in,
         shapes: move shapes,
         proto_chains: move proto_chains,
         arr_templates: move arr_templates,
@@ -849,6 +868,11 @@ priv fn run_pea_phase1(f: HirFunc, env: PeaEnv, skip_nodes: [bool] = []) -> PeaA
     let (cands, node_to_vid) = discover_pea_candidates(f, env, rpo.view_of(), skip_nodes)
 
     let nb: u64 = f.blks.len()
+    // Bound the dense per-block state and recursive descriptor walks. A
+    // large function with a few candidates is still eligible.
+    if cands.len() > 256u64 || nb * cands.len() > 32768u64 {
+        cands.clear()
+    }
     let nv: u64 = cands.len()
     let nn: u64 = f.nodes.len()
 
@@ -1160,7 +1184,8 @@ priv fn run_pea_phase1(f: HirFunc, env: PeaEnv, skip_nodes: [bool] = []) -> PeaA
                     .LoadField => {
                         let vid: u32 = pea_abs_virtual_vid(val_abs.view_of(), cur.view_of(), n.a)
                         if vid != PEA_NO_VID && cur[vid.to_u64()].kind == VO_KIND_OBJ {
-                            let slot_opt: Option<u64> = if n.imm >= 0i64 && n.imm.to_u64() < cur[vid.to_u64()].fields.len() {
+                            let slot_opt: Option<u64> = if n.imm >= 0i64 && n.imm.to_u64() < cur[vid.to_u64()].fields.len()
+                                && env.shape_find_slot(cur[vid.to_u64()].shape_id, n.aux) == .Some(n.imm.to_u32()) {
                                 .Some(n.imm.to_u64())
                             } else if n.imm < 0i64 && n.aux != 0u32 {
                                 match env.shape_find_slot(cur[vid.to_u64()].shape_id, n.aux) {
@@ -1187,7 +1212,8 @@ priv fn run_pea_phase1(f: HirFunc, env: PeaEnv, skip_nodes: [bool] = []) -> PeaA
                         if vid != PEA_NO_VID && cur[vid.to_u64()].kind == VO_KIND_OBJ {
                             let val_a: PeaVal = pea_abs_lookup(val_abs.view_of(), n.b)
                             let did_store: bool = false
-                            if n.imm >= 0i64 && n.imm.to_u64() < cur[vid.to_u64()].fields.len() {
+                            if n.imm >= 0i64 && n.imm.to_u64() < cur[vid.to_u64()].fields.len()
+                                && env.shape_find_slot(cur[vid.to_u64()].shape_id, n.aux) == .Some(n.imm.to_u32()) {
                                 cur[vid.to_u64()].fields[n.imm.to_u64()] = val_a
                                 did_store = true
                             } else if (n.imm < 0i64 || n.imm.to_u64() == cur[vid.to_u64()].fields.len()) && n.aux != 0u32 {
@@ -1291,7 +1317,7 @@ priv fn run_pea_phase1(f: HirFunc, env: PeaEnv, skip_nodes: [bool] = []) -> PeaA
                         val_abs[nu] = .Node { id: nid }
                     },
                     .StrictEq => {
-                        if n.aux == HIR_TEST_IS_NULLISH {
+                        if n.aux == HIR_TEST_IS_NULLISH || n.aux == HIR_TEST_LOOSE_NULLISH {
                             let vid: u32 = pea_abs_virtual_vid(val_abs.view_of(), cur.view_of(), n.a)
                             if vid != PEA_NO_VID {
                                 val_abs[nu] = .ConstBool { val: false }
@@ -1474,19 +1500,8 @@ priv fn run_pea_phase1(f: HirFunc, env: PeaEnv, skip_nodes: [bool] = []) -> PeaA
     } else { false }
 
     if !converged {
-        // Soundness fallback: mark all candidates escaped if fixed-point hit cap.
-        for bi in 0u64..nb {
-            for vi in 0u64..nv {
-                if in_objs[bi][vi].status == PEA_ST_VIRTUAL {
-                    in_objs[bi][vi].status = PEA_ST_ESCAPED
-                    in_objs[bi][vi].fields.clear()
-                }
-                if out_objs[bi][vi].status == PEA_ST_VIRTUAL {
-                    out_objs[bi][vi].status = PEA_ST_ESCAPED
-                    out_objs[bi][vi].fields.clear()
-                }
-            }
-        }
+        // No edge or field fact from a partial iteration is safe to rewrite.
+        cands.clear()
     }
 
     // Compute exact per-candidate reachable-path escape bitset over the converged CFG
@@ -1551,7 +1566,7 @@ priv fn run_pea_phase1(f: HirFunc, env: PeaEnv, skip_nodes: [bool] = []) -> PeaA
 
     // Mark a candidate useful if it stays Virtual on ANY reachable Return or never escapes,
     // or participates in a FieldPhi (skipping trivial unconditionally-escaping factory wrappers).
-    for vi in 0u64..nv {
+    for vi in 0u64..cands.len() {
         if vid_useful[vi] { continue }
         let any_escaped: bool = vid_escapes[vi]
         let any_virtual_ret: bool = false
@@ -1864,6 +1879,15 @@ priv fn PeaRewriteCtx.make_return_deopt_site(
     let _ = c
     if env.find_ret_reg(f.proto_id, ret_pc) is .Some(ra) {
         if ra < f.max_regs.to_u16() {
+            let recv = DEOPT_NONE
+            let closure = DEOPT_NONE
+            for i in 0u64..f.nodes.len() {
+                let entry = f.nodes[i]
+                if entry.blk != 0u32 { continue }
+                if entry.op == .This { recv = i.to_u32() }
+                if entry.op == .Closure { closure = i.to_u32() }
+            }
+            if recv == DEOPT_NONE || closure == DEOPT_NONE { return fallback_deopt_id }
             let rloc: DeoptLoc = .HirVal { val: ret_val, rep: DEOPT_REP_TAGGED }
             let slots: [FrameSlot; 1] = [FrameSlot { reg: ra, loc: rloc }]
             let fs: u32 = f.deopt.add_frame_state(
@@ -1874,8 +1898,8 @@ priv fn PeaRewriteCtx.make_return_deopt_site(
                 false,
                 FS_FLAG_NONE,
                 f.max_regs.to_u16(),
-                .Undefined,
-                .Undefined,
+                .HirVal { val: recv, rep: DEOPT_REP_TAGGED },
+                .HirVal { val: closure, rep: DEOPT_REP_TAGGED },
                 slots,
             )
             return f.deopt.add_site(fs, DEOPT_REASON_ALLOC, ret_pc, DEOPT_NONE)
@@ -1894,6 +1918,18 @@ priv fn pea_push_node(mut f: HirFunc, blk: u32, node: HirNode, mut out_ins: Vec<
     id
 }
 
+/// A virtual array's length can be folded before a dynamic index forces
+/// materialization. Check the resulting array itself before using its data.
+priv fn pea_check_materialized_index(mut f: HirFunc, blk: u32, n: HirNode, mut out_ins: Vec<u32>) -> u32 {
+    if hir_checked_element(f, n) { return n.b }
+    let len = hir_node(.LoadArrayLen, .Int32, .Int32)
+    len.a = n.a; len.bc_pc = n.bc_pc; len.deopt_id = n.deopt_id
+    let check = hir_node(.CheckBounds, .Int32, .Int32)
+    check.a = n.b; check.bc_pc = n.bc_pc; check.deopt_id = n.deopt_id
+    check.b = pea_push_node(mut f, blk, len, mut out_ins)
+    pea_push_node(mut f, blk, check, mut out_ins)
+}
+
 /// Box `v` to `Rep.Tagged` inside `out_ins` if not already `.Tagged`.
 priv fn pea_box_into(mut f: HirFunc, blk: u32, v: u32, bc_pc: u32, mut out_ins: Vec<u32>) -> u32 {
     if v == HIR_NONE { return HIR_NONE }
@@ -1905,7 +1941,7 @@ priv fn pea_box_into(mut f: HirFunc, blk: u32, v: u32, bc_pc: u32, mut out_ins: 
                 let cn: HirNode = hir_node(.ConstTagged, .Tagged, .Int32)
                 cn.imm = bloodjs.val_int(n.imm.to_i32()).to_i64()
                 cn.bc_pc = bc_pc
-                return f.emit(0u32, cn)
+                return pea_push_node(mut f, blk, cn, mut out_ins)
             }
             let b: HirNode = hir_node(.BoxInt32, .Tagged, .Int32)
             b.a = v; b.bc_pc = bc_pc
@@ -1921,7 +1957,7 @@ priv fn pea_box_into(mut f: HirFunc, blk: u32, v: u32, bc_pc: u32, mut out_ins: 
                 let cn: HirNode = hir_node(.ConstTagged, .Tagged, .Float64)
                 cn.imm = bloodjs.val_f64(std.f64.from_bits(n.imm.to_u64())).to_i64()
                 cn.bc_pc = bc_pc
-                return f.emit(0u32, cn)
+                return pea_push_node(mut f, blk, cn, mut out_ins)
             }
             let b: HirNode = hir_node(.BoxFloat64, .Tagged, .Float64)
             b.a = v; b.bc_pc = bc_pc
@@ -2006,6 +2042,11 @@ priv fn PeaRewriteCtx.materialize_vid(
     //    fill with `VAL_TDZ` placeholder and record in `pending_patches` for Pass B!
     let mat_nodes: Vec<u32> = std.Vec.filled(nv, HIR_NONE)
     let pending_patches: Vec<(u32, u8, u64, u32)> = [] // (owner_vid, kind, slot_idx, target_vid)
+    // The graph stays private until every back-edge is patched. Exiting
+    // anywhere in the group must reconstruct the original complete graph,
+    // even when one of its shells already has a concrete identity.
+    let base_did = if mat_deopt_id != DEOPT_NONE { mat_deopt_id } else { c.cands[ru].deopt_id }
+    let graph_did = c.snapshot_deopt_site(mut f, base_did, objs.view_of(), DEOPT_REASON_ALLOC)
 
     for w in topo {
         let wu: u64 = w.to_u64()
@@ -2050,11 +2091,9 @@ priv fn PeaRewriteCtx.materialize_vid(
         v_snap_node.bc_pc = bc_pc
         let v_snap: u32 = pea_push_node(mut f, blk, v_snap_node, mut out_ins)
 
-        let base_did: u32 = if mat_deopt_id != DEOPT_NONE { mat_deopt_id } else { c.cands[wu].deopt_id }
-        let did_for_mat: u32 = c.snapshot_deopt_site(mut f, base_did, objs.view_of(), DEOPT_REASON_ALLOC)
         let m_node: HirNode = hir_node(.MaterializeObject, .Tagged, v_ty)
         m_node.a = v_snap
-        m_node.deopt_id = did_for_mat
+        m_node.deopt_id = graph_did
         m_node.bc_pc = bc_pc
         let m_id: u32 = pea_push_node(mut f, blk, m_node, mut out_ins)
 
@@ -2070,8 +2109,6 @@ priv fn PeaRewriteCtx.materialize_vid(
     for p in pending_patches {
         let owner_m: u32 = mat_nodes[p.0.to_u64()]
         let target_m: u32 = mat_nodes[p.3.to_u64()]
-        let base_pdid: u32 = if mat_deopt_id != DEOPT_NONE { mat_deopt_id } else { c.cands[p.0.to_u64()].deopt_id }
-        let patch_did: u32 = c.snapshot_deopt_site(mut f, base_pdid, objs.view_of(), DEOPT_REASON_ALLOC)
         if p.1 == VO_KIND_OBJ {
             let sh_id: u32 = objs[p.0.to_u64()].shape_id
             let key_id: u32 = env.shape_key_at(sh_id, p.2)
@@ -2080,7 +2117,7 @@ priv fn PeaRewriteCtx.materialize_vid(
             st.b = target_m
             st.imm = p.2.to_i64()
             st.aux = key_id
-            st.deopt_id = patch_did
+            st.deopt_id = graph_did
             st.bc_pc = bc_pc
             let _ = pea_push_node(mut f, blk, st, mut out_ins)
         } else {
@@ -2089,7 +2126,7 @@ priv fn PeaRewriteCtx.materialize_vid(
             st.a = owner_m
             st.b = idx_c
             st.c = target_m
-            st.deopt_id = patch_did
+            st.deopt_id = graph_did
             st.bc_pc = bc_pc
             let _ = pea_push_node(mut f, blk, st, mut out_ins)
         }
@@ -2475,20 +2512,17 @@ priv fn expand_const_arr_templates(mut f: HirFunc, env: PeaEnv) {
     }
 }
 
-/// Prune dead `Phi` nodes that have zero executable HIR uses (not read by any reachable
-/// instruction, terminator, live `Phi`, or `.Deopt` terminator `FrameState`), scrubbing
-/// their dead `FrameState` slots to `DeoptLoc.Undefined`. Prevents dead JS register Phis
-/// at loop headers and short-circuit merges from forcing virtual objects to materialize!
-priv fn prune_dead_hir_phis(mut f: HirFunc, blk_reachable: [bool] = []) -> u32 {
+/// A snapshot captures every initialized register. Retain the phis needed
+/// by any guard or fallback, but discard loop temporaries overwritten before
+/// their next use, which would otherwise force allocation on the backedge.
+priv fn prune_dead_hir_phis(mut f: HirFunc, env: PeaEnv, reachable: [bool] = []) -> u32 {
     let nn: u64 = f.nodes.len()
     let live: Vec<bool> = std.Vec.filled(nn, false)
     let work: Vec<u32> = []
     let (rpo, _) = f.compute_rpo()
+    let seen: Vec<bool> = std.Vec.filled(f.deopt.frame_states.len(), false)
 
     for bi in rpo {
-        if !blk_reachable.is_empty() && (bi.to_u64() >= blk_reachable.len() || !blk_reachable[bi.to_u64()]) {
-            continue
-        }
         let b: view HirBlock = f.blks[bi.to_u64()]
         let total: u64 = b.ins.len() + 1u64
         for idx in 0u64..total {
@@ -2512,11 +2546,12 @@ priv fn prune_dead_hir_phis(mut f: HirFunc, blk_reachable: [bool] = []) -> u32 {
                     }
                 }
             }
-            // Any explicit `.Deopt` terminator may resume into unlowered bytecode, so keep its FrameState live.
-            if n.op == .Deopt && n.deopt_id != DEOPT_NONE {
+            if n.deopt_id != DEOPT_NONE && (reachable.is_empty() || reachable[bi.to_u64()]) {
                 if f.deopt.lookup(n.deopt_id) is .Some(site) {
                     if (try f.deopt.frame_chain(site.frame_state)) is .Ok(chain) {
                         for fsid in chain {
+                            if seen[fsid.to_u64()] { continue }
+                            seen[fsid.to_u64()] = true
                             let fs: FrameState = f.deopt.frame_states[fsid.to_u64()]
                             if fs.this_loc is .HirVal { val, .. } && val.to_u64() < nn && !live[val.to_u64()] {
                                 live[val.to_u64()] = true; work.push(val)
@@ -2527,6 +2562,18 @@ priv fn prune_dead_hir_phis(mut f: HirFunc, blk_reachable: [bool] = []) -> u32 {
                             let end: u64 = fs.values_start.to_u64() + fs.values_len.to_u64()
                             for k in fs.values_start.to_u64()..end {
                                 if f.deopt.fs_values[k].loc is .HirVal { val, .. } && val.to_u64() < nn && !live[val.to_u64()] {
+                                    if f.nodes[val.to_u64()].op == .Phi {
+                                        // The parent stores its pre-call registers but a
+                                        // post-call PC. Keep receiver and arguments; the
+                                        // child writes the result when it returns.
+                                        let pc = fs.pc.to_u64()
+                                        if fsid != site.frame_state && pc > 0u64 && fs.flags & FS_FLAG_AFTER_EFFECT != 0u8 {
+                                            pc -= 1u64
+                                        }
+                                        let reg = f.deopt.fs_values[k].reg.to_u64()
+                                        if env.live_in.get_view(fs.proto_id) is .Some(rows) && pc < rows.len() && reg < 256u64
+                                            && (rows[pc][reg >> 6u64] & (1u64 << (reg & 63u64))) == 0u64 { continue }
+                                    }
                                     live[val.to_u64()] = true; work.push(val)
                                 }
                             }
@@ -2603,7 +2650,10 @@ pub fn optimize_hir_pea(
     mut vm: bloodjs.Vm,
     pea_mode: u8 = HIR_PEA_NO_ASK,
 ) -> (HirPeaStats, bool) {
-    if pea_mode == HIR_PEA_OFF { return (HirPeaStats {}, false) }
+    if pea_mode == HIR_PEA_OFF || pea_mode > HIR_PEA_FULL { return (HirPeaStats {}, false) }
+    if !(for n in f.nodes { if n.op == .AllocateObject || n.op == .AllocateArray { break true } } else { false }) {
+        return (HirPeaStats {}, false)
+    }
     let env: PeaEnv = PeaEnv.from_vm(mut vm, f)
     optimize_hir_pea_snap(mut f, env, pea_mode)
 }
@@ -2617,11 +2667,11 @@ pub fn optimize_hir_pea_snap(
     env: PeaEnv,
     pea_mode: u8 = HIR_PEA_NO_ASK,
 ) -> (HirPeaStats, bool) {
-    if pea_mode == HIR_PEA_OFF {
+    if pea_mode == HIR_PEA_OFF || pea_mode > HIR_PEA_FULL {
         return (HirPeaStats {}, false)
     }
     expand_const_arr_templates(mut f, env)
-    let _ = prune_dead_hir_phis(mut f)
+    let _ = prune_dead_hir_phis(mut f, env)
     let an: PeaAnalysis = run_pea_phase1(f, env)
     if an.cands.is_empty() {
         return (HirPeaStats {}, false)
@@ -2629,7 +2679,7 @@ pub fn optimize_hir_pea_snap(
     // If Phase 1 folded cold branches (e.g. polymorphic dispatch guards on virtual receivers),
     // re-prune any register Phis whose ONLY remaining uses were in now-unreachable cold `.Deopt`
     // blocks, then re-run Phase 1 so loop-local virtual objects don't escape into dead Phis!
-    if prune_dead_hir_phis(mut f, an.blk_reachable.view_of()) > 0u32 {
+    if prune_dead_hir_phis(mut f, env, an.blk_reachable.view_of()) > 0u32 {
         an = run_pea_phase1(f, env)
         if an.cands.is_empty() {
             return (HirPeaStats {}, false)
@@ -2869,7 +2919,8 @@ pub fn optimize_hir_pea_snap(
                 .LoadField => {
                     let vid: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), n.a)
                     let slot_opt: Option<u64> = if vid != PEA_NO_VID && cur[vid.to_u64()].kind == VO_KIND_OBJ {
-                        if n.imm >= 0i64 && n.imm.to_u64() < cur[vid.to_u64()].fields.len() {
+                        if n.imm >= 0i64 && n.imm.to_u64() < cur[vid.to_u64()].fields.len()
+                            && env.shape_find_slot(cur[vid.to_u64()].shape_id, n.aux) == .Some(n.imm.to_u32()) {
                             .Some(n.imm.to_u64())
                         } else if n.imm < 0i64 && n.aux != 0u32 {
                             match env.shape_find_slot(cur[vid.to_u64()].shape_id, n.aux) {
@@ -2908,7 +2959,8 @@ pub fn optimize_hir_pea_snap(
                         } else {
                             .Node { id: n.b }
                         }
-                        if n.imm >= 0i64 && n.imm.to_u64() < cur[vid.to_u64()].fields.len() {
+                        if n.imm >= 0i64 && n.imm.to_u64() < cur[vid.to_u64()].fields.len()
+                            && env.shape_find_slot(cur[vid.to_u64()].shape_id, n.aux) == .Some(n.imm.to_u32()) {
                             cur[vid.to_u64()].fields[n.imm.to_u64()] = val_a
                             handled = true
                         } else if (n.imm < 0i64 || n.imm.to_u64() == cur[vid.to_u64()].fields.len()) && n.aux != 0u32 {
@@ -3002,6 +3054,10 @@ pub fn optimize_hir_pea_snap(
                         f.nodes[nu].a = real_a
                         f.nodes[nu].b = real_b
                         f.nodes[nu].deopt_id = c.snapshot_deopt_site(mut f, n.deopt_id, cur.view_of())
+                        if c.p2_val_abs[n.a.to_u64()] is .Obj { .. } {
+                            let access = f.nodes[nu]
+                            f.nodes[nu].b = pea_check_materialized_index(mut f, b, access, mut new_ins)
+                        }
                         c.p2_val_abs[nu] = .Node { id: nid }
                         new_ins.push(nid)
                     }
@@ -3032,11 +3088,15 @@ pub fn optimize_hir_pea_snap(
                         f.nodes[nu].b = real_b
                         f.nodes[nu].c = pea_box_into(mut f, b, real_c, n.bc_pc, mut new_ins)
                         f.nodes[nu].deopt_id = c.snapshot_deopt_site(mut f, n.deopt_id, cur.view_of())
+                        if c.p2_val_abs[n.a.to_u64()] is .Obj { .. } {
+                            let access = f.nodes[nu]
+                            f.nodes[nu].b = pea_check_materialized_index(mut f, b, access, mut new_ins)
+                        }
                         new_ins.push(nid)
                     }
                 },
                 .StrictEq => {
-                    let folded: Option<bool> = if n.aux == HIR_TEST_IS_NULLISH {
+                    let folded: Option<bool> = if n.aux == HIR_TEST_IS_NULLISH || n.aux == HIR_TEST_LOOSE_NULLISH {
                         let vid: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), n.a)
                         if vid != PEA_NO_VID { .Some(false) } else { .None }
                     } else if n.aux == HIR_TEST_SHAPE_GUARD {
@@ -3077,6 +3137,7 @@ pub fn optimize_hir_pea_snap(
                         let rb: u32 = c.materialize_if_virtual(mut f, env, b, n.b, op_deopt, n.bc_pc, mut cur, mut new_ins)
                         f.nodes[nu].a = ra
                         f.nodes[nu].b = rb
+                        f.nodes[nu].deopt_id = c.snapshot_deopt_site(mut f, n.deopt_id, cur.view_of())
                         c.p2_val_abs[nu] = .Node { id: nid }
                         new_ins.push(nid)
                     }
@@ -3098,6 +3159,7 @@ pub fn optimize_hir_pea_snap(
                         f.nodes[nu].blk = HIR_NONE
                     } else {
                         f.nodes[nu].a = c.materialize_if_virtual(mut f, env, b, n.a, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        f.nodes[nu].deopt_id = c.snapshot_deopt_site(mut f, n.deopt_id, cur.view_of())
                         c.p2_val_abs[nu] = .Node { id: nid }
                         new_ins.push(nid)
                     }
@@ -3486,83 +3548,134 @@ pub fn optimize_hir_pea_snap(
 // Lowering & Runtime Execution Support (PEA Ask Handler + Deopt Materializer)
 // ---------------------------------------------------------------------------
 
+/// Send a request on the current fiber. MEM_ANY prevents moving heap loads
+/// across an allocation or a write performed by the VM.
+priv fn Ir.pea_request(mut f: Ir, cur: u32, st: u32, what: u64, a: u32, b: u32, n: u32,
+    value: u32 = NONE) -> u32 fails { bloodjs.JsError } {
+    let off = (PEA_ASK_AREA * 8u64).to_i64()
+    let words: [u32; 5] = [f.hir_int(what.to_i64())?, a, b, n, value]
+    for k in 0u64..words.len() {
+        if words[k] == NONE {
+            if k < 4u64 || what == PEA_ASK_PUT_SLOT || what == PEA_ASK_PUT_ELEM {
+                fail bloodjs.js_compile_err("PEA: missing request operand")
+            }
+            break
+        }
+        let _ = f.append(cur, Ins { a: st, b: words[k], cc: MK_I64, imm: off + k.to_i64() * 8i64, alias_set: MEM_STATE, ..ins(.Store, .No) })?
+    }
+    let ptr = f.append(cur, Ins { a: st, b: f.hir_int(off)?, ..ins(.Add, .I) })?
+    let args = f.args.len().to_u32()
+    f.args.push([ptr])
+    f.append(cur, Ins { c: args, imm: H_ASK.to_i64(), alias_set: MEM_ANY, ..ins(.Ask, .I) })?
+}
+
+fn Ir.pea_materialize(mut f: Ir, cur: u32, st: u32, hir: HirFunc, vn: HirNode,
+    val_map: [u32]) -> u32 fails { bloodjs.JsError } {
+    if vn.op != .VirtualObject || vn.imm < 0i64 || vn.imm.to_u64() >= hir.deopt.virtual_objs.len() {
+        fail bloodjs.js_compile_err("PEA: invalid materialization input")
+    }
+    let desc = hir.deopt.virtual_objs[vn.imm.to_u64()]
+    let nf = vn.extra_len.to_u64()
+    let from = vn.extra_start.to_u64()
+    if nf != desc.fields_len.to_u64() || nf > PEA_MAX_FIELDS || from + nf > hir.args.len()
+        || (desc.kind != VO_KIND_OBJ && desc.kind != VO_KIND_ARR) {
+        fail bloodjs.js_compile_err("PEA: invalid field count")
+    }
+    for k in 0u64..nf {
+        let id = hir.args[from + k].to_u64()
+        if id >= val_map.len() || val_map[id] == NONE || hir.nodes[id].rep != .Tagged {
+            fail bloodjs.js_compile_err("PEA: missing boxed field")
+        }
+        let off = (ST_OUT + k).to_i64() * 8i64
+        let _ = f.append(cur, Ins { a: st, b: val_map[id], cc: MK_I64, imm: off, alias_set: MEM_STATE, ..ins(.Store, .No) })?
+    }
+    let what = if desc.kind == VO_KIND_ARR { PEA_ASK_MAT_ARR } else { PEA_ASK_MAT_OBJ }
+    f.pea_request(cur, st, what, f.hir_int(desc.shape_id.to_i64())?, f.hir_int(desc.proto_oid.to_i64())?, f.hir_int(nf.to_i64())?)?
+}
+
+/// Writers in a suspending unit can store a materialized reference. Have the
+/// VM check the original key, permissions and backing, then run the barrier.
+fn Ir.pea_store(mut f: Ir, cur: u32, stub: u32, st: u32, n: HirNode, vals: [u32]) -> u32 fails { bloodjs.JsError } {
+    let recv = vals[n.a.to_u64()]
+    let res = if n.op == .StoreField {
+        f.pea_request(cur, st, PEA_ASK_PUT_SLOT, recv, f.hir_int(n.imm)?, f.hir_int(n.aux.to_i64())?, vals[n.b.to_u64()])?
+    } else {
+        f.pea_request(cur, st, PEA_ASK_PUT_ELEM, recv, vals[n.b.to_u64()], f.hir_int(0i64)?, vals[n.c.to_u64()])?
+    }
+    f.hir_guard(cur, stub, CC_NE, res, f.hir_int(bloodjs.VAL_TDZ.to_i64())?)
+}
+
+/// A cycle patch targets an existing slot of a freshly materialized array.
+/// Unlike an ordinary StoreElem it has a constant index and no CheckBounds.
+fn pea_array_patch(hir: HirFunc, n: HirNode) -> bool {
+    hir.nodes[n.a.to_u64()].op == .MaterializeObject && hir.nodes[n.b.to_u64()].op == .ConstInt
+        && hir.nodes[n.c.to_u64()].op == .MaterializeObject
+}
+
 /// True iff `hir` contains any reachable op lowered through the `PEA_ASK_AREA` fiber protocol.
 pub fn hir_needs_pea_ask(hir: HirFunc) -> bool {
     let (rpo, _) = hir.compute_rpo()
-    for bi in rpo {
-        for nid in hir.blks[bi.to_u64()].ins {
-            if hir.nodes[nid.to_u64()].op == .MaterializeObject { return true }
+    hir_lower_needs_asks(hir, rpo.view_of())
+}
+
+fn pea_check_room(vm: bloodjs.Vm, cost: u64) fails { bloodjs.JsError } {
+    let limit = if vm.memory_limit == 0u64 { std.u64.MAX } else { vm.memory_limit }
+    if vm.memory_used > limit || cost > limit - vm.memory_used {
+        fail bloodjs.JsError.MemoryLimitExceeded {
+            limit: vm.memory_limit, requested: vm.memory_used + std.num.min(cost, std.u64.MAX - vm.memory_used),
         }
     }
-    false
+}
+
+priv fn pea_valid_object(vm: bloodjs.Vm, shape: u32, proto: u32, n: u64) -> bool {
+    n <= PEA_MAX_FIELDS && pea_shape_is_clean(vm, shape) && vm.shapes[shape.to_u64()].keys.len() == n
+        && (proto == bloodjs.NO_PID || (proto.to_u64() < vm.objects.len() && vm.objects[proto.to_u64()].alive))
 }
 
 /// Answer one `PEA_ASK_*` request from a suspended JIT fiber (`PEA_ASK_AREA` inside `state`).
 /// Strictly enforces `vm.memory_limit` without triggering an unrooted mid-unit GC; returns
 /// `bloodjs.VAL_TDZ` on memory-limit exhaustion so the JIT cleanly branches to `DEOPT_REASON_ALLOC`.
 pub fn handle_pea_ask(mut vm: bloodjs.Vm, mut state: Vec<u64>) -> bool needs { JitMem } {
+    if state.len() < ST_WORDS { return false }
     let what: u64 = state[PEA_ASK_AREA]
     let a: u64 = state[PEA_ASK_AREA + 1u64]
     let b: u64 = state[PEA_ASK_AREA + 2u64]
     let n: u64 = state[PEA_ASK_AREA + 3u64]
 
+    state[PEA_ASK_AREA + 12u64] = bloodjs.VAL_TDZ
     if what == PEA_ASK_MAT_OBJ {
         let shape_id: u32 = a.to_u32()
         let proto_oid: u32 = b.to_u32()
-        if n > PEA_MAX_FIELDS || shape_id.to_u64() >= vm.shapes.len()
-            || vm.shapes[shape_id.to_u64()].keys.len() != n {
-            state[PEA_ASK_AREA + 12u64] = bloodjs.VAL_TDZ
+        if a != shape_id.to_u64() || b != proto_oid.to_u64() || !pea_valid_object(vm, shape_id, proto_oid, n) {
             return true
         }
         let cost: u64 = 64u64 + n * 8u64
-        if vm.memory_limit > 0u64 && (vm.memory_used > vm.memory_limit || cost > vm.memory_limit - vm.memory_used) {
-            state[PEA_ASK_AREA + 12u64] = bloodjs.VAL_TDZ
-            return true
-        }
+        if (try pea_check_room(vm, cost)).is_err() { return true }
         vm.memory_used += cost
         let vals: Vec<u64> = Vec.with_capacity(n)
-        let is_ph: Vec<bool> = Vec.with_capacity(n)
         for k in 0u64..n {
             let v: u64 = state[ST_OUT + k]
-            if v == bloodjs.VAL_TDZ {
-                vals.push(bloodjs.VAL_UNDEFINED)
-                is_ph.push(true)
-            } else {
-                vals.push(v)
-                is_ph.push(false)
-            }
+            vals.push(if v == bloodjs.VAL_TDZ { bloodjs.VAL_UNDEFINED } else { v })
         }
         let oid: u32 = vm.alloc_obj_of(shape_id, vals.view_of(), cost)
-        if proto_oid != bloodjs.NO_PID && proto_oid.to_u64() < vm.objects.len() && vm.objects[proto_oid.to_u64()].alive {
+        if proto_oid != bloodjs.NO_PID {
             vm.objects[oid.to_u64()].proto = proto_oid
             vm.objects[proto_oid.to_u64()].bits |= bloodjs.OBJ_BITS_PROTO
         }
         for k in 0u64..n {
-            if !is_ph[k] {
+            if state[ST_OUT + k] != bloodjs.VAL_TDZ {
                 let _ = vm.record_shape_field_rep(shape_id, k, vals[k])
             }
         }
         state[PEA_ASK_AREA + 12u64] = bloodjs.val_obj(oid)
-        state[(ST_OBJS / 8i64).to_u64()] = objs_at(mut vm.objects, 0u64)
-        state[ST_OBJS_N] = vm.objects.len()
-        if state[ST_OBJ_CARDS] != 0u64 {
-            vm.sync_card_bitmaps()
-            state[ST_OBJ_CARDS] = JitMem.addr_of(mut vm.obj_card_dirty.items.slice_mut(0u64, 1u64))
-            state[ST_OBJ_CARDS_W] = vm.obj_card_dirty.len()
-        }
+        hir_publish_heap(mut state, mut vm)
         return true
     }
 
     if what == PEA_ASK_MAT_ARR {
-        if n > PEA_MAX_FIELDS {
-            state[PEA_ASK_AREA + 12u64] = bloodjs.VAL_TDZ
-            return true
-        }
+        if n > PEA_MAX_FIELDS || a != 0u64 || b != bloodjs.NO_PID.to_u64() { return true }
         let cost: u64 = 32u64 + n * 8u64
-        if vm.memory_limit > 0u64 && (vm.memory_used > vm.memory_limit || cost > vm.memory_limit - vm.memory_used) {
-            state[PEA_ASK_AREA + 12u64] = bloodjs.VAL_TDZ
-            return true
-        }
+        if (try pea_check_room(vm, cost)).is_err() { return true }
         vm.memory_used += cost
         let aid: u32 = vm.alloc_arr_charged(n, cost)
         let ai: u64 = aid.to_u64()
@@ -3570,244 +3683,123 @@ pub fn handle_pea_ask(mut vm: bloodjs.Vm, mut state: Vec<u64>) -> bool needs { J
         for k in 0u64..n {
             let v: u64 = state[ST_OUT + k]
             let elem: u64 = if v == bloodjs.VAL_TDZ { bloodjs.VAL_UNDEFINED } else { v }
-            let vk: u8 = if bloodjs.is_int(elem) {
-                bloodjs.EK_PACKED_SMI
-            } else if bloodjs.is_f64(elem) {
-                bloodjs.EK_PACKED_DOUBLE
-            } else {
-                bloodjs.EK_PACKED_ANY
-            }
-            if vk > kind { kind = vk }
+            kind = std.num.max(kind, bloodjs.val_elems_kind(elem))
             vm.arrays[ai].elems.push(elem)
         }
         vm.arrays[ai].elems_kind = kind
         state[PEA_ASK_AREA + 12u64] = bloodjs.val_arr(aid)
-        state[(ST_ARRAYS / 8i64).to_u64()] = arrs_at(mut vm.arrays, 0u64)
-        if state[ST_ARR_CARDS] != 0u64 {
-            vm.sync_card_bitmaps()
-            state[ST_ARR_CARDS] = JitMem.addr_of(mut vm.arr_card_dirty.items.slice_mut(0u64, 1u64))
-            state[ST_ARR_CARDS_W] = vm.arr_card_dirty.len()
-        }
+        hir_publish_heap(mut state, mut vm)
         return true
     }
 
+    let val = state[PEA_ASK_AREA + 4u64]
     if what == PEA_ASK_PUT_SLOT {
-        if bloodjs.is_obj(a) {
-            let oi: u64 = bloodjs.as_id(a).to_u64()
-            let slot: u64 = b
-            let val: u64 = state[PEA_ASK_AREA + 4u64]
-            if oi < vm.objects.len() && vm.objects[oi].alive && vm.has_slot(oi, slot) {
-                vm.put_slot(oi, slot, val)
-                let _ = vm.record_shape_field_rep(vm.objects[oi].shape_id, slot, val)
-                bloodjs.gc_redo_obj(mut vm, oi)
-                state[PEA_ASK_AREA + 12u64] = val
-                return true
-            }
-        }
-        state[PEA_ASK_AREA + 12u64] = bloodjs.VAL_TDZ
+        let oi = bloodjs.as_id(a).to_u64()
+        if !bloodjs.is_obj(a) || oi >= vm.objects.len() || !vm.objects[oi].alive
+            || vm.objects[oi].kind != bloodjs.OBJ_PLAIN || oi == vm.global_this_oid.to_u64() || a == vm.math_obj_val
+            || (vm.objects[oi].bits & bloodjs.OBJ_BITS_PROTO) != 0u8 || val == bloodjs.VAL_TDZ
+            || b >= PEA_MAX_FIELDS || n >= vm.strings.len()
+            || !hir_field_is_safe(vm, vm.objects[oi].shape_id, n.to_u32(), b.to_u32(), true)
+            || !vm.has_slot(oi, b) { return true }
+        vm.put_slot(oi, b, val)
+        bloodjs.gc_redo_obj(mut vm, oi)
+        state[PEA_ASK_AREA + 12u64] = val
+        return true
+    }
+    if what == PEA_ASK_PUT_ELEM {
+        let ai = bloodjs.as_id(a).to_u64()
+        if !bloodjs.is_arr(a) || ai >= vm.arrays.len() || !vm.arrays[ai].alive || vm.arrays[ai].level != bloodjs.OPEN
+            || vm.arrays[ai].storage_kind != bloodjs.ARR_STORAGE_VEC || vm.arrays[ai].weak_cells
+            || vm.arrays[ai].props_oid != bloodjs.NO_PID
+            || b >= vm.arrays[ai].elems.len() || vm.arrays[ai].elems[b] == bloodjs.VAL_TDZ
+            || val == bloodjs.VAL_TDZ { return true }
+        vm.arrays[ai].elems[b] = val
+        vm.arrays[ai].elems_kind = std.num.max(vm.arrays[ai].elems_kind, bloodjs.val_elems_kind(val))
+        bloodjs.gc_redo_arr(mut vm, ai)
+        state[PEA_ASK_AREA + 12u64] = val
         return true
     }
 
-    state[PEA_ASK_AREA + 12u64] = bloodjs.VAL_TDZ
     false
 }
 
-priv fn eval_deopt_loc_with_vo(
-    loc: DeoptLoc,
-    spill_words: [u64],
-    vo_vals: [u64],
-) -> u64 fails { bloodjs.JsError } {
-    match loc {
-        .Undefined => bloodjs.VAL_UNDEFINED,
-        .ConstU64 { bits } => bits,
-        .ConstI32 { val } => bloodjs.val_int(val),
-        .ConstF64 { bits } => bloodjs.val_f64(std.f64.from_bits(bits)),
-        .SpillSlot { slot, rep } => {
-            if slot.to_u64() >= spill_words.len() {
-                fail bloodjs.js_compile_err("PEA deopt: spill slot $slot out of bounds")
-            }
-            deopt_box_raw(spill_words[slot.to_u64()], rep)
-        },
-        .VirtualObj { vo_id } => {
-            if vo_id.to_u64() >= vo_vals.len() {
-                fail bloodjs.js_compile_err("PEA deopt: virtual object $vo_id out of bounds")
-            }
-            vo_vals[vo_id.to_u64()]
-        },
-        _ => fail bloodjs.js_compile_err("PEA deopt: unsupported DeoptLoc in virtual materializer"),
-    }
-}
-
-/// Materialize all `DeoptLoc.VirtualObj` descriptors reachable from `deopt_id`'s `FrameState` chain
-/// directly into `vm` (with exact shared identity, cyclic references, shapes, protos, `field_reps`,
-/// GC rooting via `vm.temp_roots`, and `--max-mem` OOM enforcement via `vm.charge_mem`), patching
-/// `rec.frames` and `rec.virtual_objs` in place with the real heap values!
-pub fn materialize_deopt_virtual_objs(
+/// Reconstruct once, validating all reachable locations and spills before
+/// allocating. No collection is allowed between the entry guards and the
+/// installation of the live frames: native arguments may be the only roots.
+fn reconstruct_peak_deopt(
     mut vm: bloodjs.Vm,
     deopt_tab: DeoptTable,
     deopt_id: u32,
     spill_words: [u64],
-    mut rec: ReconstructedDeopt,
-) fails { bloodjs.JsError } {
-    if deopt_tab.virtual_objs.is_empty() { return }
-    let .Some(site) = deopt_tab.lookup(deopt_id) else { return }
-    let chain: Vec<u32> = deopt_tab.frame_chain(site.frame_state)?
-
-    // 1. Discover all transitively reachable `vo_id`s from `chain`.
-    let n_vos: u64 = deopt_tab.virtual_objs.len()
-    let needed: Vec<bool> = std.Vec.filled(n_vos, false)
-    let work: Vec<u32> = []
-    for fsid in chain {
-        let fs: FrameState = deopt_tab.frame_states[fsid.to_u64()]
-        if fs.this_loc is .VirtualObj { vo_id } && !needed[vo_id.to_u64()] {
-            needed[vo_id.to_u64()] = true; work.push(vo_id)
-        }
-        if fs.closure_loc is .VirtualObj { vo_id } && !needed[vo_id.to_u64()] {
-            needed[vo_id.to_u64()] = true; work.push(vo_id)
-        }
-        let end: u64 = fs.values_start.to_u64() + fs.values_len.to_u64()
-        for k in fs.values_start.to_u64()..end {
-            if deopt_tab.fs_values[k].loc is .VirtualObj { vo_id } && !needed[vo_id.to_u64()] {
-                needed[vo_id.to_u64()] = true; work.push(vo_id)
-            }
-        }
+) -> ReconstructedDeopt fails { bloodjs.JsError } {
+    let rec = deopt_tab.reconstruct(deopt_id, spill_words)?
+    for frame in mut rec.frames {
+        if frame.is_ctor { frame.ctor_receiver = frame.this_val }
     }
-    let reach: Vec<u32> = []
-    while !work.is_empty() {
-        let vid: u32 = work.pop() ?? DEOPT_NONE
-        if vid == DEOPT_NONE || vid.to_u64() >= n_vos { continue }
-        reach.push(vid)
-        let desc: VirtualObjDesc = deopt_tab.virtual_objs[vid.to_u64()]
-        let end: u64 = desc.fields_start.to_u64() + desc.fields_len.to_u64()
-        for k in desc.fields_start.to_u64()..end {
-            if deopt_tab.vo_fields[k] is .VirtualObj { vo_id } && !needed[vo_id.to_u64()] {
-                needed[vo_id.to_u64()] = true; work.push(vo_id)
-            }
-        }
-    }
-    if reach.is_empty() { return }
-
-    // 2. Root all live non-virtual JS values from `chain` in `vm.temp_roots` BEFORE charging memory
-    //    (in case `vm.charge_mem` triggers `gc_full` under tight `--max-mem`!).
-    let saved_roots: u64 = vm.temp_roots.len()
-    defer vm.temp_roots.truncate(saved_roots)
-
-    let dummy_vo: Vec<u64> = std.Vec.filled(n_vos, bloodjs.VAL_UNDEFINED)
-    for fsid in chain {
-        let fs: FrameState = deopt_tab.frame_states[fsid.to_u64()]
-        if !(fs.this_loc is .VirtualObj { .. }) {
-            vm.temp_roots.push(eval_deopt_loc_with_vo(fs.this_loc, spill_words, dummy_vo.view_of())?)
-        }
-        if !(fs.closure_loc is .VirtualObj { .. }) {
-            vm.temp_roots.push(eval_deopt_loc_with_vo(fs.closure_loc, spill_words, dummy_vo.view_of())?)
-        }
-        let end: u64 = fs.values_start.to_u64() + fs.values_len.to_u64()
-        for k in fs.values_start.to_u64()..end {
-            let loc: DeoptLoc = deopt_tab.fs_values[k].loc
-            if !(loc is .VirtualObj { .. }) {
-                vm.temp_roots.push(eval_deopt_loc_with_vo(loc, spill_words, dummy_vo.view_of())?)
-            }
-        }
-    }
-    for vid in reach {
-        let desc: VirtualObjDesc = deopt_tab.virtual_objs[vid.to_u64()]
-        let end: u64 = desc.fields_start.to_u64() + desc.fields_len.to_u64()
-        for k in desc.fields_start.to_u64()..end {
-            let loc: DeoptLoc = deopt_tab.vo_fields[k]
-            if !(loc is .VirtualObj { .. }) {
-                vm.temp_roots.push(eval_deopt_loc_with_vo(loc, spill_words, dummy_vo.view_of())?)
-            }
-        }
-    }
-
-    // 3. Charge exact total memory upfront so OOM fails atomically with zero partial leaks.
+    if rec.virtual_objs.is_empty() { return rec }
+    let chain = deopt_tab.frame_chain(rec.site.frame_state)?
     let total_cost: u64 = 0u64
-    for vid in reach {
-        let desc: VirtualObjDesc = deopt_tab.virtual_objs[vid.to_u64()]
-        let n: u64 = desc.fields_len.to_u64()
-        total_cost += if desc.kind == VO_KIND_ARR { 32u64 + n * 8u64 } else { 64u64 + n * 8u64 }
-    }
-    vm.charge_mem(total_cost)?
-
-    // 4. Phase 1: allocate every reachable virtual object/array shell first (handles arbitrary cycles!).
-    let vo_vals: Vec<u64> = std.Vec.filled(n_vos, bloodjs.VAL_UNDEFINED)
-    for vid in reach {
-        let desc: VirtualObjDesc = deopt_tab.virtual_objs[vid.to_u64()]
-        let n: u64 = desc.fields_len.to_u64()
-        if desc.kind == VO_KIND_ARR {
-            let cost: u64 = 32u64 + n * 8u64
-            let aid: u32 = vm.alloc_arr_charged(n, cost)
-            let av: u64 = bloodjs.val_arr(aid)
-            vo_vals[vid.to_u64()] = av
-            vm.temp_roots.push(av)
-        } else {
-            let cost: u64 = 64u64 + n * 8u64
-            let oid: u32 = vm.alloc_obj_with_shape_charged(desc.shape_id, n, cost)
-            if desc.proto_oid != bloodjs.NO_PID && desc.proto_oid.to_u64() < vm.objects.len()
-                && vm.objects[desc.proto_oid.to_u64()].alive {
-                vm.objects[oid.to_u64()].proto = desc.proto_oid
-                vm.objects[desc.proto_oid.to_u64()].bits |= bloodjs.OBJ_BITS_PROTO
+    for vo in rec.virtual_objs {
+        let n = vo.fields.len()
+        if vo.kind == VO_KIND_ARR {
+            if vo.shape_id != 0u32 || vo.proto_oid != bloodjs.NO_PID || n > PEA_MAX_FIELDS {
+                fail bloodjs.js_compile_err("PEA deopt: invalid array descriptor")
             }
-            let ov: u64 = bloodjs.val_obj(oid)
-            vo_vals[vid.to_u64()] = ov
-            vm.temp_roots.push(ov)
+            total_cost += 32u64 + n * 8u64
+        } else {
+            if !pea_valid_object(vm, vo.shape_id, vo.proto_oid, n) {
+                fail bloodjs.js_compile_err("PEA deopt: stale shape or prototype")
+            }
+            total_cost += 64u64 + n * 8u64
         }
     }
-
-    // 5. Phase 2: populate all fields/elements resolving `.VirtualObj` directly via `vo_vals`.
-    for vid in reach {
-        let desc: VirtualObjDesc = deopt_tab.virtual_objs[vid.to_u64()]
-        let start: u64 = desc.fields_start.to_u64()
-        let n: u64 = desc.fields_len.to_u64()
-        let real_v: u64 = vo_vals[vid.to_u64()]
-        if desc.kind == VO_KIND_ARR {
-            let ai: u64 = bloodjs.as_id(real_v).to_u64()
-            let kind: u8 = bloodjs.EK_PACKED_SMI
-            for k in 0u64..n {
-                let fv: u64 = eval_deopt_loc_with_vo(deopt_tab.vo_fields[start + k], spill_words, vo_vals.view_of())?
-                let vk: u8 = if bloodjs.is_int(fv) {
-                    bloodjs.EK_PACKED_SMI
-                } else if bloodjs.is_f64(fv) {
-                    bloodjs.EK_PACKED_DOUBLE
-                } else {
-                    bloodjs.EK_PACKED_ANY
-                }
-                if vk > kind { kind = vk }
-                vm.arrays[ai].elems.push(fv)
-            }
-            vm.arrays[ai].elems_kind = kind
+    pea_check_room(vm, total_cost)?
+    vm.memory_used += total_cost
+    // Allocate the complete graph before resolving even the first edge.
+    let ids: Vec<u64> = std.Vec.filled(deopt_tab.virtual_objs.len(), bloodjs.VAL_UNDEFINED)
+    for vo in rec.virtual_objs {
+        let n = vo.fields.len()
+        if vo.kind == VO_KIND_ARR {
+            ids[vo.vo_id.to_u64()] = bloodjs.val_arr(vm.alloc_arr_charged(n, 32u64 + n * 8u64))
         } else {
-            let oi: u64 = bloodjs.as_id(real_v).to_u64()
-            for k in 0u64..n {
-                let fv: u64 = eval_deopt_loc_with_vo(deopt_tab.vo_fields[start + k], spill_words, vo_vals.view_of())?
-                vm.put_slot(oi, k, fv)
-                let _ = vm.record_shape_field_rep(desc.shape_id, k, fv)
+            let oid = vm.alloc_obj_with_shape_charged(vo.shape_id, n, 64u64 + n * 8u64)
+            if vo.proto_oid != bloodjs.NO_PID {
+                vm.objects[oid.to_u64()].proto = vo.proto_oid
+                vm.objects[vo.proto_oid.to_u64()].bits |= bloodjs.OBJ_BITS_PROTO
+            }
+            ids[vo.vo_id.to_u64()] = bloodjs.val_obj(oid)
+        }
+    }
+    // Resolve only the original VirtualObj locations. An ordinary tagged
+    // value can have exactly the same bits as a descriptor placeholder.
+    for vo in mut rec.virtual_objs {
+        let vi = vo.vo_id.to_u64()
+        let ix = bloodjs.as_id(ids[vi]).to_u64()
+        let start = deopt_tab.virtual_objs[vi].fields_start.to_u64()
+        for k in 0u64..vo.fields.len() {
+            if deopt_tab.vo_fields[start + k] is .VirtualObj { vo_id } { vo.fields[k] = ids[vo_id.to_u64()] }
+            let v = vo.fields[k]
+            if vo.kind == VO_KIND_ARR {
+                vm.arrays[ix].elems.push(v)
+                vm.arrays[ix].elems_kind = std.num.max(vm.arrays[ix].elems_kind, bloodjs.val_elems_kind(v))
+            } else {
+                vm.put_slot(ix, k, v)
             }
         }
     }
-
-    // 6. Rewrite `rec.frames` directly from `deopt_tab` + `vo_vals` (ZERO ambiguity with pre-existing VM oids!).
     for fi in 0u64..chain.len() {
-        if fi >= rec.frames.len() { break }
         let fs: FrameState = deopt_tab.frame_states[chain[fi].to_u64()]
-        rec.frames[fi].this_val = eval_deopt_loc_with_vo(fs.this_loc, spill_words, vo_vals.view_of())?
-        rec.frames[fi].closure_val = eval_deopt_loc_with_vo(fs.closure_loc, spill_words, vo_vals.view_of())?
+        if fs.this_loc is .VirtualObj { vo_id } {
+            rec.frames[fi].this_val = ids[vo_id.to_u64()]
+            if fs.is_ctor { rec.frames[fi].ctor_receiver = ids[vo_id.to_u64()] }
+        }
+        if fs.closure_loc is .VirtualObj { vo_id } { rec.frames[fi].closure_val = ids[vo_id.to_u64()] }
         let end: u64 = fs.values_start.to_u64() + fs.values_len.to_u64()
         for k in fs.values_start.to_u64()..end {
             let sl: FrameSlot = deopt_tab.fs_values[k]
-            if sl.reg.to_u64() < rec.frames[fi].regs.len() {
-                rec.frames[fi].regs[sl.reg.to_u64()] = eval_deopt_loc_with_vo(sl.loc, spill_words, vo_vals.view_of())?
-            }
+            if sl.loc is .VirtualObj { vo_id } { rec.frames[fi].regs[sl.reg.to_u64()] = ids[vo_id.to_u64()] }
         }
     }
-    for rvi in 0u64..rec.virtual_objs.len() {
-        let vid: u32 = rec.virtual_objs[rvi].vo_id
-        if vid.to_u64() < n_vos && needed[vid.to_u64()] {
-            let desc: VirtualObjDesc = deopt_tab.virtual_objs[vid.to_u64()]
-            let start: u64 = desc.fields_start.to_u64()
-            for k in 0u64..rec.virtual_objs[rvi].fields.len() {
-                rec.virtual_objs[rvi].fields[k] = eval_deopt_loc_with_vo(deopt_tab.vo_fields[start + k], spill_words, vo_vals.view_of())?
-            }
-        }
-    }
+    rec.virtuals_materialized = true
+    rec
 }

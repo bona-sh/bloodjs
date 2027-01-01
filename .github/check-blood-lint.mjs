@@ -56,6 +56,14 @@ const expected = new Set([
   'warning unwired_export bloodjs.Vm.gc_suspend',
   'warning unwired_export bloodjs.Vm.gc_resume',
   'warning unwired_export bloodjs.Vm.gc_due',
+  // Native embedders can publish shadow roots and unwind their stack.
+  // Generated code accesses the same storage through ST_NATIVE_FRAMES.
+  'warning unwired_export bloodjs.Vm.native_push_frame',
+  'warning unwired_export bloodjs.Vm.native_clear_frames',
+  // The opt-in JIT compiler collects these dependencies in
+  // HirFieldRepView.from_vm_shapes and checks them in validate_hir_field_deps.
+  'warning unwired_export bloodjs.Vm.sync_shape_field_reps',
+  'warning unwired_export bloodjs.Vm.validate_field_rep_dep',
   // Generic embedder host objects, functions, exotic hooks, execution helpers, and VM swap.
   'warning unwired_export bloodjs.Vm.empty',
   'warning unwired_export bloodjs.Vm.swap',
