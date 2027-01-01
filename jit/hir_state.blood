@@ -1,0 +1,629 @@
+namespace bloodjs_jit
+
+// Abstract SSA register/cell environment, bytecode CFG discovery (with RPO, loop-header
+// detection, and dense switch-chain recognition), loop-header phi insertion, and
+// Braun-style fixed-point trivial phi pruning.
+
+pub const HIR_SWITCH_MIN_CASES: u64 = 3u64
+pub const HIR_SWITCH_MAX_SPAN: i64 = 256i64
+
+/// Bytecode-level basic block discovered prior to SSA HIR construction.
+pub struct HirBcBlock {
+    pub start_pc: u32
+    pub end_pc: u32              // exclusive bytecode PC
+    pub preds: Vec<u32>
+    pub succs: Vec<u32>
+    pub is_loop_header: bool
+    pub loop_depth: u16
+    // When `switch_len > 0`, `[switch_start_pc .. end_pc)` is a lifted dense `OP_JMP_SEQ_K` + `OP_JMP` switch table.
+    pub switch_start_pc: u32 = 0u32
+    pub switch_len: u32 = 0u32
+    pub switch_reg: u8 = 0u8
+    pub switch_min: i32 = 0i32
+    pub switch_span: u32 = 0u32
+    pub switch_default_pc: u32 = 0u32
+    pub switch_case_pcs: Vec<u32> = []
+}
+
+/// Complete bytecode CFG with RPO ordering and loop-header flags.
+pub struct HirBcCfg {
+    pub blocks: Vec<HirBcBlock>
+    pub pc_to_blk: Vec<u32>
+    pub rpo: Vec<u32>
+    pub blk_rpo: Vec<u32>
+}
+
+priv fn bc_is_uncond_term(op: u8) -> bool {
+    op == bloodjs.OP_JMP || op == bloodjs.OP_RET || op == bloodjs.OP_RET_UNDEF || op == bloodjs.OP_THROW
+}
+
+priv fn bc_is_cond_branch(op: u8) -> bool {
+    bloodjs.is_jump(op) && op != bloodjs.OP_JMP && op != bloodjs.OP_TRY_PUSH
+        && op != bloodjs.OP_YIELD && op != bloodjs.OP_ITER_STEP
+}
+
+priv fn bc_const_i32(proto: bloodjs.RuntimeProto, k_idx: u64) -> Option<i32> {
+    if k_idx >= proto.consts.len() { return .None }
+    let v: u64 = proto.consts[k_idx]
+    if bloodjs.is_int(v) { return .Some(bloodjs.as_i32_raw(v)) }
+    if bloodjs.is_f64(v) {
+        let d: f64 = bloodjs.as_f64_raw(v)
+        if std.f64.to_bits(d) != 0x8000_0000_0000_0000u64 && d >= -2147483648.0 && d <= 2147483647.0 {
+            let i: i32 = d.to_i32()
+            if i.to_f64() == d { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Try to match a compiler-emitted dense integer `switch` chain starting at `pc`:
+///   N >= 3 consecutive `OP_JMP_SEQ_K(disc_r, const_i32, 0, target_pc)` followed by `OP_JMP(default_pc)`
+///   with no external jump landing inside `(pc, pc + N]` and integer span <= `HIR_SWITCH_MAX_SPAN`.
+priv fn detect_switch_chain(
+    proto: bloodjs.RuntimeProto,
+    pc: u64,
+    is_target: [bool],
+) -> Option<(u32, u8, i32, u32, u32, Vec<u32>)> {
+    let clen: u64 = proto.code.len()
+    if pc + HIR_SWITCH_MIN_CASES >= clen { return .None }
+    let first: u64 = proto.code[pc]
+    if bloodjs.dec_op(first) != bloodjs.OP_JMP_SEQ_K { return .None }
+    let disc: u8 = bloodjs.dec_a(first).to_u8()
+    let keys: Vec<i32> = []
+    let targets: Vec<u32> = []
+    let cur: u64 = pc
+    while cur < clen {
+        if cur > pc && is_target[cur] { break }
+        let ins: u64 = proto.code[cur]
+        if bloodjs.dec_op(ins) != bloodjs.OP_JMP_SEQ_K { break }
+        if bloodjs.dec_a(ins).to_u8() != disc { break }
+        let .Some(kv) = bc_const_i32(proto, bloodjs.dec_b(ins)) else { break }
+        keys.push(kv)
+        targets.push(bloodjs.dec_imm(ins))
+        cur += 1u64
+    }
+    if keys.len() < HIR_SWITCH_MIN_CASES || cur >= clen || is_target[cur] { return .None }
+    let tail: u64 = proto.code[cur]
+    if bloodjs.dec_op(tail) != bloodjs.OP_JMP { return .None }
+    let default_pc: u32 = bloodjs.dec_imm(tail)
+    let min_k: i32 = keys[0]
+    let max_k: i32 = keys[0]
+    for k in keys {
+        if k < min_k { min_k = k }
+        if k > max_k { max_k = k }
+    }
+    let span: i64 = max_k.to_i64() - min_k.to_i64() + 1i64
+    if span <= 0i64 || span > HIR_SWITCH_MAX_SPAN { return .None }
+    // Density check (>= 50% filled) so sparse cases stay normal branches.
+    if keys.len() * 2u64 < span.to_u64() { return .None }
+    let table: Vec<u32> = std.Vec.filled(span.to_u64(), HIR_NONE)
+    for i in 0u64..keys.len() {
+        let off: u64 = (keys[i].to_i64() - min_k.to_i64()).to_u64()
+        // JS duplicate case labels keep the FIRST match in source order.
+        if table[off] == HIR_NONE {
+            table[off] = targets[i]
+        }
+    }
+    for i in 0u64..table.len() {
+        if table[i] == HIR_NONE { table[i] = default_pc }
+    }
+    let total_len: u32 = (cur - pc + 1u64).to_u32()
+    .Some((total_len, disc, min_k, span.to_u32(), default_pc, move table))
+}
+
+/// Analyze bytecode control flow, lift dense switch chains, compute RPO, and mark natural loop headers.
+pub fn analyze_bytecode_cfg(proto: bloodjs.RuntimeProto, detect_switches: bool = true) -> HirBcCfg {
+    let clen: u64 = proto.code.len()
+    if clen == 0u64 {
+        return HirBcCfg { blocks: [], pc_to_blk: [], rpo: [], blk_rpo: [] }
+    }
+
+    // Pass 1: find all raw jump targets (to avoid splitting in the middle of a switch chain).
+    let is_target: Vec<bool> = std.Vec.filled(clen, false)
+    for pc in 0u64..clen {
+        let ins: u64 = proto.code[pc]
+        let op: u8 = bloodjs.dec_op(ins)
+        if bloodjs.is_jump(op) {
+            let tgt: u64 = bloodjs.dec_imm(ins).to_u64()
+            if tgt < clen { is_target[tgt] = true }
+        }
+    }
+
+    // Pass 2: optionally detect switch chains & mark all basic block leaders.
+    let leaders: Vec<bool> = std.Vec.filled(clen, false)
+    leaders[0] = true
+    let switch_skip: Vec<u32> = std.Vec.filled(clen, 0u32)
+    let pc: u64 = 0u64
+    while pc < clen {
+        if detect_switches {
+            if detect_switch_chain(proto, pc, is_target.view_of()) is .Some((slen, _, _, _, def_pc, table)) {
+                leaders[pc] = true
+                switch_skip[pc] = slen
+                if def_pc.to_u64() < clen { leaders[def_pc.to_u64()] = true }
+                for tpc in table {
+                    if tpc.to_u64() < clen { leaders[tpc.to_u64()] = true }
+                }
+                let after: u64 = pc + slen.to_u64()
+                if after < clen { leaders[after] = true }
+                pc = after
+                continue
+            }
+        }
+        let ins: u64 = proto.code[pc]
+        let op: u8 = bloodjs.dec_op(ins)
+        if is_target[pc] { leaders[pc] = true }
+        if bloodjs.is_jump(op) {
+            let tgt: u64 = bloodjs.dec_imm(ins).to_u64()
+            if tgt < clen { leaders[tgt] = true }
+            if pc + 1u64 < clen { leaders[pc + 1u64] = true }
+        } else if op == bloodjs.OP_RET || op == bloodjs.OP_RET_UNDEF || op == bloodjs.OP_THROW {
+            if pc + 1u64 < clen { leaders[pc + 1u64] = true }
+        }
+        pc += 1u64
+    }
+
+    // Pass 3: construct basic blocks and `pc_to_blk` mapping.
+    let blocks: Vec<HirBcBlock> = []
+    let pc_to_blk: Vec<u32> = std.Vec.filled(clen, HIR_NONE)
+    pc = 0u64
+    while pc < clen {
+        let start: u64 = pc
+        let bid: u32 = blocks.len().to_u32()
+        let sw_start: u32 = 0u32
+        let sw_len: u32 = 0u32
+        let sw_reg: u8 = 0u8
+        let sw_min: i32 = 0i32
+        let sw_span: u32 = 0u32
+        let sw_def: u32 = 0u32
+        let sw_pcs: Vec<u32> = []
+        while pc < clen {
+            if pc > start && leaders[pc] { break }
+            if switch_skip[pc] > 0u32 {
+                if detect_switch_chain(proto, pc, is_target.view_of()) is .Some((slen, disc, min_k, span, def_pc, table)) {
+                    sw_start = pc.to_u32()
+                    sw_len = slen
+                    sw_reg = disc
+                    sw_min = min_k
+                    sw_span = span
+                    sw_def = def_pc
+                    sw_pcs = move table
+                    for k in pc..(pc + slen.to_u64()) {
+                        pc_to_blk[k] = bid
+                    }
+                    pc += slen.to_u64()
+                    break
+                }
+            }
+            pc_to_blk[pc] = bid
+            pc += 1u64
+        }
+        blocks.push(HirBcBlock {
+            start_pc: start.to_u32(),
+            end_pc: pc.to_u32(),
+            preds: [],
+            succs: [],
+            is_loop_header: false,
+            loop_depth: 0u16,
+            switch_start_pc: sw_start,
+            switch_len: sw_len,
+            switch_reg: sw_reg,
+            switch_min: sw_min,
+            switch_span: sw_span,
+            switch_default_pc: sw_def,
+            switch_case_pcs: move sw_pcs,
+        })
+    }
+
+    // Pass 4: connect block successors/predecessors.
+    let nb: u64 = blocks.len()
+    for bi in 0u64..nb {
+        if blocks[bi].switch_len > 0u32 {
+            let def_b: u32 = pc_to_blk[blocks[bi].switch_default_pc.to_u64()]
+            if def_b != HIR_NONE {
+                blocks[bi].succs.push(def_b)
+                blocks[def_b.to_u64()].preds.push(bi.to_u32())
+            }
+            let pcs: Vec<u32> = blocks[bi].switch_case_pcs.clone()
+            for cpc in pcs {
+                let cb: u32 = pc_to_blk[cpc.to_u64()]
+                if cb != HIR_NONE {
+                    blocks[bi].succs.push(cb)
+                    blocks[cb.to_u64()].preds.push(bi.to_u32())
+                }
+            }
+            continue
+        }
+        let last_pc: u64 = blocks[bi].end_pc.to_u64() - 1u64
+        let last_ins: u64 = proto.code[last_pc]
+        let last_op: u8 = bloodjs.dec_op(last_ins)
+        if last_op == bloodjs.OP_JMP {
+            let tgt: u64 = bloodjs.dec_imm(last_ins).to_u64()
+            if tgt < clen {
+                let sb: u32 = pc_to_blk[tgt]
+                blocks[bi].succs.push(sb)
+                blocks[sb.to_u64()].preds.push(bi.to_u32())
+            }
+        } else if bc_is_cond_branch(last_op) {
+            let tgt: u64 = bloodjs.dec_imm(last_ins).to_u64()
+            if tgt < clen {
+                let sb: u32 = pc_to_blk[tgt]
+                blocks[bi].succs.push(sb)
+                blocks[sb.to_u64()].preds.push(bi.to_u32())
+            }
+            let fall: u64 = blocks[bi].end_pc.to_u64()
+            if fall < clen {
+                let fb: u32 = pc_to_blk[fall]
+                blocks[bi].succs.push(fb)
+                blocks[fb.to_u64()].preds.push(bi.to_u32())
+            }
+        } else if !bc_is_uncond_term(last_op) {
+            let fall: u64 = blocks[bi].end_pc.to_u64()
+            if fall < clen {
+                let fb: u32 = pc_to_blk[fall]
+                blocks[bi].succs.push(fb)
+                blocks[fb.to_u64()].preds.push(bi.to_u32())
+            }
+        }
+    }
+
+    // Pass 5: RPO and backedge/loop-header detection.
+    let visited: Vec<bool> = std.Vec.filled(nb, false)
+    let post: Vec<u32> = Vec.with_capacity(nb)
+    let stack_b: Vec<u32> = [0u32]
+    let stack_i: Vec<u64> = [0u64]
+    visited[0] = true
+    while !stack_b.is_empty() {
+        let top: u64 = stack_b.len() - 1u64
+        let b: u32 = stack_b[top]
+        let si: u64 = stack_i[top]
+        if si < blocks[b.to_u64()].succs.len() {
+            stack_i[top] = si + 1u64
+            let s: u32 = blocks[b.to_u64()].succs[si]
+            if !visited[s.to_u64()] {
+                visited[s.to_u64()] = true
+                stack_b.push(s)
+                stack_i.push(0u64)
+            }
+        } else {
+            let _ = stack_b.pop() ?? 0u32
+            let _ = stack_i.pop() ?? 0u64
+            post.push(b)
+        }
+    }
+    let rpo: Vec<u32> = Vec.with_capacity(post.len())
+    let blk_rpo: Vec<u32> = std.Vec.filled(nb, HIR_NONE)
+    let k: u64 = post.len()
+    while k > 0u64 {
+        k -= 1u64
+        let b: u32 = post[k]
+        blk_rpo[b.to_u64()] = rpo.len().to_u32()
+        rpo.push(b)
+    }
+
+    // Detect backedges (`blk_rpo[succ] <= blk_rpo[src]`) and mark loop headers & depths.
+    for b in rpo {
+        let br: u32 = blk_rpo[b.to_u64()]
+        for s in blocks[b.to_u64()].succs {
+            let sr: u32 = blk_rpo[s.to_u64()]
+            if sr != HIR_NONE && sr <= br {
+                blocks[s.to_u64()].is_loop_header = true
+                // Walk natural loop body backwards from `b` to `s` incrementing `loop_depth`.
+                let in_loop: Vec<bool> = std.Vec.filled(nb, false)
+                in_loop[s.to_u64()] = true
+                let work: Vec<u32> = []
+                if b != s {
+                    in_loop[b.to_u64()] = true
+                    work.push(b)
+                }
+                while !work.is_empty() {
+                    let cur: u32 = work.pop() ?? 0u32
+                    for p in blocks[cur.to_u64()].preds {
+                        if blk_rpo[p.to_u64()] != HIR_NONE && !in_loop[p.to_u64()] {
+                            in_loop[p.to_u64()] = true
+                            work.push(p)
+                        }
+                    }
+                }
+                for li in 0u64..nb {
+                    if in_loop[li] { blocks[li].loop_depth += 1u16 }
+                }
+            }
+        }
+    }
+
+    HirBcCfg {
+        blocks: move blocks,
+        pc_to_blk: move pc_to_blk,
+        rpo: move rpo,
+        blk_rpo: move blk_rpo,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Abstract SSA State (`HirEnv`) & FrameState / DeoptSite Capture
+// ---------------------------------------------------------------------------
+
+/// Abstract SSA state of one bytecode activation frame during HIR construction.
+pub struct HirEnv {
+    pub proto_id: u32
+    pub max_regs: u16
+    pub regs: Vec<u32>
+    pub this_val: u32
+    pub closure_val: u32
+    pub upvals: Vec<(u32, u32)>   // (upval_idx, cached HirVal)
+    pub ret_reg: u8
+    pub is_ctor: bool
+    pub parent_fs: u32
+}
+
+pub fn HirEnv.new(
+    proto_id: u32,
+    max_regs: u16,
+    this_val: u32,
+    closure_val: u32,
+    undef_val: u32,
+    parent_fs: u32 = FRAME_STATE_NONE,
+    ret_reg: u8 = 0u8,
+    is_ctor: bool = false,
+) -> HirEnv {
+    HirEnv {
+        proto_id,
+        max_regs,
+        regs: std.Vec.filled(max_regs.to_u64(), undef_val),
+        this_val,
+        closure_val,
+        upvals: [],
+        ret_reg,
+        is_ctor,
+        parent_fs,
+    }
+}
+
+pub fn HirEnv.clone_env(e: HirEnv) -> HirEnv {
+    HirEnv {
+        proto_id: e.proto_id,
+        max_regs: e.max_regs,
+        regs: e.regs.clone(),
+        this_val: e.this_val,
+        closure_val: e.closure_val,
+        upvals: e.upvals.clone(),
+        ret_reg: e.ret_reg,
+        is_ctor: e.is_ctor,
+        parent_fs: e.parent_fs,
+    }
+}
+
+pub fn HirEnv.get(e: HirEnv, r: u64) -> u32 {
+    if r < e.regs.len() { e.regs[r] } else { HIR_NONE }
+}
+
+pub fn HirEnv.set(mut e: HirEnv, r: u64, v: u32) {
+    if r < e.regs.len() { e.regs[r] = v }
+}
+
+pub fn HirEnv.lookup_upval(e: HirEnv, idx: u32) -> u32 {
+    for p in e.upvals {
+        if p.0 == idx { return p.1 }
+    }
+    HIR_NONE
+}
+
+pub fn HirEnv.cache_upval(mut e: HirEnv, idx: u32, v: u32) {
+    for i in 0u64..e.upvals.len() {
+        if e.upvals[i].0 == idx {
+            e.upvals[i] = (idx, v)
+            return
+        }
+    }
+    e.upvals.push((idx, v))
+}
+
+pub fn HirEnv.invalidate_upvals(mut e: HirEnv) {
+    e.upvals.clear()
+}
+
+/// Convert an HIR SSA value into a compact `DeoptLoc` (folding constants immediately).
+pub fn hir_val_to_deopt_loc(f: HirFunc, v: u32) -> DeoptLoc {
+    if v == HIR_NONE || v.to_u64() >= f.nodes.len() { return .Undefined }
+    let n: HirNode = f.nodes[v.to_u64()]
+    match n.op {
+        .ConstInt => .ConstI32 { val: n.imm.to_i32() },
+        .ConstFloat => .ConstF64 { bits: n.imm.to_u64() },
+        .ConstTagged => {
+            if n.imm.to_u64() == bloodjs.VAL_UNDEFINED { .Undefined } else { .ConstU64 { bits: n.imm.to_u64() } }
+        },
+        .VirtualObject => .VirtualObj { vo_id: n.imm.to_u32() },
+        _ => .HirVal { val: v, rep: hir_rep_to_deopt(n.rep) },
+    }
+}
+
+/// Snapshot the current abstract environment into `f.deopt.frame_states` at bytecode PC `pc`.
+pub fn HirEnv.capture_frame_state(e: HirEnv, mut f: HirFunc, pc: u32, flags: u8 = FS_FLAG_NONE) -> u32 {
+    let slots: Vec<FrameSlot> = Vec.with_capacity(e.regs.len())
+    for r in 0u64..e.regs.len() {
+        let loc: DeoptLoc = hir_val_to_deopt_loc(f, e.regs[r])
+        if loc != .Undefined {
+            slots.push(FrameSlot { reg: r.to_u16(), loc })
+        }
+    }
+    let this_loc: DeoptLoc = hir_val_to_deopt_loc(f, e.this_val)
+    let closure_loc: DeoptLoc = hir_val_to_deopt_loc(f, e.closure_val)
+    f.deopt.add_frame_state(
+        e.parent_fs,
+        e.proto_id,
+        pc,
+        e.ret_reg,
+        e.is_ctor,
+        flags,
+        e.max_regs,
+        this_loc,
+        closure_loc,
+        slots.view_of(),
+    )
+}
+
+/// Capture a `FrameState` and attach a new side-table `DeoptSite` for `(pc, reason)`.
+pub fn HirEnv.make_deopt_site(
+    e: HirEnv,
+    mut f: HirFunc,
+    pc: u32,
+    reason: u8,
+    flags: u8 = FS_FLAG_NONE,
+) -> u32 {
+    let fs: u32 = e.capture_frame_state(mut f, pc, flags)
+    f.deopt.add_site(fs, reason, pc, DEOPT_NONE)
+}
+
+// ---------------------------------------------------------------------------
+// Loop-Header Phi Tracking & Braun Trivial Phi Pruning
+// ---------------------------------------------------------------------------
+
+/// Records loop-header phis created before backedge values are known, so backedges can patch them.
+pub struct LoopHeaderPhis {
+    pub hir_blk: u32
+    pub reg_phis: Vec<u32>       // HIR phi node per JS register (length `max_regs`)
+    pub pred_order: Vec<u32>     // expected predecessor HIR block IDs matching phi input order
+}
+
+/// Materialize a value as `Rep.Tagged` in `blk` (no-op if already `Rep.Tagged`).
+pub fn hir_box_to_tagged(mut f: HirFunc, blk: u32, v: u32, bc_pc: u32) -> u32 {
+    if v == HIR_NONE { return HIR_NONE }
+    let n: HirNode = f.nodes[v.to_u64()]
+    match n.rep {
+        .Tagged => v,
+        .Int32 => {
+            if n.op == .ConstInt {
+                let c: HirNode = hir_node(.ConstTagged, .Tagged, .Int32)
+                c.imm = bloodjs.val_int(n.imm.to_i32()).to_i64()
+                c.bc_pc = bc_pc
+                return f.emit(blk, c)
+            }
+            let b: HirNode = hir_node(.BoxInt32, .Tagged, .Int32)
+            b.a = v
+            b.bc_pc = bc_pc
+            f.emit(blk, b)
+        },
+        .Uint32 => {
+            let b: HirNode = hir_node(.BoxUint32, .Tagged, .Number)
+            b.a = v
+            b.bc_pc = bc_pc
+            f.emit(blk, b)
+        },
+        .Float64 => {
+            if n.op == .ConstFloat {
+                let c: HirNode = hir_node(.ConstTagged, .Tagged, .Float64)
+                c.imm = bloodjs.val_f64(std.f64.from_bits(n.imm.to_u64())).to_i64()
+                c.bc_pc = bc_pc
+                return f.emit(blk, c)
+            }
+            let b: HirNode = hir_node(.BoxFloat64, .Tagged, .Float64)
+            b.a = v
+            b.bc_pc = bc_pc
+            f.emit(blk, b)
+        },
+        .Bool => {
+            let b: HirNode = hir_node(.BoxBool, .Tagged, .Bool)
+            b.a = v
+            b.bc_pc = bc_pc
+            f.emit(blk, b)
+        },
+        .None => v,
+    }
+}
+
+/// Patch all loop-header phi slots in `hdr_blk` for incoming edge `pred_blk -> hdr_blk` (slot `pred_idx`).
+pub fn patch_loop_header_edge(
+    mut f: HirFunc,
+    hdr: LoopHeaderPhis,
+    pred_blk: u32,
+    pred_idx: u64,
+    env: HirEnv,
+    bc_pc: u32,
+) {
+    for r in 0u64..hdr.reg_phis.len() {
+        let phi_id: u32 = hdr.reg_phis[r]
+        if phi_id == HIR_NONE { continue }
+        let raw_v: u32 = env.get(r)
+        let want_rep: HirRep = f.nodes[phi_id.to_u64()].rep
+        let val: u32 = if want_rep == .Tagged {
+            hir_box_to_tagged(mut f, pred_blk, raw_v, bc_pc)
+        } else {
+            raw_v
+        }
+        let start: u64 = f.nodes[phi_id.to_u64()].extra_start.to_u64()
+        f.args[start + pred_idx] = val
+    }
+}
+
+priv fn replace_val_everywhere(mut f: HirFunc, old_v: u32, new_v: u32) {
+    for i in 0u64..f.nodes.len() {
+        if f.nodes[i].a == old_v { f.nodes[i].a = new_v }
+        if f.nodes[i].b == old_v { f.nodes[i].b = new_v }
+        if f.nodes[i].c == old_v { f.nodes[i].c = new_v }
+        if hir_op_extra_are_vals(f.nodes[i].op) {
+            let end: u64 = f.nodes[i].extra_start.to_u64() + f.nodes[i].extra_len.to_u64()
+            for k in f.nodes[i].extra_start.to_u64()..end {
+                if f.args[k] == old_v { f.args[k] = new_v }
+            }
+        }
+    }
+    let new_loc: DeoptLoc = hir_val_to_deopt_loc(f, new_v)
+    for fi in 0u64..f.deopt.frame_states.len() {
+        if f.deopt.frame_states[fi].this_loc is .HirVal { val, .. } && val == old_v {
+            f.deopt.frame_states[fi].this_loc = new_loc
+        }
+        if f.deopt.frame_states[fi].closure_loc is .HirVal { val, .. } && val == old_v {
+            f.deopt.frame_states[fi].closure_loc = new_loc
+        }
+    }
+    for k in 0u64..f.deopt.fs_values.len() {
+        if f.deopt.fs_values[k].loc is .HirVal { val, .. } && val == old_v {
+            f.deopt.fs_values[k].loc = new_loc
+        }
+    }
+    for k in 0u64..f.deopt.vo_fields.len() {
+        if f.deopt.vo_fields[k] is .HirVal { val, .. } && val == old_v {
+            f.deopt.vo_fields[k] = new_loc
+        }
+    }
+}
+
+/// Eliminate all trivial phis (`phi(x, x, ..., p) -> x`) to fixed point, updating all uses
+/// and `DeoptTable` frame states. Returns the number of phis eliminated.
+pub fn prune_trivial_phis(mut f: HirFunc) -> u32 {
+    let removed: u32 = 0u32
+    let changed: bool = true
+    while changed {
+        changed = false
+        for bi in 0u64..f.blks.len() {
+            let keep: Vec<u32> = []
+            let phis: Vec<u32> = std.mem.take(mut f.blks[bi].phis)
+            for pid in phis {
+                let n: HirNode = f.nodes[pid.to_u64()]
+                let start: u64 = n.extra_start.to_u64()
+                let end: u64 = start + n.extra_len.to_u64()
+                let unique: u32 = HIR_NONE
+                let trivial: bool = for k in start..end {
+                    let iv: u32 = f.args[k]
+                    if iv == pid || iv == unique { continue }
+                    if unique == HIR_NONE {
+                        unique = iv
+                    } else {
+                        break false
+                    }
+                } else { true }
+                if trivial && unique != HIR_NONE {
+                    f.nodes[pid.to_u64()].op = .Nop
+                    f.nodes[pid.to_u64()].blk = HIR_NONE
+                    replace_val_everywhere(mut f, pid, unique)
+                    removed += 1u32
+                    changed = true
+                } else {
+                    keep.push(pid)
+                }
+            }
+            f.blks[bi].phis = move keep
+        }
+    }
+    removed
+}

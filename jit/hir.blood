@@ -1,0 +1,1068 @@
+namespace bloodjs_jit
+
+// Shared compact arena-indexed semantic HIR for Tier-1.5 (Maglev) and Tier-2 (Peak).
+//
+// Design invariants:
+// - `HirVal = u32` (`HIR_NONE = std.u32.MAX`).
+// - Zero per-node heap allocations: `HirNode` is `@derive(Copy, Eq)` with NO `Vec` fields.
+//   Variable-length operands (phi inputs, shape sets, call args, virtual-object fields)
+//   live in `HirFunc.args: Vec<u32>`.
+// - Unified `EffectMask` (`u32` bitflags) classifies every semantic op for GVN, LICM,
+//   cross-call load elimination, and Stadler partial escape analysis.
+// - `HirFunc.verify()` strictly validates CFG symmetry, Cooper-Harvey-Kennedy SSA dominance
+//   (including phi predecessors and FrameState value dominance), rep/type contracts,
+//   mandatory `DeoptSite` attachment on every guard/effectful node, and `DeoptTable` acyclicity.
+
+pub const HIR_NONE: u32 = std.u32.MAX
+pub const HIR_SLOT_DYNAMIC: i64 = -1i64
+pub const HIR_MAX_SHAPE_SET: u64 = 4u64
+
+// ---------------------------------------------------------------------------
+// Unified EffectMask (u32 bitflags)
+// ---------------------------------------------------------------------------
+
+pub const EFF_NONE: u32 = 0u32
+pub const EFF_READ_FIELD: u32 = 1u32 << 0u32
+pub const EFF_WRITE_FIELD: u32 = 1u32 << 1u32
+pub const EFF_READ_ELEM: u32 = 1u32 << 2u32
+pub const EFF_WRITE_ELEM: u32 = 1u32 << 3u32
+pub const EFF_READ_LEN: u32 = 1u32 << 4u32
+pub const EFF_WRITE_LEN: u32 = 1u32 << 5u32
+pub const EFF_READ_SHAPE: u32 = 1u32 << 6u32
+pub const EFF_WRITE_SHAPE: u32 = 1u32 << 7u32
+pub const EFF_READ_GLOBAL: u32 = 1u32 << 8u32
+pub const EFF_WRITE_GLOBAL: u32 = 1u32 << 9u32
+pub const EFF_READ_UPVAL: u32 = 1u32 << 10u32
+pub const EFF_WRITE_UPVAL: u32 = 1u32 << 11u32
+pub const EFF_ALLOC: u32 = 1u32 << 12u32
+pub const EFF_CALL_PURE: u32 = 1u32 << 13u32
+pub const EFF_CALL_ANY: u32 = 1u32 << 14u32
+pub const EFF_THROW: u32 = 1u32 << 15u32
+pub const EFF_DEOPT: u32 = 1u32 << 16u32
+pub const EFF_GC_SAFEPOINT: u32 = 1u32 << 17u32
+
+pub const EFF_ALL_READS: u32 = EFF_READ_FIELD | EFF_READ_ELEM | EFF_READ_LEN
+    | EFF_READ_SHAPE | EFF_READ_GLOBAL | EFF_READ_UPVAL
+pub const EFF_ALL_WRITES: u32 = EFF_WRITE_FIELD | EFF_WRITE_ELEM | EFF_WRITE_LEN
+    | EFF_WRITE_SHAPE | EFF_WRITE_GLOBAL | EFF_WRITE_UPVAL
+pub const EFF_ALL_CONTROL: u32 = EFF_THROW | EFF_DEOPT | EFF_GC_SAFEPOINT
+pub const EFF_ANY: u32 = EFF_ALL_READS | EFF_ALL_WRITES | EFF_ALLOC | EFF_CALL_PURE | EFF_CALL_ANY | EFF_ALL_CONTROL
+
+// ---------------------------------------------------------------------------
+// Representations, Semantic Types, Comparisons, and Opcodes
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum HirRep {
+    None
+    Tagged
+    Int32
+    Uint32
+    Float64
+    Bool
+}
+
+pub fn hir_rep_to_deopt(r: HirRep) -> u8 {
+    match r {
+        .None => DEOPT_REP_NONE,
+        .Tagged => DEOPT_REP_TAGGED,
+        .Int32 => DEOPT_REP_I32,
+        .Uint32 => DEOPT_REP_U32,
+        .Float64 => DEOPT_REP_F64,
+        .Bool => DEOPT_REP_BOOL,
+    }
+}
+
+pub fn hir_rep_name(r: HirRep) -> str {
+    match r {
+        .None => "None",
+        .Tagged => "Tagged",
+        .Int32 => "Int32",
+        .Uint32 => "Uint32",
+        .Float64 => "Float64",
+        .Bool => "Bool",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum HirType {
+    Bottom
+    Any
+    Undefined
+    Null
+    Bool
+    Int32
+    Uint32
+    Float64
+    Number
+    String
+    Object
+    Array
+    Function
+}
+
+pub fn hir_type_is_numeric(t: HirType) -> bool {
+    match t {
+        .Int32 | .Uint32 | .Float64 | .Number => true,
+        _ => false,
+    }
+}
+
+pub fn hir_type_join(a: HirType, b: HirType) -> HirType {
+    if a == b { return a }
+    if a == .Bottom { return b }
+    if b == .Bottom { return a }
+    if hir_type_is_numeric(a) && hir_type_is_numeric(b) { return .Number }
+    .Any
+}
+
+@derive(Copy, Eq)
+pub enum HirCmp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+pub fn hir_cmp_to_u32(c: HirCmp) -> u32 {
+    match c {
+        .Eq => 0u32,
+        .Ne => 1u32,
+        .Lt => 2u32,
+        .Le => 3u32,
+        .Gt => 4u32,
+        .Ge => 5u32,
+    }
+}
+
+pub fn hir_cmp_from_u32(v: u32) -> HirCmp {
+    match v {
+        0u32 => .Eq,
+        1u32 => .Ne,
+        2u32 => .Lt,
+        3u32 => .Le,
+        4u32 => .Gt,
+        _ => .Ge,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum HirOp {
+    // SSA / Meta
+    Nop
+    Phi
+    // Constants & params
+    ConstInt
+    ConstFloat
+    ConstTagged
+    Param
+    This
+    Closure
+    // Guards & representations
+    CheckSmi
+    CheckNumber
+    CheckNotHole
+    CheckBounds
+    CheckShapeSet
+    CheckCallee
+    BoxInt32
+    UnboxInt32
+    BoxFloat64
+    UnboxFloat64
+    Int32ToFloat64
+    BoxUint32
+    BoxBool
+    ToBool
+    TruncateFloat64ToInt32
+    // Semantic arithmetic & compare
+    AddI32Checked
+    SubI32Checked
+    MulI32Checked
+    NegI32Checked
+    AddF64
+    SubF64
+    MulF64
+    DivF64
+    ModF64
+    NegF64
+    BitAndI32
+    BitOrI32
+    BitXorI32
+    BitNotI32
+    ShlI32
+    ShrI32
+    UshrI32
+    CmpI32
+    CmpF64
+    StrictEq
+    LogicalNot
+    AddGeneric
+    // Semantic heap ops
+    LoadField
+    StoreField
+    LoadElem
+    StoreElem
+    LoadArrayLen
+    LoadGlobal
+    StoreGlobal
+    LoadUpval
+    StoreUpval
+    // Allocations & virtual objects (day-1 PEA readiness)
+    AllocateObject
+    AllocateArray
+    VirtualObject
+    MaterializeObject
+    // Calls & safepoints
+    CallKnown
+    CallIC
+    ConstructKnown
+    RuntimeCall
+    StepCheck
+    // Control flow terminators
+    Jump
+    Branch
+    SwitchTable
+    Return
+    Deopt
+}
+
+pub fn hir_op_is_terminator(op: HirOp) -> bool {
+    match op {
+        .Jump | .Branch | .SwitchTable | .Return | .Deopt => true,
+        _ => false,
+    }
+}
+
+/// Authoritative semantic effect mask for every HIR opcode.
+pub fn hir_op_effects(op: HirOp) -> u32 {
+    match op {
+        .Nop | .Phi | .ConstInt | .ConstFloat | .ConstTagged | .Param | .This | .Closure
+        | .BoxInt32 | .UnboxInt32 | .BoxFloat64 | .UnboxFloat64 | .Int32ToFloat64
+        | .BoxUint32 | .BoxBool | .ToBool | .TruncateFloat64ToInt32
+        | .AddF64 | .SubF64 | .MulF64 | .DivF64 | .ModF64 | .NegF64
+        | .BitAndI32 | .BitOrI32 | .BitXorI32 | .BitNotI32 | .ShlI32 | .ShrI32 | .UshrI32
+        | .CmpI32 | .CmpF64 | .StrictEq | .LogicalNot | .VirtualObject
+        | .Jump | .Branch | .SwitchTable | .Return => EFF_NONE,
+
+        .CheckSmi | .CheckNumber | .CheckNotHole | .CheckBounds | .CheckCallee
+        | .AddI32Checked | .SubI32Checked | .MulI32Checked | .NegI32Checked
+        | .Deopt => EFF_DEOPT,
+
+        .CheckShapeSet => EFF_READ_SHAPE | EFF_DEOPT,
+
+        .StepCheck => EFF_DEOPT | EFF_GC_SAFEPOINT,
+
+        .AddGeneric => EFF_CALL_ANY | EFF_ALLOC | EFF_THROW | EFF_DEOPT | EFF_GC_SAFEPOINT,
+
+        .LoadField => EFF_READ_FIELD | EFF_READ_SHAPE | EFF_DEOPT,
+        .StoreField => EFF_WRITE_FIELD | EFF_WRITE_SHAPE | EFF_DEOPT,
+        .LoadElem => EFF_READ_ELEM | EFF_READ_LEN | EFF_DEOPT,
+        .StoreElem => EFF_WRITE_ELEM | EFF_WRITE_LEN | EFF_DEOPT,
+        .LoadArrayLen => EFF_READ_LEN | EFF_DEOPT,
+        .LoadGlobal => EFF_READ_GLOBAL | EFF_THROW | EFF_DEOPT,
+        .StoreGlobal => EFF_WRITE_GLOBAL | EFF_THROW | EFF_DEOPT,
+        .LoadUpval => EFF_READ_UPVAL | EFF_THROW | EFF_DEOPT,
+        .StoreUpval => EFF_WRITE_UPVAL | EFF_DEOPT,
+
+        .AllocateObject | .AllocateArray | .MaterializeObject => EFF_ALLOC | EFF_GC_SAFEPOINT | EFF_DEOPT,
+
+        .CallKnown | .CallIC | .ConstructKnown | .RuntimeCall => {
+            EFF_CALL_ANY | EFF_ALL_READS | EFF_ALL_WRITES | EFF_ALLOC | EFF_THROW | EFF_DEOPT | EFF_GC_SAFEPOINT
+        },
+    }
+}
+
+/// True iff an op with effect mask `a` cannot be freely reordered across an op with effect mask `b`.
+pub fn effects_conflict(a: u32, b: u32) -> bool {
+    if a == EFF_NONE || b == EFF_NONE { return false }
+    if (a & EFF_CALL_ANY) != 0u32 || (b & EFF_CALL_ANY) != 0u32 { return true }
+    let a_w: u32 = a & EFF_ALL_WRITES
+    let b_w: u32 = b & EFF_ALL_WRITES
+    let a_ctl: u32 = a & (EFF_THROW | EFF_DEOPT | EFF_GC_SAFEPOINT)
+    let b_ctl: u32 = b & (EFF_THROW | EFF_DEOPT | EFF_GC_SAFEPOINT)
+    // Control / observability ordering: writes cannot cross deopt/throw/safepoint, and two throws/deopts cannot swap.
+    if (a_w != 0u32 && b_ctl != 0u32) || (b_w != 0u32 && a_ctl != 0u32) { return true }
+    if ((a & (EFF_THROW | EFF_DEOPT)) != 0u32) && ((b & (EFF_THROW | EFF_DEOPT)) != 0u32) { return true }
+    // Allocations conflict with GC safepoints, throws, deopts, and other allocations (OOM/identity order).
+    if (a & EFF_ALLOC) != 0u32 && (b & (EFF_ALLOC | EFF_GC_SAFEPOINT | EFF_THROW | EFF_DEOPT)) != 0u32 { return true }
+    if (b & EFF_ALLOC) != 0u32 && (a & (EFF_ALLOC | EFF_GC_SAFEPOINT | EFF_THROW | EFF_DEOPT)) != 0u32 { return true }
+    // Fine-grained memory category conflicts (read-write and write-write).
+    if effects_clobber_read(a, b) || effects_clobber_read(b, a) { return true }
+    // Write-write on same memory category.
+    if (a_w & b_w) != 0u32 { return true }
+    // Shape writes also alias field writes; length writes also alias element writes.
+    if ((a & EFF_WRITE_SHAPE) != 0u32 && (b & EFF_WRITE_FIELD) != 0u32)
+        || ((b & EFF_WRITE_SHAPE) != 0u32 && (a & EFF_WRITE_FIELD) != 0u32) { return true }
+    if ((a & EFF_WRITE_LEN) != 0u32 && (b & EFF_WRITE_ELEM) != 0u32)
+        || ((b & EFF_WRITE_LEN) != 0u32 && (a & EFF_WRITE_ELEM) != 0u32) { return true }
+    false
+}
+
+/// True iff writes in `writer` can invalidate reads in `reader` (used by GVN & load elimination).
+pub fn effects_clobber_read(writer: u32, reader: u32) -> bool {
+    let r: u32 = reader & EFF_ALL_READS
+    if r == 0u32 { return false }
+    if (writer & EFF_CALL_ANY) != 0u32 { return true }
+    if (writer & EFF_WRITE_FIELD) != 0u32 && (r & EFF_READ_FIELD) != 0u32 { return true }
+    if (writer & EFF_WRITE_SHAPE) != 0u32 && (r & (EFF_READ_SHAPE | EFF_READ_FIELD)) != 0u32 { return true }
+    if (writer & EFF_WRITE_ELEM) != 0u32 && (r & EFF_READ_ELEM) != 0u32 { return true }
+    if (writer & EFF_WRITE_LEN) != 0u32 && (r & (EFF_READ_LEN | EFF_READ_ELEM)) != 0u32 { return true }
+    if (writer & EFF_WRITE_GLOBAL) != 0u32 && (r & EFF_READ_GLOBAL) != 0u32 { return true }
+    if (writer & EFF_WRITE_UPVAL) != 0u32 && (r & EFF_READ_UPVAL) != 0u32 { return true }
+    false
+}
+
+/// True iff nodes with `op` MUST carry a valid `deopt_id` pointing to a `DeoptSite`.
+pub fn hir_op_needs_deopt(op: HirOp) -> bool {
+    (hir_op_effects(op) & (EFF_DEOPT | EFF_THROW | EFF_GC_SAFEPOINT | EFF_CALL_ANY)) != 0u32
+}
+
+/// True iff `args[extra_start..extra_start+extra_len]` holds `HirVal` SSA references (as opposed to shape IDs).
+pub fn hir_op_extra_are_vals(op: HirOp) -> bool {
+    match op {
+        .Phi | .AllocateObject | .AllocateArray | .VirtualObject
+        | .CallKnown | .CallIC | .ConstructKnown | .RuntimeCall => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compact Arena-Indexed Node, Block, and Function
+// ---------------------------------------------------------------------------
+
+/// Flat arena-indexed HIR node (`@derive(Copy, Eq)` — zero per-node heap allocations).
+@derive(Copy, Eq)
+pub struct HirNode {
+    pub op: HirOp
+    pub rep: HirRep
+    pub ty: HirType
+    pub blk: u32
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub aux: u32
+    pub imm: i64
+    pub extra_start: u32
+    pub extra_len: u16
+    pub deopt_id: u32
+    pub bc_pc: u32
+}
+
+pub fn hir_node(op: HirOp, rep: HirRep, ty: HirType) -> HirNode {
+    HirNode {
+        op,
+        rep,
+        ty,
+        blk: HIR_NONE,
+        a: HIR_NONE,
+        b: HIR_NONE,
+        c: HIR_NONE,
+        aux: 0u32,
+        imm: 0i64,
+        extra_start: 0u32,
+        extra_len: 0u16,
+        deopt_id: DEOPT_NONE,
+        bc_pc: 0u32,
+    }
+}
+
+pub struct HirBlock {
+    pub id: u32
+    pub bc_start: u32
+    pub phis: Vec<u32>
+    pub ins: Vec<u32>
+    pub term: u32
+    pub preds: Vec<u32>
+    pub succs: Vec<u32>
+    pub loop_depth: u16
+    pub is_loop_header: bool
+    pub cold: bool
+}
+
+pub struct HirFunc {
+    pub proto_id: u32
+    pub name: str
+    pub param_count: u8
+    pub max_regs: u8
+    pub nodes: Vec<HirNode>
+    pub blks: Vec<HirBlock>
+    pub args: Vec<u32>
+    pub deopt: DeoptTable
+}
+
+pub fn HirFunc.new(proto_id: u32, name: str, param_count: u8, max_regs: u8) -> HirFunc {
+    HirFunc {
+        proto_id,
+        name: name.clone(),
+        param_count,
+        max_regs,
+        nodes: Vec.with_capacity(64u64),
+        blks: Vec.with_capacity(8u64),
+        args: Vec.with_capacity(32u64),
+        deopt: DeoptTable.new(),
+    }
+}
+
+pub fn HirFunc.new_blk(mut f: HirFunc, bc_start: u32 = 0u32, is_loop_header: bool = false, loop_depth: u16 = 0u16) -> u32 {
+    let id: u32 = f.blks.len().to_u32()
+    f.blks.push(HirBlock {
+        id,
+        bc_start,
+        phis: [],
+        ins: [],
+        term: HIR_NONE,
+        preds: [],
+        succs: [],
+        loop_depth,
+        is_loop_header,
+        cold: false,
+    })
+    id
+}
+
+pub fn HirFunc.push_args(mut f: HirFunc, vals: [u32]) -> (u32, u16) {
+    let start: u32 = f.args.len().to_u32()
+    for v in vals {
+        f.args.push(v)
+    }
+    (start, vals.len().to_u16())
+}
+
+pub fn HirFunc.emit(mut f: HirFunc, blk: u32, node: HirNode) -> u32 {
+    let id: u32 = f.nodes.len().to_u32()
+    let n: HirNode = node
+    n.blk = blk
+    f.nodes.push(n)
+    if n.op == .Phi {
+        f.blks[blk.to_u64()].phis.push(id)
+    } else if hir_op_is_terminator(n.op) {
+        f.blks[blk.to_u64()].term = id
+    } else {
+        f.blks[blk.to_u64()].ins.push(id)
+    }
+    id
+}
+
+pub fn HirFunc.emit_phi(mut f: HirFunc, blk: u32, rep: HirRep, ty: HirType, inputs: [u32], bc_pc: u32 = 0u32) -> u32 {
+    let (start, len) = f.push_args(inputs)
+    let n: HirNode = hir_node(.Phi, rep, ty)
+    n.extra_start = start
+    n.extra_len = len
+    n.bc_pc = bc_pc
+    f.emit(blk, n)
+}
+
+pub fn HirFunc.add_edge(mut f: HirFunc, from: u32, to: u32) {
+    f.blks[from.to_u64()].succs.push(to)
+    f.blks[to.to_u64()].preds.push(from)
+}
+
+pub fn HirFunc.emit_jump(mut f: HirFunc, blk: u32, target: u32, bc_pc: u32 = 0u32) -> u32 {
+    f.add_edge(blk, target)
+    let n: HirNode = hir_node(.Jump, .None, .Bottom)
+    n.bc_pc = bc_pc
+    f.emit(blk, n)
+}
+
+pub fn HirFunc.emit_branch(mut f: HirFunc, blk: u32, cond: u32, true_blk: u32, false_blk: u32, bc_pc: u32 = 0u32) -> u32 {
+    f.add_edge(blk, true_blk)
+    f.add_edge(blk, false_blk)
+    let n: HirNode = hir_node(.Branch, .None, .Bottom)
+    n.a = cond
+    n.bc_pc = bc_pc
+    f.emit(blk, n)
+}
+
+/// Emit a dense `SwitchTable` terminator. `case_blks` has length `case_count`;
+/// `succs[0]` is `default_blk`, `succs[1 + i]` is `case_blks[i]`.
+pub fn HirFunc.emit_switch_table(
+    mut f: HirFunc,
+    blk: u32,
+    scrutinee: u32,
+    min_case: i32,
+    default_blk: u32,
+    case_blks: [u32],
+    bc_pc: u32 = 0u32,
+) -> u32 {
+    f.add_edge(blk, default_blk)
+    for cb in case_blks {
+        f.add_edge(blk, cb)
+    }
+    let n: HirNode = hir_node(.SwitchTable, .None, .Bottom)
+    n.a = scrutinee
+    n.imm = min_case.to_i64()
+    n.aux = case_blks.len().to_u32()
+    n.bc_pc = bc_pc
+    f.emit(blk, n)
+}
+
+pub fn HirFunc.emit_return(mut f: HirFunc, blk: u32, val: u32, bc_pc: u32 = 0u32) -> u32 {
+    let n: HirNode = hir_node(.Return, .None, .Bottom)
+    n.a = val
+    n.bc_pc = bc_pc
+    f.emit(blk, n)
+}
+
+pub fn HirFunc.emit_deopt(mut f: HirFunc, blk: u32, deopt_id: u32, reason: u8, bc_pc: u32 = 0u32) -> u32 {
+    let n: HirNode = hir_node(.Deopt, .None, .Bottom)
+    n.deopt_id = deopt_id
+    n.imm = reason.to_i64()
+    n.bc_pc = bc_pc
+    f.emit(blk, n)
+}
+
+// ---------------------------------------------------------------------------
+// CFG RPO & Cooper-Harvey-Kennedy Iterative Dominators
+// ---------------------------------------------------------------------------
+
+/// Compute Reverse Post-Order of reachable blocks starting from block 0.
+/// Returns `(rpo_order, blk_to_rpo)` where unreachable blocks have `blk_to_rpo[b] == HIR_NONE`.
+pub fn HirFunc.compute_rpo(f: HirFunc) -> (Vec<u32>, Vec<u32>) {
+    let nb: u64 = f.blks.len()
+    let blk_rpo: Vec<u32> = std.Vec.filled(nb, HIR_NONE)
+    if nb == 0u64 { return ([], blk_rpo) }
+    let visited: Vec<bool> = std.Vec.filled(nb, false)
+    let post: Vec<u32> = Vec.with_capacity(nb)
+    // Iterative DFS using explicit stack of (blk, next_succ_idx).
+    let stack_b: Vec<u32> = [0u32]
+    let stack_i: Vec<u64> = [0u64]
+    visited[0] = true
+    while !stack_b.is_empty() {
+        let top: u64 = stack_b.len() - 1u64
+        let b: u32 = stack_b[top]
+        let si: u64 = stack_i[top]
+        if si < f.blks[b.to_u64()].succs.len() {
+            stack_i[top] = si + 1u64
+            let s: u32 = f.blks[b.to_u64()].succs[si]
+            if s.to_u64() < nb && !visited[s.to_u64()] {
+                visited[s.to_u64()] = true
+                stack_b.push(s)
+                stack_i.push(0u64)
+            }
+        } else {
+            let _ = stack_b.pop() ?? 0u32
+            let _ = stack_i.pop() ?? 0u64
+            post.push(b)
+        }
+    }
+    let rpo: Vec<u32> = Vec.with_capacity(post.len())
+    let k: u64 = post.len()
+    while k > 0u64 {
+        k -= 1u64
+        let b: u32 = post[k]
+        blk_rpo[b.to_u64()] = rpo.len().to_u32()
+        rpo.push(b)
+    }
+    (move rpo, move blk_rpo)
+}
+
+priv fn hir_dom_intersect(idom: [u32], blk_rpo: [u32], a0: u32, b0: u32) -> u32 {
+    let f1: u32 = a0
+    let f2: u32 = b0
+    while f1 != f2 {
+        while blk_rpo[f1.to_u64()] > blk_rpo[f2.to_u64()] {
+            f1 = idom[f1.to_u64()]
+        }
+        while blk_rpo[f2.to_u64()] > blk_rpo[f1.to_u64()] {
+            f2 = idom[f2.to_u64()]
+        }
+    }
+    f1
+}
+
+/// Compute immediate dominators for all reachable blocks (`idom[0] == 0`, unreachable == `HIR_NONE`).
+pub fn HirFunc.compute_idom(f: HirFunc, rpo: [u32], blk_rpo: [u32]) -> Vec<u32> {
+    let nb: u64 = f.blks.len()
+    let idom: Vec<u32> = std.Vec.filled(nb, HIR_NONE)
+    if rpo.is_empty() { return idom }
+    idom[rpo[0].to_u64()] = rpo[0]
+    let changed: bool = true
+    while changed {
+        changed = false
+        for ri in 1u64..rpo.len() {
+            let b: u32 = rpo[ri]
+            let new_idom: u32 = HIR_NONE
+            for p in f.blks[b.to_u64()].preds {
+                if p.to_u64() < nb && idom[p.to_u64()] != HIR_NONE {
+                    if new_idom == HIR_NONE {
+                        new_idom = p
+                    } else {
+                        new_idom = hir_dom_intersect(idom.view_of(), blk_rpo, p, new_idom)
+                    }
+                }
+            }
+            if new_idom != HIR_NONE && idom[b.to_u64()] != new_idom {
+                idom[b.to_u64()] = new_idom
+                changed = true
+            }
+        }
+    }
+    idom
+}
+
+/// True iff reachable block `a` dominates reachable block `b`.
+pub fn hir_dominates(idom: [u32], a: u32, b: u32) -> bool {
+    if a == HIR_NONE || b == HIR_NONE { return false }
+    let cur: u32 = b
+    while cur != a {
+        let p: u32 = idom[cur.to_u64()]
+        if p == HIR_NONE || p == cur { return false }
+        cur = p
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Strict HIR Verifier
+// ---------------------------------------------------------------------------
+
+priv fn verify_rep_eq(f: HirFunc, node_id: u32, op_name: str, v: u32, want: HirRep) fails { bloodjs.JsError } {
+    if v == HIR_NONE || v.to_u64() >= f.nodes.len() {
+        fail bloodjs.js_compile_err("HIR verify: node $node_id ($op_name) has invalid operand $v")
+    }
+    let got: HirRep = f.nodes[v.to_u64()].rep
+    if got != want {
+        fail bloodjs.js_compile_err("HIR verify: node $node_id ($op_name) expected ${hir_rep_name(want)} operand, got ${hir_rep_name(got)} (node $v)")
+    }
+}
+
+priv fn verify_node_types(f: HirFunc, id: u32) fails { bloodjs.JsError } {
+    let n: HirNode = f.nodes[id.to_u64()]
+    match n.op {
+        .Nop => {},
+        .Phi => {
+            if n.rep == .None {
+                fail bloodjs.js_compile_err("HIR verify: Phi $id cannot have Rep.None")
+            }
+            let end: u64 = n.extra_start.to_u64() + n.extra_len.to_u64()
+            for k in n.extra_start.to_u64()..end {
+                let iv: u32 = f.args[k]
+                verify_rep_eq(f, id, "Phi", iv, n.rep)?
+            }
+        },
+        .ConstInt => {
+            if n.rep != .Int32 { fail bloodjs.js_compile_err("HIR verify: ConstInt $id must have Rep.Int32") }
+        },
+        .ConstFloat => {
+            if n.rep != .Float64 { fail bloodjs.js_compile_err("HIR verify: ConstFloat $id must have Rep.Float64") }
+        },
+        .ConstTagged | .Param | .This | .Closure => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: node $id must have Rep.Tagged") }
+        },
+        .CheckSmi | .CheckNumber | .CheckNotHole | .CheckCallee => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: guard $id must produce Rep.Tagged") }
+            verify_rep_eq(f, id, "Guard", n.a, .Tagged)?
+        },
+        .CheckShapeSet => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: CheckShapeSet $id must produce Rep.Tagged") }
+            verify_rep_eq(f, id, "CheckShapeSet", n.a, .Tagged)?
+            if n.extra_len == 0u16 || n.extra_len.to_u64() > HIR_MAX_SHAPE_SET {
+                fail bloodjs.js_compile_err("HIR verify: CheckShapeSet $id must have 1..4 shapes (got ${n.extra_len})")
+            }
+        },
+        .CheckBounds => {
+            if n.rep != .Int32 { fail bloodjs.js_compile_err("HIR verify: CheckBounds $id must produce Rep.Int32") }
+            verify_rep_eq(f, id, "CheckBounds.idx", n.a, .Int32)?
+            verify_rep_eq(f, id, "CheckBounds.len", n.b, .Int32)?
+        },
+        .BoxInt32 => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: BoxInt32 $id must produce Rep.Tagged") }
+            verify_rep_eq(f, id, "BoxInt32", n.a, .Int32)?
+        },
+        .UnboxInt32 => {
+            if n.rep != .Int32 { fail bloodjs.js_compile_err("HIR verify: UnboxInt32 $id must produce Rep.Int32") }
+            verify_rep_eq(f, id, "UnboxInt32", n.a, .Tagged)?
+        },
+        .BoxFloat64 => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: BoxFloat64 $id must produce Rep.Tagged") }
+            verify_rep_eq(f, id, "BoxFloat64", n.a, .Float64)?
+        },
+        .UnboxFloat64 => {
+            if n.rep != .Float64 { fail bloodjs.js_compile_err("HIR verify: UnboxFloat64 $id must produce Rep.Float64") }
+            verify_rep_eq(f, id, "UnboxFloat64", n.a, .Tagged)?
+        },
+        .Int32ToFloat64 => {
+            if n.rep != .Float64 { fail bloodjs.js_compile_err("HIR verify: Int32ToFloat64 $id must produce Rep.Float64") }
+            verify_rep_eq(f, id, "Int32ToFloat64", n.a, .Int32)?
+        },
+        .BoxUint32 => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: BoxUint32 $id must produce Rep.Tagged") }
+            verify_rep_eq(f, id, "BoxUint32", n.a, .Uint32)?
+        },
+        .BoxBool => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: BoxBool $id must produce Rep.Tagged") }
+            verify_rep_eq(f, id, "BoxBool", n.a, .Bool)?
+        },
+        .ToBool => {
+            if n.rep != .Bool { fail bloodjs.js_compile_err("HIR verify: ToBool $id must produce Rep.Bool") }
+            verify_rep_eq(f, id, "ToBool", n.a, .Tagged)?
+        },
+        .TruncateFloat64ToInt32 => {
+            if n.rep != .Int32 { fail bloodjs.js_compile_err("HIR verify: TruncateFloat64ToInt32 $id must produce Rep.Int32") }
+            verify_rep_eq(f, id, "TruncateFloat64ToInt32", n.a, .Float64)?
+        },
+        .AddI32Checked | .SubI32Checked | .MulI32Checked
+        | .BitAndI32 | .BitOrI32 | .BitXorI32 | .ShlI32 | .ShrI32 => {
+            if n.rep != .Int32 { fail bloodjs.js_compile_err("HIR verify: i32 binop $id must produce Rep.Int32") }
+            verify_rep_eq(f, id, "i32.lhs", n.a, .Int32)?
+            verify_rep_eq(f, id, "i32.rhs", n.b, .Int32)?
+        },
+        .UshrI32 => {
+            if n.rep != .Uint32 { fail bloodjs.js_compile_err("HIR verify: UshrI32 $id must produce Rep.Uint32") }
+            verify_rep_eq(f, id, "UshrI32.lhs", n.a, .Int32)?
+            verify_rep_eq(f, id, "UshrI32.rhs", n.b, .Int32)?
+        },
+        .NegI32Checked | .BitNotI32 => {
+            if n.rep != .Int32 { fail bloodjs.js_compile_err("HIR verify: i32 unop $id must produce Rep.Int32") }
+            verify_rep_eq(f, id, "i32.a", n.a, .Int32)?
+        },
+        .AddF64 | .SubF64 | .MulF64 | .DivF64 | .ModF64 => {
+            if n.rep != .Float64 { fail bloodjs.js_compile_err("HIR verify: f64 binop $id must produce Rep.Float64") }
+            verify_rep_eq(f, id, "f64.lhs", n.a, .Float64)?
+            verify_rep_eq(f, id, "f64.rhs", n.b, .Float64)?
+        },
+        .NegF64 => {
+            if n.rep != .Float64 { fail bloodjs.js_compile_err("HIR verify: NegF64 $id must produce Rep.Float64") }
+            verify_rep_eq(f, id, "NegF64", n.a, .Float64)?
+        },
+        .CmpI32 => {
+            if n.rep != .Bool { fail bloodjs.js_compile_err("HIR verify: CmpI32 $id must produce Rep.Bool") }
+            if n.aux > 5u32 { fail bloodjs.js_compile_err("HIR verify: CmpI32 $id invalid cmp code ${n.aux}") }
+            verify_rep_eq(f, id, "CmpI32.lhs", n.a, .Int32)?
+            verify_rep_eq(f, id, "CmpI32.rhs", n.b, .Int32)?
+        },
+        .CmpF64 => {
+            if n.rep != .Bool { fail bloodjs.js_compile_err("HIR verify: CmpF64 $id must produce Rep.Bool") }
+            if n.aux > 5u32 { fail bloodjs.js_compile_err("HIR verify: CmpF64 $id invalid cmp code ${n.aux}") }
+            verify_rep_eq(f, id, "CmpF64.lhs", n.a, .Float64)?
+            verify_rep_eq(f, id, "CmpF64.rhs", n.b, .Float64)?
+        },
+        .StrictEq => {
+            if n.rep != .Bool { fail bloodjs.js_compile_err("HIR verify: StrictEq $id must produce Rep.Bool") }
+            verify_rep_eq(f, id, "StrictEq.lhs", n.a, .Tagged)?
+            verify_rep_eq(f, id, "StrictEq.rhs", n.b, .Tagged)?
+        },
+        .LogicalNot => {
+            if n.rep != .Bool { fail bloodjs.js_compile_err("HIR verify: LogicalNot $id must produce Rep.Bool") }
+            verify_rep_eq(f, id, "LogicalNot", n.a, .Bool)?
+        },
+        .AddGeneric => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: AddGeneric $id must produce Rep.Tagged") }
+            verify_rep_eq(f, id, "AddGeneric.lhs", n.a, .Tagged)?
+            verify_rep_eq(f, id, "AddGeneric.rhs", n.b, .Tagged)?
+        },
+        .LoadField => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: LoadField $id must produce Rep.Tagged") }
+            verify_rep_eq(f, id, "LoadField.obj", n.a, .Tagged)?
+        },
+        .StoreField => {
+            if n.rep != .None { fail bloodjs.js_compile_err("HIR verify: StoreField $id must have Rep.None") }
+            verify_rep_eq(f, id, "StoreField.obj", n.a, .Tagged)?
+            verify_rep_eq(f, id, "StoreField.val", n.b, .Tagged)?
+        },
+        .LoadElem => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: LoadElem $id must produce Rep.Tagged") }
+            verify_rep_eq(f, id, "LoadElem.arr", n.a, .Tagged)?
+            verify_rep_eq(f, id, "LoadElem.idx", n.b, .Int32)?
+        },
+        .StoreElem => {
+            if n.rep != .None { fail bloodjs.js_compile_err("HIR verify: StoreElem $id must have Rep.None") }
+            verify_rep_eq(f, id, "StoreElem.arr", n.a, .Tagged)?
+            verify_rep_eq(f, id, "StoreElem.idx", n.b, .Int32)?
+            verify_rep_eq(f, id, "StoreElem.val", n.c, .Tagged)?
+        },
+        .LoadArrayLen => {
+            if n.rep != .Int32 { fail bloodjs.js_compile_err("HIR verify: LoadArrayLen $id must produce Rep.Int32") }
+            verify_rep_eq(f, id, "LoadArrayLen.arr", n.a, .Tagged)?
+        },
+        .LoadGlobal | .LoadUpval => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: LoadGlobal/Upval $id must produce Rep.Tagged") }
+        },
+        .StoreGlobal | .StoreUpval => {
+            if n.rep != .None { fail bloodjs.js_compile_err("HIR verify: StoreGlobal/Upval $id must have Rep.None") }
+            verify_rep_eq(f, id, "StoreGlobal/Upval.val", n.a, .Tagged)?
+        },
+        .AllocateObject | .AllocateArray | .VirtualObject => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: alloc/virtual $id must produce Rep.Tagged") }
+            let end: u64 = n.extra_start.to_u64() + n.extra_len.to_u64()
+            for k in n.extra_start.to_u64()..end {
+                verify_rep_eq(f, id, "alloc.field", f.args[k], .Tagged)?
+            }
+        },
+        .MaterializeObject => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: MaterializeObject $id must produce Rep.Tagged") }
+            verify_rep_eq(f, id, "MaterializeObject.src", n.a, .Tagged)?
+            if f.nodes[n.a.to_u64()].op != .VirtualObject {
+                fail bloodjs.js_compile_err("HIR verify: MaterializeObject $id input ${n.a} is not a VirtualObject")
+            }
+        },
+        .CallKnown | .CallIC => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: Call $id must produce Rep.Tagged") }
+            verify_rep_eq(f, id, "Call.callee", n.a, .Tagged)?
+            verify_rep_eq(f, id, "Call.this", n.b, .Tagged)?
+            let end: u64 = n.extra_start.to_u64() + n.extra_len.to_u64()
+            for k in n.extra_start.to_u64()..end {
+                verify_rep_eq(f, id, "Call.arg", f.args[k], .Tagged)?
+            }
+        },
+        .ConstructKnown => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: ConstructKnown $id must produce Rep.Tagged") }
+            verify_rep_eq(f, id, "ConstructKnown.ctor", n.a, .Tagged)?
+            let end: u64 = n.extra_start.to_u64() + n.extra_len.to_u64()
+            for k in n.extra_start.to_u64()..end {
+                verify_rep_eq(f, id, "ConstructKnown.arg", f.args[k], .Tagged)?
+            }
+        },
+        .RuntimeCall => {
+            if n.rep != .Tagged { fail bloodjs.js_compile_err("HIR verify: RuntimeCall $id must produce Rep.Tagged") }
+            let end: u64 = n.extra_start.to_u64() + n.extra_len.to_u64()
+            for k in n.extra_start.to_u64()..end {
+                verify_rep_eq(f, id, "RuntimeCall.arg", f.args[k], .Tagged)?
+            }
+        },
+        .StepCheck => {
+            if n.rep != .None { fail bloodjs.js_compile_err("HIR verify: StepCheck $id must have Rep.None") }
+        },
+        .Jump | .Deopt => {
+            if n.rep != .None { fail bloodjs.js_compile_err("HIR verify: Jump/Deopt $id must have Rep.None") }
+        },
+        .Branch => {
+            if n.rep != .None { fail bloodjs.js_compile_err("HIR verify: Branch $id must have Rep.None") }
+            verify_rep_eq(f, id, "Branch.cond", n.a, .Bool)?
+        },
+        .SwitchTable => {
+            if n.rep != .None { fail bloodjs.js_compile_err("HIR verify: SwitchTable $id must have Rep.None") }
+            verify_rep_eq(f, id, "SwitchTable.scrutinee", n.a, .Int32)?
+        },
+        .Return => {
+            if n.rep != .None { fail bloodjs.js_compile_err("HIR verify: Return $id must have Rep.None") }
+            if n.a != HIR_NONE {
+                verify_rep_eq(f, id, "Return.val", n.a, .Tagged)?
+            }
+        },
+    }
+}
+
+priv fn check_def_dominates_use(
+    f: HirFunc,
+    idom: [u32],
+    node_pos: [u32],
+    def_v: u32,
+    use_blk: u32,
+    use_pos: u32,
+    ctx: str,
+) fails { bloodjs.JsError } {
+    if def_v == HIR_NONE || def_v.to_u64() >= f.nodes.len() {
+        fail bloodjs.js_compile_err("HIR verify: $ctx references out-of-bounds node $def_v")
+    }
+    let def_blk: u32 = f.nodes[def_v.to_u64()].blk
+    let def_p: u32 = node_pos[def_v.to_u64()]
+    if def_blk == HIR_NONE || def_p == HIR_NONE {
+        fail bloodjs.js_compile_err("HIR verify: $ctx references unplaced node $def_v")
+    }
+    if def_blk == use_blk {
+        if def_p >= use_pos {
+            fail bloodjs.js_compile_err("HIR verify: dominance violation in block $use_blk ($ctx uses node $def_v at pos $def_p >= $use_pos)")
+        }
+    } else if !hir_dominates(idom, def_blk, use_blk) {
+        fail bloodjs.js_compile_err("HIR verify: dominance violation ($ctx in block $use_blk uses node $def_v from non-dominating block $def_blk)")
+    }
+}
+
+priv fn check_deopt_loc_dominance(
+    f: HirFunc,
+    idom: [u32],
+    node_pos: [u32],
+    loc: DeoptLoc,
+    use_blk: u32,
+    use_pos: u32,
+    deopt_id: u32,
+) fails { bloodjs.JsError } {
+    match loc {
+        .HirVal { val, .. } => {
+            check_def_dominates_use(f, idom, node_pos, val, use_blk, use_pos, "DeoptSite($deopt_id)")?
+        },
+        .VirtualObj { vo_id } => {
+            let desc: VirtualObjDesc = f.deopt.virtual_objs[vo_id.to_u64()]
+            let end: u64 = desc.fields_start.to_u64() + desc.fields_len.to_u64()
+            for k in desc.fields_start.to_u64()..end {
+                let floc: DeoptLoc = f.deopt.vo_fields[k]
+                if floc is .HirVal { val, .. } {
+                    check_def_dominates_use(f, idom, node_pos, val, use_blk, use_pos, "DeoptSite($deopt_id).VirtualObj($vo_id)")?
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Strictly verify CFG pred/succ symmetry, SSA dominance (including phi inputs & FrameStates),
+/// type/representation compatibility, mandatory DeoptSite attachment, and FrameState acyclicity.
+pub fn HirFunc.verify(f: HirFunc) fails { bloodjs.JsError } {
+    let nb: u64 = f.blks.len()
+    if nb == 0u64 {
+        fail bloodjs.js_compile_err("HIR verify: function has no basic blocks")
+    }
+    if !f.blks[0].preds.is_empty() {
+        fail bloodjs.js_compile_err("HIR verify: entry block 0 must have no predecessors")
+    }
+
+    // 1. Verify DeoptTable internal integrity & FrameState parent acyclicity.
+    f.deopt.verify()?
+
+    // 2. Verify block structure, terminator succ counts, and exact pred/succ multiset symmetry.
+    let node_pos: Vec<u32> = std.Vec.filled(f.nodes.len(), HIR_NONE)
+    for bi in 0u64..nb {
+        let b: view HirBlock = f.blks[bi]
+        if b.id.to_u64() != bi {
+            fail bloodjs.js_compile_err("HIR verify: block id mismatch (${b.id} != $bi)")
+        }
+        if b.term == HIR_NONE || b.term.to_u64() >= f.nodes.len() {
+            fail bloodjs.js_compile_err("HIR verify: block $bi missing valid terminator")
+        }
+        let tn: HirNode = f.nodes[b.term.to_u64()]
+        if !hir_op_is_terminator(tn.op) {
+            fail bloodjs.js_compile_err("HIR verify: block $bi term node ${b.term} is not a terminator")
+        }
+        if tn.blk.to_u64() != bi {
+            fail bloodjs.js_compile_err("HIR verify: block $bi term node ${b.term} has blk=${tn.blk}")
+        }
+        let expected_succs: u64 = match tn.op {
+            .Jump => 1u64,
+            .Branch => 2u64,
+            .SwitchTable => 1u64 + tn.aux.to_u64(),
+            .Return | .Deopt => 0u64,
+            _ => 0u64,
+        }
+        if b.succs.len() != expected_succs {
+            fail bloodjs.js_compile_err("HIR verify: block $bi terminator expects $expected_succs succs, got ${b.succs.len()}")
+        }
+        for s in b.succs {
+            if s.to_u64() >= nb {
+                fail bloodjs.js_compile_err("HIR verify: block $bi successor $s out of bounds")
+            }
+            let c_out: u64 = 0u64
+            for s2 in b.succs { if s2 == s { c_out += 1u64 } }
+            let c_in: u64 = 0u64
+            for p2 in f.blks[s.to_u64()].preds { if p2.to_u64() == bi { c_in += 1u64 } }
+            if c_out != c_in {
+                fail bloodjs.js_compile_err("HIR verify: CFG pred/succ asymmetry on edge $bi -> $s (succs=$c_out, preds=$c_in)")
+            }
+        }
+        for p in b.preds {
+            if p.to_u64() >= nb {
+                fail bloodjs.js_compile_err("HIR verify: block $bi predecessor $p out of bounds")
+            }
+            let c_in: u64 = 0u64
+            for p2 in b.preds { if p2 == p { c_in += 1u64 } }
+            let c_out: u64 = 0u64
+            for s2 in f.blks[p.to_u64()].succs { if s2.to_u64() == bi { c_out += 1u64 } }
+            if c_in != c_out {
+                fail bloodjs.js_compile_err("HIR verify: CFG pred/succ asymmetry on edge $p -> $bi (preds=$c_in, succs=$c_out)")
+            }
+        }
+
+        // Place & verify uniqueness of every phi, instruction, and terminator in block `bi`.
+        for pid in b.phis {
+            if pid.to_u64() >= f.nodes.len() { fail bloodjs.js_compile_err("HIR verify: phi $pid out of bounds") }
+            if node_pos[pid.to_u64()] != HIR_NONE { fail bloodjs.js_compile_err("HIR verify: duplicate node $pid placement") }
+            let pn: HirNode = f.nodes[pid.to_u64()]
+            if pn.op != .Phi || pn.blk.to_u64() != bi {
+                fail bloodjs.js_compile_err("HIR verify: invalid phi $pid in block $bi")
+            }
+            if pn.extra_len.to_u64() != b.preds.len() {
+                fail bloodjs.js_compile_err("HIR verify: phi $pid input count ${pn.extra_len} != pred count ${b.preds.len()}")
+            }
+            if pn.extra_start.to_u64() + pn.extra_len.to_u64() > f.args.len() {
+                fail bloodjs.js_compile_err("HIR verify: phi $pid args slice out of bounds")
+            }
+            node_pos[pid.to_u64()] = 0u32
+        }
+        for idx in 0u64..b.ins.len() {
+            let nid: u32 = b.ins[idx]
+            if nid.to_u64() >= f.nodes.len() { fail bloodjs.js_compile_err("HIR verify: node $nid out of bounds") }
+            if node_pos[nid.to_u64()] != HIR_NONE { fail bloodjs.js_compile_err("HIR verify: duplicate node $nid placement") }
+            let nn: HirNode = f.nodes[nid.to_u64()]
+            if nn.op == .Phi || hir_op_is_terminator(nn.op) {
+                fail bloodjs.js_compile_err("HIR verify: phi/terminator $nid placed inside block $bi ins list")
+            }
+            if nn.blk.to_u64() != bi {
+                fail bloodjs.js_compile_err("HIR verify: node $nid blk=${nn.blk} != $bi")
+            }
+            if nn.extra_start.to_u64() + nn.extra_len.to_u64() > f.args.len() {
+                fail bloodjs.js_compile_err("HIR verify: node $nid args slice out of bounds")
+            }
+            node_pos[nid.to_u64()] = (idx + 1u64).to_u32()
+        }
+        if node_pos[b.term.to_u64()] != HIR_NONE {
+            fail bloodjs.js_compile_err("HIR verify: terminator ${b.term} duplicated in block $bi")
+        }
+        node_pos[b.term.to_u64()] = (b.ins.len() + 1u64).to_u32()
+    }
+
+    // 3. Compute RPO + immediate dominators over reachable CFG.
+    let (rpo, blk_rpo) = f.compute_rpo()
+    let idom: Vec<u32> = f.compute_idom(rpo.view_of(), blk_rpo.view_of())
+
+    // 4. Verify SSA dominance, type/rep compatibility, and mandatory DeoptSite on every reachable node.
+    for bi in rpo {
+        let b: view HirBlock = f.blks[bi.to_u64()]
+        // Phis: each input `i` must dominate `preds[i]`.
+        for pid in b.phis {
+            verify_node_types(f, pid)?
+            let pn: HirNode = f.nodes[pid.to_u64()]
+            for k in 0u64..b.preds.len() {
+                let pred: u32 = b.preds[k]
+                if blk_rpo[pred.to_u64()] == HIR_NONE { continue }
+                let iv: u32 = f.args[pn.extra_start.to_u64() + k]
+                let pred_end_pos: u32 = (f.blks[pred.to_u64()].ins.len() + 2u64).to_u32()
+                check_def_dominates_use(f, idom.view_of(), node_pos.view_of(), iv, pred, pred_end_pos, "Phi($pid) pred($pred)")?
+            }
+        }
+        // Regular instructions + terminator.
+        let total_n: u64 = b.ins.len() + 1u64
+        for idx in 0u64..total_n {
+            let nid: u32 = if idx < b.ins.len() { b.ins[idx] } else { b.term }
+            let n: HirNode = f.nodes[nid.to_u64()]
+            let pos: u32 = node_pos[nid.to_u64()]
+            verify_node_types(f, nid)?
+            if n.a != HIR_NONE {
+                check_def_dominates_use(f, idom.view_of(), node_pos.view_of(), n.a, bi, pos, "node($nid).a")?
+            }
+            if n.b != HIR_NONE {
+                check_def_dominates_use(f, idom.view_of(), node_pos.view_of(), n.b, bi, pos, "node($nid).b")?
+            }
+            if n.c != HIR_NONE {
+                check_def_dominates_use(f, idom.view_of(), node_pos.view_of(), n.c, bi, pos, "node($nid).c")?
+            }
+            if hir_op_extra_are_vals(n.op) {
+                let end: u64 = n.extra_start.to_u64() + n.extra_len.to_u64()
+                for k in n.extra_start.to_u64()..end {
+                    check_def_dominates_use(f, idom.view_of(), node_pos.view_of(), f.args[k], bi, pos, "node($nid).extra")?
+                }
+            }
+            if hir_op_needs_deopt(n.op) {
+                if n.deopt_id == DEOPT_NONE || n.deopt_id.to_u64() >= f.deopt.sites.len() {
+                    fail bloodjs.js_compile_err("HIR verify: guard/effectful node $nid missing valid DeoptSite")
+                }
+            }
+            if n.deopt_id != DEOPT_NONE {
+                let .Some(site) = f.deopt.lookup(n.deopt_id) else {
+                    fail bloodjs.js_compile_err("HIR verify: node $nid references invalid DeoptSite ${n.deopt_id}")
+                }
+                let chain: Vec<u32> = f.deopt.frame_chain(site.frame_state)?
+                for fsid in chain {
+                    let fs: FrameState = f.deopt.frame_states[fsid.to_u64()]
+                    check_deopt_loc_dominance(f, idom.view_of(), node_pos.view_of(), fs.this_loc, bi, pos, n.deopt_id)?
+                    check_deopt_loc_dominance(f, idom.view_of(), node_pos.view_of(), fs.closure_loc, bi, pos, n.deopt_id)?
+                    let end: u64 = fs.values_start.to_u64() + fs.values_len.to_u64()
+                    for k in fs.values_start.to_u64()..end {
+                        check_deopt_loc_dominance(f, idom.view_of(), node_pos.view_of(), f.deopt.fs_values[k].loc, bi, pos, n.deopt_id)?
+                    }
+                }
+            }
+        }
+    }
+}

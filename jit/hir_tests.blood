@@ -1,0 +1,1014 @@
+namespace bloodjs_jit
+
+// Comprehensive tests for P4-0:
+// 1. Unified EffectMask & memory-category conflict algebra.
+// 2. Side-table DeoptSite, nested FrameState, DeoptLoc (P4-6 LRS + P4-4 PEA VirtualObj),
+//    wire serialization round-trip, and negative verification tests.
+// 3. Strict HirFunc.verify() negative tests catching CFG asymmetry, SSA dominance violations,
+//    phi pred/count/rep mismatches, missing DeoptSite on guards/effects, and FrameState cycles.
+// 4. Bytecode -> HIR SSA builder tests (loops, phis, trivial phi pruning, SwitchTable lifting).
+// 5. Cross-architecture backend lowering & codegen verification on BOTH ARM64 and x86-64.
+// 6. End-to-end differential execution (bloodjs.Vm interpreter vs HIR -> Ir -> back_end -> JitMem.run_words):
+//    - Straight-line & branching integer/double arithmetic, i32 overflow deopt, -0, NaN, bitwise ops
+//    - Counted & nested for/while loops with phis, continue, break, early return
+//    - SwitchTable multi-way dispatch (dense, negative min, fallthrough, duplicate labels, default)
+//    - Property & array element guards (CheckShapeSet, LoadField, StoreField, LoadArrayLen, CheckBounds, CheckNotHole)
+//    - Forced deopt at EVERY guard via ST_FAIL (--jit-fail-guard) with exact FrameState reconstruction
+//      AND live continuation in bloodjs.Vm matching interpreter output bit-for-bit!
+
+// ---------------------------------------------------------------------------
+// Test Helpers
+// ---------------------------------------------------------------------------
+
+priv fn js_val_exact_eq(a: u64, b: u64) -> bool {
+    if a == b { return true }
+    // Handle equivalent integer/f64 encodings (e.g. val_int(3) vs val_f64(3.0)),
+    // while strictly distinguishing -0.0 from +0.0 and checking NaN == NaN.
+    if bloodjs.is_number(a) && bloodjs.is_number(b) {
+        let fa: f64 = bloodjs.val_to_f64(a)
+        let fb: f64 = bloodjs.val_to_f64(b)
+        if fa.is_nan() && fb.is_nan() { return true }
+        if fa == 0.0 && fb == 0.0 {
+            let sa: bool = bloodjs.is_f64(a) && (std.f64.to_bits(fa) >> 63u64) != 0u64
+            let sb: bool = bloodjs.is_f64(b) && (std.f64.to_bits(fb) >> 63u64) != 0u64
+            return sa == sb
+        }
+        return fa == fb
+    }
+    false
+}
+
+priv fn hir_has_op(f: HirFunc, op: HirOp) -> bool {
+    for bi in 0u64..f.blks.len() {
+        for nid in f.blks[bi].ins {
+            if f.nodes[nid.to_u64()].op == op { return true }
+        }
+        if f.blks[bi].term != HIR_NONE && f.nodes[f.blks[bi].term.to_u64()].op == op { return true }
+    }
+    false
+}
+
+priv fn hir_count_phis(f: HirFunc) -> u64 {
+    let n: u64 = 0u64
+    for b in f.blks { n += b.phis.len() }
+    n
+}
+
+priv fn host_lower_opts(enable_fail_guard: bool = false) -> Option<HirLowerOptions> needs { JitMem } {
+    let host: i32 = JitMem.cpu()
+    if host == CPU_X64 {
+        return .Some(HirLowerOptions { x64: true, has_jscvt: false, enable_fail_guard, verify_hir: true })
+    }
+    if host == CPU_ARM64 || host == CPU_ARM64_JS {
+        return .Some(HirLowerOptions { x64: false, has_jscvt: host == CPU_ARM64_JS, enable_fail_guard, verify_hir: true })
+    }
+    .None
+}
+
+priv struct NativeRunResult {
+    exited: bool
+    ret_val: u64
+    deopt_id: u32
+    reconstructed: Option<ReconstructedDeopt>
+}
+
+/// Run compiled HIR native code against `vm` heap pointers with `args`, returning either
+/// the native JS return value (`exited == false`) or the reconstructed `DeoptSite` (`exited == true`).
+priv fn run_hir_native_once(
+    mut vm: bloodjs.Vm,
+    code: JitCode,
+    deopt_tab: DeoptTable,
+    fn_val: u64,
+    this_val: u64,
+    args: [u64],
+    fail_at: u64 = 0u64,
+    step_budget: u64 = 0u64,
+) -> NativeRunResult needs { JitMem } fails { bloodjs.JsError } {
+    let cid: u32 = bloodjs.as_id(fn_val)
+    let pid: u64 = vm.closures[cid.to_u64()].proto_id.to_u64()
+    let max_regs: u64 = std.num.max(vm.protos[pid].max_regs.to_u64(), args.len())
+    let regs: Vec<u64> = std.Vec.filled(std.num.max(max_regs, 1u64), bloodjs.VAL_UNDEFINED)
+    for i in 0u64..args.len() { regs[i] = args[i] }
+
+    let state: Vec<u64> = std.Vec.filled(ST_WORDS, 0u64)
+    state[(ST_REGS / 8i64).to_u64()] = JitMem.addr_of(mut regs)
+    state[ST_THIS] = this_val
+    state[(ST_CUR_CID / 8i64).to_u64()] = fn_val
+    state[(ST_OBJS / 8i64).to_u64()] = objs_at(mut vm.objects, 0u64)
+    state[(ST_ARRAYS / 8i64).to_u64()] = arrs_at(mut vm.arrays, 0u64)
+    state[(ST_STEPS / 8i64).to_u64()] = 0u64
+    state[(ST_BUDGET / 8i64).to_u64()] = step_budget
+    state[(ST_FAIL / 8i64).to_u64()] = fail_at
+
+    JitMem.run_words(code.addr, mut state)
+    // Keep `regs` buffer alive across the raw FFI pointer in `state[ST_REGS / 8]`.
+    let _ = std.u64.black_box(regs[0])
+    let exit_code: u64 = state[0]
+    if exit_code == 0u64 {
+        return NativeRunResult {
+            exited: false,
+            ret_val: state[1],
+            deopt_id: DEOPT_NONE,
+            reconstructed: .None,
+        }
+    }
+    let did: u32 = (exit_code - 1u64).to_u32()
+    let out_slice: Vec<u64> = state.slice(ST_OUT, ST_OUT_END)
+    let rec: ReconstructedDeopt = deopt_tab.reconstruct(did, out_slice.view_of())?
+    NativeRunResult {
+        exited: true,
+        ret_val: bloodjs.VAL_UNDEFINED,
+        deopt_id: did,
+        reconstructed: .Some(move rec),
+    }
+}
+
+/// Resume a reconstructed single-frame deopt inside `bloodjs.Vm`'s interpreter and return its JS result.
+priv fn resume_deopt_in_vm(
+    mut vm: bloodjs.Vm,
+    fn_val: u64,
+    this_val: u64,
+    args: [u64],
+    rec: ReconstructedDeopt,
+) -> u64 fails { bloodjs.JsError } {
+    assert rec.frames.len() == 1u64
+    let rf: view ReconstructedFrame = rec.frames[0]
+    assert vm.prepare_call_val(fn_val, this_val, args)?.is_none()
+    let base: u64 = vm.frames[0].base
+    vm.frames[0].pc = rf.pc.to_u64()
+    for r in 0u64..rf.regs.len() {
+        vm.regs[base + r] = rf.regs[r]
+    }
+    vm.exec_plainly(0u64)?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Unified EffectMask & Alias Conflict Tests
+// ---------------------------------------------------------------------------
+
+test "hir: unified EffectMask classifies ops and resolves disjoint memory conflicts" {
+    // Pure ops never conflict with anything.
+    assert hir_op_effects(.ConstInt) == EFF_NONE
+    assert hir_op_effects(.AddF64) == EFF_NONE
+    assert hir_op_effects(.BitAndI32) == EFF_NONE
+    assert hir_op_effects(.VirtualObject) == EFF_NONE
+    assert !effects_conflict(EFF_NONE, EFF_ANY)
+    assert !effects_conflict(EFF_ANY, EFF_NONE)
+
+    // Field vs Element memory categories are disjoint!
+    assert !effects_clobber_read(EFF_WRITE_FIELD, EFF_READ_ELEM)
+    assert !effects_clobber_read(EFF_WRITE_ELEM, EFF_READ_FIELD)
+    assert !effects_clobber_read(EFF_WRITE_FIELD, EFF_READ_LEN)
+    assert !effects_clobber_read(EFF_WRITE_GLOBAL, EFF_READ_FIELD)
+    assert !effects_conflict(EFF_READ_FIELD, EFF_WRITE_ELEM)
+    assert !effects_conflict(EFF_READ_ELEM, EFF_WRITE_FIELD)
+
+    // Same-category and shape/len aliasing MUST conflict.
+    assert effects_clobber_read(EFF_WRITE_FIELD, EFF_READ_FIELD)
+    assert effects_clobber_read(EFF_WRITE_SHAPE, EFF_READ_FIELD)
+    assert effects_clobber_read(EFF_WRITE_SHAPE, EFF_READ_SHAPE)
+    assert effects_clobber_read(EFF_WRITE_ELEM, EFF_READ_ELEM)
+    assert effects_clobber_read(EFF_WRITE_LEN, EFF_READ_ELEM)
+    assert effects_clobber_read(EFF_WRITE_LEN, EFF_READ_LEN)
+    assert effects_clobber_read(EFF_CALL_ANY, EFF_READ_FIELD)
+    assert effects_conflict(hir_op_effects(.CheckShapeSet), hir_op_effects(.StoreField))
+    assert effects_conflict(hir_op_effects(.LoadField), hir_op_effects(.StoreField))
+    assert effects_conflict(hir_op_effects(.CallKnown), hir_op_effects(.LoadElem))
+
+    // Deopt requirement check.
+    assert hir_op_needs_deopt(.CheckSmi)
+    assert hir_op_needs_deopt(.CheckNumber)
+    assert hir_op_needs_deopt(.CheckNotHole)
+    assert hir_op_needs_deopt(.CheckBounds)
+    assert hir_op_needs_deopt(.CheckShapeSet)
+    assert hir_op_needs_deopt(.CheckCallee)
+    assert hir_op_needs_deopt(.AddI32Checked)
+    assert hir_op_needs_deopt(.SubI32Checked)
+    assert hir_op_needs_deopt(.MulI32Checked)
+    assert hir_op_needs_deopt(.LoadField)
+    assert hir_op_needs_deopt(.StoreField)
+    assert hir_op_needs_deopt(.MaterializeObject)
+    assert hir_op_needs_deopt(.StepCheck)
+    assert !hir_op_needs_deopt(.ConstInt)
+    assert !hir_op_needs_deopt(.AddF64)
+    assert !hir_op_needs_deopt(.BoxInt32)
+    assert !hir_op_needs_deopt(.VirtualObject)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Side-Table DeoptSite, Nested FrameState, DeoptLoc (LRS + PEA), & Wire Codec
+// ---------------------------------------------------------------------------
+
+test "deopt: nested FrameState with LRS physical locs, PEA VirtualObj, wire codec, and reconstruction" {
+    let tab: DeoptTable = DeoptTable.new()
+
+    // Register a PEA virtual object `{ x: Spilled(i32), y: FpReg(f64), z: ConstI32(7) }`
+    let vo_id: u32 = tab.add_virtual_obj(
+        VO_KIND_OBJ,
+        42u32,
+        10u32,
+        [
+            .SpillSlot { slot: 0u32, rep: DEOPT_REP_I32 },
+            .FpReg { reg: 1u8, rep: DEOPT_REP_F64 },
+            .ConstI32 { val: 7i32 },
+        ],
+    )
+
+    // Outer caller frame (proto 1, pc 12)
+    let fs0: u32 = tab.add_frame_state(
+        FRAME_STATE_NONE,
+        1u32,
+        12u32,
+        0u8,
+        false,
+        FS_FLAG_NONE,
+        4u16,
+        .ConstU64 { bits: bloodjs.VAL_UNDEFINED },
+        .ConstU64 { bits: bloodjs.val_closure(1u32) },
+        [
+            FrameSlot { reg: 0u16, loc: .Reg { reg: 0u8, rep: DEOPT_REP_I32 } },
+            FrameSlot { reg: 1u16, loc: .VirtualObj { vo_id } },
+            FrameSlot { reg: 2u16, loc: .ConstF64 { bits: std.f64.to_bits(-0.0) } },
+            FrameSlot { reg: 3u16, loc: .SpillSlot { slot: 1u32, rep: DEOPT_REP_U32 } },
+        ],
+    )
+
+    // Middle inlined constructor frame (proto 2, pc 5, parent = fs0)
+    let fs1: u32 = tab.add_frame_state(
+        fs0,
+        2u32,
+        5u32,
+        1u8,
+        true,
+        FS_FLAG_CTOR,
+        2u16,
+        .VirtualObj { vo_id },
+        .ConstU64 { bits: bloodjs.val_closure(2u32) },
+        [
+            FrameSlot { reg: 0u16, loc: .Reg { reg: 1u8, rep: DEOPT_REP_BOOL } },
+            FrameSlot { reg: 1u16, loc: .Undefined },
+        ],
+    )
+
+    // Innermost inlined leaf frame (proto 3, pc 22, parent = fs1)
+    let fs2: u32 = tab.add_frame_state(
+        fs1,
+        3u32,
+        22u32,
+        0u8,
+        false,
+        FS_FLAG_AFTER_EFFECT,
+        2u16,
+        .Undefined,
+        .Undefined,
+        [
+            FrameSlot { reg: 0u16, loc: .FpReg { reg: 0u8, rep: DEOPT_REP_F64 } },
+        ],
+    )
+
+    let site_id: u32 = tab.add_site(fs2, DEOPT_REASON_OVERFLOW, 22u32, 99u32)
+    tab.verify()?
+
+    // Round-trip binary wire encoding & decoding (P4-2 off-thread transport readiness).
+    let encoded: Vec<u64> = tab.encode_words()
+    let decoded: DeoptTable = DeoptTable.decode_words(encoded.view_of())?
+    assert decoded.sites.len() == 1u64
+    assert decoded.frame_states.len() == 3u64
+    assert decoded.virtual_objs.len() == 1u64
+    assert decoded.lookup(site_id) == .Some(tab.sites[0])
+
+    // Reconstruct full 3-frame nested state from physical regs + spill slots.
+    let spill_words: [u64; 2] = [(-15i32).to_u32().to_u64(), 0xFFFF_FFFFu64]
+    let gp_regs: [u64; 2] = [123u64, 1u64]
+    let fp_regs: [u64; 2] = [std.f64.to_bits(3.25), std.f64.to_bits(-2.5)]
+    let rec: ReconstructedDeopt = decoded.reconstruct(site_id, spill_words, gp_regs, fp_regs)?
+    assert rec.site.reason == DEOPT_REASON_OVERFLOW
+    assert rec.site.bytecode_pc == 22u32
+    assert rec.site.safepoint_id == 99u32
+    assert rec.frames.len() == 3u64
+    // Outermost frame first
+    assert rec.frames[0].proto_id == 1u32 && rec.frames[0].pc == 12u32 && !rec.frames[0].is_ctor
+    assert rec.frames[0].regs[0] == bloodjs.val_int(123i32)
+    assert rec.frames[0].regs[1] == bloodjs.val_obj(vo_id)
+    assert rec.frames[0].regs[2] == std.f64.to_bits(-0.0)
+    assert js_val_exact_eq(rec.frames[0].regs[3], bloodjs.val_f64(4294967295.0))
+    // Middle constructor frame
+    assert rec.frames[1].proto_id == 2u32 && rec.frames[1].is_ctor && rec.frames[1].ret_reg == 1u8
+    assert rec.frames[1].this_val == bloodjs.val_obj(vo_id)
+    assert rec.frames[1].regs[0] == bloodjs.VAL_TRUE
+    assert rec.frames[1].regs[1] == bloodjs.VAL_UNDEFINED
+    // Innermost leaf frame
+    assert rec.frames[2].proto_id == 3u32 && rec.frames[2].pc == 22u32
+    assert rec.frames[2].regs[0] == bloodjs.val_f64(3.25)
+    // Materialized PEA virtual object descriptor
+    assert rec.virtual_objs.len() == 1u64
+    assert rec.virtual_objs[0].shape_id == 42u32
+    assert rec.virtual_objs[0].fields.len() == 3u64
+    assert rec.virtual_objs[0].fields[0] == bloodjs.val_int(-15i32)
+    assert rec.virtual_objs[0].fields[1] == bloodjs.val_f64(-2.5)
+    assert rec.virtual_objs[0].fields[2] == bloodjs.val_int(7i32)
+}
+
+test "deopt: verify rejects FrameState parent cycles and invalid indices" {
+    let tab: DeoptTable = DeoptTable.new()
+    let fs0: u32 = tab.add_frame_state(FRAME_STATE_NONE, 0u32, 0u32, 0u8, false, 0u8, 1u16, .Undefined, .Undefined, [])
+    let fs1: u32 = tab.add_frame_state(fs0, 1u32, 1u32, 0u8, false, 0u8, 1u16, .Undefined, .Undefined, [])
+    let _ = tab.add_site(fs1, DEOPT_REASON_FORCED, 1u32)
+    tab.verify()?
+
+    // Inject 2-node parent cycle: fs0 -> fs1 -> fs0
+    tab.frame_states[fs0.to_u64()].parent = fs1
+    let r_cycle: Result<(), bloodjs.JsError> = try tab.verify()
+    assert r_cycle.is_err()
+
+    // Fix cycle, break VirtualObj reference
+    tab.frame_states[fs0.to_u64()].parent = FRAME_STATE_NONE
+    tab.frame_states[fs0.to_u64()].this_loc = .VirtualObj { vo_id: 999u32 }
+    let r_vo: Result<(), bloodjs.JsError> = try tab.verify()
+    assert r_vo.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Strict HirFunc.verify() Negative Tests
+// ---------------------------------------------------------------------------
+
+priv fn make_minimal_valid_hir() -> HirFunc {
+    let f: HirFunc = HirFunc.new(0u32, "min", 1u8, 2u8)
+    let b0: u32 = f.new_blk(0u32)
+    let p0: u32 = f.emit(b0, hir_node(.Param, .Tagged, .Any))
+    let _ = f.emit_return(b0, p0, 0u32)
+    f
+}
+
+test "hir verify: catches CFG pred/succ asymmetry, SSA dominance, phi mismatch, bad rep, missing deopt, and FrameState cycle" {
+    // Baseline valid function passes.
+    let ok_f: HirFunc = make_minimal_valid_hir()
+    ok_f.verify()?
+
+    // (a) CFG pred/succ asymmetry: add succ without matching pred.
+    let f_cfg: HirFunc = HirFunc.new(0u32, "bad_cfg", 0u8, 1u8)
+    let b0: u32 = f_cfg.new_blk(0u32)
+    let b1: u32 = f_cfg.new_blk(1u32)
+    let _ = f_cfg.emit_jump(b0, b1, 0u32)
+    let _ = f_cfg.emit_return(b1, HIR_NONE, 1u32)
+    f_cfg.verify()?
+    f_cfg.blks[1].preds.clear() // break symmetry!
+    assert (try f_cfg.verify()).is_err()
+
+    // (b) Intra-block SSA dominance violation (use before def in same block).
+    let f_intra: HirFunc = HirFunc.new(0u32, "bad_intra", 0u8, 1u8)
+    let ib0: u32 = f_intra.new_blk(0u32)
+    let c1: u32 = f_intra.emit(ib0, HirNode { imm: 1i64, ..hir_node(.ConstInt, .Int32, .Int32) })
+    let box_n: u32 = f_intra.emit(ib0, HirNode { a: c1, ..hir_node(.BoxInt32, .Tagged, .Int32) })
+    let _ = f_intra.emit_return(ib0, box_n, 0u32)
+    f_intra.verify()?
+    // Swap order of c1 and box_n in ins so box_n precedes c1!
+    f_intra.blks[0].ins = [box_n, c1]
+    assert (try f_intra.verify()).is_err()
+
+    // (c) Cross-block SSA dominance violation (using value defined in non-dominating sibling arm).
+    let f_dom: HirFunc = HirFunc.new(0u32, "bad_dom", 1u8, 2u8)
+    let d0: u32 = f_dom.new_blk(0u32)
+    let d1: u32 = f_dom.new_blk(1u32)
+    let d2: u32 = f_dom.new_blk(2u32)
+    let dm: u32 = f_dom.new_blk(3u32)
+    let dp0: u32 = f_dom.emit(d0, hir_node(.Param, .Tagged, .Any))
+    let cond: u32 = f_dom.emit(d0, HirNode { a: dp0, ..hir_node(.ToBool, .Bool, .Bool) })
+    let _ = f_dom.emit_branch(d0, cond, d1, d2, 0u32)
+    let only_in_d1: u32 = f_dom.emit(d1, HirNode { imm: bloodjs.val_int(5i32).to_i64(), ..hir_node(.ConstTagged, .Tagged, .Int32) })
+    let _ = f_dom.emit_jump(d1, dm, 1u32)
+    let _ = f_dom.emit_jump(d2, dm, 2u32)
+    let _ = f_dom.emit_return(dm, only_in_d1, 3u32) // d1 does NOT dominate dm!
+    assert (try f_dom.verify()).is_err()
+
+    // (d) Phi input from non-dominating block for that predecessor edge.
+    let f_phi_dom: HirFunc = HirFunc.new(0u32, "bad_phi_dom", 1u8, 2u8)
+    let p0: u32 = f_phi_dom.new_blk(0u32)
+    let p1: u32 = f_phi_dom.new_blk(1u32)
+    let p2: u32 = f_phi_dom.new_blk(2u32)
+    let pm: u32 = f_phi_dom.new_blk(3u32)
+    let pp: u32 = f_phi_dom.emit(p0, hir_node(.Param, .Tagged, .Any))
+    let pcond: u32 = f_phi_dom.emit(p0, HirNode { a: pp, ..hir_node(.ToBool, .Bool, .Bool) })
+    let _ = f_phi_dom.emit_branch(p0, pcond, p1, p2, 0u32)
+    let v1: u32 = f_phi_dom.emit(p1, HirNode { imm: 1i64, ..hir_node(.ConstInt, .Int32, .Int32) })
+    let v2: u32 = f_phi_dom.emit(p2, HirNode { imm: 2i64, ..hir_node(.ConstInt, .Int32, .Int32) })
+    let _ = f_phi_dom.emit_jump(p1, pm, 1u32)
+    let _ = f_phi_dom.emit_jump(p2, pm, 2u32)
+    // Intentionally swap [v2, v1] so pred p1 receives v2 (defined in p2)!
+    let bad_phi: u32 = f_phi_dom.emit_phi(pm, .Int32, .Int32, [v2, v1], 3u32)
+    let boxed: u32 = f_phi_dom.emit(pm, HirNode { a: bad_phi, ..hir_node(.BoxInt32, .Tagged, .Int32) })
+    let _ = f_phi_dom.emit_return(pm, boxed, 3u32)
+    assert (try f_phi_dom.verify()).is_err()
+    // Swapping back to [v1, v2] makes it valid!
+    let ps: u64 = f_phi_dom.nodes[bad_phi.to_u64()].extra_start.to_u64()
+    f_phi_dom.args[ps] = v1
+    f_phi_dom.args[ps + 1u64] = v2
+    f_phi_dom.verify()?
+
+    // (e) Representation mismatch: BoxInt32 fed a Float64.
+    let f_rep: HirFunc = HirFunc.new(0u32, "bad_rep", 0u8, 1u8)
+    let rb0: u32 = f_rep.new_blk(0u32)
+    let cf: u32 = f_rep.emit(rb0, HirNode { imm: std.f64.to_bits(1.5).to_i64(), ..hir_node(.ConstFloat, .Float64, .Float64) })
+    let bad_box: u32 = f_rep.emit(rb0, HirNode { a: cf, ..hir_node(.BoxInt32, .Tagged, .Int32) })
+    let _ = f_rep.emit_return(rb0, bad_box, 0u32)
+    assert (try f_rep.verify()).is_err()
+
+    // (f) Guard node missing DeoptSite (DEOPT_NONE).
+    let f_deopt: HirFunc = HirFunc.new(0u32, "missing_deopt", 1u8, 1u8)
+    let gb0: u32 = f_deopt.new_blk(0u32)
+    let gp0: u32 = f_deopt.emit(gb0, hir_node(.Param, .Tagged, .Any))
+    let bad_chk: u32 = f_deopt.emit(gb0, HirNode { a: gp0, deopt_id: DEOPT_NONE, ..hir_node(.CheckSmi, .Tagged, .Int32) })
+    let _ = f_deopt.emit_return(gb0, bad_chk, 0u32)
+    assert (try f_deopt.verify()).is_err()
+
+    // (g) DeoptSite FrameState referencing a non-dominating HirVal!
+    let f_fsdom: HirFunc = HirFunc.new(0u32, "bad_fs_dom", 1u8, 2u8)
+    let fb0: u32 = f_fsdom.new_blk(0u32)
+    let fp0: u32 = f_fsdom.emit(fb0, hir_node(.Param, .Tagged, .Any))
+    let fs_bad: u32 = f_fsdom.deopt.add_frame_state(FRAME_STATE_NONE, 0u32, 0u32, 0u8, false, 0u8, 2u16, .Undefined, .Undefined, [])
+    let did_bad: u32 = f_fsdom.deopt.add_site(fs_bad, DEOPT_REASON_NOT_SMI, 0u32)
+    let chk: u32 = f_fsdom.emit(fb0, HirNode { a: fp0, deopt_id: did_bad, ..hir_node(.CheckSmi, .Tagged, .Int32) })
+    let late_val: u32 = f_fsdom.emit(fb0, HirNode { a: chk, ..hir_node(.UnboxInt32, .Int32, .Int32) })
+    let ret_box: u32 = f_fsdom.emit(fb0, HirNode { a: late_val, ..hir_node(.BoxInt32, .Tagged, .Int32) })
+    let _ = f_fsdom.emit_return(fb0, ret_box, 0u32)
+    f_fsdom.verify()?
+    // Now point fs_bad to `late_val` which is defined AFTER `chk`!
+    f_fsdom.deopt.frame_states[fs_bad.to_u64()].values_start = f_fsdom.deopt.fs_values.len().to_u32()
+    f_fsdom.deopt.frame_states[fs_bad.to_u64()].values_len = 1u16
+    f_fsdom.deopt.fs_values.push(FrameSlot { reg: 1u16, loc: .HirVal { val: late_val, rep: DEOPT_REP_I32 } })
+    assert (try f_fsdom.verify()).is_err()
+
+    // (h) CheckShapeSet with 0 shapes or > 4 shapes rejected.
+    let f_sh: HirFunc = HirFunc.new(0u32, "bad_shape_set", 1u8, 1u8)
+    let sb0: u32 = f_sh.new_blk(0u32)
+    let sp0: u32 = f_sh.emit(sb0, hir_node(.Param, .Tagged, .Any))
+    let sfs: u32 = f_sh.deopt.add_frame_state(FRAME_STATE_NONE, 0u32, 0u32, 0u8, false, 0u8, 1u16, .Undefined, .Undefined, [])
+    let sdid: u32 = f_sh.deopt.add_site(sfs, DEOPT_REASON_SHAPE, 0u32)
+    let (es5, el5) = f_sh.push_args([1u32, 2u32, 3u32, 4u32, 5u32])
+    let bad_sh: u32 = f_sh.emit(sb0, HirNode { a: sp0, extra_start: es5, extra_len: el5, deopt_id: sdid, ..hir_node(.CheckShapeSet, .Tagged, .Object) })
+    let _ = f_sh.emit_return(sb0, bad_sh, 0u32)
+    assert (try f_sh.verify()).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Cross-Architecture Lowering & Backend Codegen (BOTH ARM64 AND x86-64!)
+// ---------------------------------------------------------------------------
+
+test "hir lower: compiles arithmetic, loops, and SwitchTable via back_end on BOTH ARM64 and x86-64" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let fn_v: u64 = vm.eval("both.js", """
+            function kernel(n, k) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    switch (i & 3) {
+                        case 0: s += k; break;
+                        case 1: s += i * 2; break;
+                        case 2: s -= 1; break;
+                        case 3: s ^= i; break;
+                        default: s += 7; break;
+                    }
+                }
+                return s;
+            }
+            kernel;
+        """)?
+        let pid: u64 = vm.closures[bloodjs.as_id(fn_v).to_u64()].proto_id.to_u64()
+        let hir: HirFunc = build_hir_from_vm(vm, pid)?
+        assert hir_has_op(hir, .SwitchTable)
+        assert hir_count_phis(hir) > 0u64
+
+        // Lower & run full back_end (check_x64_unit / improve / allocate / emit) on BOTH x86-64 AND ARM64!
+        let lo_arm: LoweredHir = lower_hir_to_ir(hir, lay, HirLowerOptions { x64: false, has_jscvt: false, enable_fail_guard: true })?
+        let words_arm: Vec<u32> = back_end(mut lo_arm.ir, math_addrs())?
+        assert !words_arm.is_empty()
+        assert lo_arm.guard_count > 0u32 && lo_arm.stub_count > 0u32
+
+        let lo_x64: LoweredHir = lower_hir_to_ir(hir, lay, HirLowerOptions { x64: true, has_jscvt: false, enable_fail_guard: true })?
+        let words_x64: Vec<u32> = back_end(mut lo_x64.ir, math_addrs())?
+        assert !words_x64.is_empty()
+        assert lo_x64.guard_count == lo_arm.guard_count
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Differential Execution: Straight-line, Overflow Deopt, -0, NaN, Bitwise
+// ---------------------------------------------------------------------------
+
+test "hir diff: straight-line integer/double arithmetic, i32 overflow deopt, -0, NaN, and bitwise ops" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let assert .Some(lopts) = host_lower_opts(false)
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        // (a) Straight-line integer arithmetic + overflow deopt + f64 recompilation
+        let fn_add: u64 = vm.eval("arith.js", "function f(a, b) { return (a + b) * 3 - (a - b); } f;")?
+        let pid_add: u64 = vm.closures[bloodjs.as_id(fn_add).to_u64()].proto_id.to_u64()
+        let hir_i32: HirFunc = build_hir_from_vm(vm, pid_add, HirBuildOptions { speculate_i32: true })?
+        let (code_i32, dtab_i32, _) = compile_hir_native(hir_i32, lay, lopts)?
+        defer code_i32.release()
+
+        for pair in [(0i32, 0i32), (10i32, 20i32), (-7i32, 13i32), (1000i32, -999i32)] {
+            let args: [u64; 2] = [bloodjs.val_int(pair.0), bloodjs.val_int(pair.1)]
+            let want: u64 = vm.call_val(fn_add, bloodjs.VAL_UNDEFINED, args)?
+            let got: NativeRunResult = run_hir_native_once(mut vm, code_i32, dtab_i32, fn_add, bloodjs.VAL_UNDEFINED, args)?
+            assert !got.exited
+            assert js_val_exact_eq(got.ret_val, want)
+        }
+
+        // Trigger i32 overflow deopt: 2147483647 + 1 MUST deopt with DEOPT_REASON_OVERFLOW and resume cleanly in VM!
+        let ov_args: [u64; 2] = [bloodjs.val_int(2147483647i32), bloodjs.val_int(1i32)]
+        let ov_want: u64 = vm.call_val(fn_add, bloodjs.VAL_UNDEFINED, ov_args)?
+        let ov_got: NativeRunResult = run_hir_native_once(mut vm, code_i32, dtab_i32, fn_add, bloodjs.VAL_UNDEFINED, ov_args)?
+        assert ov_got.exited
+        let .Some(ov_rec) = ov_got.reconstructed else { assert false; return }
+        assert ov_rec.site.reason == DEOPT_REASON_OVERFLOW
+        assert ov_rec.frames[0].regs[0] == ov_args[0] && ov_rec.frames[0].regs[1] == ov_args[1]
+        let ov_resumed: u64 = resume_deopt_in_vm(mut vm, fn_add, bloodjs.VAL_UNDEFINED, ov_args, ov_rec)?
+        assert js_val_exact_eq(ov_resumed, ov_want)
+
+        // (b) -0.0 via MulI32Checked deopt (0 * -1) vs f64 native execution!
+        let fn_mul: u64 = vm.eval("mul.js", "function m(a, b) { return a * b; } m;")?
+        let pid_mul: u64 = vm.closures[bloodjs.as_id(fn_mul).to_u64()].proto_id.to_u64()
+        let (code_mul_i, dtab_mul_i, _) = compile_hir_native(build_hir_from_vm(vm, pid_mul, HirBuildOptions { speculate_i32: true })?, lay, lopts)?
+        defer code_mul_i.release()
+        let nz_args: [u64; 2] = [bloodjs.val_int(0i32), bloodjs.val_int(-1i32)]
+        let nz_want: u64 = vm.call_val(fn_mul, bloodjs.VAL_UNDEFINED, nz_args)?
+        assert nz_want == std.f64.to_bits(-0.0)
+        let nz_got: NativeRunResult = run_hir_native_once(mut vm, code_mul_i, dtab_mul_i, fn_mul, bloodjs.VAL_UNDEFINED, nz_args)?
+        assert nz_got.exited
+        let .Some(nz_rec) = nz_got.reconstructed else { assert false; return }
+        assert nz_rec.site.reason == DEOPT_REASON_NEG_ZERO
+        assert resume_deopt_in_vm(mut vm, fn_mul, bloodjs.VAL_UNDEFINED, nz_args, nz_rec)? == std.f64.to_bits(-0.0)
+
+        // Compile same function in f64 mode -> runs -0.0, NaN, Inf natively with zero deopt!
+        let (code_mul_f, dtab_mul_f, _) = compile_hir_native(build_hir_from_vm(vm, pid_mul, HirBuildOptions { speculate_i32: false })?, lay, lopts)?
+        defer code_mul_f.release()
+        let nz_f: NativeRunResult = run_hir_native_once(mut vm, code_mul_f, dtab_mul_f, fn_mul, bloodjs.VAL_UNDEFINED, nz_args)?
+        assert !nz_f.exited && nz_f.ret_val == std.f64.to_bits(-0.0)
+
+        // (c) NaN comparisons, division, modulo, StrictEq (+0 === -0, NaN !== NaN, 3 === 3.0)
+        let fn_fp: u64 = vm.eval("fp.js", """
+            function fp(x, y) {
+                let r = 0;
+                if (x < y) r += 1;
+                if (x <= y) r += 2;
+                if (x > y) r += 4;
+                if (x >= y) r += 8;
+                if (x === y) r += 16;
+                if (x !== y) r += 32;
+                return r + (x / y) * 0;
+            }
+            fp;
+        """)?
+        let pid_fp: u64 = vm.closures[bloodjs.as_id(fn_fp).to_u64()].proto_id.to_u64()
+        let (code_fp, dtab_fp, _) = compile_hir_native(build_hir_from_vm(vm, pid_fp, HirBuildOptions { speculate_i32: false })?, lay, lopts)?
+        defer code_fp.release()
+        for pair in [
+            (bloodjs.val_f64(std.f64.NAN), bloodjs.val_f64(1.0)),
+            (bloodjs.val_f64(std.f64.NAN), bloodjs.val_f64(std.f64.NAN)),
+            (bloodjs.val_f64(-0.0), bloodjs.val_int(0i32)),
+            (bloodjs.val_int(3i32), bloodjs.val_f64(3.0)),
+            (bloodjs.val_f64(1.5), bloodjs.val_f64(2.5)),
+            (bloodjs.val_f64(5.0), bloodjs.val_f64(-2.0)),
+        ] {
+            let args: [u64; 2] = [pair.0, pair.1]
+            let want: u64 = vm.call_val(fn_fp, bloodjs.VAL_UNDEFINED, args)?
+            let got: NativeRunResult = run_hir_native_once(mut vm, code_fp, dtab_fp, fn_fp, bloodjs.VAL_UNDEFINED, args)?
+            assert !got.exited
+            assert js_val_exact_eq(got.ret_val, want)
+        }
+
+        // (d) Bitwise operations: &, |, ^, ~, <<, >>, >>> (including unsigned > 2^31 & shift wrap)
+        let fn_bit: u64 = vm.eval("bit.js", """
+            function bits(a, b) {
+                let x = ((a & 0xFF) | (b << 33)) ^ (~a);
+                let y = (x >> 3) + ((a >>> 0) === 4294967295 ? 100 : (a >>> b));
+                return y;
+            }
+            bits;
+        """)?
+        let pid_bit: u64 = vm.closures[bloodjs.as_id(fn_bit).to_u64()].proto_id.to_u64()
+        let (code_bit, dtab_bit, _) = compile_hir_native(build_hir_from_vm(vm, pid_bit, HirBuildOptions { speculate_i32: false })?, lay, lopts)?
+        defer code_bit.release()
+        for pair in [
+            (bloodjs.val_int(-1i32), bloodjs.val_int(0i32)),
+            (bloodjs.val_int(-1i32), bloodjs.val_int(1i32)),
+            (bloodjs.val_int(0x1234_5678i32), bloodjs.val_int(5i32)),
+            (bloodjs.val_f64(4294967297.75), bloodjs.val_int(2i32)),
+        ] {
+            let args: [u64; 2] = [pair.0, pair.1]
+            let want: u64 = vm.call_val(fn_bit, bloodjs.VAL_UNDEFINED, args)?
+            let got: NativeRunResult = run_hir_native_once(mut vm, code_bit, dtab_bit, fn_bit, bloodjs.VAL_UNDEFINED, args)?
+            assert !got.exited
+            assert js_val_exact_eq(got.ret_val, want)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Differential Execution: Counted & Nested Loops with Phis, Break, Return
+// ---------------------------------------------------------------------------
+
+test "hir diff: counted and nested for/while loops with phis, continue, break, and early return" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let assert .Some(lopts) = host_lower_opts(false)
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        // (a) Counted loop + Fibonacci while loop
+        let fn_fib: u64 = vm.eval("fib.js", """
+            function fib(n) {
+                if (n <= 1) return n;
+                let a = 0;
+                let b = 1;
+                let i = 2;
+                while (i <= n) {
+                    let t = a + b;
+                    a = b;
+                    b = t;
+                    i++;
+                }
+                return b;
+            }
+            fib;
+        """)?
+        let pid_fib: u64 = vm.closures[bloodjs.as_id(fn_fib).to_u64()].proto_id.to_u64()
+        let hir_fib: HirFunc = build_hir_from_vm(vm, pid_fib)?
+        let (code_fib, dtab_fib, _) = compile_hir_native(hir_fib, lay, lopts)?
+        defer code_fib.release()
+
+        for n in [-1i32, 0i32, 1i32, 2i32, 10i32, 30i32, 40i32] {
+            let args: [u64; 1] = [bloodjs.val_int(n)]
+            let want: u64 = vm.call_val(fn_fib, bloodjs.VAL_UNDEFINED, args)?
+            let got: NativeRunResult = run_hir_native_once(mut vm, code_fib, dtab_fib, fn_fib, bloodjs.VAL_UNDEFINED, args)?
+            assert !got.exited
+            assert js_val_exact_eq(got.ret_val, want)
+        }
+
+        // (b) Nested 2D loop with continue, break, and early return
+        let fn_nest: u64 = vm.eval("nest.js", """
+            function nested(n, limit) {
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    if ((i & 1) === 1) continue;
+                    for (let j = 0; j < n; j++) {
+                        sum += i * 3 + j;
+                        if (sum > limit) return sum;
+                        if (j === 4) break;
+                    }
+                }
+                return sum;
+            }
+            nested;
+        """)?
+        let pid_nest: u64 = vm.closures[bloodjs.as_id(fn_nest).to_u64()].proto_id.to_u64()
+        let hir_nest: HirFunc = build_hir_from_vm(vm, pid_nest)?
+        let (code_nest, dtab_nest, _) = compile_hir_native(hir_nest, lay, lopts)?
+        defer code_nest.release()
+
+        for pair in [(0i32, 100i32), (3i32, 1000i32), (10i32, 50i32), (12i32, 10000i32)] {
+            let args: [u64; 2] = [bloodjs.val_int(pair.0), bloodjs.val_int(pair.1)]
+            let want: u64 = vm.call_val(fn_nest, bloodjs.VAL_UNDEFINED, args)?
+            let got: NativeRunResult = run_hir_native_once(mut vm, code_nest, dtab_nest, fn_nest, bloodjs.VAL_UNDEFINED, args)?
+            assert !got.exited
+            assert js_val_exact_eq(got.ret_val, want)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Differential Execution: SwitchTable Multi-Way Dispatch
+// ---------------------------------------------------------------------------
+
+test "hir diff: SwitchTable multi-way dispatch with negative min, fallthrough, duplicate label, and default" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let assert .Some(lopts) = host_lower_opts(false)
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        let fn_sw: u64 = vm.eval("sw.js", """
+            function dispatch(x) {
+                let acc = 10;
+                switch (x) {
+                    case -2: acc += 100; break;
+                    case -1:
+                    case 0: acc += 200; break;
+                    case 1: acc += 300; // intentional fallthrough into case 2!
+                    case 2: acc += 40; break;
+                    case 2: acc += 9999; break; // duplicate label: first case 2 must win!
+                    case 4: acc += 500; break;
+                    default: acc += 7; break;
+                }
+                return acc;
+            }
+            dispatch;
+        """)?
+        let pid_sw: u64 = vm.closures[bloodjs.as_id(fn_sw).to_u64()].proto_id.to_u64()
+        let hir_sw: HirFunc = build_hir_from_vm(vm, pid_sw)?
+        assert hir_has_op(hir_sw, .SwitchTable)
+        let (code_sw, dtab_sw, _) = compile_hir_native(hir_sw, lay, lopts)?
+        defer code_sw.release()
+
+        for x in [-100i32, -3i32, -2i32, -1i32, 0i32, 1i32, 2i32, 3i32, 4i32, 5i32, 999i32] {
+            let args: [u64; 1] = [bloodjs.val_int(x)]
+            let want: u64 = vm.call_val(fn_sw, bloodjs.VAL_UNDEFINED, args)?
+            let got: NativeRunResult = run_hir_native_once(mut vm, code_sw, dtab_sw, fn_sw, bloodjs.VAL_UNDEFINED, args)?
+            assert !got.exited
+            assert js_val_exact_eq(got.ret_val, want)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Differential Execution: Heap Guards (CheckShapeSet, LoadField, StoreField, Arrays)
+// ---------------------------------------------------------------------------
+
+test "hir diff: object CheckShapeSet/LoadField/StoreField and dense array LoadElem/CheckBounds/CheckNotHole" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let assert .Some(lopts) = host_lower_opts(false)
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        // Warm property IC in VM so HirFeedbackView captures (shape_id, slot) for p.x and p.y!
+        let bundle: u64 = vm.eval("heap.js", """
+            function bumpPoint(p, dx) {
+                let s = p.x + p.y + dx;
+                p.x = s;
+                return p.x + p.y;
+            }
+            const pWarm = { x: 1, y: 2 };
+            const p1 = { x: 10, y: 20 };
+            const p2 = { x: 10, y: 20 };
+            const otherShape = { y: 20, x: 10 };
+            bumpPoint(pWarm, 1);
+            bumpPoint(pWarm, 2);
+            function sumArr(arr, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += arr[i];
+                return s;
+            }
+            const dense = [3, 5, 7, 11, 13];
+            const holey = [1, , 3];
+            [bumpPoint, p1, p2, otherShape, sumArr, dense, holey];
+        """)?
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_pt: u64 = items[0]
+        let p1: u64 = items[1]
+        let p2: u64 = items[2]
+        let other_sh: u64 = items[3]
+        let fn_arr: u64 = items[4]
+        let dense: u64 = items[5]
+        let holey: u64 = items[6]
+
+        // Reset p1 and p2 to identical state before differential comparison.
+        let pid_pt: u64 = vm.closures[bloodjs.as_id(fn_pt).to_u64()].proto_id.to_u64()
+        let hir_pt: HirFunc = build_hir_from_vm(vm, pid_pt)?
+        assert hir_has_op(hir_pt, .CheckShapeSet)
+        assert hir_has_op(hir_pt, .LoadField)
+        assert hir_has_op(hir_pt, .StoreField)
+        let (code_pt, dtab_pt, _) = compile_hir_native(hir_pt, lay, lopts)?
+        defer code_pt.release()
+
+        // Match shape -> executes natively, mutates p2.x identically to p1.x!
+        let _ = vm.call_val(fn_pt, bloodjs.VAL_UNDEFINED, [p1, bloodjs.val_int(5i32)])?
+        let want_pt: u64 = vm.call_val(fn_pt, bloodjs.VAL_UNDEFINED, [p1, bloodjs.val_int(7i32)])?
+        let _ = run_hir_native_once(mut vm, code_pt, dtab_pt, fn_pt, bloodjs.VAL_UNDEFINED, [p2, bloodjs.val_int(5i32)])?
+        let got_pt: NativeRunResult = run_hir_native_once(mut vm, code_pt, dtab_pt, fn_pt, bloodjs.VAL_UNDEFINED, [p2, bloodjs.val_int(7i32)])?
+        assert !got_pt.exited
+        assert js_val_exact_eq(got_pt.ret_val, want_pt)
+
+        // Mismatched shape -> MUST deopt with DEOPT_REASON_SHAPE and resume cleanly!
+        let sh_args: [u64; 2] = [other_sh, bloodjs.val_int(4i32)]
+        let sh_got: NativeRunResult = run_hir_native_once(mut vm, code_pt, dtab_pt, fn_pt, bloodjs.VAL_UNDEFINED, sh_args)?
+        assert sh_got.exited
+        let .Some(sh_rec) = sh_got.reconstructed else { assert false; return }
+        assert sh_rec.site.reason == DEOPT_REASON_SHAPE
+        let sh_resumed: u64 = resume_deopt_in_vm(mut vm, fn_pt, bloodjs.VAL_UNDEFINED, sh_args, sh_rec)?
+        assert js_val_exact_eq(sh_resumed, bloodjs.val_int(54i32))
+
+        // Dense array loop executes natively; OOB & holey cleanly deopt!
+        let pid_arr: u64 = vm.closures[bloodjs.as_id(fn_arr).to_u64()].proto_id.to_u64()
+        let hir_arr: HirFunc = build_hir_from_vm(vm, pid_arr)?
+        assert hir_has_op(hir_arr, .LoadArrayLen)
+        assert hir_has_op(hir_arr, .CheckBounds)
+        assert hir_has_op(hir_arr, .LoadElem)
+        assert hir_has_op(hir_arr, .CheckNotHole)
+        let (code_arr, dtab_arr, _) = compile_hir_native(hir_arr, lay, lopts)?
+        defer code_arr.release()
+
+        let arr_args: [u64; 2] = [dense, bloodjs.val_int(5i32)]
+        let want_arr: u64 = vm.call_val(fn_arr, bloodjs.VAL_UNDEFINED, arr_args)?
+        let got_arr: NativeRunResult = run_hir_native_once(mut vm, code_arr, dtab_arr, fn_arr, bloodjs.VAL_UNDEFINED, arr_args)?
+        assert !got_arr.exited
+        assert js_val_exact_eq(got_arr.ret_val, want_arr)
+
+        // Out-of-bounds index -> DEOPT_REASON_BOUNDS
+        let oob_got: NativeRunResult = run_hir_native_once(mut vm, code_arr, dtab_arr, fn_arr, bloodjs.VAL_UNDEFINED, [dense, bloodjs.val_int(8i32)])?
+        assert oob_got.exited
+        let .Some(oob_rec) = oob_got.reconstructed else { assert false; return }
+        assert oob_rec.site.reason == DEOPT_REASON_BOUNDS
+
+        // Holey array -> DEOPT_REASON_HOLE
+        let hole_got: NativeRunResult = run_hir_native_once(mut vm, code_arr, dtab_arr, fn_arr, bloodjs.VAL_UNDEFINED, [holey, bloodjs.val_int(3i32)])?
+        assert hole_got.exited
+        let .Some(hole_rec) = hole_got.reconstructed else { assert false; return }
+        assert hole_rec.site.reason == DEOPT_REASON_HOLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Forced Deopt Sweep at EVERY Dynamic Guard + Live Interpreter Continuation!
+// ---------------------------------------------------------------------------
+
+test "hir deopt: forced failure at EVERY dynamic guard reconstructs exact pc + regs and resumes to identical result" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let assert .Some(lopts) = host_lower_opts(true)
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        let fn_v: u64 = vm.eval("guard_sweep.js", """
+            function work(a, b, n) {
+                let acc = a * 2 + b;
+                for (let i = 0; i < n; i++) {
+                    if ((i & 1) === 0) {
+                        acc = acc + i * 3 + b;
+                    } else {
+                        acc = acc - i + a;
+                    }
+                }
+                return acc;
+            }
+            work;
+        """)?
+        let pid: u64 = vm.closures[bloodjs.as_id(fn_v).to_u64()].proto_id.to_u64()
+        let hir: HirFunc = build_hir_from_vm(vm, pid)?
+        let (code, dtab, guard_count) = compile_hir_native(hir, lay, lopts)?
+        defer code.release()
+        assert guard_count > 0u32
+
+        let args: [u64; 3] = [bloodjs.val_int(7i32), bloodjs.val_int(11i32), bloodjs.val_int(6i32)]
+        let expected: u64 = vm.call_val(fn_v, bloodjs.VAL_UNDEFINED, args)?
+
+        // First verify normal run (fail_at = 0) finishes natively with exact match.
+        let normal: NativeRunResult = run_hir_native_once(mut vm, code, dtab, fn_v, bloodjs.VAL_UNDEFINED, args, 0u64)?
+        assert !normal.exited
+        assert js_val_exact_eq(normal.ret_val, expected)
+
+        // Now sweep fail_at = 1, 2, 3, ... until the function finishes normally, verifying EVERY SINGLE
+        // dynamic guard execution reconstructs exact FrameState and resumes in Vm to `expected`!
+        let forced_deopts: u64 = 0u64
+        let k: u64 = 1u64
+        while k <= 256u64 {
+            let res: NativeRunResult = run_hir_native_once(mut vm, code, dtab, fn_v, bloodjs.VAL_UNDEFINED, args, k)?
+            if !res.exited {
+                assert js_val_exact_eq(res.ret_val, expected)
+                break
+            }
+            let .Some(rec) = res.reconstructed else { assert false; return }
+            assert rec.frames.len() == 1u64
+            assert rec.frames[0].proto_id.to_u64() == pid
+            assert rec.frames[0].pc.to_u64() < vm.protos[pid].code.len()
+            let resumed: u64 = resume_deopt_in_vm(mut vm, fn_v, bloodjs.VAL_UNDEFINED, args, rec)?
+            assert js_val_exact_eq(resumed, expected)
+            forced_deopts += 1u64
+            k += 1u64
+        }
+        // Must have exercised dozens of guards across entry + all 6 loop iterations!
+        assert forced_deopts >= 15u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. StepCheck Budget Deopt, Real Feedback-Driven Specialization, & PEA VirtualObject
+// ---------------------------------------------------------------------------
+
+test "hir deopt: StepCheck enforces step_budget, reconstructs mid-loop state, and resumes cleanly" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let assert .Some(lopts) = host_lower_opts(false)
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        let fn_v: u64 = vm.eval("step.js", """
+            function sumTo(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += i;
+                return s;
+            }
+            sumTo;
+        """)?
+        let pid: u64 = vm.closures[bloodjs.as_id(fn_v).to_u64()].proto_id.to_u64()
+        let hir: HirFunc = build_hir_from_vm(vm, pid, HirBuildOptions { emit_step_checks: true })?
+        assert hir_has_op(hir, .StepCheck)
+        let (code, dtab, _) = compile_hir_native(hir, lay, lopts)?
+        defer code.release()
+
+        let args: [u64; 1] = [bloodjs.val_int(50i32)]
+        let want: u64 = vm.call_val(fn_v, bloodjs.VAL_UNDEFINED, args)?
+        assert want == bloodjs.val_int(1225i32)
+
+        // Small step budget (5 steps) must halt mid-loop with DEOPT_REASON_STEP_BUDGET and resume to 1225!
+        let got: NativeRunResult = run_hir_native_once(mut vm, code, dtab, fn_v, bloodjs.VAL_UNDEFINED, args, 0u64, 5u64)?
+        assert got.exited
+        let .Some(rec) = got.reconstructed else { assert false; return }
+        assert rec.site.reason == DEOPT_REASON_STEP_BUDGET
+        let resumed: u64 = resume_deopt_in_vm(mut vm, fn_v, bloodjs.VAL_UNDEFINED, args, rec)?
+        assert js_val_exact_eq(resumed, want)
+    }
+}
+
+test "hir feedback & pea: HirFeedbackView drives F64/CallKnown and VirtualObject lowers & reconstructs on deopt" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let assert .Some(lopts) = host_lower_opts(false)
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        let bundle: u64 = vm.eval("fb_call.js", """
+            function leaf(x) { return x + 1; }
+            function caller(a, b) {
+                let s = a + b;
+                return leaf(s);
+            }
+            [caller, leaf];
+        """)?
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_caller: u64 = items[0]
+        let fn_leaf: u64 = items[1]
+        let pid_caller: u64 = vm.closures[bloodjs.as_id(fn_caller).to_u64()].proto_id.to_u64()
+        let pid_leaf: u32 = vm.closures[bloodjs.as_id(fn_leaf).to_u64()].proto_id
+
+        // Record real feedback in vm.proto_feedback: float arithmetic + monomorphic call target `leaf`.
+        assert vm.ensure_proto_feedback(pid_caller)
+        for pc in 0u64..vm.protos[pid_caller].code.len() {
+            let op: u8 = bloodjs.dec_op(vm.protos[pid_caller].code[pc])
+            if op == bloodjs.OP_ADD {
+                vm.feedback_record_arith(pid_caller, pc, bloodjs.FB_TYPE_NUM, bloodjs.FB_TYPE_NUM, bloodjs.FB_TYPE_NUM, false)
+            } else if op == bloodjs.OP_CALL || op == bloodjs.OP_CALL_UV1 {
+                vm.feedback_record_call(pid_caller, pc, pid_leaf)
+            }
+        }
+        let hir_fb: HirFunc = build_hir_from_vm(vm, pid_caller)?
+        assert hir_has_op(hir_fb, .AddF64)
+        assert hir_has_op(hir_fb, .CheckCallee)
+        assert hir_has_op(hir_fb, .CallKnown)
+
+        // End-to-end PEA VirtualObject test: build HIR with a VirtualObject referenced by a FrameState,
+        // lower to native code, trigger CheckSmi deopt, and verify VirtualObject field reconstruction!
+        let f: HirFunc = HirFunc.new(0u32, "pea_deopt", 2u8, 3u8)
+        let b0: u32 = f.new_blk(0u32)
+        let p0: u32 = f.emit(b0, HirNode { imm: 0i64, ..hir_node(.Param, .Tagged, .Any) })
+        let p1: u32 = f.emit(b0, HirNode { imm: 1i64, ..hir_node(.Param, .Tagged, .Any) })
+        let (v_es, v_el) = f.push_args([p0, p1])
+        let vo_id: u32 = f.deopt.add_virtual_obj(
+            VO_KIND_OBJ,
+            77u32,
+            DEOPT_NONE,
+            [
+                .HirVal { val: p0, rep: DEOPT_REP_TAGGED },
+                .HirVal { val: p1, rep: DEOPT_REP_TAGGED },
+            ],
+        )
+        let vo_node: u32 = f.emit(b0, HirNode { imm: vo_id.to_i64(), extra_start: v_es, extra_len: v_el, ..hir_node(.VirtualObject, .Tagged, .Object) })
+        let fs_id: u32 = f.deopt.add_frame_state(
+            FRAME_STATE_NONE,
+            0u32,
+            4u32,
+            0u8,
+            false,
+            FS_FLAG_NONE,
+            3u16,
+            .Undefined,
+            .Undefined,
+            [
+                FrameSlot { reg: 0u16, loc: .HirVal { val: p0, rep: DEOPT_REP_TAGGED } },
+                FrameSlot { reg: 1u16, loc: .HirVal { val: p1, rep: DEOPT_REP_TAGGED } },
+                FrameSlot { reg: 2u16, loc: .VirtualObj { vo_id } },
+            ],
+        )
+        let did: u32 = f.deopt.add_site(fs_id, DEOPT_REASON_NOT_SMI, 4u32)
+        let chk: u32 = f.emit(b0, HirNode { a: p0, deopt_id: did, ..hir_node(.CheckSmi, .Tagged, .Int32) })
+        let _ = f.emit_return(b0, chk, 5u32)
+        let _ = vo_node
+        f.verify()?
+
+        let (code_vo, dtab_vo, _) = compile_hir_native(f, lay, lopts)?
+        defer code_vo.release()
+
+        // Pass non-Smi (f64 2.5) as p0 -> CheckSmi deopts and reconstructs VirtualObj { [2.5, 42] }!
+        let regs: Vec<u64> = [bloodjs.val_f64(2.5), bloodjs.val_int(42i32), bloodjs.VAL_UNDEFINED]
+        let state: Vec<u64> = std.Vec.filled(ST_WORDS, 0u64)
+        state[(ST_REGS / 8i64).to_u64()] = JitMem.addr_of(mut regs)
+        JitMem.run_words(code_vo.addr, mut state)
+        let _ = std.u64.black_box(regs[0])
+        assert state[0] > 0u64
+        let out_slice: Vec<u64> = state.slice(ST_OUT, ST_OUT_END)
+        let rec: ReconstructedDeopt = dtab_vo.reconstruct((state[0] - 1u64).to_u32(), out_slice.view_of())?
+        assert rec.site.reason == DEOPT_REASON_NOT_SMI
+        assert rec.virtual_objs.len() == 1u64
+        assert rec.virtual_objs[0].shape_id == 77u32
+        assert rec.virtual_objs[0].fields.len() == 2u64
+        assert js_val_exact_eq(rec.virtual_objs[0].fields[0], bloodjs.val_f64(2.5))
+        assert js_val_exact_eq(rec.virtual_objs[0].fields[1], bloodjs.val_int(42i32))
+    }
+}
