@@ -1,0 +1,1190 @@
+namespace bloodjs_jit
+
+// Comprehensive ARM64 + x86-64 test suite for Phase 4-Full HIR Ops Lowering & Direct ABI:
+// 1. `.AddGeneric` (Smi+Smi, i32 overflow -> f64, f64+f64, NaN/-0.0, string+string via H_ADD_CACHE & ConsString, object deopt)
+// 2. Dynamic `.LoadField` / `.StoreField` (`HIR_SLOT_DYNAMIC` via H_OBJ_GET / H_OBJ_SET, proto chain, shape transition, deopt)
+// 3. `.RuntimeCall` for `HIR_RT_INSTANCEOF` (`H_INSTANCEOF`) and `HIR_RT_IN` (`H_OBJ_GET(..., has=1)`) + `ToBool` fast path
+// 4. `.AllocateObject` (`OP_NEW_OBJ` + `OP_NEW_OBJ_LIT`) and `.AllocateArray` (`OP_NEW_ARR`) via zero-suspend `H_POOL_POP`
+//    + `wanted_spares` dedup + card-bitmap write barrier + `elems_kind` + empty-pool & holey-literal deopts
+// 5. `direct_entry = true` Dual-Entry ABI (`ST_CODE_TAB` v3) on BOTH ARM64 and x86-64 (params, this, closure, upvals,
+//    paired return, `X_HIR_DEOPT` + `ST_BL_EXIT_PID`/`ST_BL_EXIT_PC`/`ST_REC_EXITED=0`, legacy `direct_entry = false` parity)
+// 6. Native `CALL_INDIRECT` for `.CallKnown`, `.CallIC` (`OP_CALL` + `OP_CALL_METHOD` via `H_METHOD_GET`), and `.ConstructKnown`
+//    (`new Ctor()` via `H_CTOR_PROTO` + `H_POOL_POP`, primitive vs object return, `X_MISFIT` fallback, and mid-callee
+//    `X_HIR_DEOPT` unwinding through `ST_REC_BUF` including multi-level chains and `REC_CTOR`)
+// 7. Cross-architecture compilation matrix verifying EVERY lowered op passes `check_x64_unit` + `emit_x64` AND `emit_code`.
+
+// ---------------------------------------------------------------------------
+// Shared Driver & Harness Helpers
+// ---------------------------------------------------------------------------
+
+priv fn p4_val_eq(a: u64, b: u64) -> bool {
+    if a == b { return true }
+    if bloodjs.is_number(a) && bloodjs.is_number(b) {
+        let fa: f64 = bloodjs.val_to_f64(a)
+        let fb: f64 = bloodjs.val_to_f64(b)
+        if fa.is_nan() && fb.is_nan() { return true }
+        if fa == 0.0 && fb == 0.0 {
+            let sa: bool = bloodjs.is_f64(a) && (std.f64.to_bits(fa) >> 63u64) != 0u64
+            let sb: bool = bloodjs.is_f64(b) && (std.f64.to_bits(fb) >> 63u64) != 0u64
+            return sa == sb
+        }
+        return fa == fb
+    }
+    false
+}
+
+priv fn p4_is_x64_host() -> bool needs { JitMem } {
+    JitMem.cpu() == CPU_X64
+}
+
+priv fn p4_host_opts(direct_entry: bool = false, hir_key: u64 = 0u64, max_regs: u8 = 0u8, fail_guard: bool = false) -> Option<HirLowerOptions> needs { JitMem } {
+    let host: i32 = JitMem.cpu()
+    if host == CPU_X64 {
+        return .Some(HirLowerOptions {
+            x64: true,
+            has_jscvt: false,
+            native_heap_stores: true,
+            enable_fail_guard: fail_guard,
+            verify_hir: true,
+            direct_entry,
+            hir_key,
+            max_regs,
+        })
+    }
+    if host == CPU_ARM64 || host == CPU_ARM64_JS {
+        return .Some(HirLowerOptions {
+            x64: false,
+            has_jscvt: host == CPU_ARM64_JS,
+            native_heap_stores: true,
+            enable_fail_guard: fail_guard,
+            verify_hir: true,
+            direct_entry,
+            hir_key,
+            max_regs,
+        })
+    }
+    .None
+}
+
+/// Compile `hir` for the host architecture through `lower_hir_with_env` -> (`check_x64_unit`) -> `allocate_fast` -> emit -> publish.
+priv fn p4_compile_host(
+    hir: HirFunc,
+    lay: Lay,
+    env: HirLowerEnv,
+    opts: HirLowerOptions,
+) -> (JitCode, LoweredHir) needs { JitMem } fails { bloodjs.JsError } {
+    let lowered: LoweredHir = lower_hir_with_env(hir, lay, env, opts)?
+    if opts.x64 { check_x64_unit(lowered.ir)? }
+    let al: Alloc = allocate_fast(lowered.ir)?
+    let helpers: Vec<u64> = math_addrs()
+    let code: JitCode = if opts.x64 {
+        let bytes: Vec<u8> = emit_x64(lowered.ir, al, helpers)?
+        publish_code(bytes.view_of())?
+    } else {
+        let words: Vec<u32> = emit_code(lowered.ir, al, helpers)?
+        JitCode.publish(words)?
+    }
+    (code, move lowered)
+}
+
+/// Verify `hir` compiles cleanly for BOTH x86-64 (`check_x64_unit` + `emit_x64`) AND ARM64 (`emit_code`).
+priv fn p4_verify_both_arches(hir: HirFunc, lay: Lay, env: HirLowerEnv, direct_entry: bool = false, hir_key: u64 = 0u64, max_regs: u8 = 0u8) fails { bloodjs.JsError } {
+    let helpers: Vec<u64> = std.Vec.filled(H_COUNT.to_u64(), 0x1000_0000u64)
+
+    let lay_x64: Lay = lay
+    lay_x64.x64 = true
+    let x_opts: HirLowerOptions = HirLowerOptions {
+        x64: true,
+        native_heap_stores: true,
+        has_jscvt: false,
+        enable_fail_guard: false,
+        verify_hir: true,
+        direct_entry,
+        hir_key,
+        max_regs,
+    }
+    let lx: LoweredHir = lower_hir_with_env(hir, lay_x64, env, x_opts)?
+    if direct_entry && !lx.has_asks { assert lx.ir.direct_entry }
+    check_x64_unit(lx.ir)?
+    let al_x: Alloc = allocate_fast(lx.ir)?
+    let bytes_x: Vec<u8> = emit_x64(lx.ir, al_x, helpers)?
+    assert !bytes_x.is_empty()
+
+    let lay_arm: Lay = lay
+    lay_arm.x64 = false
+    let a_opts: HirLowerOptions = HirLowerOptions {
+        x64: false,
+        native_heap_stores: true,
+        has_jscvt: false,
+        enable_fail_guard: false,
+        verify_hir: true,
+        direct_entry,
+        hir_key,
+        max_regs,
+    }
+    let la: LoweredHir = lower_hir_with_env(hir, lay_arm, env, a_opts)?
+    if direct_entry && !la.has_asks { assert la.ir.direct_entry }
+    let al_a: Alloc = allocate_fast(la.ir)?
+    let words_a: Vec<u32> = emit_code(la.ir, al_a, helpers)?
+    assert !words_a.is_empty()
+}
+
+/// Use the same layout and reservations as a native activation.
+priv fn p4_setup_driver(mut d: Driver) -> bool needs { JitMem } {
+    d.set_up() && d.reserve_callers(32u64) == 32u64
+}
+
+priv fn p4_sync_driver(mut d: Driver, mut vm: bloodjs.Vm) needs { JitMem } {
+    d.bases(mut vm, UnitNeeds {
+        ctx: true,
+        maps: false,
+        sets: false,
+        regexes: false,
+        tiny: false,
+        room: true,
+        still_fast: true,
+        uses_this: true,
+        names: false,
+        add_cache: true,
+        concat_bytes: 0u32,
+    })
+    d.sync_missing_cache(vm)
+    hir_publish_heap(mut d.words, mut vm)
+    d.renew_strs(mut vm)
+    d.words[ST_REC_DEPTH.to_u64() / 8u64] = 0u64
+    d.words[ST_REC_LIMIT.to_u64() / 8u64] = 32u64
+    d.words[ST_REC_EXITED.to_u64() / 8u64] = 0u64
+    d.words[ST_STEPS.to_u64() / 8u64] = 0u64
+    d.words[ST_BUDGET.to_u64() / 8u64] = std.i64.MAX.to_u64()
+    d.words[ST_FAIL.to_u64() / 8u64] = 0u64
+    d.words[ST_CARDS_DIRTY] = 0u64
+    d.words[ST_GROWN.to_u64() / 8u64] = 0u64
+    d.memory_room(vm)
+    d.words[ST_BL_EXIT_PID] = 0u64
+    d.words[ST_BL_EXIT_PC] = 0u64
+}
+
+/// Register and fill `count` spares for `want` into `d.pools` + `ST_POOL_MAP` + `ST_POOL_TAB`.
+priv fn p4_fill_spare(mut d: Driver, mut vm: bloodjs.Vm, want: Spare, count: u64) -> u64 needs { JitMem } {
+    let pi: u64 = d.register_pool_spare(vm, want)
+    assert pi < d.pools.len()
+    let buf: Vec<u32> = std.mem.take(mut d.pools[pi].buf)
+    let end: u64 = vm.jit_bump_fill(want.kind, want.of, want.n.to_u64(), mut buf, 0u64, count)
+    let list_addr: u64 = JitMem.addr_u32(mut buf.items.slice_mut(0u64, 1u64))
+    d.pools[pi].buf = move buf
+    d.pools[pi].list = list_addr
+    d.pools[pi].have = end
+    d.pools[pi].gc = vm.gc_runs
+    d.pool_tab_words[pi * 2u64] = end
+    d.pool_tab_words[pi * 2u64 + 1u64] = list_addr
+    d.words[ST_POOL_MIN + pi] = 0u64
+    pi
+}
+
+/// Publish a direct-entry native target into `ST_CODE_TAB[pid]` at the exact v3 direct entry offset.
+priv fn p4_publish_code_tab(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, entry_addr: u64, meta: u64) needs { JitMem } {
+    assert d.has_place(mut vm, ST_CODE_TAB, pid, CODE_TAB_STRIDE)
+    let base: u64 = d.words[ST_CODE_TAB] + pid * CODE_TAB_STRIDE
+    JitMem.put64(base + CODE_TAB_OFF_NATIVE.to_u64(), entry_addr)
+    JitMem.put64(base + CODE_TAB_OFF_META.to_u64(), meta)
+    JitMem.put64(base + CODE_TAB_OFF_REG.to_u64(), entry_addr)
+    JitMem.put64(base + CODE_TAB_OFF_ASK.to_u64(), entry_addr)
+}
+
+/// Publish a minimal native misfit stub returning `(status = X_MISFIT, rv = 0)` in `X0/X1` or `RAX/RDX`.
+priv fn p4_make_misfit_stub() -> JitCode needs { JitMem } fails { bloodjs.JsError } {
+    if p4_is_x64_host() {
+        let a: X64Asm = X64Asm.new()
+        a.mov_imm(RAX, X_MISFIT.to_i64())
+        a.mov_imm(RDX, 0i64)
+        a.ret()
+        publish_code(a.code.view_of())?
+    } else {
+        let a: Arm64Asm = Arm64Asm.new()
+        a.mov_imm64(0u32, X_MISFIT)
+        a.mov_imm64(1u32, 0u64)
+        a.ret()
+        JitCode.publish(a.code)?
+    }
+}
+
+priv fn p4_run_driver_words(
+    mut d: Driver,
+    mut vm: bloodjs.Vm,
+    code_addr: u64,
+    fn_val: u64,
+    this_val: u64,
+    mut regs: Vec<u64>,
+    fail_at: u64 = 0u64,
+) -> (u64, u64) needs { JitMem } {
+    p4_sync_driver(mut d, mut vm)
+    let rlen: u64 = regs.len()
+    let regs_addr: u64 = JitMem.addr_of(mut regs)
+    d.words[(ST_REGS / 8i64).to_u64()] = regs_addr
+    d.words[(ST_REGS_END / 8i64).to_u64()] = regs_addr + rlen * 8u64
+    d.words[ST_THIS] = this_val
+    d.words[(ST_CUR_CID / 8i64).to_u64()] = fn_val
+    d.words[(ST_FAIL / 8i64).to_u64()] = fail_at
+    d.words[0] = 0u64
+    d.words[1] = bloodjs.VAL_UNDEFINED
+    JitMem.run_words(code_addr, mut d.words)
+    d.settle_growth(mut vm)
+    let _ = std.u64.black_box(regs[0])
+    (d.words[0], d.words[1])
+}
+
+priv fn p4_run_bin(mut d: Driver, mut vm: bloodjs.Vm, code_addr: u64, a: u64, b: u64) -> (u64, u64) needs { JitMem } {
+    let r: Vec<u64> = [a, b, bloodjs.VAL_UNDEFINED, bloodjs.VAL_UNDEFINED]
+    p4_run_driver_words(mut d, mut vm, code_addr, bloodjs.VAL_UNDEFINED, bloodjs.VAL_UNDEFINED, mut r)
+}
+
+priv fn p4_compile_proto_hir(
+    vm: bloodjs.Vm,
+    lay: Lay,
+    pid_u: u64,
+    force_direct: bool,
+) -> (JitCode, LoweredHir) needs { JitMem } fails { bloodjs.JsError } {
+    let fb: HirFeedbackView = hir_feedback_from_vm_full(vm, pid_u)
+    // Filter out `OP_SET_PROP` `IC_PROTO_ADD` transitions (matches `Vm.jit_has_ic_shapes` in
+    // `src/jit_api.blood:585`), so constructor add-property stores lower to dynamic `H_OBJ_SET`.
+    if pid_u < vm.protos.len() && pid_u < vm.proto_ics.len() {
+        let code: view Vec<u64> = vm.protos[pid_u].code
+        let ics: view Vec<bloodjs.IcEntry> = vm.proto_ics[pid_u]
+        let filtered: Vec<(u32, u32, u32)> = []
+        for ps in fb.prop_shapes {
+            let pcu: u64 = ps.0.to_u64()
+            let drop_it: bool = if pcu < code.len() && bloodjs.dec_op(code[pcu]) == bloodjs.OP_SET_PROP {
+                let sidx: u64 = bloodjs.dec_c(code[pcu])
+                sidx < ics.len() && ics[sidx].proto_kind == bloodjs.IC_PROTO_ADD
+            } else {
+                false
+            }
+            if !drop_it { filtered.push(ps) }
+        }
+        fb.prop_shapes = move filtered
+    }
+    let h: HirFunc = build_hir_extended(vm.protos[pid_u], pid_u.to_u32(), fb, HirVmBuildCtx.from_vm(vm))?
+    let env: HirLowerEnv = HirLowerEnv.from_vm(vm, h)
+    let key: u64 = pid_u << 24u64
+    p4_verify_both_arches(h, lay, env, force_direct, key, vm.protos[pid_u].max_regs)?
+    let assert .Some(o) = p4_host_opts(force_direct, key, vm.protos[pid_u].max_regs, false)
+    p4_compile_host(h, lay, env, o)?
+}
+
+priv fn p4_card_dirty(bits: [u64], id: u64) -> bool {
+    let card: u64 = id >> 6u64
+    let w: u64 = card >> 6u64
+    w < bits.len() && (bits[w] & (1u64 << (card & 63u64))) != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 1. `.AddGeneric` (Smi, i32 overflow, f64, NaN, -0, string H_ADD_CACHE, deopt)
+// ---------------------------------------------------------------------------
+
+test "p4 hir lower: AddGeneric Smi, overflow, f64, string H_ADD_CACHE, and object deopt" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let assert .Some(opts) = p4_host_opts(false)
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let d: Driver = Driver.new(false)
+        defer d.release(mut vm)
+        assert p4_setup_driver(mut d)
+
+        // Build synthetic HIR with `.AddGeneric(Param(0), Param(1))`.
+        let f: HirFunc = HirFunc.new(0u32, "add_gen", 2u8, 3u8)
+        let b0: u32 = f.new_blk(0u32)
+        let p0: u32 = f.emit(b0, HirNode { imm: 0i64, ..hir_node(.Param, .Tagged, .Any) })
+        let p1: u32 = f.emit(b0, HirNode { imm: 1i64, ..hir_node(.Param, .Tagged, .Any) })
+        let fs_id: u32 = f.deopt.add_frame_state(
+            FRAME_STATE_NONE, 0u32, 0u32, 0u8, false, FS_FLAG_NONE, 3u16, .Undefined, .Undefined,
+            [
+                FrameSlot { reg: 0u16, loc: .HirVal { val: p0, rep: DEOPT_REP_TAGGED } },
+                FrameSlot { reg: 1u16, loc: .HirVal { val: p1, rep: DEOPT_REP_TAGGED } },
+            ],
+        )
+        let did: u32 = f.deopt.add_site(fs_id, DEOPT_REASON_UNSUPPORTED, 0u32)
+        let add_n: u32 = f.emit(b0, HirNode { a: p0, b: p1, deopt_id: did, bc_pc: 0u32, ..hir_node(.AddGeneric, .Tagged, .Any) })
+        let _ = f.emit_return(b0, add_n, 1u32)
+        f.verify()?
+
+        p4_verify_both_arches(f, lay, HirLowerEnv.empty(), false)?
+        p4_verify_both_arches(f, lay, HirLowerEnv.empty(), true, 0x100u64, 3u8)?
+
+        let (code, lowered) = p4_compile_host(f, lay, HirLowerEnv.empty(), opts)?
+        defer code.release()
+
+        // (a) Smi + Smi (stays TAG_INT!)
+        let r1: Vec<u64> = [bloodjs.val_int(17i32), bloodjs.val_int(25i32), bloodjs.VAL_UNDEFINED]
+        let (st1, v1) = p4_run_driver_words(mut d, mut vm, code.addr, bloodjs.VAL_UNDEFINED, bloodjs.VAL_UNDEFINED, mut r1)
+        assert st1 == 0u64 && v1 == bloodjs.val_int(42i32)
+
+        // (b) Smi + Smi i32 overflow -> exact f64 (no deopt!)
+        let r2: Vec<u64> = [bloodjs.val_int(2000000000i32), bloodjs.val_int(1000000000i32), bloodjs.VAL_UNDEFINED]
+        let (st2, v2) = p4_run_driver_words(mut d, mut vm, code.addr, bloodjs.VAL_UNDEFINED, bloodjs.VAL_UNDEFINED, mut r2)
+        assert st2 == 0u64 && p4_val_eq(v2, bloodjs.val_f64(3000000000.0))
+
+        // (c) Float + Int and Float + Float and -0.0 + -0.0 and NaN
+        let r3: Vec<u64> = [bloodjs.val_f64(1.5), bloodjs.val_int(2i32), bloodjs.VAL_UNDEFINED]
+        let (st3, v3) = p4_run_driver_words(mut d, mut vm, code.addr, bloodjs.VAL_UNDEFINED, bloodjs.VAL_UNDEFINED, mut r3)
+        assert st3 == 0u64 && p4_val_eq(v3, bloodjs.val_f64(3.5))
+
+        let r4: Vec<u64> = [bloodjs.val_f64(-0.0), bloodjs.val_f64(-0.0), bloodjs.VAL_UNDEFINED]
+        let (st4, v4) = p4_run_driver_words(mut d, mut vm, code.addr, bloodjs.VAL_UNDEFINED, bloodjs.VAL_UNDEFINED, mut r4)
+        assert st4 == 0u64 && p4_val_eq(v4, bloodjs.val_f64(-0.0))
+
+        let r5: Vec<u64> = [bloodjs.val_f64(std.f64.NAN), bloodjs.val_int(1i32), bloodjs.VAL_UNDEFINED]
+        let (st5, v5) = p4_run_driver_words(mut d, mut vm, code.addr, bloodjs.VAL_UNDEFINED, bloodjs.VAL_UNDEFINED, mut r5)
+        assert st5 == 0u64 && v5 == bloodjs.CANON_NAN
+
+        // (d) String + String via `H_ADD_CACHE` (add-cache hit AND zero-ask ConsString fast path!)
+        let s_bundle: u64 = vm.eval("add_strs.js", """
+            ["hello_", "world", "hello_world", "0123456789abcdef", "ghijklmnopqrstuv", {}];
+        """)?
+        vm.pin_root(s_bundle)
+        let elems: Vec<u64> = vm.arrays[bloodjs.as_id(s_bundle).to_u64()].elems.clone()
+        let (s_a, s_b, s_ab, s_long1, s_long2, obj_v) = (elems[0], elems[1], elems[2], elems[3], elems[4], elems[5])
+        JitMem.add_put(d.add_cache, s_a, s_b, s_ab)
+        let r6: Vec<u64> = [s_a, s_b, bloodjs.VAL_UNDEFINED]
+        let (st6, v6) = p4_run_driver_words(mut d, mut vm, code.addr, bloodjs.VAL_UNDEFINED, bloodjs.VAL_UNDEFINED, mut r6)
+        assert st6 == 0u64 && v6 == s_ab
+
+        // ConsString fast path (total >= 24 UTF-16 units with spare string pool filled)
+        d.sync_cons_pool(mut vm, 8u64)
+        let r7: Vec<u64> = [s_long1, s_long2, bloodjs.VAL_UNDEFINED]
+        let (st7, v7) = p4_run_driver_words(mut d, mut vm, code.addr, bloodjs.VAL_UNDEFINED, bloodjs.VAL_UNDEFINED, mut r7)
+        assert st7 == 0u64 && bloodjs.is_str(v7)
+        assert vm.val_to_str(v7) == "0123456789abcdefghijklmnopqrstuv"
+
+        // (e) Object + Number misses `H_ADD_CACHE` -> clean deopt with exact FrameState reconstruction!
+        let r8: Vec<u64> = [obj_v, bloodjs.val_int(5i32), bloodjs.VAL_UNDEFINED]
+        let (st8, _) = p4_run_driver_words(mut d, mut vm, code.addr, bloodjs.VAL_UNDEFINED, bloodjs.VAL_UNDEFINED, mut r8)
+        assert st8 > 0u64
+        let out_slice: Vec<u64> = d.words.slice(ST_OUT, ST_OUT_END)
+        let rec: ReconstructedDeopt = lowered.deopt.reconstruct((st8 - 1u64).to_u32(), out_slice.view_of())?
+        assert rec.frames.len() == 1u64
+        assert rec.frames[0].regs[0] == obj_v
+        assert rec.frames[0].regs[1] == bloodjs.val_int(5i32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dynamic `.LoadField` & `.StoreField` (`HIR_SLOT_DYNAMIC` via H_OBJ_GET/SET)
+// ---------------------------------------------------------------------------
+
+test "p4 hir lower: dynamic LoadField/StoreField own, inherited, shape transition, and deopt" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let assert .Some(opts) = p4_host_opts(false)
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let d: Driver = Driver.new(false)
+        defer d.release(mut vm)
+        assert p4_setup_driver(mut d)
+
+        let bundle: u64 = vm.eval("dyn_prop.js", """
+            function getX(o) { return o.x; }
+            function setX(o, v) { o.x = v; return o.x; }
+            const proto = { x: 99 };
+            const child = Object.create(proto);
+            const own = { x: 10 };
+            const empty = {};
+            // Warm shape transition {} -> { x } in VM transition cache
+            const tmp = {};
+            tmp.x = 1;
+            [getX, setX, own, child, empty, tmp];
+        """)?
+        vm.pin_root(bundle)
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let (fn_get, fn_set, own_obj, child_obj, empty_obj, tmp) = (items[0], items[1], items[2], items[3], items[4], items[5])
+        let pid_get: u64 = vm.closures[bloodjs.as_id(fn_get).to_u64()].proto_id.to_u64()
+        let pid_set: u64 = vm.closures[bloodjs.as_id(fn_set).to_u64()].proto_id.to_u64()
+
+        // Build HIR with empty feedback so LoadField / StoreField emit `HIR_SLOT_DYNAMIC` (-1)!
+        let hir_get: HirFunc = build_hir_extended(vm.protos[pid_get], pid_get.to_u32(), HirFeedbackView.empty(pid_get.to_u32()), HirVmBuildCtx.from_vm(vm))?
+        let hir_set: HirFunc = build_hir_extended(vm.protos[pid_set], pid_set.to_u32(), HirFeedbackView.empty(pid_set.to_u32()), HirVmBuildCtx.from_vm(vm))?
+        let has_dyn_ld: bool = for n in hir_get.nodes { if n.op == .LoadField && n.imm == HIR_SLOT_DYNAMIC { break true } } else { false }
+        let has_dyn_st: bool = for n in hir_set.nodes { if n.op == .StoreField && n.imm == HIR_SLOT_DYNAMIC { break true } } else { false }
+        assert has_dyn_ld && has_dyn_st
+
+        let env_get: HirLowerEnv = HirLowerEnv.from_vm(vm, hir_get)
+        let env_set: HirLowerEnv = HirLowerEnv.from_vm(vm, hir_set)
+        p4_verify_both_arches(hir_get, lay, env_get, true, 0x200u64, vm.protos[pid_get].max_regs)?
+        p4_verify_both_arches(hir_set, lay, env_set, true, 0x201u64, vm.protos[pid_set].max_regs)?
+
+        let (code_get, low_get) = p4_compile_host(hir_get, lay, env_get, opts)?
+        defer code_get.release()
+        let (code_set, _) = p4_compile_host(hir_set, lay, env_set, opts)?
+        defer code_set.release()
+
+        // (a) Own property read
+        let r1: Vec<u64> = std.Vec.filled(8u64, bloodjs.VAL_UNDEFINED)
+        r1[0] = own_obj
+        let (st1, v1) = p4_run_driver_words(mut d, mut vm, code_get.addr, fn_get, bloodjs.VAL_UNDEFINED, mut r1)
+        assert st1 == 0u64 && v1 == bloodjs.val_int(10i32)
+
+        // (b) Prototype-inherited property read (no deopt!)
+        let r2: Vec<u64> = std.Vec.filled(8u64, bloodjs.VAL_UNDEFINED)
+        r2[0] = child_obj
+        let (st2, v2) = p4_run_driver_words(mut d, mut vm, code_get.addr, fn_get, bloodjs.VAL_UNDEFINED, mut r2)
+        assert st2 == 0u64 && v2 == bloodjs.val_int(99i32)
+
+        // (c) Existing property overwrite via H_OBJ_SET
+        let r3: Vec<u64> = std.Vec.filled(8u64, bloodjs.VAL_UNDEFINED)
+        r3[0] = own_obj; r3[1] = bloodjs.val_int(123i32)
+        let (st3, v3) = p4_run_driver_words(mut d, mut vm, code_set.addr, fn_set, bloodjs.VAL_UNDEFINED, mut r3)
+        assert st3 == 0u64 && v3 == bloodjs.val_int(123i32)
+
+        // (d) Shape-transition store on `{}` -> `{ x: 456 }` via H_OBJ_SET
+        let shape_before: u32 = vm.objects[bloodjs.as_id(empty_obj).to_u64()].shape_id
+        let own_shape: u32 = vm.objects[bloodjs.as_id(own_obj).to_u64()].shape_id
+        let x_kid: u32 = vm.shapes[own_shape.to_u64()].keys[0]
+        let x_key = bloodjs.val_str(x_kid)
+        let change = vm.jit_transition(shape_before, tmp, x_key)
+        assert change != 0u32 && vm.jit_missing_name(x_key) != 0u64
+        d.note_missing_name(mut vm, x_key, shape_before, change)
+        let r4: Vec<u64> = std.Vec.filled(8u64, bloodjs.VAL_UNDEFINED)
+        r4[0] = empty_obj; r4[1] = bloodjs.val_int(456i32)
+        let (st4, v4) = p4_run_driver_words(mut d, mut vm, code_set.addr, fn_set, bloodjs.VAL_UNDEFINED, mut r4)
+        assert st4 == 0u64 && v4 == bloodjs.val_int(456i32)
+        assert vm.objects[bloodjs.as_id(empty_obj).to_u64()].shape_id != shape_before
+
+        // Installing an accessor invalidates the missing-name proof even
+        // for other receivers. The getter must run in the interpreter.
+        let getter_obj = vm.eval("getter.js", "Object.defineProperty({}, 'x', { get() { return 777; } });")?
+        vm.pin_root(getter_obj)
+        assert vm.jit_missing_name(x_key) == 0u64
+        let r5: Vec<u64> = std.Vec.filled(8u64, bloodjs.VAL_UNDEFINED)
+        r5[0] = getter_obj
+        let (st5, _) = p4_run_driver_words(mut d, mut vm, code_get.addr, fn_get, bloodjs.VAL_UNDEFINED, mut r5)
+        assert st5 > 0u64
+        let out_slice: Vec<u64> = d.words.slice(ST_OUT, ST_OUT_END)
+        let rec: ReconstructedDeopt = low_get.deopt.reconstruct((st5 - 1u64).to_u32(), out_slice.view_of())?
+        let resumed: u64 = resume_deopt_frames(mut vm, fn_get, bloodjs.VAL_UNDEFINED, [getter_obj], rec)?
+        assert resumed == bloodjs.val_int(777i32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `.RuntimeCall` for `HIR_RT_INSTANCEOF` and `HIR_RT_IN`
+// ---------------------------------------------------------------------------
+
+test "p4 hir lower: HIR_RT_INSTANCEOF and HIR_RT_IN fast paths, ToBool, and deopt" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let assert .Some(opts) = p4_host_opts(false)
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let d: Driver = Driver.new(false)
+        defer d.release(mut vm)
+        assert p4_setup_driver(mut d)
+
+        let bundle: u64 = vm.eval("inst_in.js", """
+            function Foo(v) { this.v = v; }
+            Foo.prototype.inherited = 1;
+            function Bar() {}
+            const f1 = new Foo(7);
+            const b1 = new Bar();
+            [Foo, Bar, f1, b1, "v", "inherited", "missing", [1, 2], Array, Object];
+        """)?
+        vm.pin_root(bundle)
+        let xs: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let (ctor_foo, ctor_bar, inst_f, inst_b, k_v, k_inh, k_miss, arr_v, ctor_arr, ctor_obj) = (
+            xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9],
+        )
+
+        // (a) HIR function: `return (p0 instanceof p1) ? 10 : 20` (tests HIR_RT_INSTANCEOF + ToBool fast path!)
+        let f_inst: HirFunc = HirFunc.new(0u32, "test_inst", 2u8, 4u8)
+        let ib0: u32 = f_inst.new_blk(0u32)
+        let ib_t: u32 = f_inst.new_blk(1u32)
+        let ib_f: u32 = f_inst.new_blk(2u32)
+        let ip0: u32 = f_inst.emit(ib0, HirNode { imm: 0i64, ..hir_node(.Param, .Tagged, .Any) })
+        let ip1: u32 = f_inst.emit(ib0, HirNode { imm: 1i64, ..hir_node(.Param, .Tagged, .Any) })
+        let ifs: u32 = f_inst.deopt.add_frame_state(
+            FRAME_STATE_NONE, 0u32, 0u32, 0u8, false, FS_FLAG_NONE, 4u16, .Undefined, .Undefined,
+            [
+                FrameSlot { reg: 0u16, loc: .HirVal { val: ip0, rep: DEOPT_REP_TAGGED } },
+                FrameSlot { reg: 1u16, loc: .HirVal { val: ip1, rep: DEOPT_REP_TAGGED } },
+            ],
+        )
+        let idid: u32 = f_inst.deopt.add_site(ifs, DEOPT_REASON_UNSUPPORTED, 0u32)
+        let (ies, iel) = f_inst.push_args([ip0, ip1])
+        let irt: u32 = f_inst.emit(ib0, HirNode { aux: HIR_RT_INSTANCEOF, extra_start: ies, extra_len: iel, deopt_id: idid, ..hir_node(.RuntimeCall, .Tagged, .Bool) })
+        let ibool: u32 = f_inst.emit(ib0, HirNode { a: irt, deopt_id: idid, ..hir_node(.ToBool, .Bool, .Bool) })
+        let _ = f_inst.emit_branch(ib0, ibool, ib_t, ib_f, 0u32)
+        let c10: u32 = f_inst.emit(ib_t, HirNode { imm: bloodjs.val_int(10i32).to_i64(), ..hir_node(.ConstTagged, .Tagged, .Int32) })
+        let _ = f_inst.emit_return(ib_t, c10, 1u32)
+        let c20: u32 = f_inst.emit(ib_f, HirNode { imm: bloodjs.val_int(20i32).to_i64(), ..hir_node(.ConstTagged, .Tagged, .Int32) })
+        let _ = f_inst.emit_return(ib_f, c20, 2u32)
+        f_inst.verify()?
+
+        p4_verify_both_arches(f_inst, lay, HirLowerEnv.empty(), true, 0x300u64, 4u8)?
+        let (code_inst, low_inst) = p4_compile_host(f_inst, lay, HirLowerEnv.empty(), opts)?
+        defer code_inst.release()
+
+        d.note_missing_name(mut vm, k_miss)
+        assert p4_run_bin(mut d, mut vm, code_inst.addr, inst_f, ctor_foo) == (0u64, bloodjs.val_int(10i32))
+        assert p4_run_bin(mut d, mut vm, code_inst.addr, inst_b, ctor_foo) == (0u64, bloodjs.val_int(20i32))
+        assert p4_run_bin(mut d, mut vm, code_inst.addr, bloodjs.val_int(42i32), ctor_foo) == (0u64, bloodjs.val_int(20i32))
+        assert p4_run_bin(mut d, mut vm, code_inst.addr, arr_v, ctor_arr) == (0u64, bloodjs.val_int(10i32))
+        assert p4_run_bin(mut d, mut vm, code_inst.addr, inst_f, ctor_obj) == (0u64, bloodjs.val_int(10i32))
+        // Non-callable RHS (`null`) -> H_INSTANCEOF returns TDZ -> clean deopt!
+        let (st_bad_inst, _) = p4_run_bin(mut d, mut vm, code_inst.addr, inst_f, bloodjs.VAL_NULL)
+        assert st_bad_inst > 0u64
+        let out_i: Vec<u64> = d.words.slice(ST_OUT, ST_OUT_END)
+        let rec_i: ReconstructedDeopt = low_inst.deopt.reconstruct((st_bad_inst - 1u64).to_u32(), out_i.view_of())?
+        assert rec_i.frames[0].regs[0] == inst_f && rec_i.frames[0].regs[1] == bloodjs.VAL_NULL
+
+        // (b) HIR function: `return (p0 in p1)` (`HIR_RT_IN`)
+        let f_in: HirFunc = HirFunc.new(0u32, "test_in", 2u8, 3u8)
+        let nb0: u32 = f_in.new_blk(0u32)
+        let np0: u32 = f_in.emit(nb0, HirNode { imm: 0i64, ..hir_node(.Param, .Tagged, .Any) })
+        let np1: u32 = f_in.emit(nb0, HirNode { imm: 1i64, ..hir_node(.Param, .Tagged, .Any) })
+        let nfs: u32 = f_in.deopt.add_frame_state(
+            FRAME_STATE_NONE, 0u32, 0u32, 0u8, false, FS_FLAG_NONE, 3u16, .Undefined, .Undefined,
+            [
+                FrameSlot { reg: 0u16, loc: .HirVal { val: np0, rep: DEOPT_REP_TAGGED } },
+                FrameSlot { reg: 1u16, loc: .HirVal { val: np1, rep: DEOPT_REP_TAGGED } },
+            ],
+        )
+        let ndid: u32 = f_in.deopt.add_site(nfs, DEOPT_REASON_UNSUPPORTED, 0u32)
+        let (nes, nel) = f_in.push_args([np0, np1])
+        let nrt: u32 = f_in.emit(nb0, HirNode { aux: HIR_RT_IN, extra_start: nes, extra_len: nel, deopt_id: ndid, ..hir_node(.RuntimeCall, .Tagged, .Bool) })
+        let _ = f_in.emit_return(nb0, nrt, 1u32)
+        f_in.verify()?
+
+        p4_verify_both_arches(f_in, lay, HirLowerEnv.empty(), true, 0x301u64, 3u8)?
+        let (code_in, _) = p4_compile_host(f_in, lay, HirLowerEnv.empty(), opts)?
+        defer code_in.release()
+
+        assert p4_run_bin(mut d, mut vm, code_in.addr, k_v, inst_f) == (0u64, bloodjs.VAL_TRUE)
+        assert p4_run_bin(mut d, mut vm, code_in.addr, k_inh, inst_f) == (0u64, bloodjs.VAL_TRUE)
+        d.note_missing_name(mut vm, k_miss)
+        assert p4_run_bin(mut d, mut vm, code_in.addr, k_miss, inst_f) == (0u64, bloodjs.VAL_FALSE)
+        // Primitive target (`42`) -> deopt!
+        let (st_bad_in, _) = p4_run_bin(mut d, mut vm, code_in.addr, k_v, bloodjs.val_int(42i32))
+        assert st_bad_in > 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `.AllocateObject` & `.AllocateArray` (Zero-Suspend `H_POOL_POP`)
+// ---------------------------------------------------------------------------
+
+test "p4 hir lower: AllocateObject and AllocateArray via H_POOL_POP, card barrier, elems_kind, and pool-empty/hole deopt" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let assert .Some(opts) = p4_host_opts(false)
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let d: Driver = Driver.new(false)
+        defer d.release(mut vm)
+        assert p4_setup_driver(mut d)
+
+        let bundle: u64 = vm.eval("alloc_ops.js", """
+            function mkEmpty() { return {}; }
+            function mkPoint(x, y, ref) { return { x: x, y: y, ref: ref }; }
+            function mkSmiArr(a, b) { return [a | 0, b | 0]; }
+            function mkAnyArr(a, b) { return [a, b]; }
+            const sentinel = { tag: 99 };
+            [mkEmpty, mkPoint, mkSmiArr, mkAnyArr, sentinel];
+        """)?
+        vm.pin_root(bundle)
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let (fn_empty, fn_pt, fn_smi_arr, fn_any_arr, sentinel) = (items[0], items[1], items[2], items[3], items[4])
+        let pid_empty: u64 = vm.closures[bloodjs.as_id(fn_empty).to_u64()].proto_id.to_u64()
+        let pid_pt: u64 = vm.closures[bloodjs.as_id(fn_pt).to_u64()].proto_id.to_u64()
+        let pid_smi_arr: u64 = vm.closures[bloodjs.as_id(fn_smi_arr).to_u64()].proto_id.to_u64()
+        let pid_any_arr: u64 = vm.closures[bloodjs.as_id(fn_any_arr).to_u64()].proto_id.to_u64()
+
+        let hir_empty: HirFunc = build_hir_extended(vm.protos[pid_empty], pid_empty.to_u32(), HirFeedbackView.empty(pid_empty.to_u32()), HirVmBuildCtx.from_vm(vm))?
+        let hir_pt: HirFunc = build_hir_extended(vm.protos[pid_pt], pid_pt.to_u32(), HirFeedbackView.empty(pid_pt.to_u32()), HirVmBuildCtx.from_vm(vm))?
+        let hir_smi_arr: HirFunc = build_hir_extended(vm.protos[pid_smi_arr], pid_smi_arr.to_u32(), HirFeedbackView.empty(pid_smi_arr.to_u32()), HirVmBuildCtx.from_vm(vm))?
+        let hir_any_arr: HirFunc = build_hir_extended(vm.protos[pid_any_arr], pid_any_arr.to_u32(), HirFeedbackView.empty(pid_any_arr.to_u32()), HirVmBuildCtx.from_vm(vm))?
+
+        p4_verify_both_arches(hir_empty, lay, HirLowerEnv.from_vm(vm, hir_empty), true, 0x400u64, vm.protos[pid_empty].max_regs)?
+        p4_verify_both_arches(hir_pt, lay, HirLowerEnv.from_vm(vm, hir_pt), true, 0x401u64, vm.protos[pid_pt].max_regs)?
+        p4_verify_both_arches(hir_smi_arr, lay, HirLowerEnv.from_vm(vm, hir_smi_arr), true, 0x402u64, vm.protos[pid_smi_arr].max_regs)?
+        p4_verify_both_arches(hir_any_arr, lay, HirLowerEnv.from_vm(vm, hir_any_arr), true, 0x403u64, vm.protos[pid_any_arr].max_regs)?
+
+        let (code_empty, low_empty) = p4_compile_host(hir_empty, lay, HirLowerEnv.from_vm(vm, hir_empty), opts)?
+        defer code_empty.release()
+        let (code_pt, low_pt) = p4_compile_host(hir_pt, lay, HirLowerEnv.from_vm(vm, hir_pt), opts)?
+        defer code_pt.release()
+        let (code_smi_arr, low_smi_arr) = p4_compile_host(hir_smi_arr, lay, HirLowerEnv.from_vm(vm, hir_smi_arr), opts)?
+        defer code_smi_arr.release()
+        let (code_any_arr, low_any_arr) = p4_compile_host(hir_any_arr, lay, HirLowerEnv.from_vm(vm, hir_any_arr), opts)?
+        defer code_any_arr.release()
+
+        assert low_empty.wanted_spares.len() == 1u64 && low_empty.wanted_spares[0] == Spare { kind: bloodjs.SPARE_OBJ, of: 0u32, n: 0u32 }
+        assert low_pt.wanted_spares.len() == 1u64 && low_pt.wanted_spares[0].kind == bloodjs.SPARE_OBJ && low_pt.wanted_spares[0].n == 3u32
+        assert low_smi_arr.wanted_spares.len() == 1u64 && low_smi_arr.wanted_spares[0] == Spare { kind: bloodjs.SPARE_ARR, of: 0u32, n: 2u32 }
+        assert low_any_arr.wanted_spares.len() == 1u64 && low_any_arr.wanted_spares[0] == Spare { kind: bloodjs.SPARE_ARR, of: 0u32, n: 2u32 }
+
+        // (a) Empty pool -> cleanly deopts with DEOPT_REASON_ALLOC!
+        let r0: Vec<u64> = std.Vec.filled(8u64, bloodjs.VAL_UNDEFINED)
+        let (st_empty_pool, _) = p4_run_driver_words(mut d, mut vm, code_empty.addr, fn_empty, bloodjs.VAL_UNDEFINED, mut r0)
+        assert st_empty_pool > 0u64
+        let out_e: Vec<u64> = d.words.slice(ST_OUT, ST_OUT_END)
+        let rec_e: ReconstructedDeopt = low_empty.deopt.reconstruct((st_empty_pool - 1u64).to_u32(), out_e.view_of())?
+        assert rec_e.site.reason == DEOPT_REASON_ALLOC
+
+        // (b) Fill all wanted pools and verify zero-suspend allocations!
+        let pi_empty: u64 = p4_fill_spare(mut d, mut vm, low_empty.wanted_spares[0], 4u64)
+        let pi_pt: u64 = p4_fill_spare(mut d, mut vm, low_pt.wanted_spares[0], 4u64)
+        let pi_arr: u64 = p4_fill_spare(mut d, mut vm, low_smi_arr.wanted_spares[0], 4u64)
+        let _ = pi_empty
+
+        let re1: Vec<u64> = std.Vec.filled(8u64, bloodjs.VAL_UNDEFINED)
+        let (ste1, ve1) = p4_run_driver_words(mut d, mut vm, code_empty.addr, fn_empty, bloodjs.VAL_UNDEFINED, mut re1)
+        assert ste1 == 0u64 && bloodjs.is_obj(ve1)
+        assert vm.objects[bloodjs.as_id(ve1).to_u64()].shape_id == 0u32
+
+        // OP_NEW_OBJ_LIT `{ x: 11, y: 22, ref: sentinel }` + verify card-bitmap dirty mark!
+        for i in 0u64..vm.obj_card_dirty.len() { vm.obj_card_dirty[i] = 0u64 }
+        let rpt: Vec<u64> = std.Vec.filled(8u64, bloodjs.VAL_UNDEFINED)
+        rpt[0] = bloodjs.val_int(11i32)
+        rpt[1] = bloodjs.val_int(22i32)
+        rpt[2] = sentinel
+        let (stpt, vpt) = p4_run_driver_words(mut d, mut vm, code_pt.addr, fn_pt, bloodjs.VAL_UNDEFINED, mut rpt)
+        assert stpt == 0u64 && bloodjs.is_obj(vpt)
+        let pt_oid: u64 = bloodjs.as_id(vpt).to_u64()
+        assert vm.objects[pt_oid].shape_id == low_pt.wanted_spares[0].of
+        assert vm.objects[pt_oid].slots[0] == bloodjs.val_int(11i32)
+        assert vm.objects[pt_oid].slots[1] == bloodjs.val_int(22i32)
+        assert vm.objects[pt_oid].slots[2] == sentinel
+        assert d.words[ST_CARDS_DIRTY] != 0u64
+        assert p4_card_dirty(vm.obj_card_dirty.view_of(), pt_oid)
+        assert d.pool_tab_words[pi_pt * 2u64] == 3u64
+
+        // OP_NEW_ARR SMI -> EK_PACKED_SMI
+        let ra1: Vec<u64> = std.Vec.filled(8u64, bloodjs.VAL_UNDEFINED)
+        ra1[0] = bloodjs.val_int(5i32); ra1[1] = bloodjs.val_int(9i32)
+        let (sta1, va1) = p4_run_driver_words(mut d, mut vm, code_smi_arr.addr, fn_smi_arr, bloodjs.VAL_UNDEFINED, mut ra1)
+        assert sta1 == 0u64 && bloodjs.is_arr(va1)
+        let aid1: u64 = bloodjs.as_id(va1).to_u64()
+        assert vm.arrays[aid1].elems.len() == 2u64
+        assert vm.arrays[aid1].elems[0] == bloodjs.val_int(5i32) && vm.arrays[aid1].elems[1] == bloodjs.val_int(9i32)
+        assert vm.arrays[aid1].elems_kind == bloodjs.EK_PACKED_SMI
+
+        // OP_NEW_ARR with heap ref -> EK_PACKED_ANY + array card-bitmap dirty mark!
+        for i in 0u64..vm.arr_card_dirty.len() { vm.arr_card_dirty[i] = 0u64 }
+        let ra2: Vec<u64> = std.Vec.filled(8u64, bloodjs.VAL_UNDEFINED)
+        ra2[0] = bloodjs.val_int(3i32); ra2[1] = sentinel
+        let (sta2, va2) = p4_run_driver_words(mut d, mut vm, code_any_arr.addr, fn_any_arr, bloodjs.VAL_UNDEFINED, mut ra2)
+        assert sta2 == 0u64 && bloodjs.is_arr(va2)
+        let aid2: u64 = bloodjs.as_id(va2).to_u64()
+        assert vm.arrays[aid2].elems[0] == bloodjs.val_int(3i32) && vm.arrays[aid2].elems[1] == sentinel
+        assert vm.arrays[aid2].elems_kind == bloodjs.EK_PACKED_ANY
+        assert d.words[ST_CARDS_DIRTY] != 0u64
+        assert p4_card_dirty(vm.arr_card_dirty.view_of(), aid2)
+
+        // Hole (`VAL_TDZ`) element must deopt BEFORE popping from pool (pool count unchanged!)
+        let have_before_hole: u64 = d.pool_tab_words[pi_arr * 2u64]
+        let ra_hole: Vec<u64> = std.Vec.filled(8u64, bloodjs.VAL_UNDEFINED)
+        ra_hole[0] = bloodjs.val_int(1i32); ra_hole[1] = bloodjs.VAL_TDZ
+        let (st_hole, _) = p4_run_driver_words(mut d, mut vm, code_any_arr.addr, fn_any_arr, bloodjs.VAL_UNDEFINED, mut ra_hole)
+        assert st_hole > 0u64
+        assert d.pool_tab_words[pi_arr * 2u64] == have_before_hole
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `direct_entry = true` Dual-Entry ABI (Wrapper + X_HIR_DEOPT + Upvals/This)
+// ---------------------------------------------------------------------------
+
+test "p4 hir lower: direct_entry dual-entry ABI wrapper, upvals, this, X_HIR_DEOPT, and legacy parity" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let d: Driver = Driver.new(false)
+        defer d.release(mut vm)
+        assert p4_setup_driver(mut d)
+
+        let bundle: u64 = vm.eval("direct_abi.js", """
+            function makeAdder(k) {
+                return function addWithThis(x) {
+                    return (x | 0) + (this.base | 0) + k;
+                };
+            }
+            const f = makeAdder(100);
+            const recv = { base: 7 };
+            // Warm prop IC on `this.base`
+            const warm = f.call(recv, 3);
+            [f, recv, warm];
+        """)?
+        vm.pin_root(bundle)
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let (fn_val, recv, warm_res) = (items[0], items[1], items[2])
+        assert warm_res == bloodjs.val_int(110i32)
+        let pid: u64 = vm.closures[bloodjs.as_id(fn_val).to_u64()].proto_id.to_u64()
+
+        let hir: HirFunc = build_hir_extended(vm.protos[pid], pid.to_u32(), hir_feedback_from_vm_full(vm, pid), HirVmBuildCtx.from_vm(vm))?
+        let env: HirLowerEnv = HirLowerEnv.from_vm(vm, hir)
+        let hir_key: u64 = (pid << 24u64) | 0u64
+
+        // Dual-arch compilation check with direct_entry = true!
+        p4_verify_both_arches(hir, lay, env, true, hir_key, vm.protos[pid].max_regs)?
+
+        let assert .Some(dir_opts) = p4_host_opts(true, hir_key, vm.protos[pid].max_regs, false)
+        let (code_dir, low_dir) = p4_compile_host(hir, lay, env, dir_opts)?
+        defer code_dir.release()
+        assert low_dir.ir.direct_entry
+
+        // (a) Wrapper invocation: normal return writes state[0] = 0, state[1] = 100 + 7 + 5 = 112!
+        let r1: Vec<u64> = std.Vec.filled(16u64, bloodjs.VAL_UNDEFINED)
+        r1[0] = bloodjs.val_int(5i32)
+        let (st1, v1) = p4_run_driver_words(mut d, mut vm, code_dir.addr, fn_val, recv, mut r1)
+        assert st1 == 0u64 && v1 == bloodjs.val_int(112i32)
+
+        // (b) Wrapper invocation: trigger deopt (pass non-SMI string as `x` or wrong-shape `this`) -> X_HIR_DEOPT!
+        let r2: Vec<u64> = std.Vec.filled(16u64, bloodjs.VAL_UNDEFINED)
+        r2[0] = bloodjs.VAL_NULL
+        let (st2, v2) = p4_run_driver_words(mut d, mut vm, code_dir.addr, fn_val, bloodjs.VAL_UNDEFINED, mut r2)
+        assert st2 == X_HIR_DEOPT
+        assert v2 == bloodjs.VAL_UNDEFINED
+        assert d.words[ST_BL_EXIT_PID] == hir_key
+        let deopt_id: u32 = d.words[ST_BL_EXIT_PC].to_u32()
+        assert deopt_id.to_u64() < low_dir.deopt.sites.len()
+        assert d.words[(ST_REC_EXITED / 8i64).to_u64()] == 0u64
+        let out_slice: Vec<u64> = d.words.slice(ST_OUT, ST_OUT_END)
+        let rec: ReconstructedDeopt = low_dir.deopt.reconstruct(deopt_id, out_slice.view_of())?
+        assert rec.frames.len() == 1u64
+        assert rec.frames[0].regs[0] == bloodjs.VAL_NULL
+
+        // (c) Verify legacy `direct_entry = false` still emits 1-based `ST_EXIT = deopt_id + 1`!
+        let assert .Some(leg_opts) = p4_host_opts(false, 0u64, vm.protos[pid].max_regs, false)
+        let (code_leg, low_leg) = p4_compile_host(hir, lay, env, leg_opts)?
+        defer code_leg.release()
+        assert !low_leg.ir.direct_entry
+        let r3: Vec<u64> = std.Vec.filled(16u64, bloodjs.VAL_UNDEFINED)
+        r3[0] = bloodjs.VAL_NULL
+        let (st3, _) = p4_run_driver_words(mut d, mut vm, code_leg.addr, fn_val, bloodjs.VAL_UNDEFINED, mut r3)
+        assert st3 > 0u64 && st3 != X_HIR_DEOPT
+        assert (st3 - 1u64) < low_leg.deopt.sites.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Native `CALL_INDIRECT` (.CallKnown, .CallIC method, .ConstructKnown,
+//    X_MISFIT fallback, and mid-callee X_HIR_DEOPT unwinding via ST_REC_BUF!)
+// ---------------------------------------------------------------------------
+
+test "p4 hir lower: CALL_INDIRECT CallKnown, OP_CALL_METHOD, ConstructKnown, X_MISFIT, and ST_REC_BUF unwind" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let d: Driver = Driver.new(false)
+        defer d.release(mut vm)
+        assert p4_setup_driver(mut d)
+        let direct_off: u64 = if p4_is_x64_host() { DIRECT_ENTRY_OFF } else { ARM64_DIRECT_ENTRY_OFF }
+
+        let bundle: u64 = vm.eval("direct_calls.js", """
+            function leaf(a, b) {
+                "use strict";
+                return a + b;
+            }
+            function callerKnown(f, x) {
+                "use strict";
+                let keep = x + 10;
+                let r = f(x, 5);
+                return keep + r;
+            }
+            function mid(f, x) {
+                "use strict";
+                let tag = x + 100;
+                let r = f(x, 2);
+                return tag + r;
+            }
+            function outerChain(m, f, x) {
+                "use strict";
+                let base = x + 1000;
+                let r = m(f, x);
+                return base + r;
+            }
+            function Box(v) {
+                "use strict";
+                this.v = v;
+            }
+            Box.prototype.add = function(d) {
+                "use strict";
+                return this.v + d;
+            };
+            function callMethod(b, d) {
+                "use strict";
+                return b.add(d);
+            }
+            function makeBox(Ctor, v) {
+                "use strict";
+                return new Ctor(v);
+            }
+            function CustomCtor(v, retObj) {
+                "use strict";
+                this.ignored = v;
+                return retObj;
+            }
+            function makeCustom(Ctor, v, retObj) {
+                "use strict";
+                return new Ctor(v, retObj);
+            }
+            function makePoly(Ctor, v, retObj) {
+                "use strict";
+                return new Ctor(v, retObj);
+            }
+            function optParams(a, b, c) {
+                "use strict";
+                return (b === undefined && c === undefined) ? (a + 100) : -1;
+            }
+            function callShort(f, a) {
+                "use strict";
+                return f(a);
+            }
+            const customObj = { custom: 888 };
+            const sampleBox = new Box(30);
+            // Warm feedback on all call sites and property accesses!
+            for (let i = 0; i < 4; i++) {
+                callerKnown(leaf, i);
+                outerChain(mid, leaf, i);
+                callMethod(sampleBox, i);
+                makeBox(Box, i);
+                makeCustom(CustomCtor, i, customObj);
+                makePoly(i % 2 === 0 ? Box : CustomCtor, i, customObj);
+                callShort(optParams, i);
+            }
+            [leaf, callerKnown, mid, outerChain, Box, Box.prototype.add, callMethod, makeBox, CustomCtor, makeCustom, makePoly, optParams, callShort, customObj, sampleBox];
+        """)?
+        vm.pin_root(bundle)
+        let xs: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_leaf: u64 = xs[0]
+        let fn_caller: u64 = xs[1]
+        let fn_mid: u64 = xs[2]
+        let fn_outer: u64 = xs[3]
+        let fn_box: u64 = xs[4]
+        let fn_box_add: u64 = xs[5]
+        let fn_call_m: u64 = xs[6]
+        let fn_make_box: u64 = xs[7]
+        let fn_custom_ctor: u64 = xs[8]
+        let fn_make_custom: u64 = xs[9]
+        let fn_make_poly: u64 = xs[10]
+        let fn_opt_params: u64 = xs[11]
+        let fn_call_short: u64 = xs[12]
+        let custom_obj: u64 = xs[13]
+        let sample_box: u64 = xs[14]
+
+        let pid_leaf: u64 = vm.closures[bloodjs.as_id(fn_leaf).to_u64()].proto_id.to_u64()
+        let pid_caller: u64 = vm.closures[bloodjs.as_id(fn_caller).to_u64()].proto_id.to_u64()
+        let pid_mid: u64 = vm.closures[bloodjs.as_id(fn_mid).to_u64()].proto_id.to_u64()
+        let pid_outer: u64 = vm.closures[bloodjs.as_id(fn_outer).to_u64()].proto_id.to_u64()
+        let pid_box: u64 = vm.closures[bloodjs.as_id(fn_box).to_u64()].proto_id.to_u64()
+        let pid_box_add: u64 = vm.closures[bloodjs.as_id(fn_box_add).to_u64()].proto_id.to_u64()
+        let pid_call_m: u64 = vm.closures[bloodjs.as_id(fn_call_m).to_u64()].proto_id.to_u64()
+        let pid_make_box: u64 = vm.closures[bloodjs.as_id(fn_make_box).to_u64()].proto_id.to_u64()
+        let pid_custom_ctor: u64 = vm.closures[bloodjs.as_id(fn_custom_ctor).to_u64()].proto_id.to_u64()
+        let pid_make_custom: u64 = vm.closures[bloodjs.as_id(fn_make_custom).to_u64()].proto_id.to_u64()
+        let pid_make_poly: u64 = vm.closures[bloodjs.as_id(fn_make_poly).to_u64()].proto_id.to_u64()
+        let pid_opt_params: u64 = vm.closures[bloodjs.as_id(fn_opt_params).to_u64()].proto_id.to_u64()
+        let pid_call_short: u64 = vm.closures[bloodjs.as_id(fn_call_short).to_u64()].proto_id.to_u64()
+
+        // Compile callees with `direct_entry = true` and publish into `ST_CODE_TAB`!
+        let (code_leaf, low_leaf) = p4_compile_proto_hir(vm, lay, pid_leaf, true)?
+        defer code_leaf.release()
+        let (code_mid, low_mid) = p4_compile_proto_hir(vm, lay, pid_mid, true)?
+        defer code_mid.release()
+        let (code_box, low_box) = p4_compile_proto_hir(vm, lay, pid_box, true)?
+        defer code_box.release()
+        let (code_box_add, _) = p4_compile_proto_hir(vm, lay, pid_box_add, true)?
+        defer code_box_add.release()
+        let (code_custom, _) = p4_compile_proto_hir(vm, lay, pid_custom_ctor, true)?
+        defer code_custom.release()
+        let (code_opt, _) = p4_compile_proto_hir(vm, lay, pid_opt_params, true)?
+        defer code_opt.release()
+        let _ = low_mid
+        let _ = low_box
+
+        // Compile callers (both `direct_entry = true` AND `direct_entry = false`!)
+        let (code_caller_dir, low_caller_dir) = p4_compile_proto_hir(vm, lay, pid_caller, true)?
+        defer code_caller_dir.release()
+        let (code_caller_leg, low_caller_leg) = p4_compile_proto_hir(vm, lay, pid_caller, false)?
+        defer code_caller_leg.release()
+        let (code_outer, _) = p4_compile_proto_hir(vm, lay, pid_outer, true)?
+        defer code_outer.release()
+        let (code_call_m, _) = p4_compile_proto_hir(vm, lay, pid_call_m, true)?
+        defer code_call_m.release()
+        let (code_make_box, low_make_box) = p4_compile_proto_hir(vm, lay, pid_make_box, true)?
+        defer code_make_box.release()
+        let (code_make_custom, _) = p4_compile_proto_hir(vm, lay, pid_make_custom, true)?
+        defer code_make_custom.release()
+        let (code_make_poly, _) = p4_compile_proto_hir(vm, lay, pid_make_poly, true)?
+        defer code_make_poly.release()
+        let (code_call_short, _) = p4_compile_proto_hir(vm, lay, pid_call_short, true)?
+        defer code_call_short.release()
+
+        // Verify `makeBox` recorded `Spare { kind: SPARE_NEW, of: NO_PID, n: 4 }`!
+        assert low_make_box.wanted_spares.contains(Spare { kind: bloodjs.SPARE_NEW, of: bloodjs.NO_PID, n: 4u32 })
+
+        let meta_leaf = pack_code_meta(vm.protos[pid_leaf], CodeMetaFlags {}) | CODE_META_HIR
+        let meta_mid = pack_code_meta(vm.protos[pid_mid], CodeMetaFlags {}) | CODE_META_HIR
+        let meta_box = pack_code_meta(vm.protos[pid_box], CodeMetaFlags { plain_ctor_ok: true }) | CODE_META_HIR
+        let meta_box_add = pack_code_meta(vm.protos[pid_box_add], CodeMetaFlags {}) | CODE_META_HIR
+        let meta_custom = pack_code_meta(vm.protos[pid_custom_ctor], CodeMetaFlags { plain_ctor_ok: true }) | CODE_META_HIR
+        let meta_opt = pack_code_meta(vm.protos[pid_opt_params], CodeMetaFlags {}) | CODE_META_HIR
+
+        p4_publish_code_tab(mut d, mut vm, pid_leaf, code_leaf.addr + direct_off, meta_leaf)
+        p4_publish_code_tab(mut d, mut vm, pid_mid, code_mid.addr + direct_off, meta_mid)
+        p4_publish_code_tab(mut d, mut vm, pid_box, code_box.addr + direct_off, meta_box)
+        p4_publish_code_tab(mut d, mut vm, pid_box_add, code_box_add.addr + direct_off, meta_box_add)
+        p4_publish_code_tab(mut d, mut vm, pid_custom_ctor, code_custom.addr + direct_off, meta_custom)
+        p4_publish_code_tab(mut d, mut vm, pid_opt_params, code_opt.addr + direct_off, meta_opt)
+        let _ = p4_fill_spare(mut d, mut vm, Spare { kind: bloodjs.SPARE_NEW, of: bloodjs.NO_PID, n: 4u32 }, 16u64)
+
+        // (a) `.CallKnown` normal return (both direct_entry=true and direct_entry=false callers!):
+        //     callerKnown(leaf, 7) => (7 + 10) + (7 + 5) = 29
+        let rc1: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        rc1[0] = fn_leaf; rc1[1] = bloodjs.val_int(7i32)
+        let (stc1, vc1) = p4_run_driver_words(mut d, mut vm, code_caller_dir.addr, fn_caller, bloodjs.VAL_UNDEFINED, mut rc1)
+        assert stc1 == 0u64 && vc1 == bloodjs.val_int(29i32)
+
+        // A missing destination cannot be guessed from the caller's own return
+        // register. Exit before the native child writes its argument window.
+        let cf = build_hir_extended(vm.protos[pid_caller], pid_caller.to_u32(),
+            hir_feedback_from_vm_full(vm, pid_caller), HirVmBuildCtx.from_vm(vm))?
+        let env = HirLowerEnv.from_vm(vm, cf)
+        assert env.call_meta.len() == 1u64
+        let call_pc = cf.nodes[env.call_meta[0].node_id.to_u64()].bc_pc
+        env.call_meta.clear()
+        let width = vm.protos[pid_caller].max_regs
+        let assert .Some(opt) = p4_host_opts(true, pid_caller << 24u64, width)
+        let (no_meta, no_meta_out) = p4_compile_host(cf, lay, env, opt)?
+        defer no_meta.release()
+        let untouched = bloodjs.val_int(12345i32)
+        let pre_regs = std.Vec.filled(128u64, untouched)
+        pre_regs[0] = fn_leaf; pre_regs[1] = bloodjs.val_int(7i32)
+        let (pre_exit, _) = p4_run_driver_words(mut d, mut vm, no_meta.addr, fn_caller, bloodjs.VAL_UNDEFINED, mut pre_regs)
+        assert pre_exit == X_HIR_DEOPT && d.words[ST_BL_EXIT_PID] == pid_caller << 24u64
+        assert pre_regs[width.to_u64()] == untouched
+        let pre_call = no_meta_out.deopt.reconstruct(d.words[ST_BL_EXIT_PC].to_u32(), d.words.view_of()[ST_OUT..ST_OUT_END])?
+        assert pre_call.frames.len() == 1u64 && pre_call.frames[0].pc == call_pc
+        assert pre_call.frames[0].regs[0] == fn_leaf && pre_call.frames[0].regs[1] == bloodjs.val_int(7i32)
+
+        let rc1_leg: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        rc1_leg[0] = fn_leaf; rc1_leg[1] = bloodjs.val_int(7i32)
+        let (stc1l, vc1l) = p4_run_driver_words(mut d, mut vm, code_caller_leg.addr, fn_caller, bloodjs.VAL_UNDEFINED, mut rc1_leg)
+        assert stc1l == 0u64 && vc1l == bloodjs.val_int(29i32)
+
+        // Missing optional arguments padded with `VAL_UNDEFINED`: `callShort(optParams, 23)` => 123!
+        let rsh: Vec<u64> = std.Vec.filled(128u64, bloodjs.val_int(-999i32))
+        rsh[0] = fn_opt_params; rsh[1] = bloodjs.val_int(23i32)
+        let (stsh, vsh) = p4_run_driver_words(mut d, mut vm, code_call_short.addr, fn_call_short, bloodjs.VAL_UNDEFINED, mut rsh)
+        assert stsh == 0u64 && vsh == bloodjs.val_int(123i32)
+
+        // (b) 3-level native direct call chain: outerChain(mid, leaf, 4) => (1004) + ((104) + (6)) = 1114!
+        let ro1: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        ro1[0] = fn_mid; ro1[1] = fn_leaf; ro1[2] = bloodjs.val_int(4i32)
+        let (sto1, vo1) = p4_run_driver_words(mut d, mut vm, code_outer.addr, fn_outer, bloodjs.VAL_UNDEFINED, mut ro1)
+        assert sto1 == 0u64 && vo1 == bloodjs.val_int(1114i32)
+
+        // (c) `.CallIC` `OP_CALL_METHOD` via `H_METHOD_GET`: callMethod(sampleBox, 12) => 30 + 12 = 42!
+        let rm1: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        rm1[0] = sample_box; rm1[1] = bloodjs.val_int(12i32)
+        let (stm1, vm1) = p4_run_driver_words(mut d, mut vm, code_call_m.addr, fn_call_m, bloodjs.VAL_UNDEFINED, mut rm1)
+        assert stm1 == 0u64 && vm1 == bloodjs.val_int(42i32)
+
+        // (d) `.ConstructKnown` & polymorphic `.CallIC(OP_NEW_CALL)` via `H_CTOR_PROTO` + `H_POOL_POP(SPARE_NEW)`:
+        //     `new Box(55)` returns newly allocated instance with `o_proto == Box.prototype` and `.v == 55`!
+        let box_shape: u32 = vm.objects[bloodjs.as_id(sample_box).to_u64()].shape_id
+        let v_kid: u32 = vm.shapes[box_shape.to_u64()].keys[0]
+        d.note_missing_name(mut vm, bloodjs.val_str(v_kid), 0u32, box_shape)
+        let rnew1: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        rnew1[0] = fn_box; rnew1[1] = bloodjs.val_int(55i32)
+        let (stnew1, vnew1) = p4_run_driver_words(mut d, mut vm, code_make_box.addr, fn_make_box, bloodjs.VAL_UNDEFINED, mut rnew1)
+        assert stnew1 == 0u64 && bloodjs.is_obj(vnew1)
+        let box_oid: u64 = bloodjs.as_id(vnew1).to_u64()
+        assert vm.objects[box_oid].proto != bloodjs.NO_PID
+        // Verify `.v == 55` by reading via `callMethod(newBox, 5)` => 60!
+        let rm2: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        rm2[0] = vnew1; rm2[1] = bloodjs.val_int(5i32)
+        let (stm2, vm2) = p4_run_driver_words(mut d, mut vm, code_call_m.addr, fn_call_m, bloodjs.VAL_UNDEFINED, mut rm2)
+        assert stm2 == 0u64 && vm2 == bloodjs.val_int(60i32)
+
+        // Monomorphic `.ConstructKnown` returning explicit JS object (`new CustomCtor(1, customObj)`) returns `customObj`!
+        let ign_kid: u32 = for ins_w in vm.protos[pid_custom_ctor].code {
+            if bloodjs.dec_op(ins_w) == bloodjs.OP_SET_PROP {
+                break vm.protos[pid_custom_ctor].str_ids[bloodjs.dec_imm(ins_w).to_u64()]
+            }
+        } else { 0u32 }
+        let ign_shape: u32 = vm.shape_transition(0u32, ign_kid)
+        d.note_missing_name(mut vm, bloodjs.val_str(ign_kid), 0u32, ign_shape)
+        let rnew2: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        rnew2[0] = fn_custom_ctor; rnew2[1] = bloodjs.val_int(1i32); rnew2[2] = custom_obj
+        let (stnew2, vnew2) = p4_run_driver_words(mut d, mut vm, code_make_custom.addr, fn_make_custom, bloodjs.VAL_UNDEFINED, mut rnew2)
+        assert stnew2 == 0u64 && vnew2 == custom_obj
+
+        // Polymorphic `.CallIC` (`OP_NEW_CALL`) dispatching dynamically to BOTH `Box` and `CustomCtor`!
+        let rnp1: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        rnp1[0] = fn_box; rnp1[1] = bloodjs.val_int(77i32); rnp1[2] = custom_obj
+        let (stnp1, vnp1) = p4_run_driver_words(mut d, mut vm, code_make_poly.addr, fn_make_poly, bloodjs.VAL_UNDEFINED, mut rnp1)
+        assert stnp1 == 0u64 && bloodjs.is_obj(vnp1) && vnp1 != custom_obj
+        let rm3: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        rm3[0] = vnp1; rm3[1] = bloodjs.val_int(3i32)
+        let (stm3, vm3) = p4_run_driver_words(mut d, mut vm, code_call_m.addr, fn_call_m, bloodjs.VAL_UNDEFINED, mut rm3)
+        assert stm3 == 0u64 && vm3 == bloodjs.val_int(80i32)
+
+        let rnp2: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        rnp2[0] = fn_custom_ctor; rnp2[1] = bloodjs.val_int(2i32); rnp2[2] = custom_obj
+        let (stnp2, vnp2) = p4_run_driver_words(mut d, mut vm, code_make_poly.addr, fn_make_poly, bloodjs.VAL_UNDEFINED, mut rnp2)
+        assert stnp2 == 0u64 && vnp2 == custom_obj
+
+        // (e) Mid-callee `X_HIR_DEOPT` unwinding through `ST_REC_BUF`:
+        //     `callerKnown(leaf, 2147483645)` -> `keep = 2147483645 + 10` overflows in caller?
+        //     Use `x = 2147483640` so `keep = 2147483650`? No, keep `x = 2147483635`? Better:
+        //     Build a dedicated callee `leafGuard(a)` that does `a + 1` (CheckSmi + AddI32Checked)
+        //     and pass `2147483647` so caller computes `keep = 10` cleanly and `leaf` overflows inside callee!
+        let b_uw: u64 = vm.eval("unwind_cases.js", """
+            function leafOvf(x) {
+                "use strict";
+                return x + 1;
+            }
+            function callerUw(f, a, b) {
+                "use strict";
+                let keep = a + 10;
+                let r = f(b);
+                return keep + r;
+            }
+            function midUw(f, a, b) {
+                "use strict";
+                let m = a + 20;
+                let r = f(b);
+                return m + r;
+            }
+            function outerUw(m, f, a, b) {
+                "use strict";
+                let top = a + 30;
+                let r = m(f, a, b);
+                return top + r;
+            }
+            function CtorOvf(x) {
+                "use strict";
+                this.v = x + 1;
+            }
+            function makeCtorOvf(C, a, b) {
+                "use strict";
+                let k = a + 5;
+                let o = new C(b);
+                return o.v + k;
+            }
+            for (let i = 0; i < 4; i++) {
+                callerUw(leafOvf, i, i);
+                outerUw(midUw, leafOvf, i, i);
+                makeCtorOvf(CtorOvf, i, i);
+            }
+            [leafOvf, callerUw, midUw, outerUw, CtorOvf, makeCtorOvf];
+        """)?
+        vm.pin_root(b_uw)
+        let uxs: Vec<u64> = vm.arrays[bloodjs.as_id(b_uw).to_u64()].elems.clone()
+        let (fn_lovf, fn_cuw, fn_muw, fn_ouw, fn_covf, fn_mcovf) = (uxs[0], uxs[1], uxs[2], uxs[3], uxs[4], uxs[5])
+        let pid_lovf: u64 = vm.closures[bloodjs.as_id(fn_lovf).to_u64()].proto_id.to_u64()
+        let pid_cuw: u64 = vm.closures[bloodjs.as_id(fn_cuw).to_u64()].proto_id.to_u64()
+        let pid_muw: u64 = vm.closures[bloodjs.as_id(fn_muw).to_u64()].proto_id.to_u64()
+        let pid_ouw: u64 = vm.closures[bloodjs.as_id(fn_ouw).to_u64()].proto_id.to_u64()
+        let pid_covf: u64 = vm.closures[bloodjs.as_id(fn_covf).to_u64()].proto_id.to_u64()
+        let pid_mcovf: u64 = vm.closures[bloodjs.as_id(fn_mcovf).to_u64()].proto_id.to_u64()
+
+        let (code_lovf, low_lovf) = p4_compile_proto_hir(vm, lay, pid_lovf, true)?
+        defer code_lovf.release()
+        let (code_cuw_dir, _) = p4_compile_proto_hir(vm, lay, pid_cuw, true)?
+        defer code_cuw_dir.release()
+        let (code_cuw_leg, _) = p4_compile_proto_hir(vm, lay, pid_cuw, false)?
+        defer code_cuw_leg.release()
+        let (code_muw, _) = p4_compile_proto_hir(vm, lay, pid_muw, true)?
+        defer code_muw.release()
+        let (code_ouw, _) = p4_compile_proto_hir(vm, lay, pid_ouw, true)?
+        defer code_ouw.release()
+        let (code_covf, low_covf) = p4_compile_proto_hir(vm, lay, pid_covf, true)?
+        defer code_covf.release()
+        let (code_mcovf, _) = p4_compile_proto_hir(vm, lay, pid_mcovf, true)?
+        defer code_mcovf.release()
+
+        p4_publish_code_tab(mut d, mut vm, pid_lovf, code_lovf.addr + direct_off, pack_code_meta(vm.protos[pid_lovf], CodeMetaFlags {}) | CODE_META_HIR)
+        p4_publish_code_tab(mut d, mut vm, pid_muw, code_muw.addr + direct_off, pack_code_meta(vm.protos[pid_muw], CodeMetaFlags {}) | CODE_META_HIR)
+        p4_publish_code_tab(mut d, mut vm, pid_covf, code_covf.addr + direct_off, pack_code_meta(vm.protos[pid_covf], CodeMetaFlags { plain_ctor_ok: true }) | CODE_META_HIR)
+
+        // 1-level unwind (direct_entry = true caller): `callerUw(leafOvf, 5, 2147483647)` -> leaf overflows!
+        let ru1: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        ru1[0] = fn_lovf; ru1[1] = bloodjs.val_int(5i32); ru1[2] = bloodjs.val_int(2147483647i32)
+        let (stu1, _) = p4_run_driver_words(mut d, mut vm, code_cuw_dir.addr, fn_cuw, bloodjs.VAL_UNDEFINED, mut ru1)
+        assert stu1 == X_HIR_DEOPT
+        assert d.words[ST_BL_EXIT_PID] == (pid_lovf << 24u64)
+        let lovf_did: u32 = d.words[ST_BL_EXIT_PC].to_u32()
+        assert lovf_did.to_u64() < low_lovf.deopt.sites.len()
+        assert d.words[(ST_REC_EXITED / 8i64).to_u64()] == 1u64
+        let rec0_rpc: u64 = JitMem.get64(d.rec_buf + 0u64)
+        let rec0_meta: u64 = JitMem.get64(d.rec_buf + 8u64)
+        let rec0_clo: u64 = JitMem.get64(d.rec_buf + 16u64)
+        let rec0_this: u64 = JitMem.get64(d.rec_buf + 24u64)
+        assert rec0_rpc > 0u64
+        assert (rec0_meta & REC_INLINE.to_u64()) != 0u64 && (rec0_meta & REC_CTOR) == 0u64
+        assert rec0_clo == fn_lovf
+        assert rec0_this == bloodjs.VAL_UNDEFINED
+        // Caller's `keep = 5 + 10 = 15` was spilled into `ru1`!
+        let found_keep: bool = for k in 0u64..vm.protos[pid_cuw].max_regs.to_u64() {
+            if ru1[k] == bloodjs.val_int(15i32) { break true }
+        } else { false }
+        assert found_keep
+
+        // 1-level unwind from `direct_entry = false` caller also propagates `X_HIR_DEOPT` and pushes `ST_REC_BUF[0]`!
+        let ru1l: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        ru1l[0] = fn_lovf; ru1l[1] = bloodjs.val_int(5i32); ru1l[2] = bloodjs.val_int(2147483647i32)
+        let (stu1l, _) = p4_run_driver_words(mut d, mut vm, code_cuw_leg.addr, fn_cuw, bloodjs.VAL_UNDEFINED, mut ru1l)
+        assert stu1l == X_HIR_DEOPT
+        assert d.words[(ST_REC_EXITED / 8i64).to_u64()] == 1u64
+        assert JitMem.get64(d.rec_buf + 16u64) == fn_lovf
+
+        // 2-level unwind (`outerUw -> midUw -> leafOvf`): `ST_REC_EXITED == 2`, deepest (`midUw`) at [0], outermost (`outerUw`) at [1]!
+        let ru2: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        ru2[0] = fn_muw; ru2[1] = fn_lovf; ru2[2] = bloodjs.val_int(3i32); ru2[3] = bloodjs.val_int(2147483647i32)
+        let (stu2, _) = p4_run_driver_words(mut d, mut vm, code_ouw.addr, fn_ouw, bloodjs.VAL_UNDEFINED, mut ru2)
+        assert stu2 == X_HIR_DEOPT
+        assert d.words[ST_BL_EXIT_PID] == (pid_lovf << 24u64)
+        assert d.words[(ST_REC_EXITED / 8i64).to_u64()] == 2u64
+        assert JitMem.get64(d.rec_buf + 16u64) == fn_lovf             // deepest caller record: mid -> leaf
+        assert JitMem.get64(d.rec_buf + 32u64 + 16u64) == fn_muw     // outer caller record: outer -> mid
+
+        // Constructor mid-body unwind (`makeCtorOvf(CtorOvf, 2, 2147483647)`): sets `REC_CTOR` and passes `new_obj` as `receiver`!
+        let ruc: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        ruc[0] = fn_covf; ruc[1] = bloodjs.val_int(2i32); ruc[2] = bloodjs.val_int(2147483647i32)
+        let (stuc, _) = p4_run_driver_words(mut d, mut vm, code_mcovf.addr, fn_mcovf, bloodjs.VAL_UNDEFINED, mut ruc)
+        assert stuc == X_HIR_DEOPT
+        assert d.words[ST_BL_EXIT_PID] == (pid_covf << 24u64)
+        assert d.words[ST_BL_EXIT_PC] < low_covf.deopt.sites.len()
+        assert d.words[(ST_REC_EXITED / 8i64).to_u64()] == 1u64
+        let crec_meta: u64 = JitMem.get64(d.rec_buf + 8u64)
+        let crec_clo: u64 = JitMem.get64(d.rec_buf + 16u64)
+        let crec_this: u64 = JitMem.get64(d.rec_buf + 24u64)
+        assert (crec_meta & REC_INLINE.to_u64()) != 0u64 && (crec_meta & REC_CTOR) != 0u64
+        assert crec_clo == fn_covf
+        assert bloodjs.is_obj(crec_this)
+
+        // (f) `X_MISFIT` fallback: replace `ST_CODE_TAB[pid_leaf]` with misfit stub -> takes pre-call deopt stub,
+        //     ZERO unwind records (`ST_REC_EXITED == 0`), exact pre-call FrameState!
+        let misfit_code: JitCode = p4_make_misfit_stub()?
+        defer misfit_code.release()
+        p4_publish_code_tab(mut d, mut vm, pid_leaf, misfit_code.addr, meta_leaf)
+
+        let rm_dir: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        rm_dir[0] = fn_leaf; rm_dir[1] = bloodjs.val_int(9i32)
+        let (stmd, _) = p4_run_driver_words(mut d, mut vm, code_caller_dir.addr, fn_caller, bloodjs.VAL_UNDEFINED, mut rm_dir)
+        assert stmd == X_HIR_DEOPT
+        assert d.words[ST_BL_EXIT_PID] == (pid_caller << 24u64)
+        assert d.words[(ST_REC_EXITED / 8i64).to_u64()] == 0u64
+        let out_m: Vec<u64> = d.words.slice(ST_OUT, ST_OUT_END)
+        let rec_m: ReconstructedDeopt = low_caller_dir.deopt.reconstruct(d.words[ST_BL_EXIT_PC].to_u32(), out_m.view_of())?
+        assert rec_m.site.reason == DEOPT_REASON_CALLEE
+        assert rec_m.frames[0].regs[0] == fn_leaf && rec_m.frames[0].regs[1] == bloodjs.val_int(9i32)
+
+        // Also check `X_MISFIT` on `direct_entry = false` caller -> 1-based pre-call deopt site!
+        let rm_leg: Vec<u64> = std.Vec.filled(128u64, bloodjs.VAL_UNDEFINED)
+        rm_leg[0] = fn_leaf; rm_leg[1] = bloodjs.val_int(9i32)
+        let (stml, _) = p4_run_driver_words(mut d, mut vm, code_caller_leg.addr, fn_caller, bloodjs.VAL_UNDEFINED, mut rm_leg)
+        assert stml > 0u64 && stml != X_HIR_DEOPT && stml != X_MISFIT
+        let out_ml: Vec<u64> = d.words.slice(ST_OUT, ST_OUT_END)
+        let rec_ml: ReconstructedDeopt = low_caller_leg.deopt.reconstruct((stml - 1u64).to_u32(), out_ml.view_of())?
+        assert rec_ml.site.reason == DEOPT_REASON_CALLEE
+        let _ = low_leaf
+    }
+}
