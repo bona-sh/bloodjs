@@ -1102,6 +1102,7 @@ static inline void bjs_obj_commit_dirty(uint64_t *st, uint8_t *dmp, uint64_t dst
 #define BJS_ST_POOL_TAB       6965
 #define BJS_ST_POOL_MIN       7006
 #define BJS_ST_POOL_MAP       7289
+#define BJS_ST_SEQUENCE_MISSES 7290
 #define BJS_ST_UTF16          4568  // 8-entry weak (str_val, u16_ptr, u16_len, spare) cache
 
 typedef struct {
@@ -2026,7 +2027,9 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     uint32_t obj_tag = (uint32_t)(obj_val >> 32);
     int is_fn_recv = (obj_tag == (uint32_t)(BJS_TAG_FN >> 32));
-    if (obj_tag != (uint32_t)(BJS_TAG_OBJ >> 32) && !is_fn_recv) return BJS_VAL_TDZ;
+    int is_str_recv = (obj_tag == (uint32_t)(BJS_TAG_STR >> 32));
+    int is_arr_recv = (obj_tag == (uint32_t)(BJS_TAG_ARR >> 32));
+    if (obj_tag != (uint32_t)(BJS_TAG_OBJ >> 32) && !is_fn_recv && !is_str_recv && !is_arr_recv) return BJS_VAL_TDZ;
     int is_sym = (key_val >> 32) == 0xFFFE000EULL; // TAG_TA | TA_SYMBOL (14)
     if (!is_sym && (key_val >> 32) != (BJS_TAG_STR >> 32)) return BJS_VAL_TDZ;
     uint64_t kid;
@@ -2038,6 +2041,23 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
         kid = ck & 0xFFFFFFFFULL;
         // A literal string that spells a symbol's internal name needs escaping.
         if (bjs_key_needs_vm(st, kid, BJS_STR_FLAG_MARKED_NAME)) return BJS_VAL_TDZ;
+    }
+    if (is_str_recv || is_arr_recv) {
+        // Only ordinary reads can use this proof. With a finite budget even
+        // a plain array miss must dispatch to charge its fractional work.
+        if (has || is_sym || st[BJS_ST_BUDGET] != (uint64_t)INT64_MAX) return BJS_VAL_TDZ;
+        unsigned slot = (unsigned)((kid + 1) & 1023);
+        uint64_t proof = st[BJS_ST_MISSING + slot];
+        if ((uint32_t)proof != kid + 1 || !st[BJS_ST_ROOT] ||
+            !(st[BJS_ST_SEQUENCE_MISSES + (slot >> 6)] & (UINT64_C(1) << (slot & 63))) ||
+            *(const uint32_t *)(uintptr_t)st[BJS_ST_ROOT] != (proof >> 32)) return BJS_VAL_TDZ;
+        if (is_arr_recv) {
+            uint64_t aid = obj_val & 0xFFFFFFFFULL;
+            if (aid >= st[BJS_ST_ARRAYS_N] || !st[BJS_ST_ARRAYS] || !st[BJS_ST_LAY_ARR_SIZE]) return BJS_VAL_TDZ;
+            uintptr_t arr = (uintptr_t)st[BJS_ST_ARRAYS] + (uintptr_t)(aid * st[BJS_ST_LAY_ARR_SIZE]);
+            if (*(const uint32_t *)(arr + (intptr_t)st[BJS_ST_LAY_A_PROPS]) != UINT32_MAX) return BJS_VAL_TDZ;
+        } else if ((uint32_t)obj_val >= st[BJS_ST_STR_U16_N]) return BJS_VAL_TDZ;
+        return BJS_VAL_UNDEFINED;
     }
     if (is_fn_recv) {
         // Fast own-property read on JS closure static properties (e.g. `b2Math.Dot`, `Vector.add`, `Ctor.prototype`).
