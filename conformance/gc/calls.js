@@ -102,11 +102,20 @@ const show = (v, d = 0) => {
   } catch (e) { return "!" + (e && e.name) + (e && e.message); }
 };
 
+// Date called as a function returns the current time to the second. The
+// two processes can cross a second boundary. Only normalize a canonical
+// date string from the time interval in which this call ran.
+const isCurrentDate = (start, result) => {
+  if (typeof result !== "string") return false;
+  const end = Date.now(), ms = Date.parse(result);
+  return ms >= Math.floor(start / 1000) * 1000 && ms <= end && new Date(ms).toString() === result;
+};
+
 const out = [];
 for (let round = 0; round < ROUNDS; round++) {
   const args = [];
   for (let i = rnd(4); i > 0; i--) args.push(val());
-  let label = "", r;
+  let label = "", r, clockStart;
   try {
     const mode = rnd(12);
     if (mode < 6) {
@@ -117,17 +126,19 @@ for (let round = 0; round < ROUNDS; round++) {
     } else if (mode < 9) {
       const [name, o] = pick(statics), n = method(o, names(o));
       label = name + "." + n;
+      if (o === Date && (n === "call" || n === "apply")) clockStart = Date.now();
       r = o[n](...args);
     } else if (mode === 9) {
-      const c = pick(ctors);
-      label = "new " + c.name;
-      r = rnd(2) ? new c(...args) : c(...args);
+      const c = pick(ctors), construct = rnd(2);
+      label = (construct ? "new " : "") + c.name;
+      if (c === Date && !construct) clockStart = Date.now();
+      r = construct ? new c(...args) : c(...args);
     } else {
       const f = rnd(operators.length);
       label = "op" + f;
       r = operators[f](val(), val(), val());
     }
-    r = show(r);
+    r = clockStart !== undefined && isCurrentDate(clockStart, r) ? "current date" : show(r);
   } catch (e) { r = "throw " + show(e); }
   out.push(label + " " + r);
 }
