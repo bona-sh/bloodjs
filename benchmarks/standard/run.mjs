@@ -549,6 +549,7 @@ function measureIterations(suite, name, warmups, iterations, scriptPath, engines
     const passRss = [];
     const passWall = [];
     let lastSamples = null;
+    let engineParity = null;
     for (let pass = 0; pass < passes; pass++) {
       const passTag = passes > 1 ? ` pass ${pass + 1}/${passes}` : "";
       console.error(`[${suite}]${passTag} ${name} (${eng.id})...`);
@@ -577,6 +578,15 @@ function measureIterations(suite, name, warmups, iterations, scriptPath, engines
         row[`${eng.id}Error`] = `invalid JS_TIMES: expected ${iterations} samples with positive median`;
         break;
       }
+      const parityLine = lines.find((l) => l.startsWith("JS_PARITY "));
+      if (parityLine) {
+        const digest = parityLine.slice("JS_PARITY ".length).trim();
+        if (engineParity !== null && engineParity !== digest) {
+          row[`${eng.id}Error`] = `non-deterministic output across passes (pass 1=${engineParity}, pass ${pass + 1}=${digest})`;
+          break;
+        }
+        engineParity = digest;
+      }
       lastSamples = samples;
       passMedians.push(median(samples));
       const firstMs = parseNumericLine(lines, "JS_FIRST_MS ") ?? samples[0];
@@ -591,6 +601,7 @@ function measureIterations(suite, name, warmups, iterations, scriptPath, engines
       if (Number.isFinite(out.peakRssBytes) && out.peakRssBytes > 0) passRss.push(out.peakRssBytes);
       if (Number.isFinite(out.wallMs) && out.wallMs > 0) passWall.push(out.wallMs);
     }
+    if (engineParity !== null) row[`${eng.id}Parity`] = engineParity;
     if (lastSamples) row[`${eng.id}Samples`] = lastSamples;
     if (passes > 1) {
       row[`${eng.id}PassSamples`] = passMedians;
@@ -602,6 +613,15 @@ function measureIterations(suite, name, warmups, iterations, scriptPath, engines
       if (passColdStarts.length) row[`${eng.id}ColdStart`] = median(passColdStarts);
       if (passRss.length) row[`${eng.id}PeakRssBytes`] = median(passRss);
       if (passWall.length) row[`${eng.id}WallMs`] = median(passWall);
+    }
+  }
+  if (!row.bloodjsError && !row.d8Error && row.bloodjsParity != null && row.d8Parity != null) {
+    if (row.bloodjsParity !== row.d8Parity) {
+      row.bloodjsError = `output parity mismatch vs d8 (bloodjs=${row.bloodjsParity} d8=${row.d8Parity})`;
+      row.bloodjs = null;
+      row.parityMatched = false;
+    } else {
+      row.parityMatched = true;
     }
   }
   return row;
@@ -1995,10 +2015,67 @@ const REACT_APPS_DEPS = {
 };
 
 const REACT_APPS_WORKLOADS = [
-  { name: "react-ssr-dashboard", entry: "react-ssr-dashboard.jsx", jsxImportSource: "react" },
-  { name: "react-todomvc-ssr", entry: "react-todomvc-ssr.jsx", jsxImportSource: "react" },
-  { name: "preact-ssr", entry: "preact-ssr.jsx", jsxImportSource: "preact" },
-  { name: "marked-markdown", entry: "marked-markdown.js" },
+  {
+    name: "react-ssr-dashboard",
+    entry: "react-ssr-dashboard.jsx",
+    jsxImportSource: "react",
+    verifyExport: `
+export function __verifyOutput() {
+  let out = "";
+  for (let i = 0; i < VIEWS.length; i++) {
+    const v = VIEWS[i];
+    const el = <DashboardApp data={DATA} page={v.page} query={v.query} />;
+    if (i > 0) out += "\\n<!--view-->\\n";
+    out += v.staticOnly ? renderToStaticMarkup(el) : renderToString(el);
+  }
+  return out;
+}
+`,
+  },
+  {
+    name: "react-todomvc-ssr",
+    entry: "react-todomvc-ssr.jsx",
+    jsxImportSource: "react",
+    verifyExport: `
+export function __verifyOutput() {
+  const sample = [];
+  for (let i = 1; i <= 40; i++) {
+    sample.push({
+      id: i,
+      title: "Implement milestone task #" + i + " with full test coverage",
+      completed: i % 2 === 0,
+      priority: PRIORITIES[i % PRIORITIES.length],
+    });
+  }
+  return renderToString(<TodoApp todos={sample} filter="all" editingId={17} />);
+}
+`,
+  },
+  {
+    name: "preact-ssr",
+    entry: "preact-ssr.jsx",
+    jsxImportSource: "preact",
+    verifyExport: `
+export function __verifyOutput() {
+  let out = "";
+  for (let i = 0; i < VIEWS.length; i++) {
+    const v = VIEWS[i];
+    if (i > 0) out += "\\n<!--view-->\\n";
+    out += renderToString(<DashboardApp data={DATA} page={v.page} query={v.query} />);
+  }
+  return out;
+}
+`,
+  },
+  {
+    name: "marked-markdown",
+    entry: "marked-markdown.js",
+    verifyExport: `
+export function __verifyOutput() {
+  return marked.parse(MARKDOWN_DOC, { gfm: true, breaks: false });
+}
+`,
+  },
   { name: "zod-validation", entry: "zod-validation.js" },
   { name: "immer-state", entry: "immer-state.js" },
 ];
@@ -2058,11 +2135,14 @@ function ensureReactAppsSuite() {
     writeFileSync(installMarker, depsHash + "\n");
   }
 
-  // Hash source files + deps so edits to workloads rebuild bundles automatically.
-  const srcHasher = createHash("sha256").update(depsHash);
+  // Hash source files + deps + parity exports so edits rebuild bundles automatically.
+  const srcHasher = createHash("sha256").update(depsHash).update("parity-v2");
   for (const file of ["dashboard-data.js", ...REACT_APPS_WORKLOADS.map((w) => w.entry)]) {
     srcHasher.update(file);
     srcHasher.update(readFileSync(join(srcDir, file)));
+  }
+  for (const w of REACT_APPS_WORKLOADS) {
+    if (w.verifyExport) srcHasher.update(w.verifyExport);
   }
   const bundleHash = srcHasher.digest("hex").slice(0, 12);
   const bundleMarker = join(distDir, ".bundle-hash");
@@ -2077,8 +2157,19 @@ function ensureReactAppsSuite() {
     const localRequire = createRequire(join(dir, "package.json"));
     const esbuild = localRequire("esbuild");
     for (const w of REACT_APPS_WORKLOADS) {
+      const entryAbs = resolve(srcDir, w.entry);
+      const entryOpts = w.verifyExport
+        ? {
+            stdin: {
+              contents: readFileSync(entryAbs, "utf8") + "\n" + w.verifyExport + "\n",
+              resolveDir: srcDir,
+              sourcefile: entryAbs,
+              loader: w.entry.endsWith(".jsx") ? "jsx" : "js",
+            },
+          }
+        : { entryPoints: [entryAbs] };
       esbuild.buildSync({
-        entryPoints: [join(srcDir, w.entry)],
+        ...entryOpts,
         outfile: join(distDir, `${w.name}.js`),
         bundle: true,
         format: "iife",
@@ -2138,7 +2229,106 @@ function runReactApps(opts, engines, workDir, rssTool) {
   if (typeof __REACT_APP_BENCH__.validate === "function") {
     __REACT_APP_BENCH__.validate(lastResult);
   }
+  // Post-loop structural & hash parity verification (zero work inside the timed loop).
+  function __hex32(x) {
+    var s = (x >>> 0).toString(16);
+    while (s.length < 8) s = "0" + s;
+    return s;
+  }
+  function __hashStr(str) {
+    var h1 = 0x811c9dc5;
+    var h2 = 5381;
+    for (var k = 0; k < str.length; k++) {
+      var cu = str.charCodeAt(k);
+      h1 ^= cu;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 = ((h2 << 5) + h2 + cu) | 0;
+    }
+    return __hex32(h1) + ":" + __hex32(h2);
+  }
+  function __countSub(hay, needle) {
+    var cnt = 0;
+    var pos = 0;
+    while (true) {
+      var at = hay.indexOf(needle, pos);
+      if (at === -1) break;
+      cnt++;
+      pos = at + needle.length;
+    }
+    return cnt;
+  }
+  var __parity = { result: lastResult };
+  if (typeof __REACT_APP_BENCH__.__verifyOutput === "function") {
+    var __out = __REACT_APP_BENCH__.__verifyOutput();
+    if (typeof __out !== "string" || __out.length === 0) {
+      throw new Error("Expected non-empty verification output for ${w.name}");
+    }
+    __parity.len = __out.length;
+    __parity.hash = __hashStr(__out);
+    if (${JSON.stringify(w.name)} === "marked-markdown") {
+      if (__out.length !== lastResult) {
+        throw new Error("Marked output length mismatch: timed=" + lastResult + " verify=" + __out.length);
+      }
+      var __prefix = "<h1>Distributed Query Engine RFC &amp; API Reference</h1>";
+      if (__out.indexOf(__prefix) !== 0) {
+        throw new Error("Marked HTML missing expected H1 header");
+      }
+      var __struct = {
+        h1: __countSub(__out, "<h1>"),
+        h2: __countSub(__out, "<h2>"),
+        h3: __countSub(__out, "<h3>"),
+        p: __countSub(__out, "<p>"),
+        ul: __countSub(__out, "<ul>"),
+        li: __countSub(__out, "<li>"),
+        codeTs: __countSub(__out, '<pre><code class="language-ts">'),
+        del: __countSub(__out, "<del>legacy polling</del>"),
+        checkbox: __countSub(__out, 'type="checkbox"'),
+        blockquote: __countSub(__out, "<blockquote>"),
+        a: __countSub(__out, "<a href="),
+        img: __countSub(__out, "<img "),
+      };
+      if (
+        __struct.h1 !== 1 ||
+        __struct.h2 !== 40 ||
+        __struct.h3 !== 120 ||
+        __struct.p !== 642 ||
+        __struct.ul !== 80 ||
+        __struct.li !== 200 ||
+        __struct.codeTs !== 40 ||
+        __struct.del !== 40 ||
+        __struct.checkbox !== 120 ||
+        __struct.blockquote !== 121 ||
+        __struct.a !== 81 ||
+        __struct.img !== 40 ||
+        __out.indexOf("<h2>1. Subsystem Module <code>engine.v1</code></h2>") === -1 ||
+        __out.indexOf("<h2>40. Subsystem Module <code>engine.v40</code></h2>") === -1 ||
+        __out.indexOf("runQuery1") === -1 ||
+        __out.indexOf("runQuery40") === -1
+      ) {
+        throw new Error("Marked HTML structural parity check failed: " + JSON.stringify(__struct));
+      }
+      if (${JSON.stringify(REACT_APPS_DEPS.marked)} === "15.0.12") {
+        if (__out.length !== 107392 || __parity.hash !== "7c18bf4a:8215143e") {
+          throw new Error("Marked HTML exact d8 hash parity failed: len=" + __out.length + " hash=" + __parity.hash);
+        }
+      }
+      __parity.structure = __struct;
+    } else if (${JSON.stringify(w.name)} === "react-ssr-dashboard" || ${JSON.stringify(w.name)} === "preact-ssr") {
+      var __sepBytes = 3 * "\\n<!--view-->\\n".length;
+      if (__out.length !== lastResult + __sepBytes) {
+        throw new Error("${w.name} HTML length mismatch: timed=" + lastResult + " verify=" + (__out.length - __sepBytes));
+      }
+      if (__out.indexOf("<table") === -1 || __out.indexOf("<aside") === -1) {
+        throw new Error("${w.name} HTML missing expected dashboard structure");
+      }
+    } else if (${JSON.stringify(w.name)} === "react-todomvc-ssr") {
+      if (__out.indexOf('class="todoapp"') === -1 || __countSub(__out, 'data-id="') !== 40) {
+        throw new Error("react-todomvc-ssr HTML missing expected TodoApp structure");
+      }
+    }
+  }
   var __after_ms = __after_t0 !== null ? (__now() - __after_t0) : 0;
+  __log("JS_PARITY " + JSON.stringify(__parity));
   __log("JS_FIRST_MS " + __first_ms);
   __log("JS_AFTER_FIRST_MS " + __after_ms);
   __log("JS_TIMES " + JSON.stringify(times));

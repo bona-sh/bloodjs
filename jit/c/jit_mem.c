@@ -653,6 +653,59 @@ int32_t bjs_jit_header_words(void) {
     return !s || strcmp(s, "0") != 0;
 }
 
+static inline int bjs_ascii_eq_ci(const char *s, size_t n, const char *lit) {
+    size_t i = 0;
+    while (i < n && lit[i] != '\0') {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+        if (c != (unsigned char)lit[i]) return 0;
+        ++i;
+    }
+    return i == n && lit[i] == '\0';
+}
+
+// Parse BLOODJS_HIR token:
+//   "0" / "off"            -> 0  (disable HIR; Hot only)
+//   "fast"                 -> 1  (Tier-1.5 Fast HIR)
+//   "1" / "2" / "on"/"peak"-> 2  (Peak HIR)
+//   empty / unknown        -> -1 (use UnitPolicy default)
+int64_t bjs_jit_parse_hir_mode(const uint8_t *s, size_t n) {
+    if (s == NULL || n == 0) return -1;
+    const char *p = (const char *)s;
+    if (bjs_ascii_eq_ci(p, n, "0") || bjs_ascii_eq_ci(p, n, "off")) return 0;
+    if (bjs_ascii_eq_ci(p, n, "fast")) return 1;
+    if (bjs_ascii_eq_ci(p, n, "1") || bjs_ascii_eq_ci(p, n, "2")
+        || bjs_ascii_eq_ci(p, n, "on") || bjs_ascii_eq_ci(p, n, "peak")) return 2;
+    return -1;
+}
+
+// Parse BLOODJS_PEA token:
+//   "0" / "off"            -> 0  (PEA disabled)
+//   "1" / "noask"          -> 1  (PEA non-asking scalar replacement only)
+//   "2" / "full" / "on"    -> 2  (full PEA including materialize-on-ask)
+//   empty / unknown        -> -1 (use default)
+int64_t bjs_jit_parse_pea_mode(const uint8_t *s, size_t n) {
+    if (s == NULL || n == 0) return -1;
+    const char *p = (const char *)s;
+    if (bjs_ascii_eq_ci(p, n, "0") || bjs_ascii_eq_ci(p, n, "off")) return 0;
+    if (bjs_ascii_eq_ci(p, n, "1") || bjs_ascii_eq_ci(p, n, "noask")) return 1;
+    if (bjs_ascii_eq_ci(p, n, "2") || bjs_ascii_eq_ci(p, n, "full")
+        || bjs_ascii_eq_ci(p, n, "on")) return 2;
+    return -1;
+}
+
+int64_t bjs_jit_env_hir_mode(void) {
+    const char *s = getenv("BLOODJS_HIR");
+    if (s == NULL || s[0] == '\0') return -1;
+    return bjs_jit_parse_hir_mode((const uint8_t *)s, strlen(s));
+}
+
+int64_t bjs_jit_env_pea_mode(void) {
+    const char *s = getenv("BLOODJS_PEA");
+    if (s == NULL || s[0] == '\0') return -1;
+    return bjs_jit_parse_pea_mode((const uint8_t *)s, strlen(s));
+}
+
 int32_t bjs_jit_trace(void) { return getenv("JIT_TRACE") != NULL; }
 // Where these lists are, in one go: asked for each time a unit is entered.
 void bjs_jit_addrs(uint64_t *to, size_t n, uint64_t *cells, size_t a, uint8_t *marks, size_t b, uint64_t *objs, size_t c, uint64_t *arrs, size_t d,
@@ -984,7 +1037,10 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_TAG_BIG       0xFFFF000200000000ULL
 #define BJS_TA_MAP_TOP    0xFFFE0006ULL
 #define BJS_TA_SET_TOP    0xFFFE0007ULL
+#define BJS_TA_REGEX_TOP  0xFFFE0009ULL
 #define BJS_TA_SYMBOL_TOP 0xFFFE000EULL
+#define BJS_SPARE_OBJ     0ULL
+#define BJS_SPARE_ARR     1ULL
 #define BJS_OBJ_HOST_ALL  33u
 #define BJS_GC_DIRTY      3u
 
@@ -1098,6 +1154,8 @@ typedef struct {
 } BjsStrMeta;
 #define BJS_ST_LAY_S_OWNER    4567
 #define BJS_ST_TRANSITIONS    4562
+#define BJS_ST_REGEXES        4564
+#define BJS_ST_REGEXES_N      4565
 #define BJS_ST_SLICES         4624
 #define BJS_ST_ROOT           14
 #define BJS_ST_MAP_HINTS      4352
@@ -2469,20 +2527,56 @@ static uint64_t bjs_jit_date_set_time(uint64_t st_ptr, uint64_t obj_val, uint64_
 }
 uint64_t bjs_jit_date_set_time_at(void) { return (uint64_t)(uintptr_t)bjs_jit_date_set_time; }
 
+// Lightweight bailout breakdown for `bjs_jit_obj_set` (zero hot-path overhead:
+// counters are touched ONLY on the cold `BJS_VAL_TDZ` bailout path).
+enum {
+    BJS_OSB_DESC_REJECT   = 0,
+    BJS_OSB_TRANS_MISS    = 1,
+    BJS_OSB_PROTO_MISS    = 2,
+    BJS_OSB_MISSING_SPILL = 3,
+    BJS_OSB_FULL_SPILL    = 4,
+    BJS_OSB_MEM_REFUSAL   = 5,
+    BJS_OSB_DIRTY_FULL    = 6,
+    BJS_OSB_TOTAL         = 7,
+    BJS_OSB_N             = 8
+};
+
+static _Atomic uint64_t g_bjs_obj_set_bails[BJS_OSB_N];
+
+static inline uint64_t bjs_osb_bail(unsigned reason) {
+    atomic_fetch_add_explicit(&g_bjs_obj_set_bails[reason], 1ULL, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_bjs_obj_set_bails[BJS_OSB_TOTAL], 1ULL, memory_order_relaxed);
+    return BJS_VAL_TDZ;
+}
+
+void bjs_jit_obj_set_bail_stats(uint64_t *out, size_t n, int32_t reset) {
+    size_t limit = n < (size_t)BJS_OSB_N ? n : (size_t)BJS_OSB_N;
+    for (size_t i = 0; i < (size_t)BJS_OSB_N; ++i) {
+        uint64_t v = reset
+            ? atomic_exchange_explicit(&g_bjs_obj_set_bails[i], 0ULL, memory_order_relaxed)
+            : atomic_load_explicit(&g_bjs_obj_set_bails[i], memory_order_relaxed);
+        if (out != NULL && i < limit) out[i] = v;
+    }
+}
+
 uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, uint64_t val) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
-    if ((obj_val >> 32) != (BJS_TAG_OBJ >> 32) || (key_val >> 32) != (BJS_TAG_STR >> 32)) return BJS_VAL_TDZ;
+    if ((obj_val >> 32) != (BJS_TAG_OBJ >> 32) || (key_val >> 32) != (BJS_TAG_STR >> 32))
+        return bjs_osb_bail(BJS_OSB_DESC_REJECT);
     uint64_t oid = obj_val & 0xFFFFFFFFULL;
-    if (oid >= st[BJS_ST_OBJS_N] || oid == st[BJS_ST_GLOBAL_OID]) return BJS_VAL_TDZ;
+    if (oid >= st[BJS_ST_OBJS_N] || oid == st[BJS_ST_GLOBAL_OID])
+        return bjs_osb_bail(BJS_OSB_DESC_REJECT);
     uint64_t ck = bjs_canon_key(st, key_val);
-    if (ck == BJS_VAL_TDZ) return BJS_VAL_TDZ;
+    if (ck == BJS_VAL_TDZ) return bjs_osb_bail(BJS_OSB_DESC_REJECT);
     uint64_t kid = ck & 0xFFFFFFFFULL;
     uintptr_t obj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)(oid * st[BJS_ST_LAY_OBJ_SIZE]);
-    if (*(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_KIND]) != 0) return BJS_VAL_TDZ;
+    if (*(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_KIND]) != 0)
+        return bjs_osb_bail(BJS_OSB_DESC_REJECT);
     uint32_t sid = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
-    if (sid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
+    if (sid >= st[BJS_ST_SHAPES_N]) return bjs_osb_bail(BJS_OSB_DESC_REJECT);
     uintptr_t sh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)sid * st[BJS_ST_LAY_SH_SIZE]);
-    if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEVEL]) != 0 || *(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return BJS_VAL_TDZ;
+    if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEVEL]) != 0 || *(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0)
+        return bjs_osb_bail(BJS_OSB_DESC_REJECT);
     uint8_t *bits_p = (uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]);
     uint8_t bits = *bits_p;
     uint64_t icnt = bits & BJS_OBJ_BITS_COUNT;
@@ -2490,64 +2584,74 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
     uintptr_t sp = 0;
     uint64_t sp_len = 0;
     if (spill != UINT32_MAX) {
-        if (st[BJS_ST_SPILLS] == 0) return BJS_VAL_TDZ;
+        if (st[BJS_ST_SPILLS] == 0) return bjs_osb_bail(BJS_OSB_MISSING_SPILL);
         sp = (uintptr_t)st[BJS_ST_SPILLS] + (uintptr_t)((uint64_t)spill * st[BJS_ST_LAY_SPILL_SIZE]);
         sp_len = (uint64_t)*(const uint32_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_LEN]);
     }
     uint64_t len = icnt + sp_len;
     uint64_t slot = bjs_cached_slot(st, sh, sid, kid);
-    if (slot == UINT64_MAX) return BJS_VAL_TDZ;
+    if (slot == UINT64_MAX) return bjs_osb_bail(BJS_OSB_DESC_REJECT);
     uint32_t next = 0;
     if (slot >= len) {
-        if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0) return BJS_VAL_TDZ;
+        if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0)
+            return bjs_osb_bail(BJS_OSB_DESC_REJECT);
         // Grow only into existing capacity. A hit describes a transition
         // that the VM actually performed from this immutable shared shape.
-        if (st[BJS_ST_TRANSITIONS + 1] == 0) return BJS_VAL_TDZ;
+        if (st[BJS_ST_TRANSITIONS + 1] == 0) return bjs_osb_bail(BJS_OSB_TRANS_MISS);
         const uint64_t *ttab = (const uint64_t *)(uintptr_t)st[BJS_ST_TRANSITIONS];
         uint64_t want = (uint64_t)sid | ((kid + 1ULL) << 32);
         uint32_t th = ((sid * 0x9E3779B1u) ^ ((uint32_t)(kid + 1u) * 0x85EBCA6Bu)) >> 21;
         uint64_t ti = (uint64_t)th * 2ULL;
         if (ttab[ti] != want) {
             ti = (uint64_t)(th ^ 1u) * 2ULL;
-            if (ttab[ti] != want) return BJS_VAL_TDZ;
+            if (ttab[ti] != want) return bjs_osb_bail(BJS_OSB_TRANS_MISS);
         }
         if (len != *(const uint64_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_LEN]))
-            return BJS_VAL_TDZ;
+            return bjs_osb_bail(BJS_OSB_DESC_REJECT);
         uint64_t proof = st[BJS_ST_MISSING + ((kid + 1) & 1023)];
         next = (uint32_t)ttab[ti + 1ULL];
-        if ((uint32_t)proof != kid + 1 || !next || next >= st[BJS_ST_SHAPES_N] ||
+        if (!next || next >= st[BJS_ST_SHAPES_N])
+            return bjs_osb_bail(BJS_OSB_TRANS_MISS);
+        if ((uint32_t)proof != kid + 1 ||
             *(const uint32_t *)(uintptr_t)st[BJS_ST_ROOT] != (proof >> 32) ||
             (bits & BJS_OBJ_BITS_PROTO) != 0u)
-            return BJS_VAL_TDZ;
+            return bjs_osb_bail(BJS_OSB_PROTO_MISS);
         // Verify up to 8 explicit prototype hops neither define `kid` nor carry accessors.
         uint32_t cur_proto = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_PROTO]);
         int phops = 0;
         while (cur_proto != UINT32_MAX && phops < 8) {
-            if ((uint64_t)cur_proto >= st[BJS_ST_OBJS_N]) return BJS_VAL_TDZ;
+            if ((uint64_t)cur_proto >= st[BJS_ST_OBJS_N]) return bjs_osb_bail(BJS_OSB_PROTO_MISS);
             uintptr_t pobj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)((uint64_t)cur_proto * st[BJS_ST_LAY_OBJ_SIZE]);
             uint8_t pkind = *(const uint8_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_KIND]);
-            if (pkind != 0u && pkind != 3u && pkind != 4u) return BJS_VAL_TDZ;
+            if (pkind != 0u && pkind != 3u && pkind != 4u) return bjs_osb_bail(BJS_OSB_PROTO_MISS);
             uint32_t psid = *(const uint32_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
-            if (psid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
+            if (psid >= st[BJS_ST_SHAPES_N]) return bjs_osb_bail(BJS_OSB_PROTO_MISS);
             uintptr_t psh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)psid * st[BJS_ST_LAY_SH_SIZE]);
             if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0 ||
                 *(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_LEVEL]) != 0)
-                return BJS_VAL_TDZ;
+                return bjs_osb_bail(BJS_OSB_PROTO_MISS);
             // Unmarked prototypes (`S_MARKED == 0 && S_HAS_ACC == 0`) contain only plain writable data
             // properties, so shadowing `kid` on the receiver is always ES-compliant. Marked prototypes
             // (e.g. `Foo.prototype` carrying non-enumerable `constructor`) are also safe when `kid` is absent.
             if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) {
-                if (bjs_cached_slot(st, psh, psid, kid) != UINT64_MAX - 1) return BJS_VAL_TDZ;
+                if (bjs_cached_slot(st, psh, psid, kid) != UINT64_MAX - 1)
+                    return bjs_osb_bail(BJS_OSB_PROTO_MISS);
             }
             cur_proto = *(const uint32_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_PROTO]);
             phops++;
         }
-        if (cur_proto != UINT32_MAX) return BJS_VAL_TDZ;
-        if (len >= BJS_OBJ_INLINE && (sp == 0 || st[BJS_ST_SPILL_VALUES] == 0 || sp_len >= (uint64_t)*(const uint32_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_CAP])))
-            return BJS_VAL_TDZ;
-        for (int i = 0; i < 5; i++) if (st[BJS_ST_CTORS + i] == obj_val) return BJS_VAL_TDZ;
+        if (cur_proto != UINT32_MAX) return bjs_osb_bail(BJS_OSB_PROTO_MISS);
+        if (len >= BJS_OBJ_INLINE) {
+            if (sp == 0 || st[BJS_ST_SPILL_VALUES] == 0)
+                return bjs_osb_bail(BJS_OSB_MISSING_SPILL);
+            if (sp_len >= (uint64_t)*(const uint32_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_CAP]))
+                return bjs_osb_bail(BJS_OSB_FULL_SPILL);
+        }
+        for (int i = 0; i < 5; i++) {
+            if (st[BJS_ST_CTORS + i] == obj_val) return bjs_osb_bail(BJS_OSB_DESC_REJECT);
+        }
         uint64_t room = st[BJS_ST_MAP_ORDER + 11];
-        if (room < 8 || st[BJS_ST_GROWN] > room - 8) return BJS_VAL_TDZ;
+        if (room < 8 || st[BJS_ST_GROWN] > room - 8) return bjs_osb_bail(BJS_OSB_MEM_REFUSAL);
         slot = len;
     }
     if (val >= BJS_TAG_STR) {
@@ -2555,7 +2659,8 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
         if (*mp == (uint8_t)st[BJS_ST_EPOCH]) {
             if (!bjs_card_dirty(st, oid, BJS_ST_OBJ_CARDS, BJS_ST_OBJ_CARDS_W)) {
                 uint64_t cnt = st[BJS_ST_DIRTY_LEN];
-                if (st[BJS_ST_DIRTY_BUF] == 0ULL || cnt >= 4096ULL) return BJS_VAL_TDZ;
+                if (st[BJS_ST_DIRTY_BUF] == 0ULL || cnt >= 4096ULL)
+                    return bjs_osb_bail(BJS_OSB_DIRTY_FULL);
                 ((uint64_t *)(uintptr_t)st[BJS_ST_DIRTY_BUF])[cnt] = obj_val;
                 st[BJS_ST_DIRTY_LEN] = cnt + 1ULL;
                 *mp = BJS_GC_DIRTY;
@@ -2565,7 +2670,7 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
     if (slot < BJS_OBJ_INLINE) {
         ((uint64_t *)obj)[slot] = val;
     } else {
-        if (st[BJS_ST_SPILL_VALUES] == 0) return BJS_VAL_TDZ;
+        if (st[BJS_ST_SPILL_VALUES] == 0) return bjs_osb_bail(BJS_OSB_MISSING_SPILL);
         uint32_t off = *(const uint32_t *)(sp + (intptr_t)st[BJS_ST_LAY_SP_OFF]);
         uint64_t *buf = (uint64_t *)(uintptr_t)st[BJS_ST_SPILL_VALUES] + (uint64_t)off;
         buf[slot - BJS_OBJ_INLINE] = val;
@@ -3276,7 +3381,7 @@ static inline int bjs_to_char_idx(uint64_t v, int64_t *out) {
     return 0;
 }
 
-static uint64_t bjs_jit_code_point_at(uint64_t st_ptr, uint64_t str_val, uint64_t idx_val);
+uint64_t bjs_jit_code_point_at(uint64_t st_ptr, uint64_t str_val, uint64_t idx_val);
 
 // Zero-.Ask helper for String char operations:
 //   mode 0: String.prototype.charCodeAt(a = str, b = idx)
@@ -4050,10 +4155,11 @@ uint64_t bjs_jit_instanceof_at(void) { return (uint64_t)(uintptr_t)bjs_jit_insta
 // Fast path for `String.prototype.codePointAt(idx)`.
 // Uses ST_STR_TAB for ASCII strings (any index), ST_CP0 (storing cp + 1) for
 // non-ASCII index 0, and ST_UTF16 cache for arbitrary non-ASCII indices (with
-// full UTF-16 surrogate-pair decoding). Returns BJS_TAG_INT | cp, BJS_VAL_UNDEFINED,
-// or BJS_VAL_TDZ.
-static uint64_t bjs_jit_code_point_at(uint64_t st_ptr, uint64_t str_val, uint64_t idx_val) {
-    const uint64_t *st = (const uint64_t *)(uintptr_t)st_ptr;
+// full UTF-16 surrogate-pair decoding). Sets ST_TAV on uncached flat string or
+// ST_UTF16 cache miss so Driver.note_str / Driver.note_units populates it.
+// Returns BJS_TAG_INT | cp, BJS_VAL_UNDEFINED, or BJS_VAL_TDZ.
+uint64_t bjs_jit_code_point_at(uint64_t st_ptr, uint64_t str_val, uint64_t idx_val) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
     if ((str_val >> 32) != (BJS_TAG_STR >> 32)) return BJS_VAL_TDZ;
     int64_t idx = 0;
     if (!bjs_to_char_idx(idx_val, &idx)) return BJS_VAL_TDZ;
@@ -4081,15 +4187,21 @@ static uint64_t bjs_jit_code_point_at(uint64_t st_ptr, uint64_t str_val, uint64_
             }
         }
     }
-    if (ptr == 0) return BJS_VAL_TDZ;
+    if (ptr == 0) {
+        st[BJS_ST_TAV] = str_val;
+        return BJS_VAL_TDZ;
+    }
     if (ptr == 2) return BJS_VAL_UNDEFINED;
     if (ptr == 1) {
-        if (idx == 0 && id < st[BJS_ST_CP0_N]) {
+        if (idx == 0 && id < st[BJS_ST_CP0_N] && st[BJS_ST_CP0] != 0) {
             uint32_t cp1 = ((const uint32_t *)(uintptr_t)st[BJS_ST_CP0])[id];
             if (cp1 != 0) return BJS_TAG_INT | (uint64_t)(cp1 - 1u);
         }
         const uint64_t *u16e = st + BJS_ST_UTF16 + (str_val & 7ULL) * 4ULL;
-        if (u16e[0] != str_val || u16e[1] == 0) return BJS_VAL_TDZ;
+        if (u16e[0] != str_val || u16e[1] == 0) {
+            st[BJS_ST_TAV] = str_val;
+            return BJS_VAL_TDZ;
+        }
         uint64_t ulen = u16e[2];
         if ((uint64_t)idx >= ulen) return BJS_VAL_UNDEFINED;
         const uint16_t *u16 = (const uint16_t *)(uintptr_t)u16e[1];
@@ -4108,6 +4220,430 @@ static uint64_t bjs_jit_code_point_at(uint64_t st_ptr, uint64_t str_val, uint64_
     return BJS_TAG_INT | (uint64_t)ch;
 }
 uint64_t bjs_jit_code_point_at_at(void) { return (uint64_t)(uintptr_t)bjs_jit_code_point_at; }
+
+// ---------------------------------------------------------------------------
+// Zero-Ask Mini-Irregexp C Fast Helpers (`bjs_jit_re_test_fast` & `bjs_jit_re_exec_fast`)
+//
+// Blood-safe, zero-`Vm*` C helpers callable directly from ARM64 (`BLR`) and
+// x86-64 (`CALL`) JIT code without suspending the JIT fiber.
+//
+// Calling convention (4 uint64_t register args):
+//   (st_ptr, re_val, str_val, re_ctx_ptr) -> uint64_t
+//
+// `re_ctx_ptr` points to a Driver-owned `BjsReFastCtx` (16 x uint64_t words):
+//   [0] entries_ptr    : `const BjsReFastEntry *` indexed by `rid = (uint32_t)re_val`
+//   [1] entries_len    : length of `entries_ptr`
+//   [2] bt_buf         : 64 KiB Mini-Irregexp backtrack buffer (`Driver.regex_jit.bt_buf`)
+//   [3] r_size         : byte stride of `vm.regexes` (`Lay.r_size`), paired with `ST_REGEXES`
+//   [4] max_steps      : Mini-Irregexp step limit per call (0 -> bail)
+//   [5] re_match_shape : `vm.re_match_shape` (`{ index, input, groups }`, or UINT32_MAX)
+//   [6] lm_flags       : bit 0 (`BJS_RE_CTX_NO_LAST_MATCH`) allows match without `lm_buf`
+//   [7] lm_dirty       : written to `1` by C on match when `lm_buf != 0`
+//   [8] lm_buf         : optional `uint64_t[68]` (`BjsReLastMatch`) scratch:
+//                          [0]=re_val, [1]=str_val, [2]=slots (1..32), [3]=0,
+//                          [4..4+2*slots-1]=int64_t caps pairs (relative to str_val)
+//   [9..15]            : reserved (0)
+//
+// `BjsReFastEntry` (2 x uint64_t words per `rid`):
+//   [0] fn_addr : 0=uncompiled, 1=rejected, >1=Mini-Irregexp native code addr
+//   [1] meta    : bits 0..7 = BJS_RE_FLAG_*, bits 8..15 = num_groups (0..31)
+//
+// Returns:
+//   `bjs_jit_re_test_fast`: BJS_VAL_TRUE, BJS_VAL_FALSE, or BJS_VAL_TDZ (bail)
+//   `bjs_jit_re_exec_fast`: BJS_TAG_ARR|aid, BJS_VAL_NULL, or BJS_VAL_TDZ (bail)
+//
+// Atomicity: any `BJS_VAL_TDZ` bailout leaves `last_index`, spare pools, and
+// `lm_buf` completely unmodified so the caller can fall back to `ASK_MATCH`.
+// ---------------------------------------------------------------------------
+
+#define BJS_RE_FLAG_GLOBAL       0x01ULL
+#define BJS_RE_FLAG_STICKY       0x02ULL
+#define BJS_RE_FLAG_UNICODE      0x04ULL
+#define BJS_RE_FLAG_UNICODE_SETS 0x08ULL
+#define BJS_RE_FLAG_HAS_INDICES  0x10ULL
+#define BJS_RE_FLAG_HAS_NAMED    0x20ULL
+#define BJS_RE_FLAG_ALIVE        0x40ULL
+
+#define BJS_RE_CTX_NO_LAST_MATCH 0x01ULL
+
+#define BJS_RE_RUN_BAIL     0
+#define BJS_RE_RUN_NO_MATCH 1
+#define BJS_RE_RUN_MATCH    2
+
+typedef struct {
+    uint64_t fn_addr;
+    uint64_t meta;
+} BjsReFastEntry;
+
+typedef struct {
+    uint64_t entries_ptr;
+    uint64_t entries_len;
+    uint64_t bt_buf;
+    uint64_t r_size;
+    uint64_t max_steps;
+    uint64_t re_match_shape;
+    uint64_t lm_flags;
+    uint64_t lm_dirty;
+    uint64_t lm_buf;
+    uint64_t reserved[7];
+} BjsReFastCtx;
+
+typedef struct {
+    const uint8_t *bytes;
+    uint64_t len;
+    uint32_t sid;
+    uint32_t par;
+    uint32_t base;
+    uint64_t par_len;
+} BjsReAsciiStr;
+
+static inline int bjs_arr_can_dirty(const uint64_t *st, uint64_t aid) {
+    uint64_t word = aid >> 12ULL;
+    if (st[BJS_ST_ARR_CARDS] != 0ULL && word < st[BJS_ST_ARR_CARDS_W]) return 1;
+    return st[BJS_ST_DIRTY_BUF] != 0ULL && st[BJS_ST_DIRTY_LEN] < 4096ULL;
+}
+
+// Lookup a spare pool index and top spare ID without mutating `ptab[pidx * 2]`.
+// Returns 1 on hit (writing `*out_pidx` and `*out_id`), 0 on miss/exhausted.
+static inline int bjs_pool_peek(const uint64_t *st, uint64_t kind, uint64_t of, uint64_t n,
+                                uint64_t *out_pidx, uint32_t *out_id) {
+    uint64_t pmap_addr = st[BJS_ST_POOL_MAP];
+    uint64_t ptab_addr = st[BJS_ST_POOL_TAB];
+    if (pmap_addr == 0ULL || ptab_addr == 0ULL) return 0;
+    uint64_t packed = (1ULL << 63) | ((kind & 0x7FULL) << 56) | ((n & 0xFFFFFFULL) << 32) | (of & 0xFFFFFFFFULL);
+    const uint64_t *pmap = (const uint64_t *)(uintptr_t)pmap_addr;
+    uint64_t h = ((packed * 0x9E3779B97F4A7C15ULL) >> 55) & 511ULL;
+    uint64_t pidx = UINT64_MAX;
+    for (int probe = 0; probe < 16; ++probe) {
+        uint64_t slot = (h + (uint64_t)probe) & 511ULL;
+        uint64_t k = pmap[slot * 2ULL];
+        if (k == packed) { pidx = pmap[slot * 2ULL + 1ULL] - 1ULL; break; }
+        if (k == 0ULL) return 0;
+    }
+    if (pidx >= 256ULL) return 0;
+    const uint64_t *ptab = (const uint64_t *)(uintptr_t)ptab_addr;
+    uint64_t have = ptab[pidx * 2ULL];
+    if (have == 0ULL || have <= st[BJS_ST_POOL_MIN + pidx]) return 0;
+    uint64_t list_addr = ptab[pidx * 2ULL + 1ULL];
+    if (list_addr == 0ULL) return 0;
+    *out_pidx = pidx;
+    *out_id = ((const uint32_t *)(uintptr_t)list_addr)[have - 1ULL];
+    return 1;
+}
+
+static inline void bjs_pool_commit_pop(uint64_t *st, uint64_t pidx) {
+    uint64_t *ptab = (uint64_t *)(uintptr_t)st[BJS_ST_POOL_TAB];
+    ptab[pidx * 2ULL] -= 1ULL;
+}
+
+// Resolve `str_val` as an ASCII flat string or ASCII STR_SLICE.
+// Returns 1 on success, 0 on bail (sets ST_TAV on uncached flat string).
+static inline int bjs_re_resolve_ascii_str(uint64_t *st, uint64_t str_val, BjsReAsciiStr *out) {
+    static const uint8_t k_empty[1] = { 0u };
+    if ((str_val >> 32) != (BJS_TAG_STR >> 32)) return 0;
+    if (st[BJS_ST_APPEND] == str_val) return 0;
+    uint32_t sid = (uint32_t)str_val;
+    uint64_t tab_n = st[BJS_ST_STR_TAB_N];
+    const uint64_t *tab = (const uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB];
+    uint64_t ptr = (tab != NULL && (uint64_t)sid < tab_n) ? tab[2ULL * sid] : 0ULL;
+    uint64_t len = (tab != NULL && (uint64_t)sid < tab_n) ? tab[2ULL * sid + 1ULL] : 0ULL;
+    if (ptr == 1ULL) return 0; // non-ASCII string -> bail to VM
+    if (ptr == 2ULL) {
+        out->bytes = k_empty;
+        out->len = 0ULL;
+        out->sid = sid;
+        out->par = sid;
+        out->base = 0u;
+        out->par_len = 0ULL;
+        return 1;
+    }
+    if (ptr > 2ULL) {
+        out->bytes = (const uint8_t *)(uintptr_t)ptr;
+        out->len = len;
+        out->sid = sid;
+        out->par = sid;
+        out->base = 0u;
+        out->par_len = len;
+        return 1;
+    }
+    // ptr == 0: check ASCII STR_SLICE whose flat parent is cached in ST_STR_TAB.
+    const BjsStrMeta *meta = (const BjsStrMeta *)(uintptr_t)st[BJS_ST_STR_META];
+    const uint32_t *u16 = (const uint32_t *)(uintptr_t)st[BJS_ST_STR_U16];
+    uint64_t u16_n = st[BJS_ST_STR_U16_N];
+    if (meta != NULL && u16 != NULL && tab != NULL && (uint64_t)sid < u16_n && meta[sid].kind == 2u) {
+        uint32_t par = meta[sid].a;
+        uint32_t base = meta[sid].b;
+        uint64_t sub_len = (uint64_t)u16[sid];
+        if ((uint64_t)par < tab_n) {
+            uint64_t pptr = tab[2ULL * par];
+            uint64_t plen = tab[2ULL * par + 1ULL];
+            if (pptr > 2ULL && (uint64_t)base + sub_len <= plen) {
+                out->bytes = (const uint8_t *)(uintptr_t)(pptr + (uint64_t)base);
+                out->len = sub_len;
+                out->sid = sid;
+                out->par = par;
+                out->base = base;
+                out->par_len = plen;
+                return 1;
+            }
+        }
+    }
+    st[BJS_ST_TAV] = str_val;
+    return 0;
+}
+
+static inline void bjs_re_record_last_match(BjsReFastCtx *ctx, uint64_t re_val, uint64_t str_val,
+                                            uint32_t slots, const int64_t *caps) {
+    if (ctx->lm_buf == 0ULL) return;
+    uint64_t *lm = (uint64_t *)(uintptr_t)ctx->lm_buf;
+    lm[0] = re_val;
+    lm[1] = str_val;
+    lm[2] = (uint64_t)slots;
+    lm[3] = 0ULL;
+    memcpy(lm + 4, caps, (size_t)slots * 2u * sizeof(int64_t));
+    ctx->lm_dirty = 1ULL;
+}
+
+// Shared validation + native Mini-Irregexp execution core.
+// On BJS_RE_RUN_NO_MATCH, resets `*out_li_ptr = 0` when `tracked`.
+// On BJS_RE_RUN_MATCH, does NOT update `*out_li_ptr` yet so callers can bail atomically
+// if post-match materialization cannot complete.
+static inline int bjs_re_run_native(
+    uint64_t *st, uint64_t re_val, uint64_t str_val, BjsReFastCtx *ctx,
+    BjsReAsciiStr *out_str, uint64_t *out_flags, uint32_t *out_num_groups,
+    uint32_t **out_li_ptr, int *out_tracked, int64_t caps[64]
+) {
+    if (st == NULL || ctx == NULL) return BJS_RE_RUN_BAIL;
+    if (st[BJS_ST_BUDGET] != (uint64_t)INT64_MAX) return BJS_RE_RUN_BAIL;
+    if ((re_val >> 32) != BJS_TA_REGEX_TOP) return BJS_RE_RUN_BAIL;
+    uint64_t rid = re_val & 0xFFFFFFFFULL;
+    if (st[BJS_ST_REGEXES] == 0ULL || rid >= st[BJS_ST_REGEXES_N]) return BJS_RE_RUN_BAIL;
+    if (ctx->entries_ptr == 0ULL || rid >= ctx->entries_len) return BJS_RE_RUN_BAIL;
+    if (ctx->bt_buf == 0ULL || ctx->r_size == 0ULL || ctx->max_steps == 0ULL) return BJS_RE_RUN_BAIL;
+
+    const BjsReFastEntry *ent = &((const BjsReFastEntry *)(uintptr_t)ctx->entries_ptr)[rid];
+    uint64_t fn_addr = ent->fn_addr;
+    if (fn_addr <= 1ULL) return BJS_RE_RUN_BAIL;
+    uint64_t flags = ent->meta & 0xFFULL;
+    uint32_t num_groups = (uint32_t)((ent->meta >> 8) & 0xFFULL);
+    if ((flags & BJS_RE_FLAG_ALIVE) == 0ULL) return BJS_RE_RUN_BAIL;
+    if ((flags & (BJS_RE_FLAG_UNICODE | BJS_RE_FLAG_UNICODE_SETS)) != 0ULL) return BJS_RE_RUN_BAIL;
+    if (num_groups > 31u) return BJS_RE_RUN_BAIL;
+
+    if (!bjs_re_resolve_ascii_str(st, str_val, out_str)) return BJS_RE_RUN_BAIL;
+
+    uint32_t *li_ptr = (uint32_t *)((uintptr_t)st[BJS_ST_REGEXES] + (uintptr_t)(rid * ctx->r_size));
+    int tracked = (flags & (BJS_RE_FLAG_GLOBAL | BJS_RE_FLAG_STICKY)) != 0ULL;
+    uint64_t start = tracked ? (uint64_t)(*li_ptr) : 0ULL;
+
+    *out_flags = flags;
+    *out_num_groups = num_groups;
+    *out_li_ptr = li_ptr;
+    *out_tracked = tracked;
+
+    if (start > out_str->len) {
+        if (tracked) *li_ptr = 0u;
+        return BJS_RE_RUN_NO_MATCH;
+    }
+
+    caps[0] = -1;
+    caps[1] = -1;
+    int64_t rc = ((jit_fn_i64_6)(uintptr_t)fn_addr)(
+        (int64_t)(uintptr_t)out_str->bytes,
+        (int64_t)out_str->len,
+        (int64_t)start,
+        (int64_t)(uintptr_t)caps,
+        (int64_t)ctx->bt_buf,
+        (int64_t)ctx->max_steps
+    );
+    if (rc == -1) {
+        if (tracked) *li_ptr = 0u;
+        return BJS_RE_RUN_NO_MATCH;
+    }
+    if (rc < 0) return BJS_RE_RUN_BAIL;
+    if (caps[0] < 0 || caps[1] < caps[0] || (uint64_t)caps[1] > out_str->len) return BJS_RE_RUN_BAIL;
+    return BJS_RE_RUN_MATCH;
+}
+
+uint64_t bjs_jit_re_test_fast(uint64_t st_ptr, uint64_t re_val, uint64_t str_val, uint64_t re_ctx_ptr) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    BjsReFastCtx *ctx = (BjsReFastCtx *)(uintptr_t)re_ctx_ptr;
+    BjsReAsciiStr s;
+    uint64_t flags = 0ULL;
+    uint32_t num_groups = 0u;
+    uint32_t *li_ptr = NULL;
+    int tracked = 0;
+    int64_t caps[64];
+
+    int status = bjs_re_run_native(st, re_val, str_val, ctx, &s, &flags, &num_groups, &li_ptr, &tracked, caps);
+    if (status == BJS_RE_RUN_NO_MATCH) return BJS_VAL_FALSE;
+    if (status != BJS_RE_RUN_MATCH) return BJS_VAL_TDZ;
+
+    if (ctx->lm_buf == 0ULL && (ctx->lm_flags & BJS_RE_CTX_NO_LAST_MATCH) == 0ULL) {
+        return BJS_VAL_TDZ;
+    }
+    if (tracked) *li_ptr = (uint32_t)caps[1];
+    bjs_re_record_last_match(ctx, re_val, str_val, num_groups + 1u, caps);
+    return BJS_VAL_TRUE;
+}
+uint64_t bjs_jit_re_test_fast_at(void) { return (uint64_t)(uintptr_t)bjs_jit_re_test_fast; }
+
+uint64_t bjs_jit_re_exec_fast(uint64_t st_ptr, uint64_t re_val, uint64_t str_val, uint64_t re_ctx_ptr) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    BjsReFastCtx *ctx = (BjsReFastCtx *)(uintptr_t)re_ctx_ptr;
+    BjsReAsciiStr s;
+    uint64_t flags = 0ULL;
+    uint32_t num_groups = 0u;
+    uint32_t *li_ptr = NULL;
+    int tracked = 0;
+    int64_t caps[64];
+
+    int status = bjs_re_run_native(st, re_val, str_val, ctx, &s, &flags, &num_groups, &li_ptr, &tracked, caps);
+    if (status == BJS_RE_RUN_NO_MATCH) return BJS_VAL_NULL;
+    if (status != BJS_RE_RUN_MATCH) return BJS_VAL_TDZ;
+
+    // Match occurred: pre-validate every capture, pool spare, layout, and barrier BEFORE
+    // mutating any VM/pool/lastIndex state so any fallback is 100% atomic.
+    uint32_t slots = num_groups + 1u;
+    if (slots > 16u) return BJS_VAL_TDZ;
+    if ((flags & (BJS_RE_FLAG_HAS_INDICES | BJS_RE_FLAG_HAS_NAMED)) != 0ULL) return BJS_VAL_TDZ;
+    if (ctx->lm_buf == 0ULL && (ctx->lm_flags & BJS_RE_CTX_NO_LAST_MATCH) == 0ULL) return BJS_VAL_TDZ;
+
+    uint64_t match_shape = ctx->re_match_shape;
+    if (match_shape >= st[BJS_ST_SHAPES_N] || match_shape >= (uint64_t)UINT32_MAX) return BJS_VAL_TDZ;
+    const uint64_t *tiny = (const uint64_t *)(uintptr_t)st[BJS_ST_TINY_STRS];
+    BjsStrMeta *meta = (BjsStrMeta *)(uintptr_t)st[BJS_ST_STR_META];
+    uint32_t *u16 = (uint32_t *)(uintptr_t)st[BJS_ST_STR_U16];
+    uint64_t u16_n = st[BJS_ST_STR_U16_N];
+    if (tiny == NULL || meta == NULL || u16 == NULL || (uint64_t)s.sid >= u16_n || (uint64_t)s.par >= u16_n)
+        return BJS_VAL_TDZ;
+
+    uint64_t arr_size = st[BJS_ST_ARR_LAY + 0];
+    uint64_t arr_n = st[BJS_ST_ARR_LAY + 8];
+    uint64_t obj_sz = st[BJS_ST_LAY_OBJ_SIZE];
+    uint64_t objs_n = st[BJS_ST_OBJS_N];
+    if (st[BJS_ST_ARRAYS] == 0ULL || st[BJS_ST_OBJS] == 0ULL || arr_size == 0ULL || obj_sz == 0ULL)
+        return BJS_VAL_TDZ;
+
+    uint64_t needed_slices = 0ULL;
+    uint8_t slice_flags[16];
+    for (uint32_t g = 0; g < slots; ++g) {
+        int64_t cs = caps[g * 2u];
+        int64_t ce = caps[g * 2u + 1u];
+        slice_flags[g] = 0u;
+        if (cs < 0 && ce < 0) continue;
+        if (cs < 0 || ce < cs || (uint64_t)ce > s.len) return BJS_VAL_TDZ;
+        uint64_t mlen = (uint64_t)(ce - cs);
+        if (mlen <= 1ULL || (cs == 0 && mlen == s.len)) continue;
+        int oversized_parent = (s.par_len > 1024ULL && s.par_len > mlen * 16ULL)
+            && ((meta[s.par].flags & 32u) == 0u);
+        if (oversized_parent && mlen > 256ULL) return BJS_VAL_TDZ;
+        slice_flags[g] = oversized_parent ? 16u : 0u; // STR_FLAG_DETACH when parent >> slice
+        needed_slices += 1ULL;
+    }
+    if (needed_slices > 0ULL) {
+        if (st[BJS_ST_STR_POOL_HAVE] < needed_slices || st[BJS_ST_STR_POOL_LIST] == 0ULL)
+            return BJS_VAL_TDZ;
+    }
+
+    uint64_t arr_pidx = 0ULL, obj_pidx = 0ULL;
+    uint32_t aid = 0u, oid = 0u;
+    if (!bjs_pool_peek(st, BJS_SPARE_ARR, 0ULL, (uint64_t)slots, &arr_pidx, &aid)) return BJS_VAL_TDZ;
+    if (!bjs_pool_peek(st, BJS_SPARE_OBJ, match_shape, 3ULL, &obj_pidx, &oid)) return BJS_VAL_TDZ;
+    if ((uint64_t)aid >= arr_n || (uint64_t)oid >= objs_n) return BJS_VAL_TDZ;
+
+    uintptr_t ah = (uintptr_t)st[BJS_ST_ARRAYS] + (uintptr_t)((uint64_t)aid * arr_size);
+    uintptr_t oh = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)((uint64_t)oid * obj_sz);
+    if (*(const uint32_t *)(ah + (intptr_t)st[BJS_ST_ARR_LAY + 4]) != UINT32_MAX) return BJS_VAL_TDZ;
+    if (*(const uint8_t *)(ah + (intptr_t)st[BJS_ST_ARR_LAY + 5]) != 0u) return BJS_VAL_TDZ;
+    if (*(const uint64_t *)(ah + (intptr_t)st[BJS_ST_ARR_LAY + 3]) < (uint64_t)slots) return BJS_VAL_TDZ;
+    uint64_t *elems = *(uint64_t **)(ah + (intptr_t)st[BJS_ST_ARR_LAY + 1]);
+    if (elems == NULL) return BJS_VAL_TDZ;
+
+    if (*(const uint32_t *)(oh + (intptr_t)st[BJS_ST_LAY_O_SHAPE]) != (uint32_t)match_shape)
+        return BJS_VAL_TDZ;
+    if ((*(const uint8_t *)(oh + (intptr_t)st[BJS_ST_LAY_O_BITS]) & BJS_OBJ_BITS_COUNT) != 3ULL)
+        return BJS_VAL_TDZ;
+
+    uint8_t cur_epoch = (uint8_t)st[BJS_ST_EPOCH];
+    uint8_t *amp = (uint8_t *)(ah + (intptr_t)st[BJS_ST_ARR_LAY + 7]);
+    uint8_t *omp = (uint8_t *)(oh + (intptr_t)st[BJS_ST_LAY_O_MARK]);
+    int arr_dirty = (*amp == cur_epoch);
+    int obj_dirty = (*omp == cur_epoch);
+    if (arr_dirty && !bjs_arr_can_dirty(st, (uint64_t)aid)) return BJS_VAL_TDZ;
+    if (obj_dirty && !bjs_obj_can_dirty(st, (uint64_t)oid)) return BJS_VAL_TDZ;
+    // If both fall back to ST_DIRTY_BUF (cards absent), ensure room for 2 entries.
+    if (arr_dirty && obj_dirty && st[BJS_ST_ARR_CARDS] == 0ULL && st[BJS_ST_OBJ_CARDS] == 0ULL
+        && st[BJS_ST_DIRTY_LEN] + 2ULL > 4096ULL) {
+        return BJS_VAL_TDZ;
+    }
+
+    // Infallible commit phase.
+    bjs_pool_commit_pop(st, arr_pidx);
+    bjs_pool_commit_pop(st, obj_pidx);
+
+    uint64_t tab_n = st[BJS_ST_STR_TAB_N];
+    uint64_t *tab = (uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB];
+    const uint32_t *str_pool = (const uint32_t *)(uintptr_t)st[BJS_ST_STR_POOL_LIST];
+    uint64_t str_have = st[BJS_ST_STR_POOL_HAVE];
+
+    for (uint32_t g = 0; g < slots; ++g) {
+        int64_t cs = caps[g * 2u];
+        int64_t ce = caps[g * 2u + 1u];
+        if (cs < 0) {
+            elems[g] = BJS_VAL_UNDEFINED;
+            continue;
+        }
+        uint64_t mlen = (uint64_t)(ce - cs);
+        if (mlen == 0ULL) {
+            elems[g] = tiny[128];
+        } else if (mlen == 1ULL) {
+            elems[g] = tiny[s.bytes[cs]];
+        } else if (cs == 0 && mlen == s.len) {
+            meta[s.sid].flags |= 2u; // STR_FLAG_FROZEN
+            elems[g] = str_val;
+        } else {
+            str_have -= 1ULL;
+            uint32_t nsid = str_pool[str_have];
+            u16[nsid] = (uint32_t)mlen;
+            meta[nsid].a = s.par;
+            meta[nsid].b = s.base + (uint32_t)cs;
+            meta[nsid].kind = 2u;    // STR_SLICE
+            meta[nsid].mark = 0u;    // GC_NEW
+            meta[nsid].flags = slice_flags[g];
+            meta[nsid].alive = 1u;
+            meta[s.par].flags |= 2u; // STR_FLAG_FROZEN
+            if ((uint64_t)nsid < tab_n && tab != NULL) {
+                tab[2ULL * nsid] = 0ULL;
+                tab[2ULL * nsid + 1ULL] = 0ULL;
+            }
+            elems[g] = BJS_TAG_STR | (uint64_t)nsid;
+        }
+    }
+    st[BJS_ST_STR_POOL_HAVE] = str_have;
+
+    *(uint64_t *)(ah + (intptr_t)st[BJS_ST_ARR_LAY + 2]) = (uint64_t)slots;
+    *(uint8_t *)(ah + (intptr_t)st[BJS_ST_ARR_LAY + 6]) = 2u; // EK_PACKED_ANY
+    *(uint32_t *)(ah + (intptr_t)st[BJS_ST_ARR_LAY + 4]) = oid;
+
+    double idx_d = (double)caps[0];
+    uint64_t idx_v = 0ULL;
+    memcpy(&idx_v, &idx_d, sizeof idx_v);
+    uint64_t *oslots = (uint64_t *)oh;
+    oslots[0] = idx_v;           // index
+    oslots[1] = str_val;         // input
+    oslots[2] = BJS_VAL_UNDEFINED; // groups
+
+    uint64_t arr_val = BJS_TAG_ARR | (uint64_t)aid;
+    uint64_t obj_val = BJS_TAG_OBJ | (uint64_t)oid;
+    if (arr_dirty) (void)bjs_arr_dirty_barrier(st, ah, arr_val);
+    if (obj_dirty) bjs_obj_commit_dirty(st, omp, obj_val, (uint64_t)oid);
+
+    if (tracked) *li_ptr = (uint32_t)caps[1];
+    bjs_re_record_last_match(ctx, re_val, str_val, slots, caps);
+    return arr_val;
+}
+uint64_t bjs_jit_re_exec_fast_at(void) { return (uint64_t)(uintptr_t)bjs_jit_re_exec_fast; }
 
 void bjs_jit_ask_free(uint64_t area) {
     jit_ask *q = (jit_ask *)(uintptr_t)area;
