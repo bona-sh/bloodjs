@@ -31,6 +31,16 @@ fn Driver.release_hir_fast(mut d: Driver) needs { JitMem } {
     }
     d.hir_fast_off = std.Set.new()
     d.hir_bg_queue.peak_off = std.Set.new()
+    d.hir_bg_queue.fast_failed.clear()
+    d.hir_bg_queue.stale_counts = Map.new()
+    d.hir_bg_queue.unit_stats.clear()
+    d.hir_bg_queue.ptr_cache = HirPtrCache {}
+}
+
+priv fn Driver.alloc_hir_stats_slot(mut d: Driver) -> u32 {
+    let idx: u32 = d.hir_bg_queue.unit_stats.len().to_u32()
+    d.hir_bg_queue.unit_stats.push(HirUnitCounters {})
+    idx
 }
 
 /// Cancel pending background HIR jobs and drop installed units for a reclaimed prototype `pid`.
@@ -84,6 +94,9 @@ priv fn validate_installed_hir_unit(
     if u.epoch.is_stale_against(cur_ep) { return false }
     if !u.is_peak { return true }
     if need_sync_reps && !u.field_deps.is_empty() {
+        // Guard against O(heap) `sync_shape_field_reps` scans on large heaps: conservatively
+        // invalidate instead of scanning > 4096 live objects per entry.
+        if vm.objects.len() > 4096u64 { return false }
         for dep in u.field_deps {
             let _ = vm.sync_shape_field_reps(dep.shape_id)
         }
@@ -116,6 +129,10 @@ pub fn Driver.poll_hir_bg(mut d: Driver, vm: bloodjs.Vm, focus_pid: u64) needs {
         }
     }
     let res: Result<Vec<InstalledHirUnit>, bloodjs.JsError> = try d.hir_bg_queue.poll_install(cur_ep)
+    if !d.hir_bg_queue.fast_failed.is_empty() {
+        let failed: Vec<u64> = std.mem.take(mut d.hir_bg_queue.fast_failed)
+        for fk in failed { d.hir_fast_off.insert(fk) }
+    }
     let .Ok(ready) = res else { return }
     while !ready.is_empty() {
         let .Ok(u) = try ready.pop() else { break }
@@ -124,14 +141,19 @@ pub fn Driver.poll_hir_bg(mut d: Driver, vm: bloodjs.Vm, focus_pid: u64) needs {
             c.release()
             continue
         }
+        let key: u64 = (u.pid << 24u64) | u.osr_pc
         let pid_ep: CompileEpoch = capture_compile_epoch(vm, u.pid)
         if u.epoch.is_stale_against(pid_ep) || !validate_peak_deps_ro(vm, u) {
             let c: JitCode = u.code
             c.release()
             d.hir_bg_queue.stats.discarded_stale += 1u64
+            let sc: u8 = (d.hir_bg_queue.stale_counts.get(key) ?? 0u8) + 1u8
+            d.hir_bg_queue.stale_counts.insert(key, sc)
+            if sc >= 3u8 {
+                if u.is_peak { d.hir_bg_queue.peak_off.insert(key) } else { d.hir_fast_off.insert(key) }
+            }
             continue
         }
-        let key: u64 = (u.pid << 24u64) | u.osr_pc
         let keep_existing_peak: bool = if !u.is_peak {
             if d.hir_fast_units.get_view(key) is .Some(old) { old.is_peak } else { false }
         } else { false }
@@ -142,6 +164,7 @@ pub fn Driver.poll_hir_bg(mut d: Driver, vm: bloodjs.Vm, focus_pid: u64) needs {
         }
         u.last_baseline_enters = d.baseline_enters
         u.last_hot_enters = d.enters
+        u.stats_idx = d.alloc_hir_stats_slot()
         d.hir_fast_compiles += 1u64
         d.hir_fast_compile_ns += u.compile_ns
         if u.is_peak {
@@ -215,6 +238,150 @@ priv fn materialize_hir_deopt_live(
     }
 }
 
+/// Sync VM arena base pointers, card bitmaps, spill tables, and string length/intern tables into `d.words`
+/// using `d.hir_bg_queue.ptr_cache` so steady-state HIR entries avoid redundant FFI calls and `sync_card_bitmaps`.
+priv fn Driver.sync_hir_entry_ptrs(mut d: Driver, mut vm: bloodjs.Vm, lay: Lay, regs_base: u64) needs { JitMem } {
+    if d.words[ST_LAY_OBJ_SIZE] == 0u64 {
+        d.words[ST_LAY_OBJ_SIZE] = lay.obj_size
+        d.words[ST_LAY_O_KIND] = lay.o_kind.to_u64()
+    }
+    if d.str_gc != vm.gc_runs || d.str_muts != vm.str_muts || d.str_cap != vm.strings.cap() {
+        d.renew_strs(mut vm)
+    }
+    let pc: HirPtrCache = d.hir_bg_queue.ptr_cache
+    let objs_cap: u64 = vm.objects.cap()
+    let objs_empty: bool = vm.objects.is_empty()
+    let arrs_cap: u64 = vm.arrays.cap()
+    let arrs_empty: bool = vm.arrays.is_empty()
+    let clos_cap: u64 = vm.closures.cap()
+    let clos_empty: bool = vm.closures.is_empty()
+    let cells_cap: u64 = vm.cells.cap()
+    let cells_empty: bool = vm.cells.is_empty()
+    let globals_len: u64 = vm.globals.len()
+    let maps_cap: u64 = vm.maps.cap()
+    let sets_cap: u64 = vm.sets.cap()
+    let obj_cards_cap: u64 = vm.obj_card_dirty.cap()
+    let obj_cards_len: u64 = vm.obj_card_dirty.len()
+    let arr_cards_cap: u64 = vm.arr_card_dirty.cap()
+    let arr_cards_len: u64 = vm.arr_card_dirty.len()
+    let cell_cards_cap: u64 = vm.cell_card_dirty.cap()
+    let cell_cards_len: u64 = vm.cell_card_dirty.len()
+    let spills_cap: u64 = vm.spills.cap()
+    let spills_empty: bool = vm.spills.is_empty()
+    let spill_vals_cap: u64 = vm.spill_values.cap()
+    let spill_vals_empty: bool = vm.spill_values.is_empty()
+    let str_u16_cap: u64 = vm.str_u16.cap()
+    let str_u16_empty: bool = vm.str_u16.is_empty()
+    let interned_cap: u64 = vm.str_is_interned.cap()
+    let interned_empty: bool = vm.str_is_interned.is_empty()
+
+    let hit: bool = pc.valid
+        && pc.gc_runs == vm.gc_runs
+        && pc.regs_base == regs_base
+        && pc.objs_cap == objs_cap && pc.objs_empty == objs_empty
+        && pc.arrs_cap == arrs_cap && pc.arrs_empty == arrs_empty
+        && pc.clos_cap == clos_cap && pc.clos_empty == clos_empty
+        && pc.cells_cap == cells_cap && pc.cells_empty == cells_empty
+        && pc.globals_len == globals_len && pc.global_epoch == vm.global_epoch
+        && pc.maps_cap == maps_cap && pc.sets_cap == sets_cap
+        && pc.obj_cards_cap == obj_cards_cap && pc.obj_cards_len == obj_cards_len
+        && pc.arr_cards_cap == arr_cards_cap && pc.arr_cards_len == arr_cards_len
+        && pc.cell_cards_cap == cell_cards_cap && pc.cell_cards_len == cell_cards_len
+        && pc.spills_cap == spills_cap && pc.spills_empty == spills_empty
+        && pc.spill_vals_cap == spill_vals_cap && pc.spill_vals_empty == spill_vals_empty
+        && pc.str_u16_cap == str_u16_cap && pc.str_u16_empty == str_u16_empty
+        && pc.interned_cap == interned_cap && pc.interned_empty == interned_empty
+
+    if hit {
+        d.words[(ST_OBJS / 8i64).to_u64()] = pc.p_objs
+        d.words[(ST_ARRAYS / 8i64).to_u64()] = pc.p_arrs
+        d.words[(ST_CLOSURES / 8i64).to_u64()] = pc.p_clos
+        d.words[ST_CLOSURES_N] = vm.closures.len()
+        d.words[(ST_CELLS / 8i64).to_u64()] = pc.p_cells
+        d.words[ST_GLOBALS] = pc.p_globals
+        d.words[ST_OBJS_N] = vm.objects.len()
+        d.words[ST_OBJ_CARDS] = pc.p_obj_cards
+        d.words[ST_OBJ_CARDS_W] = obj_cards_len
+        d.words[ST_ARR_CARDS] = pc.p_arr_cards
+        d.words[ST_ARR_CARDS_W] = arr_cards_len
+        d.words[ST_CELL_CARDS] = pc.p_cell_cards
+        d.words[ST_CELL_CARDS_W] = cell_cards_len
+        d.words[ST_CARDS_DIRTY] = 0u64
+        d.words[ST_SPILLS.to_u64() / 8u64] = pc.p_spills
+        d.words[ST_SPILL_VALUES.to_u64() / 8u64] = pc.p_spill_vals
+        d.words[(ST_STR_U16 / 8i64).to_u64()] = pc.p_str_u16
+        d.words[ST_STR_U16_N] = vm.str_u16.len()
+        d.words[(ST_INTERNED / 8i64).to_u64()] = pc.p_interned
+        d.words[ST_INTERNED_N] = vm.str_is_interned.len()
+        return
+    }
+
+    let p_objs: u64 = objs_at(mut vm.objects, 0u64)
+    let p_arrs: u64 = arrs_at(mut vm.arrays, 0u64)
+    let p_clos: u64 = clos_at(mut vm.closures, 0u64)
+    let p_cells: u64 = if vm.cells.is_empty() {
+        0u64
+    } else {
+        JitMem.addr_of(mut vm.cells.items.slice_mut(0u64, 1u64))
+    }
+    let p_globals: u64 = if vm.globals.is_empty() {
+        0u64
+    } else {
+        JitMem.addr_const_u64(vm.globals.values_view())
+    }
+    d.words[(ST_OBJS / 8i64).to_u64()] = p_objs
+    d.words[(ST_ARRAYS / 8i64).to_u64()] = p_arrs
+    d.words[(ST_CLOSURES / 8i64).to_u64()] = p_clos
+    d.words[ST_CLOSURES_N] = vm.closures.len()
+    d.words[(ST_CELLS / 8i64).to_u64()] = p_cells
+    d.words[ST_GLOBALS] = p_globals
+    hir_sync_vm_state_ptrs(mut vm, mut d.words)
+
+    d.hir_bg_queue.ptr_cache = HirPtrCache {
+        valid: true,
+        gc_runs: vm.gc_runs,
+        regs_base,
+        objs_cap,
+        objs_empty,
+        arrs_cap,
+        arrs_empty,
+        clos_cap,
+        clos_empty,
+        cells_cap,
+        cells_empty,
+        globals_len,
+        global_epoch: vm.global_epoch,
+        maps_cap,
+        sets_cap,
+        obj_cards_cap: vm.obj_card_dirty.cap(),
+        obj_cards_len: vm.obj_card_dirty.len(),
+        arr_cards_cap: vm.arr_card_dirty.cap(),
+        arr_cards_len: vm.arr_card_dirty.len(),
+        cell_cards_cap: vm.cell_card_dirty.cap(),
+        cell_cards_len: vm.cell_card_dirty.len(),
+        spills_cap,
+        spills_empty,
+        spill_vals_cap,
+        spill_vals_empty,
+        str_u16_cap,
+        str_u16_empty,
+        interned_cap,
+        interned_empty,
+        p_objs,
+        p_arrs,
+        p_clos,
+        p_cells,
+        p_globals,
+        p_obj_cards: d.words[ST_OBJ_CARDS],
+        p_arr_cards: d.words[ST_ARR_CARDS],
+        p_cell_cards: d.words[ST_CELL_CARDS],
+        p_spills: d.words[ST_SPILLS.to_u64() / 8u64],
+        p_spill_vals: d.words[ST_SPILL_VALUES.to_u64() / 8u64],
+        p_str_u16: d.words[(ST_STR_U16 / 8i64).to_u64()],
+        p_interned: d.words[(ST_INTERNED / 8i64).to_u64()],
+    }
+}
+
 /// Try to compile (sync/off-thread Maglev Fast SSA OR Peak HIR + Stadler PEA) and execute `(pid, pc)`.
 /// Returns:
 ///   - `.None` if HIR tiers are disabled, not yet hot enough, pending in background, or declined
@@ -235,18 +402,34 @@ fn Driver.try_run_hir_fast(
         return .None
     }
     if pid >= vm.protos.len() || pc >= vm.protos[pid].code.len() { return .None }
-    if d.policy.hir_bg { d.poll_hir_bg(vm, pid) }
+    if d.policy.hir_bg && !d.hir_bg_queue.jobs.is_empty() { d.poll_hir_bg(vm, pid) }
 
     let key: u64 = (pid << 24u64) | pc
     let cur_ep: CompileEpoch = capture_compile_epoch(vm, pid)
 
-    // Validate epoch, `proto_epoch`, prototype method holders, and `Shape.field_reps` of any installed unit.
+    // Single-lookup fast path: validate any installed unit and capture its dispatch metadata in one probe.
+    let have_unit: bool = false
+    let code_addr: u64 = 0u64
+    let u_is_peak: bool = false
+    let u_has_asks: bool = false
+    let u_pea_max_bytes: u64 = 0u64
+    let u_stats_idx: u32 = std.u32.MAX
     let need_sync_reps: bool = false
-    let is_stale: bool = if d.hir_fast_units.get_view(key) is .Some(u) {
+    let is_stale: bool = false
+    if d.hir_fast_units.get_view(key) is .Some(u) {
         need_sync_reps = u.is_peak && !u.field_deps.is_empty()
             && (d.baseline_enters != u.last_baseline_enters || d.enters != u.last_hot_enters)
-        !validate_installed_hir_unit(mut vm, u, cur_ep, need_sync_reps)
-    } else { false }
+        if validate_installed_hir_unit(mut vm, u, cur_ep, need_sync_reps) {
+            have_unit = true
+            code_addr = u.code.addr
+            u_is_peak = u.is_peak
+            u_has_asks = u.has_asks
+            u_pea_max_bytes = u.pea_max_virtual_bytes
+            u_stats_idx = u.stats_idx
+        } else {
+            is_stale = true
+        }
+    }
     if is_stale {
         if d.hir_fast_units.remove(key) is .Some(old) {
             let oc: JitCode = old.code
@@ -262,168 +445,214 @@ fn Driver.try_run_hir_fast(
         }
     }
 
-    let unit_is_peak: bool = if d.hir_fast_units.get_view(key) is .Some(u) { u.is_peak } else { false }
-    let entries: u32 = vm.jit_entry_count(pid)
-    let backedges: u32 = vm.jit_backedge_count(pid)
-    let want_peak: bool = entries >= d.policy.optimize_entries || backedges >= d.policy.optimize_backedges
-    let want_fast: bool = entries >= d.policy.hir_fast_entries || backedges >= d.policy.hir_fast_backedges
-
-    // Path A: Promote warm/hot functions to Peak HIR + Stadler PEA (sync or off-thread `HirBgQueue`).
-    if want_peak && !unit_is_peak && !d.hir_bg_queue.peak_off.contains(key) {
-        if should_admit_peak(vm.protos[pid]) {
-            let osr_ok: bool = if pc > 0u64 {
-                let hdrs: Vec<u64> = find_osr_loop_headers(vm.protos[pid])
-                if !hdrs.contains(pc) {
-                    d.hir_bg_queue.peak_off.insert(key)
-                    false
-                } else { true }
-            } else { true }
-            if osr_ok {
-                if d.policy.hir_bg && pc == 0u64 {
-                    let submitted: bool = d.hir_bg_queue.submit_peak_from_vm(mut vm, pid, lay, .None, 0u32, 0u64)
-                    if submitted {
-                        if d.threaded {
-                            let _ = d.hir_bg_queue.dispatch_pending_threaded(d.helpers.clone())
-                        } else {
-                            let _ = d.hir_bg_queue.run_pending_sync(d.helpers.clone())
-                        }
-                    }
-                    d.poll_hir_bg(vm, pid)
-                } else {
-                    let t0: u64 = std.perf.now_ns()
-                    let copts: PeakCompileOptions = PeakCompileOptions {
-                        osr_pc: pc,
-                        budgeted: false,
-                        publish_code: true,
-                        ..PeakCompileOptions {}
-                    }
-                    let comp: Result<PeakCompiledUnit, bloodjs.JsError> = try compile_hir_peak(mut vm, pid, lay, PeakOptConfig {}, copts)
-                    let elapsed: u64 = std.perf.now_ns() - t0
-                    match comp {
-                        .Ok(pu) => {
-                            if pu.code is .Some(jc) {
-                                let inst_ep: CompileEpoch = capture_compile_epoch(vm, pid)
-                                d.hir_fast_compiles += 1u64
-                                d.hir_fast_compile_ns += elapsed
-                                d.hir_bg_queue.stats.peak_sync_compiles += 1u64
-                                d.hir_bg_queue.stats.peak_installed += 1u64
-                                d.hir_bg_queue.stats.peak_pea_eliminated_allocs += pu.opt.pea_eliminated_allocs.to_u64()
-                                d.hir_bg_queue.stats.peak_pea_sunk_mats += pu.opt.pea_sunk_materializations.to_u64()
-                                d.hir_bg_queue.stats.peak_poly_inlined += pu.opt.inline_stats.poly_sites_inlined.to_u64()
-                                d.hir_bg_queue.stats.peak_ctor_inlined += pu.opt.inline_stats.ctor_sites_inlined.to_u64()
-                                d.hir_bg_queue.stats.peak_method_inlined += pu.opt.inline_stats.method_sites_inlined.to_u64()
-                                if d.hir_fast_units.remove(key) is .Some(old) {
-                                    let oc: JitCode = old.code
-                                    oc.release()
-                                }
-                                d.hir_fast_units.insert(key, InstalledHirUnit {
-                                    pid,
-                                    generation: inst_ep.generation,
-                                    epoch: inst_ep,
-                                    code: jc,
-                                    deopt: move pu.deopt,
-                                    ir_ins_count: pu.guard_count,
-                                    compile_ns: elapsed,
-                                    is_peak: true,
-                                    has_asks: pu.has_asks,
-                                    osr_pc: pc,
-                                    field_deps: move pu.opt.field_deps,
-                                    proto_method_deps: move pu.opt.proto_method_deps,
-                                    has_proto_dep: pu.opt.has_proto_dep,
-                                    proto_epoch_dep: pu.opt.proto_epoch,
-                                    pea_max_virtual_bytes: pu.opt.pea_max_virtual_bytes,
-                                    pea_eliminated_allocs: pu.opt.pea_eliminated_allocs,
-                                    pea_sunk_materializations: pu.opt.pea_sunk_materializations,
-                                    poly_sites_inlined: pu.opt.inline_stats.poly_sites_inlined,
-                                    ctor_sites_inlined: pu.opt.inline_stats.ctor_sites_inlined,
-                                    method_sites_inlined: pu.opt.inline_stats.method_sites_inlined,
-                                    last_baseline_enters: d.baseline_enters,
-                                    last_hot_enters: d.enters,
-                                })
-                            } else {
-                                d.hir_bg_queue.peak_off.insert(key)
-                            }
-                        },
-                        .Err(_) => {
-                            d.hir_bg_queue.peak_off.insert(key)
-                        },
-                    }
-                }
-            }
-        } else {
-            d.hir_bg_queue.peak_off.insert(key)
-        }
-    }
-
-    // Path B: Compile fast Tier-1.5 Maglev SSA if not yet installed, not declined, and no async Peak is in flight.
-    if !d.hir_fast_units.contains(key) && !d.hir_fast_off.contains(key) && want_fast {
-        let peak_inflight: bool = d.policy.hir_bg && d.hir_bg_queue.has_inflight_tier(pid, cur_ep.generation, true)
-        if !peak_inflight && should_admit_fast(vm.protos[pid], entries, backedges) {
-            let osr_ok: bool = if pc > 0u64 {
-                let hdrs: Vec<u64> = find_osr_loop_headers(vm.protos[pid])
-                if !hdrs.contains(pc) {
-                    d.hir_fast_off.insert(key)
-                    false
-                } else { true }
-            } else { true }
-            if osr_ok {
-                if d.policy.hir_bg && pc == 0u64 {
-                    let submitted: bool = d.hir_bg_queue.submit_from_vm(vm, pid, lay)
-                    if submitted {
-                        if d.threaded {
-                            let _ = d.hir_bg_queue.dispatch_pending_threaded(d.helpers.clone())
-                        } else {
-                            let _ = d.hir_bg_queue.run_pending_sync(d.helpers.clone())
-                        }
-                    }
-                    d.poll_hir_bg(vm, pid)
-                } else {
-                    let cfg: FastCompileConfig = FastCompileConfig {
-                        osr_pc: pc,
-                        budgeted: false,
-                        publish_code: true,
-                        ..FastCompileConfig {}
-                    }
-                    let fb: HirFeedbackView = hir_feedback_from_vm_full(vm, pid)
-                    let comp: Result<FastCompiledUnit, bloodjs.JsError> = try compile_hir_fast(vm, pid, lay, fb, cfg)
-                    match comp {
-                        .Ok(fu) => {
-                            if fu.code is .Some(jc) {
-                                d.hir_fast_compiles += 1u64
-                                d.hir_fast_compile_ns += fu.stats.total_ns
-                                d.hir_fast_units.insert(key, InstalledHirUnit {
-                                    pid,
-                                    generation: cur_ep.generation,
-                                    epoch: cur_ep,
-                                    code: jc,
-                                    deopt: move fu.deopt,
-                                    ir_ins_count: fu.stats.deopt_sites,
-                                    compile_ns: fu.stats.total_ns,
-                                    is_peak: false,
-                                    has_asks: fu.has_asks,
-                                    osr_pc: pc,
-                                    last_baseline_enters: d.baseline_enters,
-                                    last_hot_enters: d.enters,
-                                })
-                            } else {
-                                d.hir_fast_off.insert(key)
-                            }
-                        },
-                        .Err(_) => {
-                            d.hir_fast_off.insert(key)
-                        },
-                    }
-                }
-            }
-        }
-    }
-
-    let (code_addr, u_is_peak, u_has_asks, u_pea_max_bytes): (u64, bool, bool, u64) =
-        if d.hir_fast_units.get_view(key) is .Some(u) {
-            (u.code.addr, u.is_peak, u.has_asks, u.pea_max_virtual_bytes)
-        } else {
+    // Compilation / promotion paths only run when no Peak unit is installed yet.
+    if !u_is_peak {
+        let peak_disabled: bool = !d.hir_bg_queue.peak_off.is_empty() && d.hir_bg_queue.peak_off.contains(key)
+        let fast_disabled: bool = !d.hir_fast_off.is_empty() && d.hir_fast_off.contains(key)
+        if !have_unit && peak_disabled && fast_disabled {
             return .None
         }
+        let entries: u32 = vm.jit_entry_count(pid)
+        let backedges: u32 = vm.jit_backedge_count(pid)
+        let want_peak: bool = entries >= d.policy.optimize_entries || backedges >= d.policy.optimize_backedges
+        let want_fast: bool = entries >= d.policy.hir_fast_entries || backedges >= d.policy.hir_fast_backedges
+        let unit_changed: bool = false
+
+        // Path A: Promote warm/hot functions to Peak HIR + Stadler PEA (sync or off-thread `HirBgQueue`).
+        if want_peak && !peak_disabled {
+            if should_admit_peak(vm.protos[pid]) {
+                let osr_ok: bool = if pc > 0u64 {
+                    let hdrs: Vec<u64> = find_osr_loop_headers(vm.protos[pid])
+                    if !hdrs.contains(pc) {
+                        d.hir_bg_queue.peak_off.insert(key)
+                        false
+                    } else { true }
+                } else { true }
+                if osr_ok {
+                    if d.policy.hir_bg && pc == 0u64 {
+                        // Disable `Shape.field_reps` specialization under Driver-managed execution because
+                        // Tier-1 Baseline / Hot JIT inline property stores do not maintain `Shape.field_reps`
+                        // (re-syncing would require O(heap_objects) scans per call).
+                        let submitted: bool = d.hir_bg_queue.submit_peak_from_vm(mut vm, pid, lay, .None, 0u32, 0u64, false)
+                        if submitted {
+                            if d.threaded {
+                                let _ = d.hir_bg_queue.dispatch_pending_threaded(d.helpers.clone())
+                            } else {
+                                let _ = d.hir_bg_queue.run_pending_sync(d.helpers.clone())
+                            }
+                        }
+                        d.poll_hir_bg(vm, pid)
+                        unit_changed = true
+                    } else {
+                        let t0: u64 = std.perf.now_ns()
+                        let pcfg: PeakOptConfig = PeakOptConfig {
+                            enable_field_reps: false,
+                            ..PeakOptConfig {}
+                        }
+                        let copts: PeakCompileOptions = PeakCompileOptions {
+                            osr_pc: pc,
+                            budgeted: false,
+                            publish_code: true,
+                            ..PeakCompileOptions {}
+                        }
+                        let comp: Result<PeakCompiledUnit, bloodjs.JsError> = try compile_hir_peak(mut vm, pid, lay, pcfg, copts)
+                        let elapsed: u64 = std.perf.now_ns() - t0
+                        match comp {
+                            .Ok(pu) => {
+                                if pu.code is .Some(jc) {
+                                    let inst_ep: CompileEpoch = capture_compile_epoch(vm, pid)
+                                    let sidx: u32 = d.alloc_hir_stats_slot()
+                                    d.hir_fast_compiles += 1u64
+                                    d.hir_fast_compile_ns += elapsed
+                                    d.hir_bg_queue.stats.peak_sync_compiles += 1u64
+                                    d.hir_bg_queue.stats.peak_installed += 1u64
+                                    d.hir_bg_queue.stats.peak_pea_eliminated_allocs += pu.opt.pea_eliminated_allocs.to_u64()
+                                    d.hir_bg_queue.stats.peak_pea_sunk_mats += pu.opt.pea_sunk_materializations.to_u64()
+                                    d.hir_bg_queue.stats.peak_poly_inlined += pu.opt.inline_stats.poly_sites_inlined.to_u64()
+                                    d.hir_bg_queue.stats.peak_ctor_inlined += pu.opt.inline_stats.ctor_sites_inlined.to_u64()
+                                    d.hir_bg_queue.stats.peak_method_inlined += pu.opt.inline_stats.method_sites_inlined.to_u64()
+                                    if d.hir_fast_units.remove(key) is .Some(old) {
+                                        let oc: JitCode = old.code
+                                        oc.release()
+                                    }
+                                    have_unit = true
+                                    code_addr = jc.addr
+                                    u_is_peak = true
+                                    u_has_asks = pu.has_asks
+                                    u_pea_max_bytes = pu.opt.pea_max_virtual_bytes
+                                    u_stats_idx = sidx
+                                    d.hir_fast_units.insert(key, InstalledHirUnit {
+                                        pid,
+                                        generation: inst_ep.generation,
+                                        epoch: inst_ep,
+                                        code: jc,
+                                        deopt: move pu.deopt,
+                                        ir_ins_count: pu.guard_count,
+                                        compile_ns: elapsed,
+                                        is_peak: true,
+                                        has_asks: pu.has_asks,
+                                        osr_pc: pc,
+                                        field_deps: move pu.opt.field_deps,
+                                        proto_method_deps: move pu.opt.proto_method_deps,
+                                        has_proto_dep: pu.opt.has_proto_dep,
+                                        proto_epoch_dep: pu.opt.proto_epoch,
+                                        pea_max_virtual_bytes: pu.opt.pea_max_virtual_bytes,
+                                        pea_eliminated_allocs: pu.opt.pea_eliminated_allocs,
+                                        pea_sunk_materializations: pu.opt.pea_sunk_materializations,
+                                        poly_sites_inlined: pu.opt.inline_stats.poly_sites_inlined,
+                                        ctor_sites_inlined: pu.opt.inline_stats.ctor_sites_inlined,
+                                        method_sites_inlined: pu.opt.inline_stats.method_sites_inlined,
+                                        last_baseline_enters: d.baseline_enters,
+                                        last_hot_enters: d.enters,
+                                        stats_idx: sidx,
+                                    })
+                                } else {
+                                    d.hir_bg_queue.peak_off.insert(key)
+                                }
+                            },
+                            .Err(_) => {
+                                d.hir_bg_queue.peak_off.insert(key)
+                            },
+                        }
+                    }
+                }
+            } else {
+                d.hir_bg_queue.peak_off.insert(key)
+            }
+        }
+
+        if unit_changed {
+            if d.hir_fast_units.get_view(key) is .Some(u) {
+                have_unit = true
+                code_addr = u.code.addr
+                u_is_peak = u.is_peak
+                u_has_asks = u.has_asks
+                u_pea_max_bytes = u.pea_max_virtual_bytes
+                u_stats_idx = u.stats_idx
+            }
+        }
+
+        // Path B: Compile fast Tier-1.5 Maglev SSA if not yet installed, not declined, and no async Peak is in flight.
+        if !have_unit && !fast_disabled && want_fast {
+            let peak_inflight: bool = d.policy.hir_bg && d.hir_bg_queue.has_inflight_tier(pid, cur_ep.generation, true)
+            if !peak_inflight && should_admit_fast(vm.protos[pid], entries, backedges) {
+                let osr_ok: bool = if pc > 0u64 {
+                    let hdrs: Vec<u64> = find_osr_loop_headers(vm.protos[pid])
+                    if !hdrs.contains(pc) {
+                        d.hir_fast_off.insert(key)
+                        false
+                    } else { true }
+                } else { true }
+                if osr_ok {
+                    if d.policy.hir_bg && pc == 0u64 {
+                        let submitted: bool = d.hir_bg_queue.submit_from_vm(vm, pid, lay)
+                        if submitted {
+                            if d.threaded {
+                                let _ = d.hir_bg_queue.dispatch_pending_threaded(d.helpers.clone())
+                            } else {
+                                let _ = d.hir_bg_queue.run_pending_sync(d.helpers.clone())
+                            }
+                        }
+                        d.poll_hir_bg(vm, pid)
+                        if d.hir_fast_units.get_view(key) is .Some(u) {
+                            have_unit = true
+                            code_addr = u.code.addr
+                            u_is_peak = u.is_peak
+                            u_has_asks = u.has_asks
+                            u_pea_max_bytes = u.pea_max_virtual_bytes
+                            u_stats_idx = u.stats_idx
+                        }
+                    } else {
+                        let cfg: FastCompileConfig = FastCompileConfig {
+                            osr_pc: pc,
+                            budgeted: false,
+                            publish_code: true,
+                            ..FastCompileConfig {}
+                        }
+                        let fb: HirFeedbackView = hir_feedback_from_vm_full(vm, pid)
+                        let comp: Result<FastCompiledUnit, bloodjs.JsError> = try compile_hir_fast(vm, pid, lay, fb, cfg)
+                        match comp {
+                            .Ok(fu) => {
+                                if fu.code is .Some(jc) {
+                                    let sidx: u32 = d.alloc_hir_stats_slot()
+                                    d.hir_fast_compiles += 1u64
+                                    d.hir_fast_compile_ns += fu.stats.total_ns
+                                    have_unit = true
+                                    code_addr = jc.addr
+                                    u_is_peak = false
+                                    u_has_asks = fu.has_asks
+                                    u_pea_max_bytes = 0u64
+                                    u_stats_idx = sidx
+                                    d.hir_fast_units.insert(key, InstalledHirUnit {
+                                        pid,
+                                        generation: cur_ep.generation,
+                                        epoch: cur_ep,
+                                        code: jc,
+                                        deopt: move fu.deopt,
+                                        ir_ins_count: fu.stats.deopt_sites,
+                                        compile_ns: fu.stats.total_ns,
+                                        is_peak: false,
+                                        has_asks: fu.has_asks,
+                                        osr_pc: pc,
+                                        last_baseline_enters: d.baseline_enters,
+                                        last_hot_enters: d.enters,
+                                        stats_idx: sidx,
+                                    })
+                                } else {
+                                    d.hir_fast_off.insert(key)
+                                }
+                            },
+                            .Err(_) => {
+                                d.hir_fast_off.insert(key)
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !have_unit { return .None }
     if u_has_asks && d.fiber_active { return .None }
 
     let raw_this: u64 = vm.frames[vm.frames.len() - 1u64].this_val
@@ -439,27 +668,14 @@ fn Driver.try_run_hir_fast(
     }
 
     let regs_addr: u64 = JitMem.addr_of(mut vm.regs.items.slice_mut(base, base + 1u64))
+    let regs_base: u64 = regs_addr - base * 8u64
     d.words[0] = 0u64
     d.words[1] = bloodjs.VAL_UNDEFINED
     d.words[(ST_REGS / 8i64).to_u64()] = regs_addr
     d.words[ST_THIS] = this_val
     d.words[(ST_CUR_CID / 8i64).to_u64()] = bloodjs.TAG_FN | cid.to_u64()
-    d.words[(ST_OBJS / 8i64).to_u64()] = objs_at(mut vm.objects, 0u64)
-    d.words[(ST_ARRAYS / 8i64).to_u64()] = arrs_at(mut vm.arrays, 0u64)
-    d.words[(ST_CLOSURES / 8i64).to_u64()] = clos_at(mut vm.closures, 0u64)
-    d.words[ST_CLOSURES_N] = vm.closures.len()
-    d.words[(ST_CELLS / 8i64).to_u64()] = if vm.cells.is_empty() {
-        0u64
-    } else {
-        JitMem.addr_of(mut vm.cells.items.slice_mut(0u64, 1u64))
-    }
-    d.words[ST_GLOBALS] = if vm.globals.is_empty() {
-        0u64
-    } else {
-        JitMem.addr_const_u64(vm.globals.values_view())
-    }
     d.words[ST_DIRTY_LEN.to_u64() / 8u64] = 0u64
-    hir_sync_vm_state_ptrs(mut vm, mut d.words)
+    d.sync_hir_entry_ptrs(mut vm, lay, regs_base)
     d.words[(ST_STEPS / 8i64).to_u64()] = vm.steps_used
     d.words[(ST_BUDGET / 8i64).to_u64()] = std.i64.MAX.to_u64()
     d.words[(ST_FAIL / 8i64).to_u64()] = 0u64
@@ -469,6 +685,7 @@ fn Driver.try_run_hir_fast(
         defer {
             d.fiber_active = false
             d.words[ST_FIBER_LIMIT] = 0u64
+            d.hir_bg_queue.ptr_cache.valid = false
         }
         let more: u64 = JitMem.go(code_addr, mut d.words, PEA_ASK_AREA, 0u64)
         if more == FIBER_OOM || more == FIBER_BUSY {
@@ -490,12 +707,29 @@ fn Driver.try_run_hir_fast(
     if u_is_peak { d.hir_bg_queue.stats.peak_enters += 1u64 }
     let exit_code: u64 = d.words[0]
     if exit_code == 0u64 {
+        if u_stats_idx != std.u32.MAX && u_stats_idx.to_u64() < d.hir_bg_queue.unit_stats.len() {
+            let si: u64 = u_stats_idx.to_u64()
+            d.hir_bg_queue.unit_stats[si].enters += 1u32
+            d.hir_bg_queue.unit_stats[si].consec_deopts = 0u32
+        }
         return .Some(.Some(d.words[1]))
     }
 
     // Side-table deopt: reconstruct 1..N frames + materialize any live PEA virtual objects onto live vm.frames/vm.regs.
     d.hir_fast_deopts += 1u64
     if u_is_peak { d.hir_bg_queue.stats.peak_deopts += 1u64 }
+    let u_enters: u32 = 1u32
+    let u_deopts: u32 = 1u32
+    let u_consec: u32 = 1u32
+    if u_stats_idx != std.u32.MAX && u_stats_idx.to_u64() < d.hir_bg_queue.unit_stats.len() {
+        let si: u64 = u_stats_idx.to_u64()
+        d.hir_bg_queue.unit_stats[si].enters += 1u32
+        d.hir_bg_queue.unit_stats[si].deopts += 1u32
+        d.hir_bg_queue.unit_stats[si].consec_deopts += 1u32
+        u_enters = d.hir_bg_queue.unit_stats[si].enters
+        u_deopts = d.hir_bg_queue.unit_stats[si].deopts
+        u_consec = d.hir_bg_queue.unit_stats[si].consec_deopts
+    }
     let did: u32 = (exit_code - 1u64).to_u32()
     let out_view: [u64] = d.words.view_of()[ST_OUT..ST_OUT_END]
     let rec: ReconstructedDeopt = if d.hir_fast_units.get_view(key) is .Some(u) {
@@ -509,25 +743,36 @@ fn Driver.try_run_hir_fast(
     let top_fi: u64 = vm.frames.len() - 1u64
     materialize_hir_deopt_live(mut vm, top_fi, base, rec)?
 
-    // If a Tier-1.5 Maglev unit hits an unsupported/alloc/callee stub, retire it to `hir_fast_off`
-    // so Tier-1 Baseline handles calls until Peak HIR + Stadler PEA promotes!
-    // If a standalone Peak unit hits `DEOPT_REASON_UNSUPPORTED` (e.g. a standalone constructor
-    // performing dynamic add-property transitions without a caller), retire it to `peak_off`
-    // so it never thrashes (callers still inline it!).
-    if !u_is_peak && (deopt_reason == DEOPT_REASON_UNSUPPORTED
+    // Bounded deopt-backoff retirement so neither Tier-1.5 Maglev nor Tier-2 Peak HIR ever thrashes:
+    // - Maglev retires on unsupported/alloc/callee stubs, >= 2 consecutive deopts with zero normal returns,
+    //   high deopt ratio (`deopts >= 3 && deopts * 3 >= enters`), or >= 4 total deopts (Baseline handles
+    //   calls cleanly until Peak HIR promotes).
+    // - Peak HIR retires on unsupported stubs, >= 4 consecutive deopts without a normal return,
+    //   high deopt ratio (`deopts >= 4 && deopts * 4 >= enters`), or >= 16 total deopts (also marking
+    //   `hir_fast_off` so it hands off cleanly to Baseline/legacy Tier-2 instead of downgrading to Maglev).
+    let retire_fast: bool = !u_is_peak && (deopt_reason == DEOPT_REASON_UNSUPPORTED
         || deopt_reason == DEOPT_REASON_ALLOC
-        || deopt_reason == DEOPT_REASON_CALLEE) {
+        || deopt_reason == DEOPT_REASON_CALLEE
+        || (u_consec >= 2u32 && u_consec == u_enters)
+        || (u_deopts >= 3u32 && u_deopts * 3u32 >= u_enters)
+        || u_deopts >= 4u32)
+    let retire_peak: bool = u_is_peak && (deopt_reason == DEOPT_REASON_UNSUPPORTED
+        || u_consec >= 4u32
+        || (u_deopts >= 4u32 && u_deopts * 4u32 >= u_enters)
+        || u_deopts >= 16u32)
+    if retire_fast {
         if d.hir_fast_units.remove(key) is .Some(old) {
             let oc: JitCode = old.code
             oc.release()
         }
         d.hir_fast_off.insert(key)
-    } else if u_is_peak && deopt_reason == DEOPT_REASON_UNSUPPORTED {
+    } else if retire_peak {
         if d.hir_fast_units.remove(key) is .Some(old) {
             let oc: JitCode = old.code
             oc.release()
         }
         d.hir_bg_queue.peak_off.insert(key)
+        d.hir_fast_off.insert(key)
     }
 
     // Seamlessly continue the deopted top frame in Tier-1 Baseline (bounded slice) if eligible.
