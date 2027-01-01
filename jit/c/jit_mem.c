@@ -2005,6 +2005,12 @@ static inline int bjs_key_needs_vm(const uint64_t *st, uint64_t kid, uint8_t fla
     return !meta || kid >= st[BJS_ST_STR_U16_N] || !meta[kid].alive || (meta[kid].flags & flags);
 }
 
+// Interning classifies internal names (including symbol spellings) and
+// __proto__ even when the optional string and first-codepoint caches are cold.
+static inline int bjs_key_safe_for_marked_read(const uint64_t *st, uint64_t kid) {
+    return !bjs_key_needs_vm(st, kid, BJS_STR_FLAG_MARKED_NAME | BJS_STR_FLAG_ASSIGN_SLOW);
+}
+
 // has = 0 reads a value, 1 checks the prototype chain, 2 checks only own properties.
 uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, uint64_t has) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
@@ -2032,7 +2038,8 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
         uint32_t sid = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
         if (sid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
         uintptr_t sh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)sid * st[BJS_ST_LAY_SH_SIZE]);
-        if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return BJS_VAL_TDZ;
+        if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0 &&
+            !is_sym && !bjs_key_safe_for_marked_read(st, kid)) return BJS_VAL_TDZ;
         if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0) return BJS_VAL_TDZ;
         uint64_t slot = bjs_cached_slot(st, sh, sid, kid);
         if (slot == UINT64_MAX) return BJS_VAL_TDZ;
@@ -2086,7 +2093,10 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
     uint32_t sid = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
     if (sid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
     uintptr_t sh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)sid * st[BJS_ST_LAY_SH_SIZE]);
-    if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return BJS_VAL_TDZ;
+    if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) {
+        if (kind == 2 || *(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0) return BJS_VAL_TDZ;
+        if (!is_sym && !bjs_key_safe_for_marked_read(st, kid)) return BJS_VAL_TDZ;
+    }
     uint64_t slot = bjs_cached_slot(st, sh, sid, kid);
     // UINT64_MAX means that the search was inconclusive (oversized
     // shape or missing line table). Never turn that into a JS miss.
@@ -2158,7 +2168,11 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
         uint32_t psid = *(const uint32_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
         if (psid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
         uintptr_t psh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)psid * st[BJS_ST_LAY_SH_SIZE]);
-        if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return BJS_VAL_TDZ;
+        if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) {
+            if ((pkind != 0 && pkind != 3 && pkind != 4)
+                || *(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0) return BJS_VAL_TDZ;
+            if (!is_sym && !bjs_key_safe_for_marked_read(st, kid)) return BJS_VAL_TDZ;
+        }
         uint64_t pslot = bjs_cached_slot(st, psh, psid, kid);
         if (pslot == UINT64_MAX) return BJS_VAL_TDZ;
         if (pslot < UINT64_MAX - 1) {
@@ -3664,6 +3678,7 @@ uint64_t bjs_jit_method_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val)
     uint64_t ck = bjs_canon_key(st, key_val);
     if (ck == BJS_VAL_TDZ) return BJS_VAL_TDZ;
     uint64_t kid = ck & 0xFFFFFFFFULL;
+    if (bjs_key_needs_vm(st, kid, BJS_STR_FLAG_MARKED_NAME)) return BJS_VAL_TDZ;
     uintptr_t obj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)(oid * st[BJS_ST_LAY_OBJ_SIZE]);
     if (*(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_KIND]) != 0) return BJS_VAL_TDZ;
     uint32_t sid = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
@@ -3696,7 +3711,10 @@ uint64_t bjs_jit_method_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val)
     }
     if (slot == UINT64_MAX) {
         uintptr_t sh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)sid * st[BJS_ST_LAY_SH_SIZE]);
-        if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return BJS_VAL_TDZ;
+        if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) {
+            if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0
+                || !bjs_key_safe_for_marked_read(st, kid)) return BJS_VAL_TDZ;
+        }
         slot = bjs_cached_slot(st, sh, sid, kid);
         if (slot == UINT64_MAX) return BJS_VAL_TDZ;
         if (slot == UINT64_MAX - 1) {
@@ -3712,7 +3730,10 @@ uint64_t bjs_jit_method_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val)
                 uint32_t psid = *(const uint32_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
                 if (psid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
                 uintptr_t psh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)psid * st[BJS_ST_LAY_SH_SIZE]);
-                if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return BJS_VAL_TDZ;
+                if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) {
+                    if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0
+                        || !bjs_key_safe_for_marked_read(st, kid)) return BJS_VAL_TDZ;
+                }
                 slot = bjs_cached_slot(st, psh, psid, kid);
                 if (slot == UINT64_MAX) return BJS_VAL_TDZ;
                 if (slot < UINT64_MAX - 1) {
