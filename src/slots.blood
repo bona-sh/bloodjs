@@ -86,19 +86,182 @@ pub fn Vm.slot_at(vm: Vm, oi: u64, i: u64) -> u64 {
     vm.spill_values[blk.offset.to_u64() + (i - OBJ_INLINE)]
 }
 
+// ---------------------------------------------------------------------------
+// Monotonic `Shape.field_reps` semilattice updates & epoch invalidation (P4-3)
+
+@inline(always)
+@overflow(wrap)
+priv fn next_shape_rep_epoch(ep: u32) -> u32 {
+    let nxt: u32 = ep + 1u32
+    if nxt == 0u32 { 1u32 } else { nxt }
+}
+
+/// Read the current `FIELD_REP_*` recorded for `slot` on `sh` (`FIELD_REP_UNINIT` if unseen).
+@inline(always)
+pub fn Shape.field_rep(sh: Shape, slot: u64) -> u8 {
+    if slot < OBJ_INLINE { return sh.field_reps[slot] }
+    let idx: u64 = slot - OBJ_INLINE
+    if idx < sh.field_reps_spill.len() { sh.field_reps_spill[idx] } else { FIELD_REP_UNINIT }
+}
+
+@inline(never)
+priv fn widen_field_rep_spill(mut sh: Shape, idx: u64, rep: u8) -> bool {
+    let need: u64 = idx + 1u64
+    if need > sh.field_reps_spill.len() {
+        sh.field_reps_spill.resize_u8(need, FIELD_REP_UNINIT)
+    }
+    let old: u8 = sh.field_reps_spill[idx]
+    let nxt: u8 = field_rep_join(old, rep)
+    if nxt == old { return false }
+    sh.field_reps_spill[idx] = nxt
+    sh.rep_epoch = next_shape_rep_epoch(sh.rep_epoch)
+    true
+}
+
+/// Monotonically join `rep` (`FIELD_REP_*`) into `sh` at `slot`.
+/// Returns `true` iff `sh`'s representation strictly widened (and bumps `sh.rep_epoch`).
+@inline(always)
+pub fn Shape.widen_field_rep(mut sh: Shape, slot: u64, rep: u8) -> bool {
+    if rep == FIELD_REP_UNINIT { return false }
+    if slot < OBJ_INLINE {
+        let old: u8 = sh.field_reps[slot]
+        let nxt: u8 = field_rep_join(old, rep)
+        if nxt == old { return false }
+        sh.field_reps[slot] = nxt
+        sh.rep_epoch = next_shape_rep_epoch(sh.rep_epoch)
+        return true
+    }
+    widen_field_rep_spill(mut sh, slot - OBJ_INLINE, rep)
+}
+
+/// Record a written JS value `val` at `slot` of `sh`, monotonically widening `field_reps[slot]`
+/// and bumping `sh.rep_epoch` whenever the lattice point strictly rises.
+@inline(always)
+pub fn Shape.record_field_rep(mut sh: Shape, slot: u64, val: u64) -> bool {
+    sh.widen_field_rep(slot, val_field_rep(val))
+}
+
+/// Record `val` at `(shape_id, slot)` in `vm`, returning `true` iff the field rep widened.
+@inline(always)
+pub fn Vm.record_shape_field_rep(mut vm: Vm, shape_id: u32, slot: u64, val: u64) -> bool {
+    let si: u64 = shape_id.to_u64()
+    if si == 0u64 || si >= vm.shapes.len() { return false }
+    vm.shapes[si].record_field_rep(slot, val)
+}
+
+/// Read `(field_rep, rep_epoch)` for `(shape_id, slot)` (conservatively `FIELD_REP_TAGGED` if OOB).
+@inline(always)
+pub fn Vm.shape_field_rep(vm: Vm, shape_id: u32, slot: u64) -> (u8, u32) {
+    let si: u64 = shape_id.to_u64()
+    if si == 0u64 || si >= vm.shapes.len() { return (FIELD_REP_TAGGED, 0u32) }
+    (vm.shapes[si].field_rep(slot), vm.shapes[si].rep_epoch)
+}
+
+/// Atomically validate a compiled or pending `(shape_id, slot, expected_rep, expected_rep_epoch)` dependency.
+/// Returns `false` if the shape was reclaimed/unshared, `rep_epoch` moved, or `field_rep` widened.
+@inline(always)
+pub fn Vm.validate_field_rep_dep(
+    vm: Vm,
+    shape_id: u32,
+    slot: u64,
+    expected_rep: u8,
+    expected_rep_epoch: u32,
+) -> bool {
+    if shape_id == 0u32 || expected_rep_epoch == 0u32 { return false }
+    if expected_rep == FIELD_REP_UNINIT || expected_rep >= FIELD_REP_TAGGED { return false }
+    let si: u64 = shape_id.to_u64()
+    if si >= vm.shapes.len() { return false }
+    let sh: view Shape = vm.shapes[si]
+    if sh.owner != NO_PID || sh.keys.is_empty() { return false }
+    sh.rep_epoch == expected_rep_epoch && sh.field_rep(slot) == expected_rep
+}
+
+/// Synchronize `vm.shapes[shape_id].field_reps` against every live object currently holding `shape_id`.
+/// Ensures objects populated through direct literal fast-paths or restored snapshots are reflected
+/// before JIT specialization depends on `(shape_id, slot, rep, rep_epoch)`.
+pub fn Vm.sync_shape_field_reps(mut vm: Vm, shape_id: u32) -> bool {
+    let si: u64 = shape_id.to_u64()
+    if si == 0u64 || si >= vm.shapes.len() { return false }
+    let widened: bool = false
+    for oi in 0u64..vm.objects.len() {
+        let o: JsObject = vm.objects[oi]
+        if !o.alive || o.shape_id != shape_id { continue }
+        let ic: u64 = inline_count(o)
+        for k in 0u64..ic {
+            if vm.shapes[si].record_field_rep(k, o.slots[k]) { widened = true }
+        }
+        if o.spill != NO_PID {
+            let blk: SpillBlock = vm.spills[o.spill.to_u64()]
+            let more: u64 = blk.len.to_u64()
+            let base: u64 = blk.offset.to_u64()
+            for j in 0u64..more {
+                if vm.shapes[si].record_field_rep(OBJ_INLINE + j, vm.spill_values[base + j]) {
+                    widened = true
+                }
+            }
+        }
+    }
+    widened
+}
+
+@inline(always)
+priv fn record_obj_slot_rep(mut vm: Vm, oi: u64, slot: u64, v: u64) {
+    let si: u64 = vm.objects[oi].shape_id.to_u64()
+    if si != 0u64 && si < vm.shapes.len() {
+        let _ = vm.shapes[si].record_field_rep(slot, v)
+    }
+}
+
+@inline(never)
+priv fn record_pushed_spill_reps(mut vm: Vm, oi: u64, pushed_idx: u64, v: u64) {
+    let si: u64 = vm.objects[oi].shape_id.to_u64()
+    if si == 0u64 || si >= vm.shapes.len() { return }
+    for k in 0u64..OBJ_INLINE {
+        let _ = vm.shapes[si].record_field_rep(k, vm.objects[oi].slots[k])
+    }
+    let e: u32 = vm.objects[oi].spill
+    if e != NO_PID {
+        let blk: SpillBlock = vm.spills[e.to_u64()]
+        let base: u64 = blk.offset.to_u64()
+        let prev_more: u64 = if pushed_idx > OBJ_INLINE { pushed_idx - OBJ_INLINE } else { 0u64 }
+        let cap_more: u64 = std.num.min(prev_more, blk.len.to_u64())
+        for j in 0u64..cap_more {
+            let _ = vm.shapes[si].record_field_rep(OBJ_INLINE + j, vm.spill_values[base + j])
+        }
+    }
+    let _ = vm.shapes[si].record_field_rep(pushed_idx, v)
+}
+
 @inline(always)
 pub fn Vm.put_slot(mut vm: Vm, oi: u64, i: u64, v: u64) {
-    if i < OBJ_INLINE { vm.objects[oi].slots[i] = v; return }
+    if i < OBJ_INLINE {
+        vm.objects[oi].slots[i] = v
+        record_obj_slot_rep(mut vm, oi, i, v)
+        return
+    }
     let blk: SpillBlock = vm.spills[vm.objects[oi].spill.to_u64()]
     vm.spill_values[blk.offset.to_u64() + (i - OBJ_INLINE)] = v
+    record_obj_slot_rep(mut vm, oi, i, v)
 }
 
 @inline(always)
 pub fn Vm.push_slot(mut vm: Vm, oi: u64, v: u64) {
     let n: u64 = inline_count(vm.objects[oi])
-    if n == OBJ_INLINE { spill_push(mut vm, oi, v); return }
+    if n == OBJ_INLINE {
+        let idx: u64 = vm.slot_count(oi)
+        spill_push(mut vm, oi, v)
+        record_pushed_spill_reps(mut vm, oi, idx, v)
+        return
+    }
     vm.objects[oi].bits += 1u8
     vm.objects[oi].slots[n] = v
+    let si: u64 = vm.objects[oi].shape_id.to_u64()
+    if si != 0u64 && si < vm.shapes.len() {
+        for k in 0u64..n {
+            let _ = vm.shapes[si].record_field_rep(k, vm.objects[oi].slots[k])
+        }
+        let _ = vm.shapes[si].record_field_rep(n, v)
+    }
 }
 
 /// Value number `i` of object `oi` if there is one: `has_slot` and `slot_at` with one look at where it is.
@@ -121,6 +284,7 @@ pub fn Vm.try_put_slot(mut vm: Vm, oi: u64, i: u64, v: u64) -> bool {
     if i < OBJ_INLINE {
         if i >= inline_count(vm.objects[oi]) { return false }
         vm.objects[oi].slots[i] = v
+        record_obj_slot_rep(mut vm, oi, i, v)
         return true
     }
     let e: u32 = vm.objects[oi].spill
@@ -129,6 +293,7 @@ pub fn Vm.try_put_slot(mut vm: Vm, oi: u64, i: u64, v: u64) -> bool {
     let idx: u64 = i - OBJ_INLINE
     if idx >= blk.len.to_u64() { return false }
     vm.spill_values[blk.offset.to_u64() + idx] = v
+    record_obj_slot_rep(mut vm, oi, i, v)
     true
 }
 
@@ -184,9 +349,16 @@ pub fn Vm.give_slots(mut vm: Vm, oi: u64, vals: [u64]) {
         // What is left after most of a large object is gone does not keep the room of all
         if vm.spills[e].cap.to_u64() > 2u64 * more + 15u64 { drop_spill_room(mut vm, e) }
     }
-    if more == 0u64 { leave_idle_spill(mut vm, oi); return }
-    let e: u64 = spill_for(mut vm, oi, more)
-    fill_spill(mut vm, e, vals[OBJ_INLINE..n])
+    if more > 0u64 {
+        let e: u64 = spill_for(mut vm, oi, more)
+        fill_spill(mut vm, e, vals[OBJ_INLINE..n])
+    } else {
+        leave_idle_spill(mut vm, oi)
+    }
+    let si: u64 = vm.objects[oi].shape_id.to_u64()
+    if si != 0u64 && si < vm.shapes.len() {
+        for k in 0u64..n { let _ = vm.shapes[si].record_field_rep(k, vals[k]) }
+    }
 }
 
 /// Give object `d`, which has no values, all of object `s`.
@@ -202,6 +374,18 @@ priv fn copy_all_slots(mut vm: Vm, d: u64, s: u64) {
         let dst_off: u64 = vm.spills[to].offset.to_u64()
         for k in 0u64..flen { vm.spill_values[dst_off + k] = vm.spill_values[src_off + k] }
         vm.spills[to].len = flen.to_u32()
+    }
+    let si: u64 = vm.objects[d].shape_id.to_u64()
+    if si != 0u64 && si < vm.shapes.len() {
+        for k in 0u64..n { let _ = vm.shapes[si].record_field_rep(k, vm.objects[d].slots[k]) }
+        let e: u32 = vm.objects[d].spill
+        if e != NO_PID {
+            let blk: SpillBlock = vm.spills[e.to_u64()]
+            let base: u64 = blk.offset.to_u64()
+            for j in 0u64..blk.len.to_u64() {
+                let _ = vm.shapes[si].record_field_rep(OBJ_INLINE + j, vm.spill_values[base + j])
+            }
+        }
     }
     gc_redo_obj(mut vm, d)
 }
@@ -507,6 +691,11 @@ priv fn append_object(mut vm: Vm, shape_id: u32, n: u64, charged: u64, v0: u64, 
         kind: OBJ_PLAIN, bits, alive: true, mark: GC_NEW,
     })
     if custom { vm.obj_charge_delta.insert(id, charged.to_i64() - std_c.to_i64()) }
+    let si: u64 = shape_id.to_u64()
+    if si != 0u64 && si < vm.shapes.len() {
+        if n > 0u64 && v0 != VAL_UNDEFINED { let _ = vm.shapes[si].record_field_rep(0u64, v0) }
+        if n > 1u64 && v1 != VAL_UNDEFINED { let _ = vm.shapes[si].record_field_rep(1u64, v1) }
+    }
     id
 }
 
@@ -648,5 +837,14 @@ priv fn check_slots(vm: Vm) -> u64 {
         owned[i] = true
     }
     for o in owned { if !o { bad += 1u64 } }
+    for si in 0u64..vm.shapes.len() {
+        let sh: view Shape = vm.shapes[si]
+        for k in 0u64..OBJ_INLINE {
+            if sh.field_reps[k] > FIELD_REP_TAGGED { bad += 1u64 }
+        }
+        for r in sh.field_reps_spill {
+            if r > FIELD_REP_TAGGED { bad += 1u64 }
+        }
+    }
     bad
 }

@@ -1,0 +1,1463 @@
+namespace bloodjs_jit
+
+// Task P4-3: Frequency-Ranked 2–4-Way Polymorphic Inlining (Functions, Methods, Plain Constructors)
+// and Self Tail-Call Optimization (TCO).
+//
+// Features:
+// - Consumes frequency-ranked `extract_call_targets_ranked` (`CallSiteFreq`, `ReceiverFeedback`)
+//   and optional `BaselinePicTable` summaries from `jit/baseline_feedback.blood`.
+// - Supports 1-way monomorphic AND 2–4-way polymorphic inlining of:
+//   1. Regular function calls (`CallKnown`, `CallIC` for `OP_CALL`/`OP_CALL_UV1`):
+//      frequency-ranked `HIR_TEST_CALLEE_GUARD` diamond -> `CheckCallee` -> inline arm_i -> Phi merge.
+//   2. Receiver-shape polymorphic methods (`CallIC` for `OP_CALL_METHOD`):
+//      frequency-ranked `HIR_TEST_SHAPE_PROTO_GUARD` (prototype method) or `HIR_TEST_SHAPE_GUARD`
+//      (own method) -> `CheckShapeSet(recv, [S_i])` -> receiver-shape-specialized inline arm_i -> Phi merge.
+//   3. Plain constructors (`ConstructKnown`, `CallIC` for `OP_NEW_CALL`):
+//      guarded constructor dispatch with field-init `AllocateObject(final_shape, proto, fields)`
+//      or full plain constructor body inlining (`is_ctor = true` in chained `FrameState`).
+// - Cold fallback branch on unseen 5th shape/callee (deopt to exact call PC OR generic `CallIC`).
+// - Arbitrary-depth `FrameState` chaining (`max_depth = 4`) for bit-exact VM deopt reconstruction.
+// - Self tail-call optimization (TCO): converts direct self tail-calls in return position into
+//   parameter Phi updates + loop backedge jump with `StepCheck` budget charging.
+
+// Dispatch predicate sub-kinds encoded in `StrictEq.aux` (verified as `Bool` by `HirFunc.verify()`).
+pub const HIR_STRICT_EQ_NORMAL: u32 = 0u32
+pub const HIR_TEST_SHAPE_GUARD: u32 = 1u32        // is_obj(a) && obj(a).shape_id == imm
+pub const HIR_TEST_SHAPE_PROTO_GUARD: u32 = 2u32  // is_obj(a) && obj(a).shape_id == imm && obj(a).proto == as_id(b)
+pub const HIR_TEST_CALLEE_GUARD: u32 = 3u32       // is_fn(a) && !native && clo(a).proto_id == imm && clo(a).vm_ctx_id == NO_PID
+
+@derive(Copy, Eq)
+pub struct PeakInlineConfig {
+    pub max_depth: u32 = 4u32
+    pub max_poly_ways: u64 = 4u64
+    pub max_mono_ops: u64 = 96u64
+    pub max_poly_ops: u64 = 64u64
+    pub max_total_nodes: u64 = 4096u64
+    pub enable_methods: bool = true
+    pub enable_constructors: bool = true
+    pub enable_tco: bool = true
+    pub fallback_to_call_ic: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct HirProtoMethodDep {
+    pub holder_oid: u32
+    pub holder_slot: u32
+    pub expected_val: u64
+}
+
+pub struct PeakInlineStats {
+    pub mono_inlined: u32 = 0u32
+    pub poly_sites_inlined: u32 = 0u32
+    pub poly_ways_inlined: u32 = 0u32
+    pub method_sites_inlined: u32 = 0u32
+    pub ctor_sites_inlined: u32 = 0u32
+    pub tco_sites_eliminated: u32 = 0u32
+    pub total_call_crossings_eliminated: u32 = 0u32
+    pub rejected_sites: u32 = 0u32
+    pub proto_epoch_dep: u32 = 0u32
+    pub has_proto_dep: bool = false
+    pub proto_method_deps: Vec<HirProtoMethodDep> = []
+}
+
+// ---------------------------------------------------------------------------
+// Strict Soundness Eligibility Gate
+// ---------------------------------------------------------------------------
+
+/// Strict soundness filter for Peak inlining: rejects async, generator, rest params,
+/// captured params, direct eval, try/catch, upvalue writes, spreads, super/new.target,
+/// lazy uncompiled protos, and oversized bodies.
+pub fn proto_inlineable_peak(proto: bloodjs.RuntimeProto, max_ops: u64) -> bool {
+    if proto.later != 0u32 || proto.code.is_empty() || proto.code.len() > max_ops { return false }
+    if proto.is_async || proto.gen != bloodjs.GEN_NONE || proto.has_rest { return false }
+    if !proto.captured_params.is_empty() || !proto.evals.is_empty() { return false }
+    for ins in proto.code {
+        let op: u8 = bloodjs.dec_op(ins)
+        if op == bloodjs.OP_TRY_PUSH || op == bloodjs.OP_TRY_POP
+            || op == bloodjs.OP_YIELD || op == bloodjs.OP_AWAIT
+            || op == bloodjs.OP_SUPER_CALL || op == bloodjs.OP_NEW_TARGET
+            || op == bloodjs.OP_SET_UPVAL
+            || op == bloodjs.OP_CALL_SPREAD || op == bloodjs.OP_CALL_METHOD_SPREAD
+            || op == bloodjs.OP_NEW_SPREAD {
+            return false
+        }
+    }
+    true
+}
+
+priv fn proto_tco_eligible(proto: bloodjs.RuntimeProto) -> bool {
+    if proto.later != 0u32 || proto.code.is_empty() { return false }
+    if proto.is_async || proto.gen != bloodjs.GEN_NONE || proto.has_rest { return false }
+    if !proto.captured_params.is_empty() || !proto.evals.is_empty() { return false }
+    for ins in proto.code {
+        let op: u8 = bloodjs.dec_op(ins)
+        if op == bloodjs.OP_TRY_PUSH || op == bloodjs.OP_TRY_POP
+            || op == bloodjs.OP_YIELD || op == bloodjs.OP_AWAIT
+            || op == bloodjs.OP_NEW_TARGET {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Self Tail-Call Optimization (TCO)
+// ---------------------------------------------------------------------------
+
+priv fn find_entry_val(f: HirFunc, op: HirOp, imm_match: i64 = -1i64) -> u32 {
+    if f.blks.is_empty() { return HIR_NONE }
+    for nid in f.blks[0].ins {
+        let n: HirNode = f.nodes[nid.to_u64()]
+        if n.op == op && (imm_match < 0i64 || n.imm == imm_match) {
+            return nid
+        }
+    }
+    HIR_NONE
+}
+
+priv fn is_self_tail_call_node(f: HirFunc, vm: bloodjs.Vm, call_id: u32) -> bool {
+    let cn: HirNode = f.nodes[call_id.to_u64()]
+    if cn.op == .CallKnown {
+        return cn.imm.to_u32() == f.proto_id
+    }
+    if cn.op == .CallIC && (cn.aux == bloodjs.OP_CALL.to_u32() || cn.aux == bloodjs.OP_CALL_UV1.to_u32()) {
+        // Check feedback for monomorphic self target.
+        let csum: CallSiteSummary = extract_call_targets_ranked(vm, f.proto_id.to_u64(), cn.bc_pc.to_u64())
+        if !csum.megamorphic && csum.targets.len() == 1u64 {
+            let t: bloodjs.CallSiteFreq = csum.targets[0]
+            if !t.is_builtin && t.target_pid == f.proto_id { return true }
+        }
+    }
+    false
+}
+
+/// Convert direct self tail-calls in return position into parameter Phi updates + loop backedge jump,
+/// emitting a `CheckCallee` (and exact closure check when upvals exist) plus `StepCheck` on every
+/// backedge so runtime callee mutations and step budgets remain 100% sound.
+pub fn optimize_self_tail_calls(mut f: HirFunc, vm: bloodjs.Vm) -> u32 {
+    if f.blks.len() < 2u64 || f.proto_id.to_u64() >= vm.protos.len() { return 0u32 }
+    let proto: view bloodjs.RuntimeProto = vm.protos[f.proto_id.to_u64()]
+    if !proto_tco_eligible(proto) { return 0u32 }
+    // Ensure entry block 0 has exactly one Jump successor `first_blk`.
+    if f.blks[0].term == HIR_NONE || f.nodes[f.blks[0].term.to_u64()].op != .Jump || f.blks[0].succs.len() != 1u64 {
+        return 0u32
+    }
+    let first_blk: u32 = f.blks[0].succs[0]
+    let undef_val: u32 = find_entry_val(f, .ConstTagged, bloodjs.VAL_UNDEFINED.to_i64())
+    let this_val: u32 = find_entry_val(f, .This)
+    let closure_val: u32 = find_entry_val(f, .Closure)
+    if undef_val == HIR_NONE || this_val == HIR_NONE || closure_val == HIR_NONE { return 0u32 }
+
+    let param_count: u64 = f.param_count.to_u64()
+    let param_nodes: Vec<u32> = std.Vec.filled(param_count, HIR_NONE)
+    for pi in 0u64..param_count {
+        param_nodes[pi] = find_entry_val(f, .Param, pi.to_i64())
+        if param_nodes[pi] == HIR_NONE { return 0u32 }
+    }
+
+    // Discover all eligible self tail-call blocks.
+    let (rpo, _) = f.compute_rpo()
+    let tail_blks: Vec<u32> = []
+    let tail_call_ids: Vec<u32> = []
+    let tail_call_idxs: Vec<u64> = []
+
+    for bi in rpo {
+        if bi == 0u32 { continue }
+        let b: view HirBlock = f.blks[bi.to_u64()]
+        if b.term == HIR_NONE { continue }
+        let tn: HirNode = f.nodes[b.term.to_u64()]
+        if tn.op != .Return || tn.a == HIR_NONE { continue }
+        let rv: u32 = tn.a
+        let rn: HirNode = f.nodes[rv.to_u64()]
+        if rn.blk != bi || !is_self_tail_call_node(f, vm, rv) { continue }
+        // Confirm `rv` is in `b.ins` with ZERO effectful instructions between `rv` and `Return`.
+        let found_idx: u64 = std.u64.MAX
+        let clean_tail: bool = for idx in 0u64..b.ins.len() {
+            let nid: u32 = b.ins[idx]
+            if nid == rv {
+                found_idx = idx
+            } else if found_idx != std.u64.MAX && hir_op_effects(f.nodes[nid.to_u64()].op) != EFF_NONE {
+                break false
+            }
+        } else { true }
+        if found_idx == std.u64.MAX || !clean_tail { continue }
+        tail_blks.push(bi)
+        tail_call_ids.push(rv)
+        tail_call_idxs.push(found_idx)
+    }
+
+    if tail_blks.is_empty() { return 0u32 }
+
+    let has_upvals: bool = !proto.upvals.is_empty()
+
+    // 1. Insert clean TCO loop header `tco_hdr` between entry block 0 and `first_blk`.
+    let tco_hdr: u32 = f.new_blk(0u32, true, 1u16)
+    f.blks[0].succs = [tco_hdr]
+    f.blks[tco_hdr.to_u64()].preds.push(0u32)
+    // Redirect edge `0 -> first_blk` to `tco_hdr -> first_blk`.
+    for pi in 0u64..f.blks[first_blk.to_u64()].preds.len() {
+        if f.blks[first_blk.to_u64()].preds[pi] == 0u32 {
+            f.blks[first_blk.to_u64()].preds[pi] = tco_hdr
+            break
+        }
+    }
+    f.blks[tco_hdr.to_u64()].succs.push(first_blk)
+    let hdr_jmp: HirNode = hir_node(.Jump, .None, .Bottom)
+    hdr_jmp.bc_pc = 0u32
+    let _ = f.emit(tco_hdr, hdr_jmp)
+
+    // 2. For each tail-call site, guard callee, emit StepCheck, and rewire `Return` -> `Jump(tco_hdr)`.
+    let backedge_blks: Vec<u32> = Vec.with_capacity(tail_blks.len())
+    let backedge_args: Vec<Vec<u32>> = Vec.with_capacity(tail_blks.len())
+    let backedge_this: Vec<u32> = Vec.with_capacity(tail_blks.len())
+
+    for ti in 0u64..tail_blks.len() {
+        let tb: u32 = tail_blks[ti]
+        let cid: u32 = tail_call_ids[ti]
+        let cidx: u64 = tail_call_idxs[ti]
+        let cn: HirNode = f.nodes[cid.to_u64()]
+
+        // Extract call arguments before modifying `tb`.
+        let cargs: Vec<u32> = Vec.with_capacity(param_count)
+        let raw_len: u64 = cn.extra_len.to_u64()
+        for pi in 0u64..param_count {
+            if pi < raw_len {
+                cargs.push(f.args[cn.extra_start.to_u64() + pi])
+            } else {
+                cargs.push(undef_val)
+            }
+        }
+        let call_this: u32 = if cn.b != HIR_NONE { cn.b } else { undef_val }
+
+        // Keep prefix instructions `[0..cidx)` (dropping the call and any pure trailing nodes).
+        let old_ins: Vec<u32> = std.mem.take(mut f.blks[tb.to_u64()].ins)
+        let new_ins: Vec<u32> = Vec.with_capacity(cidx + 3u64)
+        for k in 0u64..cidx { new_ins.push(old_ins[k]) }
+        for k in cidx..old_ins.len() {
+            f.nodes[old_ins[k].to_u64()].op = .Nop
+            f.nodes[old_ins[k].to_u64()].blk = HIR_NONE
+        }
+        f.blks[tb.to_u64()].ins = move new_ins
+        // Clear old Return terminator so we can emit guard/StepCheck/Jump cleanly.
+        let old_term: u32 = f.blks[tb.to_u64()].term
+        if old_term != HIR_NONE {
+            f.nodes[old_term.to_u64()].op = .Nop
+            f.nodes[old_term.to_u64()].blk = HIR_NONE
+        }
+        f.blks[tb.to_u64()].term = HIR_NONE
+
+        // Ensure runtime callee guard (when site was CallIC without prior CheckCallee).
+        let callee_v: u32 = cn.a
+        if f.nodes[callee_v.to_u64()].op != .CheckCallee || f.nodes[callee_v.to_u64()].imm.to_u32() != f.proto_id {
+            let chk: HirNode = hir_node(.CheckCallee, .Tagged, .Function)
+            chk.a = callee_v
+            chk.imm = f.proto_id.to_i64()
+            chk.deopt_id = cn.deopt_id
+            chk.bc_pc = cn.bc_pc
+            let _ = f.emit(tb, chk)
+        }
+
+        // If function captures upvalues, ensure the tail-called closure is the SAME closure instance!
+        let jump_src_blk: u32 = if has_upvals {
+            let eq_n: HirNode = hir_node(.StrictEq, .Bool, .Bool)
+            eq_n.a = callee_v
+            eq_n.b = closure_val
+            eq_n.aux = HIR_STRICT_EQ_NORMAL
+            eq_n.bc_pc = cn.bc_pc
+            let same_clo: u32 = f.emit(tb, eq_n)
+            let ok_blk: u32 = f.new_blk(cn.bc_pc, false, f.blks[tb.to_u64()].loop_depth)
+            let deopt_blk: u32 = f.new_blk(cn.bc_pc, false, f.blks[tb.to_u64()].loop_depth)
+            f.blks[deopt_blk.to_u64()].cold = true
+            let _ = f.emit_branch(tb, same_clo, ok_blk, deopt_blk, cn.bc_pc)
+            let _ = f.emit_deopt(deopt_blk, cn.deopt_id, DEOPT_REASON_CALLEE, cn.bc_pc)
+            ok_blk
+        } else {
+            tb
+        }
+
+        // Charge step budget on every tail-call backedge!
+        let sc: HirNode = hir_node(.StepCheck, .None, .Bottom)
+        sc.imm = 1i64
+        sc.deopt_id = cn.deopt_id
+        sc.bc_pc = cn.bc_pc
+        let _ = f.emit(jump_src_blk, sc)
+
+        // Emit backedge jump -> `tco_hdr`!
+        let _ = f.emit_jump(jump_src_blk, tco_hdr, cn.bc_pc)
+        backedge_blks.push(jump_src_blk)
+        backedge_args.push(move cargs)
+        backedge_this.push(call_this)
+    }
+
+    // 3. Emit parameter Phis and `this` Phi in `tco_hdr`, matching exact `tco_hdr.preds` order `[0, backedge_blks...]`.
+    let param_phis: Vec<u32> = Vec.with_capacity(param_count)
+    for pi in 0u64..param_count {
+        let inputs: Vec<u32> = Vec.with_capacity(1u64 + backedge_blks.len())
+        inputs.push(param_nodes[pi])
+        for k in 0u64..backedge_blks.len() {
+            inputs.push(backedge_args[k][pi])
+        }
+        let phi_id: u32 = f.emit_phi(tco_hdr, .Tagged, .Any, inputs.view_of(), 0u32)
+        param_phis.push(phi_id)
+    }
+    let this_inputs: Vec<u32> = Vec.with_capacity(1u64 + backedge_blks.len())
+    this_inputs.push(this_val)
+    for tv in backedge_this { this_inputs.push(tv) }
+    let this_phi: u32 = f.emit_phi(tco_hdr, .Tagged, .Any, this_inputs.view_of(), 0u32)
+
+    // Rewrite backedge inputs (`k >= 1`) of `tco_hdr`'s own parameter/`this` Phis so parallel
+    // parameter swaps like `gcd(b, a % b)` read the loop-carried Phis rather than entry `Param(j)`!
+    for phi_id in param_phis {
+        let pn: HirNode = f.nodes[phi_id.to_u64()]
+        let start: u64 = pn.extra_start.to_u64()
+        let end: u64 = start + pn.extra_len.to_u64()
+        for k in (start + 1u64)..end {
+            let ov: u32 = f.args[k]
+            if ov == this_val {
+                f.args[k] = this_phi
+            } else {
+                for pj in 0u64..param_count {
+                    if ov == param_nodes[pj] { f.args[k] = param_phis[pj]; break }
+                }
+            }
+        }
+    }
+    let tpn: HirNode = f.nodes[this_phi.to_u64()]
+    for k in (tpn.extra_start.to_u64() + 1u64)..(tpn.extra_start.to_u64() + tpn.extra_len.to_u64()) {
+        let ov: u32 = f.args[k]
+        if ov == this_val {
+            f.args[k] = this_phi
+        } else {
+            for pj in 0u64..param_count {
+                if ov == param_nodes[pj] { f.args[k] = param_phis[pj]; break }
+            }
+        }
+    }
+
+    // 4. Rewrite all non-entry uses of `Param(i)` and `This` (including DeoptTable FrameStates)
+    //    to use `param_phis[i]` and `this_phi` (skipping `tco_hdr` itself so phi input 0 stays `Param(i)`!).
+    for nid in 0u64..f.nodes.len() {
+        let n: HirNode = f.nodes[nid]
+        if n.op == .Nop || n.blk == 0u32 || n.blk == tco_hdr { continue }
+        for pi in 0u64..param_count {
+            let old_p: u32 = param_nodes[pi]
+            let new_p: u32 = param_phis[pi]
+            if f.nodes[nid].a == old_p { f.nodes[nid].a = new_p }
+            if f.nodes[nid].b == old_p { f.nodes[nid].b = new_p }
+            if f.nodes[nid].c == old_p { f.nodes[nid].c = new_p }
+        }
+        if f.nodes[nid].a == this_val { f.nodes[nid].a = this_phi }
+        if f.nodes[nid].b == this_val { f.nodes[nid].b = this_phi }
+        if f.nodes[nid].c == this_val { f.nodes[nid].c = this_phi }
+        if hir_op_extra_are_vals(n.op) {
+            let end: u64 = n.extra_start.to_u64() + n.extra_len.to_u64()
+            for k in n.extra_start.to_u64()..end {
+                let ov: u32 = f.args[k]
+                if ov == this_val {
+                    f.args[k] = this_phi
+                } else {
+                    for pi in 0u64..param_count {
+                        if ov == param_nodes[pi] { f.args[k] = param_phis[pi]; break }
+                    }
+                }
+            }
+        }
+    }
+    // Rewrite FrameStates in DeoptTable (every DeoptSite in `f` sits in blocks dominated by `tco_hdr`).
+    for fi in 0u64..f.deopt.frame_states.len() {
+        if f.deopt.frame_states[fi].this_loc is .HirVal { val, .. } {
+            if val == this_val {
+                f.deopt.frame_states[fi].this_loc = .HirVal { val: this_phi, rep: DEOPT_REP_TAGGED }
+            }
+        }
+    }
+    for k in 0u64..f.deopt.fs_values.len() {
+        if f.deopt.fs_values[k].loc is .HirVal { val, .. } {
+            if val == this_val {
+                f.deopt.fs_values[k].loc = .HirVal { val: this_phi, rep: DEOPT_REP_TAGGED }
+            } else {
+                for pi in 0u64..param_count {
+                    if val == param_nodes[pi] {
+                        f.deopt.fs_values[k].loc = .HirVal { val: param_phis[pi], rep: DEOPT_REP_TAGGED }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    for k in 0u64..f.deopt.vo_fields.len() {
+        if f.deopt.vo_fields[k] is .HirVal { val, .. } {
+            if val == this_val {
+                f.deopt.vo_fields[k] = .HirVal { val: this_phi, rep: DEOPT_REP_TAGGED }
+            } else {
+                for pi in 0u64..param_count {
+                    if val == param_nodes[pi] {
+                        f.deopt.vo_fields[k] = .HirVal { val: param_phis[pi], rep: DEOPT_REP_TAGGED }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // Increment loop depth for all blocks inside the new natural loop rooted at `tco_hdr`.
+    let nb: u64 = f.blks.len()
+    let in_loop: Vec<bool> = std.Vec.filled(nb, false)
+    in_loop[tco_hdr.to_u64()] = true
+    let lwork: Vec<u32> = []
+    for bb in backedge_blks {
+        if !in_loop[bb.to_u64()] {
+            in_loop[bb.to_u64()] = true
+            lwork.push(bb)
+        }
+    }
+    while !lwork.is_empty() {
+        let cur: u32 = lwork.pop() ?? 0u32
+        for p in f.blks[cur.to_u64()].preds {
+            if p != 0u32 && !in_loop[p.to_u64()] {
+                in_loop[p.to_u64()] = true
+                lwork.push(p)
+            }
+        }
+    }
+    for bi in 0u64..nb {
+        if in_loop[bi] && bi != tco_hdr.to_u64() {
+            f.blks[bi].loop_depth += 1u16
+        }
+    }
+
+    let _ = prune_trivial_phis(mut f)
+    tail_blks.len().to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Method & Constructor Target Resolution Helpers
+// ---------------------------------------------------------------------------
+
+const ARM_KIND_CALL: u8 = 0u8
+const ARM_KIND_METHOD_OWN: u8 = 1u8
+const ARM_KIND_METHOD_PROTO: u8 = 2u8
+const ARM_KIND_CTOR: u8 = 3u8
+
+@derive(Copy, Eq)
+priv struct PolyTargetArm {
+    kind: u8
+    target_pid: u32
+    recv_shape: u32 = bloodjs.IC_INVALID_SHAPE
+    recv_proto: u32 = bloodjs.NO_PID
+    holder_oid: u32 = bloodjs.NO_PID
+    holder_slot: u32 = 0u32
+    own_slot: u32 = 0u32
+    clo_val: u64 = bloodjs.VAL_UNDEFINED
+    ctor_proto_oid: u32 = bloodjs.NO_PID
+    hits: u32 = 0u32
+}
+
+/// Resolve `(kind, own_slot, recv_proto, clo_val)` for calling method `key_id` on receiver shape `recv_shape`
+/// expecting JS target `target_pid`. Returns `.None` if ambiguous, accessor-backed, or unresolvable.
+priv fn resolve_method_arm(
+    vm: bloodjs.Vm,
+    recv_shape: u32,
+    key_id: u32,
+    target_pid: u32,
+    hits: u32,
+) -> Option<PolyTargetArm> {
+    if !vm.feedback_shape_is_live(recv_shape) || !vm.feedback_proto_is_live(target_pid) { return .None }
+    let sh: view bloodjs.Shape = vm.shapes[recv_shape.to_u64()]
+    if sh.has_acc { return .None }
+
+    // Case 1: Own property slot directly on `recv_shape`.
+    if vm.shape_find_slot(recv_shape, key_id) is .Some(own_slot) {
+        return .Some(PolyTargetArm {
+            kind: ARM_KIND_METHOD_OWN,
+            target_pid,
+            recv_shape,
+            own_slot,
+            hits,
+        })
+    }
+
+    // Case 2: Inherited prototype-chain method. Scan live objects of `recv_shape` to find
+    // a matching `recv_proto` whose prototype chain resolves `key_id` to a live closure of `target_pid`.
+    let checked_protos: Vec<u32> = []
+    for oi in 0u64..vm.objects.len() {
+        let o: bloodjs.JsObject = vm.objects[oi]
+        if !o.alive || o.shape_id != recv_shape { continue }
+        if o.kind != bloodjs.OBJ_PLAIN && o.kind != bloodjs.OBJ_CLASS_PROTO { continue }
+        let rp: u32 = o.proto
+        if rp == bloodjs.NO_PID || checked_protos.contains(rp) { continue }
+        checked_protos.push(rp)
+
+        // Walk prototype chain from `rp`.
+        let cur: u32 = rp
+        let steps: u32 = 0u32
+        while cur != bloodjs.NO_PID && cur.to_u64() < vm.objects.len() && steps < 16u32 {
+            let co: bloodjs.JsObject = vm.objects[cur.to_u64()]
+            if !co.alive { break }
+            if co.kind == bloodjs.OBJ_PROXY || co.kind >= bloodjs.OBJ_HOST { break }
+            let csh: view bloodjs.Shape = vm.shapes[co.shape_id.to_u64()]
+            if csh.has_acc { break }
+            if vm.shape_find_slot(co.shape_id, key_id) is .Some(hsl) {
+                let v: u64 = vm.slot_at(cur.to_u64(), hsl.to_u64())
+                if bloodjs.is_fn(v) && !bloodjs.is_native_fn(v) {
+                    let cid: u64 = bloodjs.as_id(v).to_u64()
+                    if cid < vm.closures.len() && vm.closures[cid].alive
+                        && vm.closures[cid].proto_id == target_pid
+                        && vm.closures[cid].vm_ctx_id == bloodjs.NO_PID {
+                        return .Some(PolyTargetArm {
+                            kind: ARM_KIND_METHOD_PROTO,
+                            target_pid,
+                            recv_shape,
+                            recv_proto: rp,
+                            holder_oid: cur,
+                            holder_slot: hsl,
+                            clo_val: v,
+                            hits,
+                        })
+                    }
+                }
+                break
+            }
+            cur = co.proto
+            steps += 1u32
+        }
+    }
+    .None
+}
+
+/// Find the `.prototype` object id of a plain JS constructor with `proto_id == target_pid`,
+/// rejecting constructors with accessors/proxies or non-plain return overrides.
+priv fn resolve_ctor_proto_oid(vm: bloodjs.Vm, target_pid: u32) -> Option<u32> {
+    if !vm.feedback_proto_is_live(target_pid) { return .None }
+    let proto_key: u32 = vm.wk.prototype
+    for ci in 0u64..vm.closures.len() {
+        let clo: view bloodjs.JsClosure = vm.closures[ci]
+        if !clo.alive || clo.proto_id != target_pid || clo.vm_ctx_id != bloodjs.NO_PID { continue }
+        if clo.props_oid == bloodjs.NO_PID || clo.props_oid.to_u64() >= vm.objects.len() { continue }
+        let po: bloodjs.JsObject = vm.objects[clo.props_oid.to_u64()]
+        if !po.alive { continue }
+        if vm.shape_find_slot(po.shape_id, proto_key) is .Some(psl) {
+            let pv: u64 = vm.slot_at(clo.props_oid.to_u64(), psl.to_u64())
+            if bloodjs.is_obj(pv) {
+                let poid: u32 = bloodjs.as_id(pv)
+                if poid.to_u64() < vm.objects.len() && vm.objects[poid.to_u64()].alive {
+                    let psh: view bloodjs.Shape = vm.shapes[vm.objects[poid.to_u64()].shape_id.to_u64()]
+                    if !psh.has_acc { return .Some(poid) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Specialize `HirFeedbackView.prop_shapes` inside a method callee whose `this` is proven
+/// to have shared shape `recv_shape`, turning polymorphic `this.prop` accesses into exact
+/// `(recv_shape, slot)` loads/stores for that dispatch arm!
+priv fn specialize_this_prop_hints(
+    vm: bloodjs.Vm,
+    callee_pid: u64,
+    recv_shape: u32,
+    mut fb: HirFeedbackView,
+) {
+    if !vm.feedback_shape_is_live(recv_shape) || callee_pid >= vm.protos.len() { return }
+    let sh: view bloodjs.Shape = vm.shapes[recv_shape.to_u64()]
+    if sh.has_acc || sh.marked { return }
+    let proto: view bloodjs.RuntimeProto = vm.protos[callee_pid]
+    let max_r: u64 = proto.max_regs.to_u64()
+    if max_r == 0u64 { return }
+    // Track registers guaranteed to hold `this` within each linear basic-block stretch.
+    let is_this: Vec<bool> = std.Vec.filled(max_r, false)
+    for pc in 0u64..proto.code.len() {
+        let ins: u64 = proto.code[pc]
+        let op: u8 = bloodjs.dec_op(ins)
+        let ra: u64 = bloodjs.dec_a(ins)
+        let rb: u64 = bloodjs.dec_b(ins)
+        let imm: u64 = bloodjs.dec_imm(ins).to_u64()
+        if op == bloodjs.OP_LOAD_THIS {
+            if ra < max_r { is_this[ra] = true }
+            continue
+        }
+        if op == bloodjs.OP_MOVE {
+            if ra < max_r && rb < max_r { is_this[ra] = is_this[rb] }
+            continue
+        }
+        if op == bloodjs.OP_GET_PROP && rb < max_r && is_this[rb] {
+            if imm < proto.str_ids.len() {
+                let key_id: u32 = proto.str_ids[imm]
+                if vm.shape_find_slot(recv_shape, key_id) is .Some(sl) {
+                    let pcu: u32 = pc.to_u32()
+                    let replaced: bool = for i in 0u64..fb.prop_shapes.len() {
+                        if fb.prop_shapes[i].0 == pcu {
+                            fb.prop_shapes[i] = (pcu, recv_shape, sl)
+                            break true
+                        }
+                    } else { false }
+                    if !replaced { fb.prop_shapes.push((pcu, recv_shape, sl)) }
+                }
+            }
+            if ra < max_r { is_this[ra] = false }
+            continue
+        }
+        if op == bloodjs.OP_SET_PROP && ra < max_r && is_this[ra] {
+            if imm < proto.str_ids.len() {
+                let key_id: u32 = proto.str_ids[imm]
+                if vm.shape_find_slot(recv_shape, key_id) is .Some(sl) {
+                    let pcu: u32 = pc.to_u32()
+                    let replaced: bool = for i in 0u64..fb.prop_shapes.len() {
+                        if fb.prop_shapes[i].0 == pcu {
+                            fb.prop_shapes[i] = (pcu, recv_shape, sl)
+                            break true
+                        }
+                    } else { false }
+                    if !replaced { fb.prop_shapes.push((pcu, recv_shape, sl)) }
+                }
+            }
+            continue
+        }
+        if bloodjs.is_jump(op) {
+            for r in 0u64..max_r { is_this[r] = false }
+        } else if ra < max_r {
+            is_this[ra] = false
+        }
+    }
+}
+
+/// True iff every `Return` in `callee` returns `undefined` or a provably primitive value,
+/// guaranteeing exact JS constructor return semantics (`return this_obj`).
+priv fn ctor_returns_only_primitives(callee: HirFunc) -> bool {
+    for b in callee.blks {
+        if b.term == HIR_NONE { continue }
+        let tn: HirNode = callee.nodes[b.term.to_u64()]
+        if tn.op != .Return || tn.a == HIR_NONE { continue }
+        let rn: HirNode = callee.nodes[tn.a.to_u64()]
+        match rn.ty {
+            .Undefined | .Null | .Bool | .Int32 | .Uint32 | .Float64 | .Number | .String => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Splicing Engine: Single-Arm & 2–4-Way Polymorphic Dispatch Diamonds
+// ---------------------------------------------------------------------------
+
+priv fn poly_remap_loc(f: HirFunc, loc: DeoptLoc, node_map: [u32], vo_map: [u32]) -> DeoptLoc {
+    match loc {
+        .HirVal { val, .. } => {
+            if val == HIR_NONE || val.to_u64() >= node_map.len() { return .Undefined }
+            let mapped: u32 = node_map[val.to_u64()]
+            if mapped == HIR_NONE { return .Undefined }
+            hir_val_to_deopt_loc(f, mapped)
+        },
+        .VirtualObj { vo_id } => {
+            if vo_id.to_u64() < vo_map.len() { .VirtualObj { vo_id: vo_map[vo_id.to_u64()] } } else { .Undefined }
+        },
+        _ => loc,
+    }
+}
+
+priv fn poly_replace_ref(mut f: HirFunc, old_v: u32, new_v: u32) {
+    for i in 0u64..f.nodes.len() {
+        if f.nodes[i].a == old_v { f.nodes[i].a = new_v }
+        if f.nodes[i].b == old_v { f.nodes[i].b = new_v }
+        if f.nodes[i].c == old_v { f.nodes[i].c = new_v }
+        if hir_op_extra_are_vals(f.nodes[i].op) {
+            let end: u64 = f.nodes[i].extra_start.to_u64() + f.nodes[i].extra_len.to_u64()
+            for k in f.nodes[i].extra_start.to_u64()..end {
+                if f.args[k] == old_v { f.args[k] = new_v }
+            }
+        }
+    }
+    let new_loc: DeoptLoc = hir_val_to_deopt_loc(f, new_v)
+    for fi in 0u64..f.deopt.frame_states.len() {
+        if f.deopt.frame_states[fi].this_loc is .HirVal { val, .. } && val == old_v {
+            f.deopt.frame_states[fi].this_loc = new_loc
+        }
+        if f.deopt.frame_states[fi].closure_loc is .HirVal { val, .. } && val == old_v {
+            f.deopt.frame_states[fi].closure_loc = new_loc
+        }
+    }
+    for k in 0u64..f.deopt.fs_values.len() {
+        if f.deopt.fs_values[k].loc is .HirVal { val, .. } && val == old_v {
+            f.deopt.fs_values[k].loc = new_loc
+        }
+    }
+    for k in 0u64..f.deopt.vo_fields.len() {
+        if f.deopt.vo_fields[k] is .HirVal { val, .. } && val == old_v {
+            f.deopt.vo_fields[k] = new_loc
+        }
+    }
+}
+
+/// Splice one prepared `callee` HIR into `f` starting from `arm_entry_blk` and jumping all
+/// callee returns into `cont_blk` (appending each return value to `cont_ret_vals`).
+/// Chains all root callee `FrameState`s onto `caller_cont_fs` for exact multi-frame deopt!
+priv fn splice_arm_body(
+    mut f: HirFunc,
+    callee: HirFunc,
+    arm_entry_blk: u32,
+    cont_blk: u32,
+    caller_cont_fs: u32,
+    call_ret_reg: u8,
+    call_bc_pc: u32,
+    orig_depth: u16,
+    arm_this: u32,
+    arm_closure: u32,
+    call_args: [u32],
+    undef_val: u32,
+    is_ctor_arm: bool,
+    mut cont_ret_vals: Vec<u32>,
+) {
+    let (c_rpo, _) = callee.compute_rpo()
+    let blk_map: Vec<u32> = std.Vec.filled(callee.blks.len(), HIR_NONE)
+    for cb in c_rpo {
+        let cbb: view HirBlock = callee.blks[cb.to_u64()]
+        let nb_id: u32 = f.new_blk(cbb.bc_start, cbb.is_loop_header, orig_depth + cbb.loop_depth)
+        f.blks[nb_id.to_u64()].cold = cbb.cold || f.blks[arm_entry_blk.to_u64()].cold
+        blk_map[cb.to_u64()] = nb_id
+    }
+
+    let node_map: Vec<u32> = std.Vec.filled(callee.nodes.len(), HIR_NONE)
+    for cb in c_rpo {
+        let dst_blk: u32 = blk_map[cb.to_u64()]
+        let cbb: view HirBlock = callee.blks[cb.to_u64()]
+        for pid in cbb.phis {
+            let new_id: u32 = f.nodes.len().to_u32()
+            let cn: HirNode = callee.nodes[pid.to_u64()]
+            cn.blk = dst_blk
+            f.nodes.push(cn)
+            f.blks[dst_blk.to_u64()].phis.push(new_id)
+            node_map[pid.to_u64()] = new_id
+        }
+        for nid in cbb.ins {
+            let cn: HirNode = callee.nodes[nid.to_u64()]
+            match cn.op {
+                .Param => {
+                    let pi: u64 = cn.imm.to_u64()
+                    node_map[nid.to_u64()] = if pi < call_args.len() { call_args[pi] } else { undef_val }
+                },
+                .This => {
+                    node_map[nid.to_u64()] = arm_this
+                },
+                .Closure => {
+                    node_map[nid.to_u64()] = arm_closure
+                },
+                .Nop => {},
+                _ => {
+                    let new_id: u32 = f.nodes.len().to_u32()
+                    cn.blk = dst_blk
+                    f.nodes.push(cn)
+                    f.blks[dst_blk.to_u64()].ins.push(new_id)
+                    node_map[nid.to_u64()] = new_id
+                },
+            }
+        }
+        if cbb.term != HIR_NONE {
+            let tn: HirNode = callee.nodes[cbb.term.to_u64()]
+            if tn.op != .Return {
+                let new_id: u32 = f.nodes.len().to_u32()
+                tn.blk = dst_blk
+                f.nodes.push(tn)
+                f.blks[dst_blk.to_u64()].term = new_id
+                node_map[cbb.term.to_u64()] = new_id
+            }
+        }
+    }
+
+    // Clone callee VirtualObjects, FrameStates (chained onto `caller_cont_fs`), and DeoptSites.
+    let vo_map: Vec<u32> = Vec.with_capacity(callee.deopt.virtual_objs.len())
+    for vi in 0u64..callee.deopt.virtual_objs.len() {
+        let vo: VirtualObjDesc = callee.deopt.virtual_objs[vi]
+        let fields: Vec<DeoptLoc> = Vec.with_capacity(vo.fields_len.to_u64())
+        let end: u64 = vo.fields_start.to_u64() + vo.fields_len.to_u64()
+        for k in vo.fields_start.to_u64()..end {
+            fields.push(poly_remap_loc(f, callee.deopt.vo_fields[k], node_map.view_of(), vo_map.view_of()))
+        }
+        vo_map.push(f.deopt.add_virtual_obj(vo.kind, vo.shape_id, vo.proto_oid, fields.view_of()))
+    }
+
+    let fs_map: Vec<u32> = std.Vec.filled(callee.deopt.frame_states.len(), FRAME_STATE_NONE)
+    for fi in 0u64..callee.deopt.frame_states.len() {
+        let cfs: FrameState = callee.deopt.frame_states[fi]
+        let slots: Vec<FrameSlot> = Vec.with_capacity(cfs.values_len.to_u64())
+        let end: u64 = cfs.values_start.to_u64() + cfs.values_len.to_u64()
+        for k in cfs.values_start.to_u64()..end {
+            let sl: FrameSlot = callee.deopt.fs_values[k]
+            slots.push(FrameSlot { reg: sl.reg, loc: poly_remap_loc(f, sl.loc, node_map.view_of(), vo_map.view_of()) })
+        }
+        let this_l: DeoptLoc = poly_remap_loc(f, cfs.this_loc, node_map.view_of(), vo_map.view_of())
+        let clo_l: DeoptLoc = poly_remap_loc(f, cfs.closure_loc, node_map.view_of(), vo_map.view_of())
+        let is_root: bool = cfs.parent == FRAME_STATE_NONE
+        let new_fs: u32 = f.deopt.add_frame_state(
+            if is_root { caller_cont_fs } else { FRAME_STATE_NONE },
+            cfs.proto_id,
+            cfs.pc,
+            if is_root { call_ret_reg } else { cfs.ret_reg },
+            if is_root { is_ctor_arm } else { cfs.is_ctor },
+            if is_root && is_ctor_arm { cfs.flags | FS_FLAG_CTOR } else { cfs.flags },
+            cfs.num_regs,
+            this_l,
+            clo_l,
+            slots.view_of(),
+        )
+        fs_map[fi] = new_fs
+    }
+    for fi in 0u64..callee.deopt.frame_states.len() {
+        let orig_p: u32 = callee.deopt.frame_states[fi].parent
+        if orig_p != FRAME_STATE_NONE {
+            f.deopt.frame_states[fs_map[fi].to_u64()].parent = fs_map[orig_p.to_u64()]
+        }
+    }
+
+    let site_map: Vec<u32> = Vec.with_capacity(callee.deopt.sites.len())
+    for cs in callee.deopt.sites {
+        site_map.push(f.deopt.add_site(fs_map[cs.frame_state.to_u64()], cs.reason, cs.bytecode_pc, cs.safepoint_id))
+    }
+
+    // Wire internal CFG edges & remap all node operands, args, and DeoptSites.
+    for cb in c_rpo {
+        let dst_blk: u32 = blk_map[cb.to_u64()]
+        let cbb: view HirBlock = callee.blks[cb.to_u64()]
+        // Preserve exact callee predecessor order on `dst_blk` so remapped Phi inputs stay 1-to-1 aligned!
+        for cp in cbb.preds {
+            let dp: u32 = blk_map[cp.to_u64()]
+            if dp != HIR_NONE { f.blks[dst_blk.to_u64()].preds.push(dp) }
+        }
+        if cbb.term != HIR_NONE && callee.nodes[cbb.term.to_u64()].op == .Return {
+            let rtn: HirNode = callee.nodes[cbb.term.to_u64()]
+            let rv: u32 = if is_ctor_arm {
+                arm_this
+            } else if rtn.a != HIR_NONE {
+                node_map[rtn.a.to_u64()]
+            } else {
+                undef_val
+            }
+            cont_ret_vals.push(rv)
+            let _ = f.emit_jump(dst_blk, cont_blk, rtn.bc_pc)
+        } else {
+            for s in cbb.succs {
+                let ds: u32 = blk_map[s.to_u64()]
+                if ds != HIR_NONE { f.blks[dst_blk.to_u64()].succs.push(ds) }
+            }
+        }
+
+        let all_ids: Vec<u32> = Vec.with_capacity(cbb.phis.len() + cbb.ins.len() + 1u64)
+        for pid in cbb.phis { all_ids.push(pid) }
+        for nid in cbb.ins { all_ids.push(nid) }
+        if cbb.term != HIR_NONE && callee.nodes[cbb.term.to_u64()].op != .Return {
+            all_ids.push(cbb.term)
+        }
+        for orig_id in all_ids {
+            let cn: HirNode = callee.nodes[orig_id.to_u64()]
+            if cn.op is .Param | .This | .Closure | .Nop { continue }
+            let new_id: u32 = node_map[orig_id.to_u64()]
+            let nu: u64 = new_id.to_u64()
+            if cn.a != HIR_NONE {
+                f.nodes[nu].a = node_map[cn.a.to_u64()]
+            } else if cn.op == .LoadUpval {
+                f.nodes[nu].a = arm_closure
+            }
+            if cn.b != HIR_NONE { f.nodes[nu].b = node_map[cn.b.to_u64()] }
+            if cn.c != HIR_NONE { f.nodes[nu].c = node_map[cn.c.to_u64()] }
+            if cn.op == .VirtualObject && cn.imm.to_u64() < vo_map.len() {
+                f.nodes[nu].imm = vo_map[cn.imm.to_u64()].to_i64()
+            }
+            if cn.deopt_id != DEOPT_NONE {
+                f.nodes[nu].deopt_id = site_map[cn.deopt_id.to_u64()]
+            }
+            if cn.extra_len > 0u16 {
+                let start: u64 = cn.extra_start.to_u64()
+                let end: u64 = start + cn.extra_len.to_u64()
+                let new_extra: Vec<u32> = Vec.with_capacity(cn.extra_len.to_u64())
+                if cn.op == .Phi {
+                    for k in 0u64..cbb.preds.len() {
+                        if blk_map[cbb.preds[k].to_u64()] != HIR_NONE {
+                            new_extra.push(node_map[callee.args[start + k].to_u64()])
+                        }
+                    }
+                } else if hir_op_extra_are_vals(cn.op) {
+                    for k in start..end { new_extra.push(node_map[callee.args[k].to_u64()]) }
+                } else {
+                    for k in start..end { new_extra.push(callee.args[k]) }
+                }
+                let (ns, nl) = f.push_args(new_extra.view_of())
+                f.nodes[nu].extra_start = ns
+                f.nodes[nu].extra_len = nl
+            }
+        }
+    }
+
+    let _ = f.emit_jump(arm_entry_blk, blk_map[0], call_bc_pc)
+}
+
+/// Emit a 1..4-way polymorphic dispatch diamond replacing `call_id` at `(blk_id, call_idx)`.
+priv fn inline_call_site_arms(
+    mut f: HirFunc,
+    vm: bloodjs.Vm,
+    blk_id: u32,
+    call_idx: u64,
+    call_id: u32,
+    arms: [PolyTargetArm],
+    callees: [HirFunc],
+    cfg: PeakInlineConfig,
+    mut skip_calls: Vec<u32>,
+    mut stats: PeakInlineStats,
+) fails { bloodjs.JsError } {
+    let call_node: HirNode = f.nodes[call_id.to_u64()]
+    let bi: u64 = blk_id.to_u64()
+    let orig_depth: u16 = f.blks[bi].loop_depth
+
+    let .Some(call_site) = f.deopt.lookup(call_node.deopt_id) else {
+        fail bloodjs.js_compile_err("HIR poly inline: call $call_id missing DeoptSite")
+    }
+    let orig_fs: FrameState = f.deopt.frame_states[call_site.frame_state.to_u64()]
+    let call_ret_reg: u8 = if orig_fs.proto_id.to_u64() < vm.protos.len()
+        && call_node.bc_pc.to_u64() < vm.protos[orig_fs.proto_id.to_u64()].code.len() {
+        bloodjs.dec_a(vm.protos[orig_fs.proto_id.to_u64()].code[call_node.bc_pc.to_u64()]).to_u8()
+    } else {
+        0u8
+    }
+    let caller_slots: Vec<FrameSlot> = Vec.with_capacity(orig_fs.values_len.to_u64())
+    let fs_end: u64 = orig_fs.values_start.to_u64() + orig_fs.values_len.to_u64()
+    for k in orig_fs.values_start.to_u64()..fs_end {
+        caller_slots.push(f.deopt.fs_values[k])
+    }
+    let caller_cont_fs: u32 = f.deopt.add_frame_state(
+        orig_fs.parent,
+        orig_fs.proto_id,
+        call_node.bc_pc + 1u32,
+        orig_fs.ret_reg,
+        orig_fs.is_ctor,
+        orig_fs.flags | FS_FLAG_AFTER_EFFECT,
+        orig_fs.num_regs,
+        orig_fs.this_loc,
+        orig_fs.closure_loc,
+        caller_slots.view_of(),
+    )
+
+    // Split `blk_id` around `call_id` into prefix (`blk_id`) and continuation (`cont_blk`).
+    let cont_blk: u32 = f.new_blk(call_node.bc_pc, false, orig_depth)
+    f.blks[cont_blk.to_u64()].cold = f.blks[bi].cold
+    let old_ins: Vec<u32> = std.mem.take(mut f.blks[bi].ins)
+    let pre_ins: Vec<u32> = Vec.with_capacity(call_idx)
+    let post_ins: Vec<u32> = Vec.with_capacity(if old_ins.len() > call_idx + 1u64 { old_ins.len() - call_idx - 1u64 } else { 0u64 })
+    for i in 0u64..old_ins.len() {
+        if i < call_idx {
+            pre_ins.push(old_ins[i])
+        } else if i > call_idx {
+            f.nodes[old_ins[i].to_u64()].blk = cont_blk
+            post_ins.push(old_ins[i])
+        }
+    }
+    f.blks[bi].ins = move pre_ins
+    f.blks[cont_blk.to_u64()].ins = move post_ins
+    let orig_term: u32 = f.blks[bi].term
+    f.blks[bi].term = HIR_NONE
+    f.blks[cont_blk.to_u64()].term = orig_term
+    if orig_term != HIR_NONE { f.nodes[orig_term.to_u64()].blk = cont_blk }
+
+    let orig_succs: Vec<u32> = std.mem.take(mut f.blks[bi].succs)
+    f.blks[cont_blk.to_u64()].succs = orig_succs.clone()
+    let updated_s: Vec<u32> = []
+    for s in orig_succs {
+        if updated_s.contains(s) { continue }
+        updated_s.push(s)
+        for pi in 0u64..f.blks[s.to_u64()].preds.len() {
+            if f.blks[s.to_u64()].preds[pi] == blk_id {
+                f.blks[s.to_u64()].preds[pi] = cont_blk
+            }
+        }
+    }
+
+    let call_args: Vec<u32> = Vec.with_capacity(call_node.extra_len.to_u64())
+    let a_end: u64 = call_node.extra_start.to_u64() + call_node.extra_len.to_u64()
+    for k in call_node.extra_start.to_u64()..a_end { call_args.push(f.args[k]) }
+
+    let undef_n: HirNode = hir_node(.ConstTagged, .Tagged, .Undefined)
+    undef_n.imm = bloodjs.VAL_UNDEFINED.to_i64()
+    undef_n.bc_pc = call_node.bc_pc
+    let undef_val: u32 = f.emit(blk_id, undef_n)
+
+    let cont_ret_vals: Vec<u32> = []
+
+    // Fast path: 1-way already-guarded CallKnown / ConstructKnown!
+    if arms.len() == 1u64 && (call_node.op == .CallKnown || call_node.op == .ConstructKnown) {
+        let arm: PolyTargetArm = arms[0]
+        let arm_this: u32 = if arm.kind == ARM_KIND_CTOR {
+            let al: HirNode = hir_node(.AllocateObject, .Tagged, .Object)
+            al.imm = 0i64
+            al.aux = arm.ctor_proto_oid
+            al.deopt_id = call_node.deopt_id
+            al.bc_pc = call_node.bc_pc
+            f.emit(blk_id, al)
+        } else {
+            call_node.b
+        }
+        splice_arm_body(
+            mut f,
+            callees[0],
+            blk_id,
+            cont_blk,
+            caller_cont_fs,
+            call_ret_reg,
+            call_node.bc_pc,
+            orig_depth,
+            arm_this,
+            call_node.a,
+            call_args.view_of(),
+            undef_val,
+            arm.kind == ARM_KIND_CTOR,
+            mut cont_ret_vals,
+        )
+    } else {
+        // Multi-way (or unguarded 1-way method/CallIC) frequency-ranked dispatch chain + cold fallback!
+        let fallback_blk: u32 = f.new_blk(call_node.bc_pc, false, orig_depth)
+        f.blks[fallback_blk.to_u64()].cold = true
+
+        let check_blk: u32 = blk_id
+        for wi in 0u64..arms.len() {
+            let arm: PolyTargetArm = arms[wi]
+            let arm_blk: u32 = f.new_blk(call_node.bc_pc, false, orig_depth)
+            f.blks[arm_blk.to_u64()].cold = f.blks[bi].cold
+            let miss_blk: u32 = if wi + 1u64 < arms.len() {
+                f.new_blk(call_node.bc_pc, false, orig_depth)
+            } else {
+                fallback_blk
+            }
+
+            // Emit the dispatch predicate test in `check_blk` -> `Branch(pred, arm_blk, miss_blk)`.
+            let pred_v: u32 = if arm.kind == ARM_KIND_METHOD_PROTO {
+                let pconst: HirNode = hir_node(.ConstTagged, .Tagged, .Object)
+                pconst.imm = bloodjs.val_obj(arm.recv_proto).to_i64()
+                pconst.bc_pc = call_node.bc_pc
+                let pv: u32 = f.emit(check_blk, pconst)
+                let tn: HirNode = hir_node(.StrictEq, .Bool, .Bool)
+                tn.a = call_node.b
+                tn.b = pv
+                tn.aux = HIR_TEST_SHAPE_PROTO_GUARD
+                tn.imm = arm.recv_shape.to_i64()
+                tn.bc_pc = call_node.bc_pc
+                f.emit(check_blk, tn)
+            } else if arm.kind == ARM_KIND_METHOD_OWN {
+                let tn: HirNode = hir_node(.StrictEq, .Bool, .Bool)
+                tn.a = call_node.b
+                tn.b = call_node.b
+                tn.aux = HIR_TEST_SHAPE_GUARD
+                tn.imm = arm.recv_shape.to_i64()
+                tn.bc_pc = call_node.bc_pc
+                f.emit(check_blk, tn)
+            } else {
+                // ARM_KIND_CALL or ARM_KIND_CTOR: test callee closure proto_id.
+                let tn: HirNode = hir_node(.StrictEq, .Bool, .Bool)
+                tn.a = call_node.a
+                tn.b = call_node.a
+                tn.aux = HIR_TEST_CALLEE_GUARD
+                tn.imm = arm.target_pid.to_i64()
+                tn.bc_pc = call_node.bc_pc
+                f.emit(check_blk, tn)
+            }
+            let _ = f.emit_branch(check_blk, pred_v, arm_blk, miss_blk, call_node.bc_pc)
+
+            // Emit narrowing guard inside `arm_blk` so downstream passes (hir_repr, hir_effects, LBBV)
+            // inherit exact shape/callee facts, then splice `callees[wi]`.
+            let arm_this: u32 = undef_val
+            let arm_clo: u32 = call_node.a
+            if arm.kind == ARM_KIND_METHOD_PROTO {
+                let (es, el) = f.push_args([arm.recv_shape])
+                let cs: HirNode = hir_node(.CheckShapeSet, .Tagged, .Object)
+                cs.a = call_node.b
+                cs.extra_start = es
+                cs.extra_len = el
+                cs.deopt_id = call_node.deopt_id
+                cs.bc_pc = call_node.bc_pc
+                arm_this = f.emit(arm_blk, cs)
+                if arm.holder_oid != bloodjs.NO_PID && arm.holder_slot < 6u32 {
+                    let hconst: HirNode = hir_node(.ConstTagged, .Tagged, .Object)
+                    hconst.imm = bloodjs.val_obj(arm.holder_oid).to_i64()
+                    hconst.bc_pc = call_node.bc_pc
+                    let hv: u32 = f.emit(arm_blk, hconst)
+                    let ld_m: HirNode = hir_node(.LoadField, .Tagged, .Any)
+                    ld_m.a = hv
+                    ld_m.imm = arm.holder_slot.to_i64()
+                    ld_m.deopt_id = call_node.deopt_id
+                    ld_m.bc_pc = call_node.bc_pc
+                    let cur_m: u32 = f.emit(arm_blk, ld_m)
+                    let cc_m: HirNode = hir_node(.CheckCallee, .Tagged, .Function)
+                    cc_m.a = cur_m
+                    cc_m.imm = arm.target_pid.to_i64()
+                    cc_m.deopt_id = call_node.deopt_id
+                    cc_m.bc_pc = call_node.bc_pc
+                    arm_clo = f.emit(arm_blk, cc_m)
+                } else {
+                    let clo_c: HirNode = hir_node(.ConstTagged, .Tagged, .Function)
+                    clo_c.imm = arm.clo_val.to_i64()
+                    clo_c.bc_pc = call_node.bc_pc
+                    arm_clo = f.emit(arm_blk, clo_c)
+                }
+                stats.has_proto_dep = true
+                stats.proto_epoch_dep = vm.proto_epoch
+                if arm.holder_oid != bloodjs.NO_PID {
+                    let pdep: HirProtoMethodDep = HirProtoMethodDep {
+                        holder_oid: arm.holder_oid,
+                        holder_slot: arm.holder_slot,
+                        expected_val: arm.clo_val,
+                    }
+                    if !stats.proto_method_deps.contains(pdep) {
+                        stats.proto_method_deps.push(pdep)
+                    }
+                }
+            } else if arm.kind == ARM_KIND_METHOD_OWN {
+                let (es, el) = f.push_args([arm.recv_shape])
+                let cs: HirNode = hir_node(.CheckShapeSet, .Tagged, .Object)
+                cs.a = call_node.b
+                cs.extra_start = es
+                cs.extra_len = el
+                cs.deopt_id = call_node.deopt_id
+                cs.bc_pc = call_node.bc_pc
+                arm_this = f.emit(arm_blk, cs)
+                let ld: HirNode = hir_node(.LoadField, .Tagged, .Any)
+                ld.a = arm_this
+                ld.imm = arm.own_slot.to_i64()
+                ld.deopt_id = call_node.deopt_id
+                ld.bc_pc = call_node.bc_pc
+                let fn_v: u32 = f.emit(arm_blk, ld)
+                let cc: HirNode = hir_node(.CheckCallee, .Tagged, .Function)
+                cc.a = fn_v
+                cc.imm = arm.target_pid.to_i64()
+                cc.deopt_id = call_node.deopt_id
+                cc.bc_pc = call_node.bc_pc
+                arm_clo = f.emit(arm_blk, cc)
+            } else if arm.kind == ARM_KIND_CTOR {
+                let cc: HirNode = hir_node(.CheckCallee, .Tagged, .Function)
+                cc.a = call_node.a
+                cc.imm = arm.target_pid.to_i64()
+                cc.deopt_id = call_node.deopt_id
+                cc.bc_pc = call_node.bc_pc
+                arm_clo = f.emit(arm_blk, cc)
+                let al: HirNode = hir_node(.AllocateObject, .Tagged, .Object)
+                al.imm = 0i64
+                al.aux = arm.ctor_proto_oid
+                al.deopt_id = call_node.deopt_id
+                al.bc_pc = call_node.bc_pc
+                arm_this = f.emit(arm_blk, al)
+                stats.has_proto_dep = true
+                stats.proto_epoch_dep = vm.proto_epoch
+            } else {
+                let cc: HirNode = hir_node(.CheckCallee, .Tagged, .Function)
+                cc.a = call_node.a
+                cc.imm = arm.target_pid.to_i64()
+                cc.deopt_id = call_node.deopt_id
+                cc.bc_pc = call_node.bc_pc
+                arm_clo = f.emit(arm_blk, cc)
+                arm_this = call_node.b
+            }
+
+            splice_arm_body(
+                mut f,
+                callees[wi],
+                arm_blk,
+                cont_blk,
+                caller_cont_fs,
+                call_ret_reg,
+                call_node.bc_pc,
+                orig_depth,
+                arm_this,
+                arm_clo,
+                call_args.view_of(),
+                undef_val,
+                arm.kind == ARM_KIND_CTOR,
+                mut cont_ret_vals,
+            )
+            check_blk = miss_blk
+        }
+
+        // Populate cold fallback block: either generic CallIC -> cont_blk OR cold Deopt.
+        if cfg.fallback_to_call_ic {
+            let (fes, fel) = f.push_args(call_args.view_of())
+            let fb_call: HirNode = hir_node(.CallIC, .Tagged, .Any)
+            fb_call.a = call_node.a
+            fb_call.b = call_node.b
+            fb_call.imm = call_node.imm
+            fb_call.aux = call_node.aux
+            fb_call.extra_start = fes
+            fb_call.extra_len = fel
+            fb_call.deopt_id = call_node.deopt_id
+            fb_call.bc_pc = call_node.bc_pc
+            let fb_res: u32 = f.emit(fallback_blk, fb_call)
+            cont_ret_vals.push(fb_res)
+            let _ = f.emit_jump(fallback_blk, cont_blk, call_node.bc_pc)
+            skip_calls.push(fb_res)
+        } else {
+            let reason: u8 = if arms[0].kind == ARM_KIND_METHOD_PROTO || arms[0].kind == ARM_KIND_METHOD_OWN {
+                DEOPT_REASON_SHAPE
+            } else {
+                DEOPT_REASON_CALLEE
+            }
+            let _ = f.emit_deopt(fallback_blk, call_node.deopt_id, reason, call_node.bc_pc)
+        }
+    }
+
+    let result_val: u32 = if cont_ret_vals.is_empty() {
+        f.blks[cont_blk.to_u64()].cold = true
+        undef_val
+    } else if cont_ret_vals.len() == 1u64 {
+        cont_ret_vals[0]
+    } else {
+        f.emit_phi(cont_blk, .Tagged, .Any, cont_ret_vals.view_of(), call_node.bc_pc)
+    }
+
+    f.nodes[call_id.to_u64()].op = .Nop
+    f.nodes[call_id.to_u64()].blk = HIR_NONE
+    poly_replace_ref(mut f, call_id, result_val)
+}
+
+// ---------------------------------------------------------------------------
+// Candidate Discovery & Recursive Frequency-Ranked Polymorphic Inliner
+// ---------------------------------------------------------------------------
+
+priv fn slice_has_u32(xs: [u32], v: u32) -> bool {
+    for x in xs { if x == v { return true } }
+    false
+}
+
+priv fn discover_call_arms(
+    f: HirFunc,
+    vm: bloodjs.Vm,
+    call_id: u32,
+    ancestors: [u32],
+    cfg: PeakInlineConfig,
+    pic_opt: Option<view BaselinePicTable>,
+) -> Vec<PolyTargetArm> {
+    let cn: HirNode = f.nodes[call_id.to_u64()]
+    let arms: Vec<PolyTargetArm> = []
+    let .Some(site) = f.deopt.lookup(cn.deopt_id) else { return arms }
+    let owner_pid: u64 = f.deopt.frame_states[site.frame_state.to_u64()].proto_id.to_u64()
+    if owner_pid >= vm.protos.len() { return arms }
+
+    let max_ways: u64 = std.num.min(cfg.max_poly_ways, 4u64)
+
+    if cn.op == .CallKnown {
+        let tpid: u32 = cn.imm.to_u32()
+        if tpid.to_u64() < vm.protos.len() && !slice_has_u32(ancestors, tpid)
+            && proto_inlineable_peak(vm.protos[tpid.to_u64()], cfg.max_mono_ops) {
+            arms.push(PolyTargetArm { kind: ARM_KIND_CALL, target_pid: tpid, hits: 1u32 })
+        }
+        return arms
+    }
+
+    if cn.op == .ConstructKnown {
+        if !cfg.enable_constructors { return arms }
+        let tpid: u32 = cn.imm.to_u32()
+        if tpid.to_u64() < vm.protos.len() && !slice_has_u32(ancestors, tpid)
+            && proto_inlineable_peak(vm.protos[tpid.to_u64()], cfg.max_mono_ops) {
+            if resolve_ctor_proto_oid(vm, tpid) is .Some(poid) {
+                arms.push(PolyTargetArm { kind: ARM_KIND_CTOR, target_pid: tpid, ctor_proto_oid: poid, hits: 1u32 })
+            }
+        }
+        return arms
+    }
+
+    if cn.op != .CallIC { return arms }
+    let bc_op: u8 = cn.aux.to_u8()
+    let csum: CallSiteSummary = extract_call_targets_ranked(vm, owner_pid, cn.bc_pc.to_u64())
+    if csum.megamorphic { return arms }
+
+    if bc_op == bloodjs.OP_CALL_METHOD {
+        if !cfg.enable_methods { return arms }
+        let str_idx: u64 = cn.imm.to_u64()
+        if str_idx >= vm.protos[owner_pid].str_ids.len() { return arms }
+        let key_id: u32 = vm.protos[owner_pid].str_ids[str_idx]
+        let max_ops: u64 = if csum.receiver_map.len() <= 1u64 { cfg.max_mono_ops } else { cfg.max_poly_ops }
+
+        // Primary source: frequency-ranked `receiver_map` from `extract_call_targets_ranked`.
+        for rf in csum.receiver_map {
+            if arms.len() >= max_ways { break }
+            if rf.builtin_id != bloodjs.NO_PID || rf.target_pid == bloodjs.NO_PID { continue }
+            if rf.proto_epoch != vm.proto_epoch { continue }
+            if slice_has_u32(ancestors, rf.target_pid) { continue }
+            if !proto_inlineable_peak(vm.protos[rf.target_pid.to_u64()], max_ops) { continue }
+            let dup: bool = for a in arms { if a.recv_shape == rf.recv_shape { break true } } else { false }
+            if dup { continue }
+            if resolve_method_arm(vm, rf.recv_shape, key_id, rf.target_pid, rf.hits) is .Some(arm) {
+                arms.push(arm)
+            }
+        }
+
+        // Secondary source: optional `BaselinePicTable` ways (for tests/baseline seeding).
+        if arms.is_empty() {
+            if pic_opt is .Some(pic) {
+                let psi: u32 = pic.site_index(cn.bc_pc.to_u64())
+                if psi != bloodjs.NO_PID && psi.to_u64() < pic.sites.len() && !pic.sites[psi.to_u64()].megamorphic {
+                    let cnt: u64 = std.num.min(pic.sites[psi.to_u64()].count.to_u64(), max_ways)
+                    let p_ops: u64 = if cnt <= 1u64 { cfg.max_mono_ops } else { cfg.max_poly_ops }
+                    for j in 0u64..cnt {
+                        let w: BaselinePicWay = pic.way_at(psi.to_u64(), j)
+                        if w.is_empty() || w.is_builtin() || w.target_or_next_shape == bloodjs.NO_PID { continue }
+                        let tpid: u32 = w.target_or_next_shape
+                        if slice_has_u32(ancestors, tpid) || !vm.feedback_proto_is_live(tpid) { continue }
+                        if !proto_inlineable_peak(vm.protos[tpid.to_u64()], p_ops) { continue }
+                        if resolve_method_arm(vm, w.shape_id, key_id, tpid, w.hits) is .Some(arm) {
+                            arms.push(arm)
+                        }
+                    }
+                }
+            }
+        }
+        return arms
+    }
+
+    if bc_op == bloodjs.OP_CALL || bc_op == bloodjs.OP_CALL_UV1 {
+        let max_ops: u64 = if csum.targets.len() <= 1u64 { cfg.max_mono_ops } else { cfg.max_poly_ops }
+        for tf in csum.targets {
+            if arms.len() >= max_ways { break }
+            if tf.is_builtin || tf.target_pid == bloodjs.NO_PID { continue }
+            if slice_has_u32(ancestors, tf.target_pid) { continue }
+            if !vm.feedback_proto_is_live(tf.target_pid) { continue }
+            if !proto_inlineable_peak(vm.protos[tf.target_pid.to_u64()], max_ops) { continue }
+            let dup: bool = for a in arms { if a.target_pid == tf.target_pid { break true } } else { false }
+            if dup { continue }
+            arms.push(PolyTargetArm { kind: ARM_KIND_CALL, target_pid: tf.target_pid, hits: tf.hits })
+        }
+        return arms
+    }
+
+    if bc_op == bloodjs.OP_NEW_CALL && cfg.enable_constructors {
+        let max_ops: u64 = if csum.targets.len() <= 1u64 { cfg.max_mono_ops } else { cfg.max_poly_ops }
+        for tf in csum.targets {
+            if arms.len() >= max_ways { break }
+            if tf.is_builtin || tf.target_pid == bloodjs.NO_PID { continue }
+            if slice_has_u32(ancestors, tf.target_pid) { continue }
+            if !vm.feedback_proto_is_live(tf.target_pid) { continue }
+            if !proto_inlineable_peak(vm.protos[tf.target_pid.to_u64()], max_ops) { continue }
+            let dup: bool = for a in arms { if a.target_pid == tf.target_pid { break true } } else { false }
+            if dup { continue }
+            if resolve_ctor_proto_oid(vm, tf.target_pid) is .Some(poid) {
+                arms.push(PolyTargetArm { kind: ARM_KIND_CTOR, target_pid: tf.target_pid, ctor_proto_oid: poid, hits: tf.hits })
+            }
+        }
+        return arms
+    }
+
+    arms
+}
+
+priv fn inline_peak_rec(
+    mut f: HirFunc,
+    vm: bloodjs.Vm,
+    cfg: PeakInlineConfig,
+    depth: u32,
+    ancestors: Vec<u32>,
+    emit_steps: bool,
+    pic_opt: Option<view BaselinePicTable>,
+    mut stats: PeakInlineStats,
+) fails { bloodjs.JsError } {
+    if depth >= cfg.max_depth || f.nodes.len() >= cfg.max_total_nodes { return }
+    let skip_calls: Vec<u32> = []
+    let bi: u64 = 0u64
+    while bi < f.blks.len() {
+        if f.nodes.len() >= cfg.max_total_nodes { break }
+        let found_idx: u64 = std.u64.MAX
+        let found_id: u32 = HIR_NONE
+        let found_arms: Vec<PolyTargetArm> = []
+
+        for idx in 0u64..f.blks[bi].ins.len() {
+            let nid: u32 = f.blks[bi].ins[idx]
+            let op: HirOp = f.nodes[nid.to_u64()].op
+            if op != .CallKnown && op != .ConstructKnown && op != .CallIC { continue }
+            if skip_calls.contains(nid) { continue }
+            let cands: Vec<PolyTargetArm> = discover_call_arms(f, vm, nid, ancestors.view_of(), cfg, pic_opt)
+            if cands.is_empty() {
+                skip_calls.push(nid)
+                stats.rejected_sites += 1u32
+                continue
+            }
+            found_idx = idx
+            found_id = nid
+            found_arms = move cands
+            break
+        }
+        if found_id == HIR_NONE {
+            bi += 1u64
+            continue
+        }
+
+        // Build & recursively inline every arm's callee body (filtering constructors that may return objects).
+        let final_arms: Vec<PolyTargetArm> = []
+        let final_callees: Vec<HirFunc> = []
+        for arm in found_arms {
+            let tpid_u: u64 = arm.target_pid.to_u64()
+            let callee_fb: HirFeedbackView = HirFeedbackView.from_vm(vm, tpid_u)
+            if (arm.kind == ARM_KIND_METHOD_PROTO || arm.kind == ARM_KIND_METHOD_OWN)
+                && arm.recv_shape != bloodjs.IC_INVALID_SHAPE {
+                specialize_this_prop_hints(vm, tpid_u, arm.recv_shape, mut callee_fb)
+            }
+            let bopts: HirBuildOptions = HirBuildOptions {
+                speculate_i32: true,
+                emit_step_checks: emit_steps,
+                detect_switches: true,
+                verify_after_build: false,
+            }
+            let built: Result<HirFunc, bloodjs.JsError> = try build_hir(vm.protos[tpid_u], arm.target_pid, callee_fb, bopts)
+            let .Ok(callee) = built else { continue }
+            if arm.kind == ARM_KIND_CTOR && !ctor_returns_only_primitives(callee) { continue }
+
+            // Check budget before recursing.
+            if f.nodes.len() + callee.nodes.len() > cfg.max_total_nodes { continue }
+
+            let child_anc: Vec<u32> = ancestors.clone()
+            child_anc.push(arm.target_pid)
+            inline_peak_rec(mut callee, vm, cfg, depth + 1u32, child_anc, emit_steps, .None, mut stats)?
+
+            final_arms.push(arm)
+            final_callees.push(move callee)
+        }
+
+        if final_arms.is_empty() {
+            skip_calls.push(found_id)
+            stats.rejected_sites += 1u32
+            continue
+        }
+
+        let is_method: bool = final_arms[0].kind == ARM_KIND_METHOD_PROTO || final_arms[0].kind == ARM_KIND_METHOD_OWN
+        let is_ctor: bool = final_arms[0].kind == ARM_KIND_CTOR
+        let n_ways: u64 = final_arms.len()
+
+        inline_call_site_arms(mut f, vm, bi.to_u32(), found_idx, found_id, final_arms.view_of(), final_callees.view_of(), cfg, mut skip_calls, mut stats)?
+
+        if n_ways == 1u64 {
+            stats.mono_inlined += 1u32
+        } else {
+            stats.poly_sites_inlined += 1u32
+            stats.poly_ways_inlined += n_ways.to_u32()
+        }
+        if is_method { stats.method_sites_inlined += 1u32 }
+        if is_ctor { stats.ctor_sites_inlined += 1u32 }
+        stats.total_call_crossings_eliminated += 1u32
+        bi += 1u64
+    }
+}
+
+/// Run Peak Self-TCO and frequency-ranked 1–4-way polymorphic inlining on `f`.
+pub fn inline_hir_peak(
+    mut f: HirFunc,
+    vm: bloodjs.Vm,
+    fb: HirFeedbackView,
+    cfg: PeakInlineConfig = PeakInlineConfig {},
+    pic_opt: Option<view BaselinePicTable> = .None,
+) -> PeakInlineStats fails { bloodjs.JsError } {
+    let _ = fb
+    let stats: PeakInlineStats = PeakInlineStats { proto_epoch_dep: vm.proto_epoch }
+    if cfg.enable_tco {
+        let tco_n: u32 = optimize_self_tail_calls(mut f, vm)
+        stats.tco_sites_eliminated = tco_n
+        stats.total_call_crossings_eliminated += tco_n
+    }
+    if cfg.max_depth == 0u32 { return stats }
+    let has_steps: bool = for n in f.nodes {
+        if n.op == .StepCheck { break true }
+    } else { false }
+    let ancestors: Vec<u32> = [f.proto_id]
+    inline_peak_rec(mut f, vm, cfg, 0u32, ancestors, has_steps, pic_opt, mut stats)?
+    stats
+}

@@ -1,0 +1,968 @@
+namespace bloodjs_jit
+
+// Task P4-3: Interprocedural `EffectMask` Summaries & Cross-Call Redundancy Elimination.
+//
+// Computes conservative per-callee effect summaries over semantic HIR (distinguishing
+// pure, read-only, field-specific writes, allocation-only, and arbitrary callees) using a
+// monotone bounded fixed-point iteration over the call graph.
+//
+// Propagates shape and per-field alias/clobber knowledge across `CallKnown` calls whose
+// summary guarantees they cannot mutate an object's shape or a given field, safely
+// eliminating redundant `CheckShapeSet` and `LoadField` nodes across calls while strictly
+// preserving reloads whenever a callee can mutate that field, mutate shapes, or call arbitrary JS.
+
+pub const EFFECT_CLASS_PURE: u8 = 0u8        // no heap reads/writes, no alloc, no arbitrary call
+pub const EFFECT_CLASS_READ_ONLY: u8 = 1u8   // reads heap only; zero writes or allocations
+pub const EFFECT_CLASS_FIELD_WRITE: u8 = 2u8 // writes known own field(s) only; zero shape mutations
+pub const EFFECT_CLASS_ALLOC_ONLY: u8 = 3u8  // allocates fresh objects/arrays only; zero mutations to existing objects
+pub const EFFECT_CLASS_ARBITRARY: u8 = 4u8   // conservative top (may mutate any field/shape or throw)
+
+const EFFECT_MAX_CALLEE_OPS: u64 = 160u64
+const EFFECT_MAX_FIXPOINT_ITERS: u32 = 8u32
+const EFFECT_MAX_CALLEES: u64 = 64u64
+
+/// Conservative interprocedural effect summary for one JS prototype (`proto_id`).
+pub struct HirCalleeEffectSummary {
+    pub proto_id: u32 = bloodjs.NO_PID
+    pub effect_mask: u32 = EFF_ANY
+    pub effect_class: u8 = EFFECT_CLASS_ARBITRARY
+    pub written_keys: Vec<u32> = []
+    pub written_slots: Vec<i64> = []
+    pub writes_all_fields: bool = true
+    pub writes_shape: bool = true
+    pub writes_elem: bool = true
+    pub writes_global: bool = true
+    pub writes_upval: bool = true
+    pub allocates: bool = true
+    pub may_throw: bool = true
+}
+
+pub fn HirCalleeEffectSummary.top(proto_id: u32) -> HirCalleeEffectSummary {
+    HirCalleeEffectSummary {
+        proto_id,
+        effect_mask: EFF_ANY,
+        effect_class: EFFECT_CLASS_ARBITRARY,
+        written_keys: [],
+        written_slots: [],
+        writes_all_fields: true,
+        writes_shape: true,
+        writes_elem: true,
+        writes_global: true,
+        writes_upval: true,
+        allocates: true,
+        may_throw: true,
+    }
+}
+
+pub fn HirCalleeEffectSummary.bottom(proto_id: u32) -> HirCalleeEffectSummary {
+    HirCalleeEffectSummary {
+        proto_id,
+        effect_mask: EFF_NONE,
+        effect_class: EFFECT_CLASS_PURE,
+        written_keys: [],
+        written_slots: [],
+        writes_all_fields: false,
+        writes_shape: false,
+        writes_elem: false,
+        writes_global: false,
+        writes_upval: false,
+        allocates: false,
+        may_throw: false,
+    }
+}
+
+pub fn HirCalleeEffectSummary.clone_summary(s: HirCalleeEffectSummary) -> HirCalleeEffectSummary {
+    HirCalleeEffectSummary {
+        proto_id: s.proto_id,
+        effect_mask: s.effect_mask,
+        effect_class: s.effect_class,
+        written_keys: s.written_keys.clone(),
+        written_slots: s.written_slots.clone(),
+        writes_all_fields: s.writes_all_fields,
+        writes_shape: s.writes_shape,
+        writes_elem: s.writes_elem,
+        writes_global: s.writes_global,
+        writes_upval: s.writes_upval,
+        allocates: s.allocates,
+        may_throw: s.may_throw,
+    }
+}
+
+/// True iff this callee can invalidate any `CheckShapeSet` across the call.
+pub fn HirCalleeEffectSummary.clobbers_shape(s: HirCalleeEffectSummary) -> bool {
+    s.writes_shape || (s.effect_mask & (EFF_WRITE_SHAPE | EFF_CALL_ANY)) != 0u32
+}
+
+/// True iff this callee can invalidate a `LoadField` at `(slot, key_id)` across the call.
+pub fn HirCalleeEffectSummary.clobbers_field(s: HirCalleeEffectSummary, slot: i64, key_id: u32) -> bool {
+    if s.writes_all_fields || s.writes_shape || (s.effect_mask & (EFF_WRITE_SHAPE | EFF_CALL_ANY)) != 0u32 {
+        return true
+    }
+    if (s.effect_mask & EFF_WRITE_FIELD) == 0u32 { return false }
+    if slot < 0i64 { return true }
+    // Conservative disjoint check: if the callee wrote EITHER the same key name OR the same slot index,
+    // treat the field as potentially mutated (sound across polymorphic/aliased receivers).
+    if key_id != 0u32 && key_id != bloodjs.NO_PID && s.written_keys.contains(key_id) {
+        return true
+    }
+    if s.written_slots.contains(slot) {
+        return true
+    }
+    false
+}
+
+/// Conservative effect summary for well-known pure native math builtins (`NAT_MATH_*`).
+pub fn builtin_effect_summary(builtin_id: u32) -> HirCalleeEffectSummary {
+    match builtin_id {
+        bloodjs.NAT_MATH_SIN | bloodjs.NAT_MATH_COS | bloodjs.NAT_MATH_TAN
+        | bloodjs.NAT_MATH_SQRT | bloodjs.NAT_MATH_ABS | bloodjs.NAT_MATH_FLOOR
+        | bloodjs.NAT_MATH_CEIL | bloodjs.NAT_MATH_ROUND | bloodjs.NAT_MATH_SIGN
+        | bloodjs.NAT_MATH_HYPOT | bloodjs.NAT_MATH_ATAN2 | bloodjs.NAT_MATH_MIN
+        | bloodjs.NAT_MATH_MAX | bloodjs.NAT_MATH_POW | bloodjs.NAT_MATH_EXP
+        | bloodjs.NAT_MATH_LOG => {
+            HirCalleeEffectSummary {
+                proto_id: bloodjs.NO_PID,
+                effect_mask: EFF_CALL_PURE,
+                effect_class: EFFECT_CLASS_PURE,
+                written_keys: [],
+                written_slots: [],
+                writes_all_fields: false,
+                writes_shape: false,
+                writes_elem: false,
+                writes_global: false,
+                writes_upval: false,
+                allocates: false,
+                may_throw: false,
+            }
+        },
+        _ => HirCalleeEffectSummary.top(bloodjs.NO_PID),
+    }
+}
+
+/// Per-prototype interprocedural effect summary table.
+pub struct HirEffectSummaryTable {
+    pub entries: Vec<HirCalleeEffectSummary>
+}
+
+pub fn HirEffectSummaryTable.new() -> HirEffectSummaryTable {
+    HirEffectSummaryTable { entries: [] }
+}
+
+pub fn HirEffectSummaryTable.lookup(t: HirEffectSummaryTable, proto_id: u32) -> Option<HirCalleeEffectSummary> {
+    for e in t.entries {
+        if e.proto_id == proto_id { return .Some(e.clone_summary()) }
+    }
+    .None
+}
+
+pub fn HirEffectSummaryTable.upsert(mut t: HirEffectSummaryTable, s: HirCalleeEffectSummary) {
+    for i in 0u64..t.entries.len() {
+        if t.entries[i].proto_id == s.proto_id {
+            t.entries[i] = s.clone_summary()
+            return
+        }
+    }
+    t.entries.push(s.clone_summary())
+}
+
+pub fn HirEffectSummaryTable.clone_table(t: HirEffectSummaryTable) -> HirEffectSummaryTable {
+    let out: Vec<HirCalleeEffectSummary> = Vec.with_capacity(t.entries.len())
+    for e in t.entries { out.push(e.clone_summary()) }
+    HirEffectSummaryTable { entries: move out }
+}
+
+priv fn push_unique_u32(mut xs: Vec<u32>, v: u32) {
+    if v == 0u32 || v == bloodjs.NO_PID { return }
+    if !xs.contains(v) { xs.push(v) }
+}
+
+priv fn push_unique_i64(mut xs: Vec<i64>, v: i64) {
+    if v < 0i64 { return }
+    if !xs.contains(v) { xs.push(v) }
+}
+
+priv fn classify_summary(s: HirCalleeEffectSummary) -> u8 {
+    if (s.effect_mask & EFF_CALL_ANY) != 0u32 || s.writes_shape || s.writes_all_fields || s.may_throw {
+        return EFFECT_CLASS_ARBITRARY
+    }
+    let has_writes: bool = (s.effect_mask & EFF_ALL_WRITES) != 0u32
+    if has_writes {
+        if !s.writes_elem && !s.writes_global && !s.writes_upval && !s.allocates {
+            return EFFECT_CLASS_FIELD_WRITE
+        }
+        return EFFECT_CLASS_ARBITRARY
+    }
+    if s.allocates {
+        return EFFECT_CLASS_ALLOC_ONLY
+    }
+    if (s.effect_mask & EFF_ALL_READS) != 0u32 {
+        return EFFECT_CLASS_READ_ONLY
+    }
+    EFFECT_CLASS_PURE
+}
+
+priv fn summary_eq(a: HirCalleeEffectSummary, b: HirCalleeEffectSummary) -> bool {
+    a.proto_id == b.proto_id
+        && a.effect_mask == b.effect_mask
+        && a.effect_class == b.effect_class
+        && a.writes_all_fields == b.writes_all_fields
+        && a.writes_shape == b.writes_shape
+        && a.writes_elem == b.writes_elem
+        && a.writes_global == b.writes_global
+        && a.writes_upval == b.writes_upval
+        && a.allocates == b.allocates
+        && a.may_throw == b.may_throw
+        && a.written_keys == b.written_keys
+        && a.written_slots == b.written_slots
+}
+
+priv fn merge_callee_summary(mut dst: HirCalleeEffectSummary, src: HirCalleeEffectSummary) {
+    dst.effect_mask |= src.effect_mask
+    if src.writes_all_fields { dst.writes_all_fields = true }
+    if src.writes_shape { dst.writes_shape = true }
+    if src.writes_elem { dst.writes_elem = true }
+    if src.writes_global { dst.writes_global = true }
+    if src.writes_upval { dst.writes_upval = true }
+    if src.allocates { dst.allocates = true }
+    if src.may_throw { dst.may_throw = true }
+    if !dst.writes_all_fields {
+        for k in src.written_keys { push_unique_u32(mut dst.written_keys, k) }
+        for sl in src.written_slots { push_unique_i64(mut dst.written_slots, sl) }
+    } else {
+        dst.written_keys.clear()
+        dst.written_slots.clear()
+    }
+}
+
+/// Compute a conservative `HirCalleeEffectSummary` over reachable blocks of `f`,
+/// consulting `table` for any `CallKnown` callees.
+pub fn summarize_hir_effects(f: HirFunc, table: HirEffectSummaryTable) -> HirCalleeEffectSummary {
+    let s: HirCalleeEffectSummary = HirCalleeEffectSummary.bottom(f.proto_id)
+    let (rpo, _) = f.compute_rpo()
+    for bi in rpo {
+        let b: view HirBlock = f.blks[bi.to_u64()]
+        for nid in b.ins {
+            let n: HirNode = f.nodes[nid.to_u64()]
+            match n.op {
+                .Nop | .Phi | .ConstInt | .ConstFloat | .ConstTagged | .Param | .This | .Closure
+                | .BoxInt32 | .UnboxInt32 | .BoxFloat64 | .UnboxFloat64 | .Int32ToFloat64
+                | .BoxUint32 | .BoxBool | .ToBool | .TruncateFloat64ToInt32
+                | .AddF64 | .SubF64 | .MulF64 | .DivF64 | .ModF64 | .NegF64
+                | .BitAndI32 | .BitOrI32 | .BitXorI32 | .BitNotI32 | .ShlI32 | .ShrI32 | .UshrI32
+                | .CmpI32 | .CmpF64 | .StrictEq | .LogicalNot | .VirtualObject => {},
+
+                .CheckSmi | .CheckNumber | .CheckNotHole | .CheckBounds | .CheckCallee
+                | .AddI32Checked | .SubI32Checked | .MulI32Checked | .NegI32Checked => {
+                    s.effect_mask |= EFF_DEOPT
+                },
+                .StepCheck => {
+                    s.effect_mask |= EFF_DEOPT | EFF_GC_SAFEPOINT
+                },
+                .CheckShapeSet => {
+                    s.effect_mask |= EFF_READ_SHAPE | EFF_DEOPT
+                },
+                .LoadField => {
+                    if n.imm < 0i64 {
+                        // Dynamic property load may invoke a getter -> conservative arbitrary effect!
+                        return HirCalleeEffectSummary.top(f.proto_id)
+                    }
+                    s.effect_mask |= EFF_READ_FIELD | EFF_READ_SHAPE | EFF_DEOPT
+                },
+                .StoreField => {
+                    if n.imm < 0i64 {
+                        // Dynamic property store may transition shapes or invoke a setter -> top!
+                        return HirCalleeEffectSummary.top(f.proto_id)
+                    }
+                    // Monomorphic own-slot write guarded by CheckShapeSet overwrites in place:
+                    // mutates that specific slot/key, does NOT mutate object shape!
+                    s.effect_mask |= EFF_WRITE_FIELD | EFF_DEOPT
+                    if !s.writes_all_fields {
+                        push_unique_i64(mut s.written_slots, n.imm)
+                        push_unique_u32(mut s.written_keys, n.aux)
+                        if s.written_slots.len() > 8u64 || s.written_keys.len() > 8u64 {
+                            s.writes_all_fields = true
+                            s.written_slots.clear()
+                            s.written_keys.clear()
+                        }
+                    }
+                },
+                .LoadElem => {
+                    s.effect_mask |= EFF_READ_ELEM | EFF_READ_LEN | EFF_DEOPT
+                },
+                .StoreElem => {
+                    s.effect_mask |= EFF_WRITE_ELEM | EFF_WRITE_LEN | EFF_DEOPT
+                    s.writes_elem = true
+                },
+                .LoadArrayLen => {
+                    s.effect_mask |= EFF_READ_LEN | EFF_DEOPT
+                },
+                .LoadGlobal => {
+                    s.effect_mask |= EFF_READ_GLOBAL | EFF_DEOPT
+                },
+                .StoreGlobal => {
+                    s.effect_mask |= EFF_WRITE_GLOBAL | EFF_DEOPT
+                    s.writes_global = true
+                },
+                .LoadUpval => {
+                    s.effect_mask |= EFF_READ_UPVAL | EFF_DEOPT
+                },
+                .StoreUpval => {
+                    s.effect_mask |= EFF_WRITE_UPVAL | EFF_DEOPT
+                    s.writes_upval = true
+                },
+                .AllocateObject | .AllocateArray | .MaterializeObject => {
+                    s.effect_mask |= EFF_ALLOC | EFF_GC_SAFEPOINT | EFF_DEOPT
+                    s.allocates = true
+                },
+                .CallKnown => {
+                    let tpid: u32 = n.imm.to_u32()
+                    if table.lookup(tpid) is .Some(cs) {
+                        merge_callee_summary(mut s, cs)
+                    } else {
+                        return HirCalleeEffectSummary.top(f.proto_id)
+                    }
+                },
+                .CallIC | .ConstructKnown | .RuntimeCall | .AddGeneric => {
+                    return HirCalleeEffectSummary.top(f.proto_id)
+                },
+                _ => {},
+            }
+        }
+        if b.term != HIR_NONE {
+            let tn: HirNode = f.nodes[b.term.to_u64()]
+            if tn.op == .Deopt {
+                if tn.imm.to_u8() == DEOPT_REASON_EXCEPTION {
+                    // Explicit throw path: conservatively treat as arbitrary/throwing.
+                    return HirCalleeEffectSummary.top(f.proto_id)
+                }
+                if tn.imm.to_u8() == DEOPT_REASON_UNSUPPORTED {
+                    // Unsupported bytecode opcode (e.g. OP_DELETE_PROP, OP_SET_PROTO, OP_CALL_SPREAD):
+                    // could mutate arbitrary heap/shape when interpreted -> strictly top!
+                    return HirCalleeEffectSummary.top(f.proto_id)
+                }
+                s.effect_mask |= EFF_DEOPT
+            }
+        }
+    }
+    s.effect_class = classify_summary(s)
+    s
+}
+
+priv fn proto_effect_analyzable(proto: bloodjs.RuntimeProto) -> bool {
+    if proto.later != 0u32 || proto.code.is_empty() || proto.code.len() > EFFECT_MAX_CALLEE_OPS { return false }
+    if proto.is_async || proto.gen != bloodjs.GEN_NONE || proto.has_rest { return false }
+    if !proto.evals.is_empty() { return false }
+    for ins in proto.code {
+        let op: u8 = bloodjs.dec_op(ins)
+        if op == bloodjs.OP_TRY_PUSH || op == bloodjs.OP_THROW || op == bloodjs.OP_THROW_ERR
+            || op == bloodjs.OP_YIELD || op == bloodjs.OP_AWAIT
+            || op == bloodjs.OP_DELETE_PROP || op == bloodjs.OP_DELETE_ELEM
+            || op == bloodjs.OP_SUPER_CALL || op == bloodjs.OP_CALL_SPREAD
+            || op == bloodjs.OP_CALL_METHOD_SPREAD || op == bloodjs.OP_NEW_SPREAD {
+            return false
+        }
+    }
+    true
+}
+
+/// True iff any `OP_SET_PROP` inside `vm.protos[pid]` has observed an add-property shape transition,
+/// accessor, megamorphic cache, or uninitialized IC (meaning calling it may mutate object shapes).
+priv fn proto_has_shape_transition_store(vm: bloodjs.Vm, pid: u64) -> bool {
+    if pid >= vm.protos.len() { return true }
+    let code: view Vec<u64> = vm.protos[pid].code
+    let has_ics: bool = pid < vm.proto_ics.len()
+    for pc in 0u64..code.len() {
+        let ins: u64 = code[pc]
+        let op: u8 = bloodjs.dec_op(ins)
+        if op == bloodjs.OP_SET_PROP {
+            let ic_slot: u64 = bloodjs.dec_c(ins)
+            if !has_ics || ic_slot >= vm.proto_ics[pid].len() { return true }
+            let ic: bloodjs.IcEntry = vm.proto_ics[pid][ic_slot]
+            if ic.proto_kind == bloodjs.IC_PROTO_ADD || ic.count == bloodjs.IC_MEGAMORPHIC || ic.shape_id == bloodjs.IC_INVALID_SHAPE {
+                return true
+            }
+            if vm.feedback_site_at(pid, pc) is .Some(fs) {
+                if (fs.flags & (bloodjs.FB_PROP_TRANSITION | bloodjs.FB_PROP_ACCESSOR | bloodjs.FB_PROP_NON_OBJ)) != 0u8 {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Build an interprocedural `HirEffectSummaryTable` over all `CallKnown` callees reachable
+/// from `root_pids` (up to `max_depth`), solving monotone summaries to fixed point.
+pub fn build_effect_summary_table(
+    vm: bloodjs.Vm,
+    root_pids: [u32],
+    max_depth: u32 = 4u32,
+) -> HirEffectSummaryTable {
+    let table: HirEffectSummaryTable = HirEffectSummaryTable.new()
+    let built_pids: Vec<u32> = []
+    let built_hirs: Vec<HirFunc> = []
+    let work_pid: Vec<u32> = []
+    let work_depth: Vec<u32> = []
+    let visited: Vec<u32> = []
+
+    for rp in root_pids {
+        if !visited.contains(rp) {
+            visited.push(rp)
+            work_pid.push(rp)
+            work_depth.push(0u32)
+        }
+    }
+
+    while !work_pid.is_empty() && built_pids.len() < EFFECT_MAX_CALLEES {
+        let pid: u32 = work_pid.pop() ?? bloodjs.NO_PID
+        let dep: u32 = work_depth.pop() ?? max_depth
+        if pid == bloodjs.NO_PID || pid.to_u64() >= vm.protos.len() { continue }
+        if !proto_effect_analyzable(vm.protos[pid.to_u64()]) || proto_has_shape_transition_store(vm, pid.to_u64()) {
+            table.upsert(HirCalleeEffectSummary.top(pid))
+            continue
+        }
+        let fb: HirFeedbackView = HirFeedbackView.from_vm(vm, pid.to_u64())
+        let bopts: HirBuildOptions = HirBuildOptions {
+            speculate_i32: true,
+            emit_step_checks: false,
+            detect_switches: true,
+            verify_after_build: false,
+        }
+        let built: Result<HirFunc, bloodjs.JsError> = try build_hir(vm.protos[pid.to_u64()], pid, fb, bopts)
+        let .Ok(hir) = built else {
+            table.upsert(HirCalleeEffectSummary.top(pid))
+            continue
+        }
+        if dep < max_depth {
+            for n in hir.nodes {
+                if n.blk != HIR_NONE && n.op == .CallKnown {
+                    let cpid: u32 = n.imm.to_u32()
+                    if cpid != bloodjs.NO_PID && !visited.contains(cpid) {
+                        visited.push(cpid)
+                        work_pid.push(cpid)
+                        work_depth.push(dep + 1u32)
+                    }
+                }
+            }
+        }
+        // Optimistic bottom initialization for monotone fixed-point iteration.
+        table.upsert(HirCalleeEffectSummary.bottom(pid))
+        built_pids.push(pid)
+        built_hirs.push(move hir)
+    }
+
+    let converged: bool = for _ in 0u32..EFFECT_MAX_FIXPOINT_ITERS {
+        let changed: bool = false
+        for i in 0u64..built_pids.len() {
+            let next_s: HirCalleeEffectSummary = summarize_hir_effects(built_hirs[i], table)
+            let cur_s: HirCalleeEffectSummary = table.lookup(built_pids[i]) ?? HirCalleeEffectSummary.top(built_pids[i])
+            if !summary_eq(cur_s, next_s) {
+                table.upsert(next_s)
+                changed = true
+            }
+        }
+        if !changed { break true }
+    } else { false }
+    if !converged {
+        for pid in built_pids {
+            table.upsert(HirCalleeEffectSummary.top(pid))
+        }
+    }
+    table
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Call `LoadField` & `CheckShapeSet` Redundancy Elimination
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct HirEffectOptStats {
+    pub eliminated_shape_checks: u32 = 0u32
+    pub eliminated_loads: u32 = 0u32
+    pub cross_call_shape_checks_eliminated: u32 = 0u32
+    pub cross_call_loads_eliminated: u32 = 0u32
+    pub forwarded_stores: u32 = 0u32
+    pub pure_calls_analyzed: u32 = 0u32
+    pub disjoint_field_calls_analyzed: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+priv struct EffShapeFact {
+    root_obj: u32
+    node_id: u32
+    start: u32
+    len: u16
+    crossed_call: bool
+}
+
+@derive(Copy, Eq)
+priv struct EffFieldFact {
+    root_obj: u32
+    slot: i64
+    key_id: u32
+    val: u32
+    from_store: bool
+    crossed_call: bool
+}
+
+priv fn eff_resolve_subst(mut subst: Vec<u32>, v: u32) -> u32 {
+    if v == HIR_NONE || v.to_u64() >= subst.len() { return v }
+    let r: u32 = v
+    while subst[r.to_u64()] != r { r = subst[r.to_u64()] }
+    let cur: u32 = v
+    while subst[cur.to_u64()] != r {
+        let nxt: u32 = subst[cur.to_u64()]
+        subst[cur.to_u64()] = r
+        cur = nxt
+    }
+    r
+}
+
+priv fn eff_canon_root(f: HirFunc, v: u32) -> u32 {
+    let cur: u32 = v
+    let steps: u32 = 0u32
+    while cur != HIR_NONE && cur.to_u64() < f.nodes.len() && steps < 16u32 {
+        let n: HirNode = f.nodes[cur.to_u64()]
+        match n.op {
+            .CheckSmi | .CheckNumber | .CheckNotHole | .CheckShapeSet | .CheckCallee => {
+                if n.a == HIR_NONE || n.a == cur { break }
+                cur = n.a
+            },
+            _ => break,
+        }
+        steps += 1u32
+    }
+    cur
+}
+
+priv fn eff_shape_subsumes(f: HirFunc, have: EffShapeFact, want_start: u32, want_len: u16) -> bool {
+    let hs: u64 = have.start.to_u64()
+    let he: u64 = hs + have.len.to_u64()
+    let ws: u64 = want_start.to_u64()
+    let we: u64 = ws + want_len.to_u64()
+    for i in hs..he {
+        let s: u32 = f.args[i]
+        let found: bool = for j in ws..we {
+            if f.args[j] == s { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+/// Effective clobber mask of a single instruction using interprocedural `table` for `CallKnown`.
+priv fn node_effective_mask(n: HirNode, table: HirEffectSummaryTable) -> u32 {
+    if n.op == .CallKnown {
+        if table.lookup(n.imm.to_u32()) is .Some(cs) {
+            return cs.effect_mask
+        }
+        return EFF_ANY
+    }
+    if n.op == .StoreField && n.imm >= 0i64 {
+        // Own-slot in-place update does NOT mutate object shape!
+        return EFF_WRITE_FIELD | EFF_DEOPT
+    }
+    hir_op_effects(n.op)
+}
+
+priv struct EffOptCtx {
+    table: HirEffectSummaryTable
+    subst: Vec<u32>
+    dom_kids: Vec<Vec<u32>>
+    blk_eff: Vec<u32>
+    loop_eff: Vec<u32>
+    idom: Vec<u32>
+    blk_rpo: Vec<u32>
+    stats: HirEffectOptStats
+}
+
+priv fn EffOptCtx.merge_path_eff(c: EffOptCtx, f: HirFunc, b: u32) -> u32 {
+    let dom: u32 = c.idom[b.to_u64()]
+    if dom == HIR_NONE || dom == b { return EFF_ANY }
+    let mask: u32 = EFF_NONE
+    let seen: Vec<bool> = std.Vec.filled(f.blks.len(), false)
+    let work: Vec<u32> = []
+    for p in f.blks[b.to_u64()].preds {
+        if p != dom && c.blk_rpo[p.to_u64()] != HIR_NONE && !seen[p.to_u64()] {
+            seen[p.to_u64()] = true
+            work.push(p)
+        }
+    }
+    let steps: u32 = 0u32
+    while !work.is_empty() {
+        if steps >= 64u32 { return EFF_ANY }
+        steps += 1u32
+        let cur: u32 = work.pop() ?? 0u32
+        mask |= c.blk_eff[cur.to_u64()]
+        if mask == EFF_ANY { return EFF_ANY }
+        for p in f.blks[cur.to_u64()].preds {
+            if p != dom && c.blk_rpo[p.to_u64()] != HIR_NONE && !seen[p.to_u64()] {
+                seen[p.to_u64()] = true
+                work.push(p)
+            }
+        }
+    }
+    mask
+}
+
+priv fn shape_fact_owns_all_keys(vm: bloodjs.Vm, f: HirFunc, sf: EffShapeFact, keys: [u32]) -> bool {
+    let s0: u64 = sf.start.to_u64()
+    let end: u64 = s0 + sf.len.to_u64()
+    for i in s0..end {
+        let sid: u32 = f.args[i]
+        if !vm.feedback_shape_is_live(sid) { return false }
+        if vm.shapes[sid.to_u64()].has_acc { return false }
+        for k in keys {
+            if k == 0u32 { return false }
+            if vm.shape_find_slot(sid, k).is_none() { return false }
+        }
+    }
+    true
+}
+
+priv fn EffOptCtx.visit_dom(
+    mut c: EffOptCtx,
+    mut f: HirFunc,
+    b: u32,
+    in_shapes: Vec<EffShapeFact>,
+    in_fields: Vec<EffFieldFact>,
+    vm_opt: Option<view bloodjs.Vm>,
+) {
+    let shapes: Vec<EffShapeFact> = in_shapes.clone()
+    let fields: Vec<EffFieldFact> = in_fields.clone()
+
+    let bi: u64 = b.to_u64()
+    if f.blks[bi].is_loop_header {
+        let leff: u32 = c.loop_eff[bi]
+        if effects_clobber_read(leff, EFF_READ_SHAPE) { shapes.clear() }
+        if effects_clobber_read(leff, EFF_READ_FIELD) { fields.clear() }
+    } else if f.blks[bi].preds.len() > 1u64 {
+        let meff: u32 = c.merge_path_eff(f, b)
+        if effects_clobber_read(meff, EFF_READ_SHAPE) { shapes.clear() }
+        if effects_clobber_read(meff, EFF_READ_FIELD) { fields.clear() }
+    }
+
+    let ins_list: Vec<u32> = f.blks[bi].ins.clone()
+    for nid in ins_list {
+        let nu: u64 = nid.to_u64()
+        let n: HirNode = f.nodes[nu]
+        if n.op == .Nop { continue }
+
+        if n.a != HIR_NONE {
+            n.a = eff_resolve_subst(mut c.subst, n.a)
+            f.nodes[nu].a = n.a
+        }
+        if n.b != HIR_NONE {
+            n.b = eff_resolve_subst(mut c.subst, n.b)
+            f.nodes[nu].b = n.b
+        }
+        if n.c != HIR_NONE {
+            n.c = eff_resolve_subst(mut c.subst, n.c)
+            f.nodes[nu].c = n.c
+        }
+        if hir_op_extra_are_vals(n.op) {
+            let end: u64 = n.extra_start.to_u64() + n.extra_len.to_u64()
+            for k in n.extra_start.to_u64()..end {
+                f.args[k] = eff_resolve_subst(mut c.subst, f.args[k])
+            }
+        }
+
+        let eliminated: bool = false
+        match n.op {
+            .CheckShapeSet => {
+                let root: u32 = eff_canon_root(f, n.a)
+                let hit_id: u32 = HIR_NONE
+                let hit_cross: bool = false
+                let k: u64 = shapes.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    if shapes[k].root_obj == root && eff_shape_subsumes(f, shapes[k], n.extra_start, n.extra_len) {
+                        hit_id = shapes[k].node_id
+                        hit_cross = shapes[k].crossed_call
+                        break
+                    }
+                }
+                if hit_id != HIR_NONE {
+                    c.subst[nu] = hit_id
+                    f.nodes[nu].op = .Nop
+                    c.stats.eliminated_shape_checks += 1u32
+                    if hit_cross { c.stats.cross_call_shape_checks_eliminated += 1u32 }
+                    eliminated = true
+                } else {
+                    shapes.push(EffShapeFact {
+                        root_obj: root,
+                        node_id: nid,
+                        start: n.extra_start,
+                        len: n.extra_len,
+                        crossed_call: false,
+                    })
+                }
+            },
+            .LoadField => {
+                if n.imm >= 0i64 {
+                    let root: u32 = eff_canon_root(f, n.a)
+                    let hit_val: u32 = HIR_NONE
+                    let hit_store: bool = false
+                    let hit_cross: bool = false
+                    let k: u64 = fields.len()
+                    while k > 0u64 {
+                        k -= 1u64
+                        if fields[k].root_obj == root && fields[k].slot == n.imm {
+                            hit_val = fields[k].val
+                            hit_store = fields[k].from_store
+                            hit_cross = fields[k].crossed_call
+                            break
+                        }
+                    }
+                    if hit_val != HIR_NONE {
+                        c.subst[nu] = hit_val
+                        f.nodes[nu].op = .Nop
+                        c.stats.eliminated_loads += 1u32
+                        if hit_store { c.stats.forwarded_stores += 1u32 }
+                        if hit_cross { c.stats.cross_call_loads_eliminated += 1u32 }
+                        eliminated = true
+                    } else {
+                        fields.push(EffFieldFact {
+                            root_obj: root,
+                            slot: n.imm,
+                            key_id: n.aux,
+                            val: nid,
+                            from_store: false,
+                            crossed_call: false,
+                        })
+                    }
+                } else {
+                    // Dynamic LoadField may invoke a getter!
+                    shapes.clear()
+                    fields.clear()
+                }
+            },
+            .StoreField => {
+                if n.imm < 0i64 {
+                    shapes.clear()
+                    fields.clear()
+                } else {
+                    // In-place own-slot store preserves all shapes and kills only potentially aliasing fields.
+                    let root: u32 = eff_canon_root(f, n.a)
+                    let keep_f: Vec<EffFieldFact> = Vec.with_capacity(fields.len() + 1u64)
+                    for ff in fields {
+                        let same_slot: bool = ff.slot == n.imm
+                        let same_key: bool = n.aux != 0u32 && ff.key_id != 0u32 && ff.key_id == n.aux
+                        if !same_slot && !same_key {
+                            keep_f.push(ff)
+                        }
+                    }
+                    keep_f.push(EffFieldFact {
+                        root_obj: root,
+                        slot: n.imm,
+                        key_id: n.aux,
+                        val: n.b,
+                        from_store: true,
+                        crossed_call: false,
+                    })
+                    fields = move keep_f
+                }
+            },
+            .CallKnown => {
+                let tpid: u32 = n.imm.to_u32()
+                if c.table.lookup(tpid) is .Some(cs) {
+                    let killed_roots: Vec<u32> = []
+                    if cs.clobbers_shape() {
+                        shapes.clear()
+                    } else if (cs.effect_mask & EFF_WRITE_FIELD) != 0u32 {
+                        // A field-writing callee preserves a guarded object's shape ONLY if every
+                        // key written by the callee is already an own property of every shape in the set!
+                        if vm_opt is .Some(vm) && !cs.writes_all_fields && !cs.written_keys.is_empty() {
+                            let keep_s: Vec<EffShapeFact> = Vec.with_capacity(shapes.len())
+                            for sf in shapes {
+                                if shape_fact_owns_all_keys(vm, f, sf, cs.written_keys.view_of()) {
+                                    let kept: EffShapeFact = sf
+                                    kept.crossed_call = true
+                                    keep_s.push(kept)
+                                } else {
+                                    if !killed_roots.contains(sf.root_obj) { killed_roots.push(sf.root_obj) }
+                                }
+                            }
+                            shapes = move keep_s
+                        } else {
+                            for sf in shapes {
+                                if !killed_roots.contains(sf.root_obj) { killed_roots.push(sf.root_obj) }
+                            }
+                            shapes.clear()
+                        }
+                    } else {
+                        for i in 0u64..shapes.len() { shapes[i].crossed_call = true }
+                    }
+                    if cs.writes_all_fields || cs.clobbers_shape() {
+                        fields.clear()
+                    } else if (cs.effect_mask & EFF_WRITE_FIELD) == 0u32 {
+                        c.stats.pure_calls_analyzed += 1u32
+                        for i in 0u64..fields.len() { fields[i].crossed_call = true }
+                    } else {
+                        c.stats.disjoint_field_calls_analyzed += 1u32
+                        let keep_f: Vec<EffFieldFact> = Vec.with_capacity(fields.len())
+                        for ff in fields {
+                            if !killed_roots.contains(ff.root_obj) && !cs.clobbers_field(ff.slot, ff.key_id) {
+                                let kept: EffFieldFact = ff
+                                kept.crossed_call = true
+                                keep_f.push(kept)
+                            }
+                        }
+                        fields = move keep_f
+                    }
+                } else {
+                    shapes.clear()
+                    fields.clear()
+                }
+            },
+            _ => {
+                let eff: u32 = hir_op_effects(n.op)
+                if effects_clobber_read(eff, EFF_READ_SHAPE) { shapes.clear() }
+                if effects_clobber_read(eff, EFF_READ_FIELD) { fields.clear() }
+            },
+        }
+        let _ = eliminated
+    }
+
+    let tid: u32 = f.blks[bi].term
+    if tid != HIR_NONE && f.nodes[tid.to_u64()].a != HIR_NONE {
+        f.nodes[tid.to_u64()].a = eff_resolve_subst(mut c.subst, f.nodes[tid.to_u64()].a)
+    }
+
+    let kids: Vec<u32> = c.dom_kids[bi].clone()
+    for kid in kids {
+        if f.blks[kid.to_u64()].preds.is_empty() { continue }
+        c.visit_dom(mut f, kid, shapes, fields, vm_opt)
+    }
+}
+
+priv fn eff_rewrite_deopt_loc(f: HirFunc, mut subst: Vec<u32>, loc: DeoptLoc) -> DeoptLoc {
+    match loc {
+        .HirVal { val, .. } => {
+            let rv: u32 = eff_resolve_subst(mut subst, val)
+            if rv == HIR_NONE || rv.to_u64() >= f.nodes.len() { return .Undefined }
+            hir_val_to_deopt_loc(f, rv)
+        },
+        _ => loc,
+    }
+}
+
+/// Eliminate redundant `CheckShapeSet` and `LoadField` nodes across pure / disjoint-effect
+/// `CallKnown` calls using the precomputed `HirEffectSummaryTable`.
+pub fn eliminate_cross_call_redundancies(
+    mut f: HirFunc,
+    table: HirEffectSummaryTable,
+    vm_opt: Option<view bloodjs.Vm> = .None,
+) -> HirEffectOptStats {
+    if f.blks.is_empty() { return HirEffectOptStats {} }
+    let (rpo, blk_rpo) = f.compute_rpo()
+    let idom: Vec<u32> = f.compute_idom(rpo.view_of(), blk_rpo.view_of())
+    let nb: u64 = f.blks.len()
+    let dom_kids: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    for _ in 0u64..nb { dom_kids.push([]) }
+    for b in rpo {
+        let p: u32 = idom[b.to_u64()]
+        if p != HIR_NONE && p != b { dom_kids[p.to_u64()].push(b) }
+    }
+
+    let blk_eff: Vec<u32> = std.Vec.filled(nb, EFF_NONE)
+    for b in rpo {
+        let eff: u32 = EFF_NONE
+        for nid in f.blks[b.to_u64()].ins {
+            eff |= node_effective_mask(f.nodes[nid.to_u64()], table)
+        }
+        blk_eff[b.to_u64()] = eff
+    }
+    let loop_eff: Vec<u32> = std.Vec.filled(nb, EFF_NONE)
+    for b in rpo {
+        let br: u32 = blk_rpo[b.to_u64()]
+        for s in f.blks[b.to_u64()].succs {
+            let sr: u32 = blk_rpo[s.to_u64()]
+            if sr != HIR_NONE && sr <= br {
+                let in_l: Vec<bool> = std.Vec.filled(nb, false)
+                in_l[s.to_u64()] = true
+                let work: Vec<u32> = []
+                if b != s { in_l[b.to_u64()] = true; work.push(b) }
+                while !work.is_empty() {
+                    let cur: u32 = work.pop() ?? 0u32
+                    for p in f.blks[cur.to_u64()].preds {
+                        if blk_rpo[p.to_u64()] != HIR_NONE && !in_l[p.to_u64()] {
+                            in_l[p.to_u64()] = true
+                            work.push(p)
+                        }
+                    }
+                }
+                let mask: u32 = EFF_NONE
+                for li in 0u64..nb { if in_l[li] { mask |= blk_eff[li] } }
+                loop_eff[s.to_u64()] |= mask
+            }
+        }
+    }
+
+    let nn: u64 = f.nodes.len()
+    let subst: Vec<u32> = Vec.with_capacity(nn)
+    for i in 0u64..nn { subst.push(i.to_u32()) }
+
+    let ctx: EffOptCtx = EffOptCtx {
+        table: table.clone_table(),
+        subst: move subst,
+        dom_kids: move dom_kids,
+        blk_eff: move blk_eff,
+        loop_eff: move loop_eff,
+        idom: move idom,
+        blk_rpo: move blk_rpo,
+        stats: HirEffectOptStats {},
+    }
+    ctx.visit_dom(mut f, 0u32, [], [], vm_opt)
+
+    // Rewrite Phi inputs and DeoptTable entries through `subst`, then drop eliminated Nops.
+    for bi in 0u64..f.blks.len() {
+        for pid in f.blks[bi].phis {
+            let pn: HirNode = f.nodes[pid.to_u64()]
+            let end: u64 = pn.extra_start.to_u64() + pn.extra_len.to_u64()
+            for k in pn.extra_start.to_u64()..end {
+                f.args[k] = eff_resolve_subst(mut ctx.subst, f.args[k])
+            }
+        }
+    }
+    for fi in 0u64..f.deopt.frame_states.len() {
+        f.deopt.frame_states[fi].this_loc = eff_rewrite_deopt_loc(f, mut ctx.subst, f.deopt.frame_states[fi].this_loc)
+        f.deopt.frame_states[fi].closure_loc = eff_rewrite_deopt_loc(f, mut ctx.subst, f.deopt.frame_states[fi].closure_loc)
+    }
+    for k in 0u64..f.deopt.fs_values.len() {
+        f.deopt.fs_values[k].loc = eff_rewrite_deopt_loc(f, mut ctx.subst, f.deopt.fs_values[k].loc)
+    }
+    for k in 0u64..f.deopt.vo_fields.len() {
+        f.deopt.vo_fields[k] = eff_rewrite_deopt_loc(f, mut ctx.subst, f.deopt.vo_fields[k])
+    }
+    for bi in 0u64..f.blks.len() {
+        let old_ins: Vec<u32> = std.mem.take(mut f.blks[bi].ins)
+        let keep: Vec<u32> = Vec.with_capacity(old_ins.len())
+        for nid in old_ins {
+            if f.nodes[nid.to_u64()].op != .Nop {
+                keep.push(nid)
+            } else {
+                f.nodes[nid.to_u64()].blk = HIR_NONE
+            }
+        }
+        f.blks[bi].ins = move keep
+    }
+    ctx.stats
+}
+
+/// Convenience entry: build interprocedural summaries for all `CallKnown` targets in `f`
+/// and run cross-call redundancy elimination.
+pub fn optimize_hir_effects(mut f: HirFunc, vm: bloodjs.Vm) -> (HirEffectOptStats, HirEffectSummaryTable) {
+    let callees: Vec<u32> = []
+    for n in f.nodes {
+        if n.blk != HIR_NONE && n.op == .CallKnown {
+            let pid: u32 = n.imm.to_u32()
+            if pid != bloodjs.NO_PID && !callees.contains(pid) {
+                callees.push(pid)
+            }
+        }
+    }
+    let table: HirEffectSummaryTable = build_effect_summary_table(vm, callees.view_of(), 4u32)
+    let stats: HirEffectOptStats = eliminate_cross_call_redundancies(mut f, table, .Some(vm))
+    (stats, move table)
+}
