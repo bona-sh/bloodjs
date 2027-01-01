@@ -56,6 +56,10 @@ const expected = new Set([
   'warning unwired_export bloodjs.Vm.gc_suspend',
   'warning unwired_export bloodjs.Vm.gc_resume',
   'warning unwired_export bloodjs.Vm.gc_due',
+  // Native embedders can publish shadow roots and unwind their stack.
+  // Generated code accesses the same storage through ST_NATIVE_FRAMES.
+  'warning unwired_export bloodjs.Vm.native_push_frame',
+  'warning unwired_export bloodjs.Vm.native_clear_frames',
   // Generic embedder host objects, functions, exotic hooks, execution helpers, and VM swap.
   'warning unwired_export bloodjs.Vm.empty',
   'warning unwired_export bloodjs.Vm.swap',
