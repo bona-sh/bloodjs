@@ -1099,6 +1099,9 @@ static inline void bjs_obj_commit_dirty(uint64_t *st, uint8_t *dmp, uint64_t dst
 #define BJS_ST_STR_U16_N      7003
 #define BJS_ST_STR_POOL_HAVE  7004
 #define BJS_ST_STR_POOL_LIST  7005
+#define BJS_ST_POOL_TAB       6965
+#define BJS_ST_POOL_MIN       7006
+#define BJS_ST_POOL_MAP       7289
 #define BJS_ST_UTF16          4568  // 8-entry weak (str_val, u16_ptr, u16_len, spare) cache
 
 typedef struct {
@@ -3820,6 +3823,41 @@ uint64_t bjs_jit_method_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val)
     return ((val >> 32) == (BJS_TAG_FN >> 32)) ? val : BJS_VAL_TDZ;
 }
 uint64_t bjs_jit_method_get_at(void) { return (uint64_t)(uintptr_t)bjs_jit_method_get; }
+
+// Zero-suspend O(1) spare-pool pop keyed by `(kind, of, n)` via `ST_POOL_MAP` -> `ST_POOL_TAB`.
+// Returns `TAG_OBJ | id` (or `TAG_ARR | id` for array spares), or `BJS_VAL_TDZ` on empty/miss.
+uint64_t bjs_jit_pool_pop(uint64_t st_ptr, uint64_t kind, uint64_t of, uint64_t n) {
+    // Only object, array, constructor and holey array spares are boxed here.
+    // Reject any truncated key before looking it up or consuming a spare.
+    if (kind > 4 || kind == 2 || of > UINT32_MAX || n > 0xffffff) return BJS_VAL_TDZ;
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    uint64_t pmap_addr = st[BJS_ST_POOL_MAP];
+    uint64_t ptab_addr = st[BJS_ST_POOL_TAB];
+    if (pmap_addr == 0 || ptab_addr == 0) return BJS_VAL_TDZ;
+    uint64_t packed = (1ULL << 63) | (kind << 56) | (n << 32) | of;
+    const uint64_t *pmap = (const uint64_t *)(uintptr_t)pmap_addr;
+    uint64_t h = ((packed * 0x9E3779B97F4A7C15ULL) >> 55) & 511ULL;
+    uint64_t pidx = UINT64_MAX;
+    for (int probe = 0; probe < 16; probe++) {
+        uint64_t slot = (h + (uint64_t)probe) & 511ULL;
+        uint64_t k = pmap[slot * 2ULL];
+        if (k == packed) { pidx = pmap[slot * 2ULL + 1ULL] - 1ULL; break; }
+        if (k == 0) return BJS_VAL_TDZ;
+    }
+    if (pidx >= 256ULL) return BJS_VAL_TDZ;
+    uint64_t *ptab = (uint64_t *)(uintptr_t)ptab_addr;
+    uint64_t have = ptab[pidx * 2ULL];
+    if (have > 4096 || have <= st[BJS_ST_POOL_MIN + pidx]) return BJS_VAL_TDZ;
+    uint64_t list_addr = ptab[pidx * 2ULL + 1ULL];
+    if (list_addr == 0) return BJS_VAL_TDZ;
+    uint64_t next_have = have - 1ULL;
+    uint32_t id = ((const uint32_t *)(uintptr_t)list_addr)[next_have];
+    uint64_t tag = (kind == 1ULL || kind == 4ULL) ? BJS_TAG_ARR : BJS_TAG_OBJ;
+    if (id >= st[tag == BJS_TAG_ARR ? BJS_ST_ARRAYS_N : BJS_ST_OBJS_N]) return BJS_VAL_TDZ;
+    ptab[pidx * 2ULL] = next_have;
+    return tag | (uint64_t)id;
+}
+uint64_t bjs_jit_pool_pop_at(void)   { return (uint64_t)(uintptr_t)bjs_jit_pool_pop; }
 uint64_t bjs_jit_str_cmp_at(void)    { return (uint64_t)(uintptr_t)bjs_jit_str_cmp; }
 uint64_t bjs_jit_ctor_proto_at(void) { return (uint64_t)(uintptr_t)bjs_jit_ctor_proto; }
 
