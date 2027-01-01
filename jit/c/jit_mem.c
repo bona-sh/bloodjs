@@ -656,9 +656,8 @@ int32_t bjs_jit_header_words(void) {
 int32_t bjs_jit_trace(void) { return getenv("JIT_TRACE") != NULL; }
 // Where these lists are, in one go: asked for each time a unit is entered.
 void bjs_jit_addrs(uint64_t *to, size_t n, uint64_t *cells, size_t a, uint8_t *marks, size_t b, uint64_t *objs, size_t c, uint64_t *arrs, size_t d,
-                   uint64_t *clos, size_t e, uint32_t *shapes, size_t f, uint8_t *interned, size_t g, uint32_t *u16, size_t h,
-                   uint32_t *obj_charged, size_t ocn) {
-    (void)n; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)ocn;
+                   uint64_t *clos, size_t e, uint32_t *shapes, size_t f, uint8_t *interned, size_t g, uint32_t *u16, size_t h) {
+    (void)n; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h;
     to[4] = (uint64_t)(uintptr_t)cells;
     to[7] = (uint64_t)(uintptr_t)marks;
     to[5] = (uint64_t)(uintptr_t)objs;
@@ -667,7 +666,6 @@ void bjs_jit_addrs(uint64_t *to, size_t n, uint64_t *cells, size_t a, uint8_t *m
     to[3910] = (uint64_t)(uintptr_t)shapes & ~7ULL;
     to[9] = (uint64_t)(uintptr_t)interned;
     to[3894] = (uint64_t)(uintptr_t)u16;
-    to[3878] = (uint64_t)(uintptr_t)obj_charged;
 }
 void bjs_jit_say(uint64_t x) { fprintf(stderr, "%lld\n", (long long)x); }
 void bjs_jit_say_text(const uint8_t *p, size_t n) { fwrite(p, 1, n, stderr); }
@@ -853,7 +851,6 @@ uint64_t bjs_jit_more_at(void) { return (uint64_t)(uintptr_t)bjs_jit_more; }
 #define BJS_ST_TAV            12
 #define BJS_ST_CHAINS         3876
 #define BJS_ST_PROTO_EPOCH    3877
-#define BJS_ST_OBJ_CHARGED    3878
 #define BJS_ST_SPILLS         3880
 #define BJS_CHAIN_NOTHING     (1ULL << 40)
 #define BJS_OBJ_INLINE        6ULL
@@ -2184,7 +2181,6 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
         buf[slot - BJS_OBJ_INLINE] = val;
     }
     if (next) {
-        ((uint32_t *)(uintptr_t)st[BJS_ST_OBJ_CHARGED])[oid] += 8u;
         st[BJS_ST_GROWN] += 8;
         *(uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]) = next;
         if (slot < BJS_OBJ_INLINE) {
@@ -2573,7 +2569,6 @@ static uint64_t bjs_jit_obj_assign_plain(uint64_t st_ptr, uint64_t dst_val, uint
     const uint64_t *src_slots = (const uint64_t *)sobj;
     for (uint64_t k = 0; k < icnt; ++k) dst_slots[k] = src_slots[k];
 
-    ((uint32_t *)(uintptr_t)st[BJS_ST_OBJ_CHARGED])[doid] += (uint32_t)bytes;
     st[BJS_ST_GROWN] += bytes;
     *(uint32_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]) = sshape;
     *(uint8_t *)(dobj + (intptr_t)st[BJS_ST_LAY_O_BITS]) = (uint8_t)icnt;
