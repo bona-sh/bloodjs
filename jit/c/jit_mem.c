@@ -4148,6 +4148,7 @@ typedef struct jit_job {
     atomic_int state;   // 0 not done yet, 1 done, 2 it could not be compiled
     atomic_int gone;    // nobody wants it any more
     int alone;          // there is no thread for it
+    uint64_t exec_ns;   // published alongside code by the state store
 } jit_job;
 
 static pthread_mutex_t jobs_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -4177,7 +4178,15 @@ static void *jobs_run(void *none) {
         jobs_first = j->next;
         if (jobs_first == NULL) jobs_last = NULL;
         pthread_mutex_unlock(&jobs_lock);
-        if (!atomic_load(&j->gone)) bjs_jit_back_end((uint64_t)(uintptr_t)j);
+        if (!atomic_load(&j->gone)) {
+            struct timespec begin, end;
+            int timed = clock_gettime(CLOCK_MONOTONIC, &begin) == 0;
+            bjs_jit_back_end((uint64_t)(uintptr_t)j);
+            if (timed && clock_gettime(CLOCK_MONOTONIC, &end) == 0) {
+                j->exec_ns = (uint64_t)((end.tv_sec - begin.tv_sec) * INT64_C(1000000000)
+                                        + end.tv_nsec - begin.tv_nsec);
+            }
+        }
         pthread_mutex_lock(&jobs_lock);
         int gone = atomic_load(&j->gone);
         if (!gone) atomic_store(&j->state, j->len > 0 ? 1 : 2);
@@ -4239,6 +4248,11 @@ void bjs_jit_job_done(uint64_t job, const uint32_t *code, size_t n) {
 }
 
 int32_t bjs_jit_job_state(uint64_t job) { return atomic_load(&((jit_job *)(uintptr_t)job)->state); }
+
+uint64_t bjs_jit_job_exec_ns(uint64_t job) {
+    jit_job *j = (jit_job *)(uintptr_t)job;
+    return atomic_load(&j->state) ? j->exec_ns : 0;
+}
 
 uint64_t bjs_jit_job_bytes(uint64_t job) { return ((jit_job *)(uintptr_t)job)->len * 4; }
 
