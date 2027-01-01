@@ -3065,6 +3065,52 @@ uint64_t bjs_jit_obj_assign_plain(uint64_t st_ptr, uint64_t dst_val, uint64_t sr
 }
 uint64_t bjs_jit_obj_assign_plain_at(void) { return (uint64_t)(uintptr_t)bjs_jit_obj_assign_plain; }
 
+// A VM refusal resumes at the original Object.assign bytecode. Keep one
+// bounded undo record for the whole instruction. The single-source helper
+// cannot allocate, invoke a getter or change the spill allocation.
+static uint64_t bjs_jit_obj_assign_many(uint64_t st_ptr, uint64_t dst, uint64_t a,
+                                        uint64_t b, uint64_t c, uint64_t d) {
+    uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
+    uint64_t oid = (uint32_t)dst;
+    unsigned char saved[64];
+    if ((dst >> 32) != (BJS_TAG_OBJ >> 32) || oid >= st[BJS_ST_OBJS_N] ||
+        st[BJS_ST_LAY_OBJ_SIZE] != sizeof(saved)) return BJS_VAL_TDZ;
+    unsigned char *obj = (unsigned char *)(uintptr_t)st[BJS_ST_OBJS] + oid * sizeof(saved);
+    uint8_t kind = obj[st[BJS_ST_LAY_O_KIND]];
+    if (kind != 0u && kind != 6u) return BJS_VAL_TDZ;
+    uint64_t saved_slots[64];
+    uint64_t *slots = NULL;
+    uint32_t len = 0, *len_ptr = NULL;
+    uint32_t spill = *(const uint32_t *)(obj + st[BJS_ST_LAY_O_SPILL]);
+    if (spill != UINT32_MAX) {
+        if (!st[BJS_ST_SPILLS] || !st[BJS_ST_SPILL_VALUES]) return BJS_VAL_TDZ;
+        uintptr_t sp = st[BJS_ST_SPILLS] + spill * st[BJS_ST_LAY_SPILL_SIZE];
+        len_ptr = (uint32_t *)(sp + st[BJS_ST_LAY_SP_LEN]);
+        len = *len_ptr;
+        if (len > 64u || len > *(const uint32_t *)(sp + st[BJS_ST_LAY_SP_CAP])) return BJS_VAL_TDZ;
+        slots = (uint64_t *)(uintptr_t)st[BJS_ST_SPILL_VALUES] + *(const uint32_t *)(sp + st[BJS_ST_LAY_SP_OFF]);
+        memcpy(saved_slots, slots, len * sizeof(*slots));
+    }
+    memcpy(saved, obj, sizeof(saved));
+    uint64_t grown = st[BJS_ST_GROWN], dirty = st[BJS_ST_DIRTY_LEN];
+    const uint64_t sources[] = {a, b, c, d};
+    for (unsigned i = 0; i < 4; ++i) {
+        if (sources[i] == BJS_VAL_UNDEFINED || sources[i] == BJS_VAL_NULL) continue;
+        if (bjs_jit_obj_assign_plain(st_ptr, dst, sources[i]) == BJS_VAL_TDZ) {
+            memcpy(obj, saved, sizeof(saved));
+            if (len_ptr) {
+                *len_ptr = len;
+                memcpy(slots, saved_slots, len * sizeof(*slots));
+            }
+            st[BJS_ST_GROWN] = grown;
+            st[BJS_ST_DIRTY_LEN] = dirty;
+            return BJS_VAL_TDZ;
+        }
+    }
+    return dst;
+}
+uint64_t bjs_jit_obj_assign_many_at(void) { return (uint64_t)(uintptr_t)bjs_jit_obj_assign_many; }
+
 // Exact ES ToUint16 for primitive numbers, booleans, null, undefined.
 // Returns 1 on success, 0 when VM/interpreter ToNumber is required.
 static inline int bjs_to_u16_fast(uint64_t v, uint32_t *out) {
