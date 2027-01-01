@@ -1,0 +1,2792 @@
+namespace bloodjs_jit
+
+// Sparkplug-style 1-pass ARM64 Baseline Template JIT for BloodJS register bytecode.
+//
+// Exact semantic & ABI counterpart to `jit/baseline_x64.blood` for Apple Silicon / Linux AArch64:
+// - Single O(N) linear pass directly to Arm64Asm (zero IR, zero CFG, zero regalloc).
+// - Zero-copy execution directly against `vm.regs[base..]` and `Driver.words` (`st_ptr`).
+// - Supports arbitrary entry `pc` via `pc_offs[pc]` so one compilation per `RuntimeProto`
+//   covers function entry (`pc == 0`), all loop headers, and all post-call continuations.
+// - Dual-entry ABI matching `ST_CODE_TAB v2` (`jit/call_abi.blood`):
+//     * Offset 0 (mode == 0): VM-entry via `JitMem.call_i64_6(code, st, regs, entry_off, this, upvals, clo)`
+//     * `direct_entry_off` (mode == 1, published at both +0 and +24 on ARM64 since `BLR` handles both):
+//       `X0=st, X1=next_regs, X2=depth+1, X3=TAG_FN|cid, X4=this_val -> (X0=status, X1=boxed_result)`
+// - Write-through register semantics + 80-byte GC-visible `NativeFrame` push/pop + committed `X_BASELINE` unwind.
+
+// ARM64 callee-saved GPR assignments (all preserved across C helper `BLR` calls):
+// NOTE: X18 is platform-reserved on Apple Darwin ARM64 and is NEVER touched.
+const BA_ST: u32 = 19u32        // X19: Driver.st (`d.words`)
+const BA_REGS: u32 = 20u32      // X20: &vm.regs[base]
+const BA_TAGI: u32 = 21u32      // X21: TAG_INT (0xFFFA_0000_0000_0000)
+const BA_THIS: u32 = 22u32      // X22: boxed `this` value
+const BA_UPV: u32 = 23u32       // X23: &vm.closures[cid].upvals[0] (or 0)
+const BA_STEP: u32 = 24u32      // X24: running step counter (synced with [X19 + ST_STEPS])
+const BA_TDZ: u32 = 25u32       // X25: VAL_TDZ (0xFFF9_0000_0000_0004)
+const BA_TAG_BASE: u32 = 26u32  // X26: TAG_BASE (0xFFF9_0000_0000_0000)
+
+// Dedicated address-materialization / indirect-call scratch (NEVER passed as rt/rn to *_off):
+const BA_SCR: u32 = 16u32       // X16 (IP0)
+
+// 176-byte 16-byte-aligned stack frame:
+//   [SP + 0..72]   : 9 local u64 slots (padded to 80 bytes)
+//   [SP + 80..176] : saved X19..X28, X29 (FP), X30 (LR) (6 pairs = 96 bytes); FP = SP + 160
+const BA_FRAME_BYTES: u32 = 176u32
+const BA_SLOT_MODE: u32 = 0u32        // 0 = VM entry (call_i64_6), 1 = direct ST_CODE_TAB entry
+const BA_SLOT_PRE_STEP: u32 = 8u32    // saved BA_STEP before direct call (restored on X_MISFIT)
+const BA_SLOT_CHILD_CLO: u32 = 16u32  // child boxed closure (TAG_FN | cid) across direct call
+const BA_SLOT_CHILD_THIS: u32 = 24u32 // child boxed `this` across direct call
+const BA_SLOT_DEPTH: u32 = 32u32      // current native call depth (0 for VM entry, X2 for direct entry)
+const BA_SLOT_CUR_CLO: u32 = 40u32    // current frame's boxed closure (TAG_FN | cid)
+const BA_SLOT_NF_IDX: u32 = 48u32     // saved ST_NATIVE_TOP prior to pushing this frame (-1 if not pushed)
+const BA_SLOT_CALL_META: u32 = 56u32  // packed unwind meta (ret_reg | REC_INLINE | optional REC_CTOR)
+const BA_SLOT_SCRATCH: u32 = 64u32    // scratch (entry_off in VM prologue; proto_oid in OP_NEW_CALL)
+
+@derive(Copy)
+priv struct BaStub {
+    pc: u64
+    lbl: u64
+}
+
+@derive(Copy)
+priv struct BaArithStub {
+    lbl: u64
+    done_lbl: u64
+    bail_lbl: u64
+    op_kind: u8
+    is_const: bool
+    ra: u64
+    kv_bits: u64
+}
+
+@derive(Copy)
+priv struct BaAddrs {
+    obj_get: u64
+    obj_set: u64
+    method_get: u64
+    truth: u64
+    compare: u64
+    wk_length: u32
+    wk_prototype: u32
+}
+
+@derive(Copy)
+priv struct BaMethodPic {
+    shape: u32
+    proto: u32
+    holder: u32
+    slot: u32
+}
+
+priv struct BaGen {
+    a: Arm64Asm
+    lay: Lay
+    addrs: BaAddrs
+    pc_labels: Vec<u64>
+    arith_stubs: Vec<BaArithStub>
+    bail_stubs: Vec<BaStub>
+    budget_stubs: Vec<BaStub>
+    unwind_stubs: Vec<BaStub>
+    epilogue_lbl: u64
+    bail_epilogue_lbl: u64
+    budget_epilogue_lbl: u64
+    unwind_epilogue_lbl: u64
+    cur_pc: u64
+    cur_bail_lbl: Option<u64>
+    cur_budget_lbl: Option<u64>
+    cur_unwind_lbl: Option<u64>
+    pics: Map<u64, Vec<(u32, u32)>>
+    method_pics: Map<u64, Vec<BaMethodPic>>
+    proto_epoch_word: u64
+    global_pcs: Map<u64, u32>
+    typeof_names: Vec<u64>
+    last_ctor: u32
+    valid_tpl: Map<u64, u32>
+    closure_ups: Map<u64, Vec<bloodjs.UpvalDesc>>
+    pool_spares: Vec<Spare>
+    pool_ids: Vec<u64>
+    uses_calls: bool
+    uses_pools: bool
+    uses_closures: bool
+}
+
+// ---------------------------------------------------------------------------
+// Local ARM64 instruction encoders & low-level emission helpers
+// ---------------------------------------------------------------------------
+
+/// `MOV Wd, Wm` (`ORR Wd, WZR, Wm`) — clears upper 32 bits of `Xd`.
+priv fn ba_mov_w(mut a: Arm64Asm, rd: u32, rm: u32) {
+    a.emit(0x2A00_03E0u32 | ((rm & 31u32) << 16u32) | (rd & 31u32))
+}
+
+priv fn ba_and_w(mut a: Arm64Asm, rd: u32, rn: u32, rm: u32) {
+    a.emit(0x0A00_0000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+priv fn ba_orr_w(mut a: Arm64Asm, rd: u32, rn: u32, rm: u32) {
+    a.emit(0x2A00_0000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+priv fn ba_eor_w(mut a: Arm64Asm, rd: u32, rn: u32, rm: u32) {
+    a.emit(0x4A00_0000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+priv fn ba_mvn_w(mut a: Arm64Asm, rd: u32, rm: u32) {
+    a.emit(0x2A20_03E0u32 | ((rm & 31u32) << 16u32) | (rd & 31u32))
+}
+
+priv fn ba_sdiv_w(mut a: Arm64Asm, rd: u32, rn: u32, rm: u32) {
+    a.emit(0x1AC0_0C00u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+priv fn ba_msub_w(mut a: Arm64Asm, rd: u32, rn: u32, rm: u32, ra: u32) {
+    a.emit(0x1B00_8000u32 | ((rm & 31u32) << 16u32) | ((ra & 31u32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+priv fn ba_fabs_d(mut a: Arm64Asm, vd: u32, vn: u32) {
+    a.emit(0x1E60_C000u32 | ((vn & 31u32) << 5u32) | (vd & 31u32))
+}
+
+priv fn ba_frintm_d(mut a: Arm64Asm, vd: u32, vn: u32) {
+    a.emit(0x1E65_4000u32 | ((vn & 31u32) << 5u32) | (vd & 31u32))
+}
+
+priv fn ba_frintp_d(mut a: Arm64Asm, vd: u32, vn: u32) {
+    a.emit(0x1E64_C000u32 | ((vn & 31u32) << 5u32) | (vd & 31u32))
+}
+
+/// `AND Xd, Xn, #7` (N=1, immr=0, imms=2).
+priv fn ba_and_x_imm7(mut a: Arm64Asm, rd: u32, rn: u32) {
+    a.emit(0x9240_0800u32 | ((rn & 31u32) << 5u32) | (rd & 31u32))
+}
+
+@overflow(wrap)
+priv fn ba_add_x_imm_any(mut a: Arm64Asm, rd: u32, rn: u32, k: i64) {
+    if k == 0i64 {
+        if rd != rn { a.mov_x(rd, rn) }
+    } else if k > 0i64 && k <= 4095i64 {
+        a.add_x_imm(rd, rn, k.to_u32())
+    } else if k < 0i64 && -k <= 4095i64 {
+        a.sub_x_imm(rd, rn, (-k).to_u32())
+    } else {
+        a.mov_imm64(BA_SCR, k.to_u64())
+        a.add_x(rd, rn, BA_SCR)
+    }
+}
+
+priv fn ba_cmp_x_imm_any(mut a: Arm64Asm, rn: u32, k: i64) {
+    if k >= 0i64 && k <= 4095i64 {
+        a.cmp_x_imm(rn, k.to_u32())
+    } else {
+        a.mov_imm64(BA_SCR, k.to_u64())
+        a.cmp_x(rn, BA_SCR)
+    }
+}
+
+priv fn ba_load_reg(mut g: BaGen, dst: u32, reg_idx: u64) {
+    g.a.ldr_x_imm(dst, BA_REGS, (reg_idx * 8u64).to_u32())
+}
+
+priv fn ba_store_reg(mut g: BaGen, src: u32, reg_idx: u64) {
+    g.a.str_x_imm(src, BA_REGS, (reg_idx * 8u64).to_u32())
+}
+
+priv fn ba_bail_lbl(mut g: BaGen) -> u64 {
+    if g.cur_bail_lbl is .Some(lbl) { return lbl }
+    let lbl: u64 = g.a.new_label()
+    g.cur_bail_lbl = .Some(lbl)
+    g.bail_stubs.push(BaStub { pc: g.cur_pc, lbl })
+    lbl
+}
+
+priv fn ba_budget_lbl(mut g: BaGen, target_pc: u64) -> u64 {
+    if g.cur_budget_lbl is .Some(lbl) { return lbl }
+    let lbl: u64 = g.a.new_label()
+    g.cur_budget_lbl = .Some(lbl)
+    g.budget_stubs.push(BaStub { pc: target_pc, lbl })
+    lbl
+}
+
+priv fn ba_unwind_lbl(mut g: BaGen) -> u64 {
+    if g.cur_unwind_lbl is .Some(lbl) { return lbl }
+    let lbl: u64 = g.a.new_label()
+    g.cur_unwind_lbl = .Some(lbl)
+    g.unwind_stubs.push(BaStub { pc: g.cur_pc, lbl })
+    lbl
+}
+
+priv fn ba_alloc_pool(mut g: BaGen, want: Spare) -> Option<u64> {
+    for i in 0u64..g.pool_spares.len() {
+        if g.pool_spares[i] == want {
+            if i < MAX_GLOBAL_POOLS {
+                if !g.pool_ids.contains(i) { g.pool_ids.push(i) }
+                g.uses_pools = true
+                return .Some(i)
+            }
+            return .None
+        }
+    }
+    if g.pool_spares.len() >= MAX_GLOBAL_POOLS { return .None }
+    let k: u64 = g.pool_spares.len()
+    g.pool_spares.push(want)
+    g.pool_ids.push(k)
+    g.uses_pools = true
+    .Some(k)
+}
+
+/// Compute `&vm.objects[oid]` into `dst` (where `oid_reg` is zero-extended u32). Clobbers `X11`, `BA_SCR`.
+priv fn ba_obj_ptr(mut g: BaGen, dst: u32, oid_reg: u32) {
+    if g.lay.obj_size == 64u64 {
+        g.a.lsl_x_imm(dst, oid_reg, 6u32)
+    } else {
+        g.a.mov_imm64(11u32, g.lay.obj_size)
+        g.a.mul_x(dst, oid_reg, 11u32)
+    }
+    g.a.ldr_x_off(11u32, BA_ST, ST_OBJS, BA_SCR)
+    g.a.add_x(dst, dst, 11u32)
+}
+
+/// Compute `&vm.arrays[aid]` (`charged` base) into `dst` (`aid_reg` zero-extended u32). Clobbers `X11`, `BA_SCR`.
+priv fn ba_arr_ptr(mut g: BaGen, dst: u32, aid_reg: u32) {
+    g.a.mov_imm64(11u32, g.lay.arr_size)
+    g.a.mul_x(dst, aid_reg, 11u32)
+    g.a.ldr_x_off(11u32, BA_ST, ST_ARRAYS, BA_SCR)
+    g.a.add_x(dst, dst, 11u32)
+}
+
+/// Compute `&vm.closures[cid]` (`charged` base) into `dst` (`cid_reg` zero-extended u32). Clobbers `X11`, `BA_SCR`.
+priv fn ba_clo_ptr(mut g: BaGen, dst: u32, cid_reg: u32) {
+    g.a.mov_imm64(11u32, g.lay.clo_size)
+    g.a.mul_x(dst, cid_reg, 11u32)
+    g.a.ldr_x_off(11u32, BA_ST, ST_CLOSURES, BA_SCR)
+    g.a.add_x(dst, dst, 11u32)
+}
+
+/// Pop an ID into `X0` (zero-extended u32) without spending a direct callee's exit reserve.
+/// Clobbers `X9`, `X10`, `X11`, `BA_SCR`. No state is changed on a bail.
+priv fn ba_take_spare(mut g: BaGen, k: u64, bail: u64) {
+    g.a.ldr_x_off(10u32, BA_ST, ST_POOL_TAB_OFF, BA_SCR)
+    g.a.cbz_x(10u32, bail)
+    let poff: i64 = (k * 16u64).to_i64()
+    g.a.ldr_x_off(9u32, 10u32, poff, BA_SCR)
+    g.a.ldr_x_off(11u32, BA_ST, ((ST_POOL_MIN + k) * 8u64).to_i64(), BA_SCR)
+    g.a.cmp_x(9u32, 11u32)
+    g.a.b_cond(COND_LS, bail)
+    g.a.sub_x_imm(9u32, 9u32, 1u32)
+    g.a.str_x_off(9u32, 10u32, poff, BA_SCR)
+    g.a.ldr_x_off(11u32, 10u32, poff + 8i64, BA_SCR)
+    g.a.ldr_w_reg_lsl2(0u32, 11u32, 9u32)
+}
+
+/// Branch to `miss` if upper 32 bits of `raw` do not equal `tag >> 32`. Clobbers `X10`, `X11`.
+priv fn ba_check_tag(mut g: BaGen, raw: u32, tag: u64, miss: u64) {
+    g.a.mov_imm64(11u32, tag)
+    g.a.eor_x(10u32, raw, 11u32)
+    g.a.lsr_x_imm(10u32, 10u32, 32u32)
+    g.a.cbnz_x(10u32, miss)
+}
+
+/// Branch to `not_int` if `raw` is not `TAG_INT`. Clobbers `tmp`.
+priv fn ba_check_int(mut g: BaGen, raw: u32, tmp: u32, not_int: u64) {
+    g.a.eor_x(tmp, raw, BA_TAGI)
+    g.a.lsr_x_imm(tmp, tmp, 32u32)
+    g.a.cbnz_x(tmp, not_int)
+}
+
+/// Branch to `not_int` if either `raw_a` or `raw_b` is not `TAG_INT`. Clobbers `X10`, `X11`.
+priv fn ba_check_int2(mut g: BaGen, raw_a: u32, raw_b: u32, not_int: u64) {
+    g.a.eor_x(10u32, raw_a, BA_TAGI)
+    g.a.eor_x(11u32, raw_b, BA_TAGI)
+    g.a.orr_x(10u32, 10u32, 11u32)
+    g.a.lsr_x_imm(10u32, 10u32, 32u32)
+    g.a.cbnz_x(10u32, not_int)
+}
+
+/// Box low 32 bits of `val_reg` as `TAG_INT | (val & 0xFFFFFFFF)` and store to `regs[ra]`.
+/// Clobbers `val_reg`.
+priv fn ba_box_i32_store(mut g: BaGen, val_reg: u32, ra: u64) {
+    ba_mov_w(mut g.a, val_reg, val_reg)
+    g.a.orr_x(val_reg, val_reg, BA_TAGI)
+    ba_store_reg(mut g, val_reg, ra)
+}
+
+/// Check that signed i64 in `val_reg` fits in i32; jump to `ov_lbl` if not. Clobbers `X11`.
+priv fn ba_check_i32_range(mut g: BaGen, val_reg: u32, ov_lbl: u64) {
+    g.a.sxtw(11u32, val_reg)
+    g.a.cmp_x(11u32, val_reg)
+    g.a.b_cond(COND_NE, ov_lbl)
+}
+
+/// Unbox JS number (`TAG_INT` or `f64`) in `src` into scalar double register `dst_d`.
+/// Bails if not a number. Clobbers `X10`. Preserves `src`.
+priv fn ba_unbox_num(mut g: BaGen, src: u32, dst_d: u32, bail: u64) {
+    let is_f64_lbl: u64 = g.a.new_label()
+    let done_lbl: u64 = g.a.new_label()
+    ba_check_int(mut g, src, 10u32, is_f64_lbl)
+    g.a.scvtf_d_w(dst_d, src)
+    g.a.b(done_lbl)
+    g.a.bind(is_f64_lbl)
+    g.a.cmp_x(src, BA_TAG_BASE)
+    g.a.b_cond(COND_HS, bail)
+    g.a.fmov_d_x(dst_d, src)
+    g.a.bind(done_lbl)
+}
+
+/// Store `src_d` (f64) to `regs[ra]`. With `TAG_BASE == 0xFFF9_0000_0000_0000`, ARM64 hardware
+/// QNaN (`0x7FF8_0000_0000_0000` and negated `0xFFF8_0000_0000_0000`) is strictly below `TAG_BASE`.
+priv fn ba_store_f64(mut g: BaGen, src_d: u32, ra: u64) {
+    g.a.fmov_x_d(0u32, src_d)
+    ba_store_reg(mut g, 0u32, ra)
+}
+
+/// Fused increments cost a step even on fallthrough. After all guards,
+/// leave an exhausted budget to the interpreter before committing either
+/// the increment or the charge, so it can resume at this instruction.
+priv fn ba_charge_increment(mut g: BaGen, bail: u64) {
+    g.a.ldr_x_off(11u32, BA_ST, ST_BUDGET, BA_SCR)
+    g.a.cmp_x(BA_STEP, 11u32)
+    g.a.b_cond(COND_HS, bail)
+    g.a.add_x_imm(BA_STEP, BA_STEP, 1u32)
+}
+
+/// The charge is committed even on a budget exit. Resume after the step.
+priv fn ba_charge_step(mut g: BaGen, resume_pc: u64) {
+    let budget_bail: u64 = ba_budget_lbl(mut g, resume_pc)
+    g.a.add_x_imm(BA_STEP, BA_STEP, 1u32)
+    g.a.ldr_x_off(11u32, BA_ST, ST_BUDGET, BA_SCR)
+    g.a.cmp_x(BA_STEP, 11u32)
+    g.a.b_cond(COND_HI, budget_bail)
+}
+
+priv fn ba_emit_jump(mut g: BaGen, target_pc: u64) {
+    if target_pc <= g.cur_pc {
+        ba_charge_step(mut g, target_pc)
+    }
+    g.a.b(g.pc_labels[target_pc])
+}
+
+priv fn ba_emit_cond_jump(mut g: BaGen, cc: u32, target_pc: u64) {
+    if target_pc > g.cur_pc {
+        g.a.b_cond(cc, g.pc_labels[target_pc])
+        return
+    }
+    let skip_lbl: u64 = g.a.new_label()
+    g.a.b_cond(cc ^ 1u32, skip_lbl)
+    ba_charge_step(mut g, target_pc)
+    g.a.b(g.pc_labels[target_pc])
+    g.a.bind(skip_lbl)
+}
+
+/// Branchlessly store `VAL_TRUE` if `cc` holds else `VAL_FALSE` into `regs[ra]`. Clobbers `X0`, `X9`.
+priv fn ba_store_bool_cc(mut g: BaGen, cc: u32, ra: u64) {
+    // VAL_FALSE == TAG_BASE + 2 (bit 0 == 0), VAL_TRUE == TAG_BASE + 3 (bit 0 == 1)
+    g.a.cset_x(0u32, cc)
+    g.a.add_x_imm(9u32, BA_TAG_BASE, 2u32)
+    g.a.orr_x(0u32, 0u32, 9u32)
+    ba_store_reg(mut g, 0u32, ra)
+}
+
+/// Evaluate JS `ToBoolean(v)` for `v` in `X1` -> branches to `truthy_lbl` or `falsy_lbl`.
+/// Inline fast path for bool/null/undef/i32; calls `bjs_jit_truth(BA_ST, v)` for f64/str/obj/bigint.
+/// Never bails.
+priv fn ba_emit_truthy(mut g: BaGen, truthy_lbl: u64, falsy_lbl: u64) {
+    let slow_lbl: u64 = g.a.new_label()
+    g.a.add_x_imm(11u32, BA_TAG_BASE, 3u32) // VAL_TRUE
+    g.a.cmp_x(1u32, 11u32)
+    g.a.b_cond(COND_EQ, truthy_lbl)
+    g.a.add_x_imm(11u32, BA_TAG_BASE, 2u32) // VAL_FALSE
+    g.a.cmp_x(1u32, 11u32)
+    g.a.b_cond(COND_EQ, falsy_lbl)
+    g.a.add_x_imm(11u32, BA_TAG_BASE, 1u32) // VAL_NULL
+    g.a.cmp_x(1u32, 11u32)
+    g.a.b_cond(COND_EQ, falsy_lbl)
+    g.a.cmp_x(1u32, BA_TAG_BASE)            // VAL_UNDEFINED == TAG_BASE
+    g.a.b_cond(COND_EQ, falsy_lbl)
+    // Check TAG_INT
+    ba_check_int(mut g, 1u32, 10u32, slow_lbl)
+    ba_mov_w(mut g.a, 10u32, 1u32)
+    g.a.cbz_x(10u32, falsy_lbl)
+    g.a.b(truthy_lbl)
+    // Slow path: call bjs_jit_truth(X0=BA_ST, X1=v) -> 0 or 1
+    g.a.bind(slow_lbl)
+    g.a.mov_x(0u32, BA_ST)
+    g.a.mov_imm64(BA_SCR, g.addrs.truth)
+    g.a.blr(BA_SCR)
+    g.a.cbnz_x(0u32, truthy_lbl)
+    g.a.b(falsy_lbl)
+}
+
+/// Emit direct JIT-to-JIT call via `ST_CODE_TAB[pid]` from ARM64 baseline.
+/// Expects `X3` = boxed closure `fn_val`, `X4` = boxed `this_val`.
+priv fn ba_emit_direct_call(mut g: BaGen, proto: bloodjs.RuntimeProto, dst: u64, arg_start: u64, argc: u64, is_method: bool, bail: u64, uv1_arg: Option<(u64, i64)> = .None) {
+    if argc > 16u64 || proto.max_regs.to_u64() > 192u64 { g.a.b(bail); return }
+    g.uses_calls = true
+    // Guard fn_val is a non-native JS closure (TAG_FN)
+    ba_check_tag(mut g, 3u32, bloodjs.TAG_FN, bail)
+    // Load closure header: clo_at = cid * clo_size + [BA_ST + ST_CLOSURES]
+    ba_mov_w(mut g.a, 9u32, 3u32)
+    ba_clo_ptr(mut g, 9u32, 9u32)
+    // Guard same context: c_ctx == NO_PID
+    g.a.ldr_w_off(10u32, 9u32, g.lay.c_ctx, BA_SCR)
+    g.a.mov_imm64(11u32, bloodjs.NO_PID.to_u64())
+    g.a.cmp_x(10u32, 11u32)
+    g.a.b_cond(COND_NE, bail)
+    // Load pid = c_proto; guard pid < ST_CODE_TAB_N
+    g.a.ldr_w_off(9u32, 9u32, g.lay.c_proto, BA_SCR)
+    g.a.ldr_x_off(10u32, BA_ST, ST_CODE_TAB_N_OFF, BA_SCR)
+    g.a.cmp_x(9u32, 10u32)
+    g.a.b_cond(COND_HS, bail)
+    // entry_ptr = ST_CODE_TAB + (pid << 5)
+    g.a.ldr_x_off(10u32, BA_ST, ST_CODE_TAB_OFF, BA_SCR)
+    g.a.add_x_lsl(9u32, 10u32, 9u32, CODE_TAB_SHIFT.to_u32())
+    // X5 = code_ptr (unpublished entries hold trampoline_misfit -> X_MISFIT)
+    g.a.ldr_x_imm(5u32, 9u32, CODE_TAB_OFF_NATIVE.to_u32())
+    // Load full 64-bit v2 meta: guard CODE_META_NORMAL_CALL (bit 32), arity + sloppy_this, and dynamic max_regs
+    let max_p: u64 = std.num.max(argc, 4u64)
+    g.a.ldr_x_imm(10u32, 9u32, CODE_TAB_OFF_META.to_u32())
+    g.a.tbz(10u32, CODE_META_NORMAL_CALL_SHIFT.to_u32(), bail)
+    let param_mask: u64 = if is_method { CODE_META_PARAMS_MASK } else { CODE_META_PARAMS_MASK | CODE_META_SLOPPY_THIS }
+    g.a.mov_imm64(11u32, param_mask)
+    g.a.and_x(11u32, 10u32, 11u32)
+    ba_cmp_x_imm_any(mut g.a, 11u32, max_p.to_i64())
+    g.a.b_cond(COND_HI, bail)
+    // Guard recursion depth using current activation's stack-saved depth (valid at any nesting level)
+    g.a.ldr_x_imm(2u32, SP, BA_SLOT_DEPTH)
+    g.a.ldr_x_off(11u32, BA_ST, ST_REC_LIMIT, BA_SCR)
+    g.a.cmp_x(2u32, 11u32)
+    g.a.b_cond(COND_HS, bail)
+    // Dynamic callee register headroom check: next_regs + max(callee.max_regs, max_p) * 8 <= ST_REGS_END
+    let frame_bytes: i64 = proto.max_regs.to_i64() * 8i64
+    ba_add_x_imm_any(mut g.a, 1u32, BA_REGS, frame_bytes) // X1 = next_regs
+    g.a.lsr_x_imm(11u32, 10u32, CODE_META_MAX_REGS_SHIFT.to_u32())
+    g.a.and_x_imm_ff(11u32, 11u32)
+    let have_req: u64 = g.a.new_label()
+    ba_cmp_x_imm_any(mut g.a, 11u32, max_p.to_i64())
+    g.a.b_cond(COND_HS, have_req)
+    g.a.mov_imm64(11u32, max_p)
+    g.a.bind(have_req)
+    g.a.add_x_lsl(11u32, 1u32, 11u32, 3u32)
+    g.a.ldr_x_off(12u32, BA_ST, ST_REGS_END, BA_SCR)
+    g.a.cmp_x(11u32, 12u32)
+    g.a.b_cond(COND_HI, bail)
+    // Copy arguments to next_regs[0..argc] and pad argc..max_p with VAL_UNDEFINED
+    if uv1_arg is .Some((arg_reg, simm)) {
+        ba_load_reg(mut g, 9u32, arg_reg)
+        if simm != 0i64 {
+            ba_check_int(mut g, 9u32, 10u32, bail)
+            g.a.sxtw(9u32, 9u32)
+            ba_add_x_imm_any(mut g.a, 9u32, 9u32, simm)
+            ba_check_i32_range(mut g, 9u32, bail)
+            ba_mov_w(mut g.a, 9u32, 9u32)
+            g.a.orr_x(9u32, 9u32, BA_TAGI)
+        }
+        g.a.str_x_imm(9u32, 1u32, 0u32)
+    } else {
+        for i in 0u64..argc {
+            ba_load_reg(mut g, 9u32, arg_start + i)
+            g.a.str_x_imm(9u32, 1u32, (i * 8u64).to_u32())
+        }
+    }
+    if argc < max_p {
+        for i in argc..max_p {
+            // VAL_UNDEFINED == TAG_BASE == BA_TAG_BASE
+            g.a.str_x_imm(BA_TAG_BASE, 1u32, (i * 8u64).to_u32())
+        }
+    }
+    // Save pre-call step, child closure, child `this`, and packed unwind meta in the local stack frame
+    g.a.str_x_imm(BA_STEP, SP, BA_SLOT_PRE_STEP)
+    g.a.str_x_imm(3u32, SP, BA_SLOT_CHILD_CLO)
+    g.a.str_x_imm(4u32, SP, BA_SLOT_CHILD_THIS)
+    g.a.mov_imm64(11u32, (dst & 255u64) | REC_INLINE.to_u64())
+    g.a.str_x_imm(11u32, SP, BA_SLOT_CALL_META)
+    // Charge 1 step and sync ST_STEPS; X0 = BA_ST, X1 = next_regs, X2 = depth + 1, X3 = clo, X4 = this, X5 = target
+    g.a.add_x_imm(BA_STEP, BA_STEP, 1u32)
+    g.a.str_x_off(BA_STEP, BA_ST, ST_STEPS, BA_SCR)
+    g.a.add_x_imm(2u32, 2u32, 1u32)
+    g.a.mov_x(0u32, BA_ST)
+    g.a.blr(5u32)
+    // Reload step counter; X0 = status, X1 = ret_val
+    g.a.ldr_x_off(BA_STEP, BA_ST, ST_STEPS, BA_SCR)
+    let ok_lbl: u64 = g.a.new_label()
+    let unwind_lbl: u64 = ba_unwind_lbl(mut g)
+    g.a.cbz_x(0u32, ok_lbl)
+    // Non-zero status: X_MISFIT retries cleanly before side effects; any other status unwinds via ST_REC_BUF
+    g.a.mov_imm64(11u32, X_MISFIT)
+    g.a.cmp_x(0u32, 11u32)
+    g.a.b_cond(COND_NE, unwind_lbl)
+    g.a.ldr_x_imm(BA_STEP, SP, BA_SLOT_PRE_STEP)
+    g.a.b(bail)
+    g.a.bind(ok_lbl)
+    ba_store_reg(mut g, 1u32, dst)
+}
+
+/// Emit `R[ra] = R[rb] (ADD|SUB|MUL) const_val` with compact 32-bit `adds/subs/smull` fast path
+/// and out-of-line cold f64 fallback stub.
+priv fn ba_emit_arith_const(mut g: BaGen, op_kind: u8, ra: u64, rb: u64, kv: u64) {
+    let bail: u64 = ba_bail_lbl(mut g)
+    if const_as_i32(kv) is .Some(iv) {
+        let f64_lbl: u64 = g.a.new_label()
+        let done_lbl: u64 = g.a.new_label()
+        g.arith_stubs.push(BaArithStub {
+            lbl: f64_lbl,
+            done_lbl,
+            bail_lbl: bail,
+            op_kind,
+            is_const: true,
+            ra,
+            kv_bits: std.f64.to_bits(iv.to_f64()),
+        })
+        ba_load_reg(mut g, 0u32, rb)
+        ba_check_int(mut g, 0u32, 10u32, f64_lbl)
+        g.a.mov_imm32(1u32, iv.to_u32())
+        if op_kind == bloodjs.OP_ADD {
+            g.a.adds_w(2u32, 0u32, 1u32)
+            g.a.b_cond(COND_VS, f64_lbl)
+        } else if op_kind == bloodjs.OP_SUB {
+            g.a.subs_w(2u32, 0u32, 1u32)
+            g.a.b_cond(COND_VS, f64_lbl)
+        } else {
+            g.a.smull(2u32, 0u32, 1u32)
+            g.a.sxtw(10u32, 2u32)
+            g.a.cmp_x(2u32, 10u32)
+            g.a.b_cond(COND_NE, f64_lbl)
+            if iv < 0i32 {
+                // 0 * (neg) -> -0.0
+                g.a.cbz_x(2u32, f64_lbl)
+            } else if iv == 0i32 {
+                // (neg) * 0 -> -0.0
+                g.a.tbnz(0u32, 31u32, f64_lbl)
+            }
+            ba_mov_w(mut g.a, 2u32, 2u32)
+        }
+        g.a.orr_x(2u32, 2u32, BA_TAGI)
+        ba_store_reg(mut g, 2u32, ra)
+        g.a.bind(done_lbl)
+        return
+    }
+    if bloodjs.is_f64(kv) {
+        ba_load_reg(mut g, 0u32, rb)
+        ba_unbox_num(mut g, 0u32, 0u32, bail)
+        g.a.mov_imm64(1u32, kv)
+        g.a.fmov_d_x(1u32, 1u32)
+        if op_kind == bloodjs.OP_ADD {
+            g.a.fadd_d(0u32, 0u32, 1u32)
+        } else if op_kind == bloodjs.OP_SUB {
+            g.a.fsub_d(0u32, 0u32, 1u32)
+        } else {
+            g.a.fmul_d(0u32, 0u32, 1u32)
+        }
+        ba_store_f64(mut g, 0u32, ra)
+        return
+    }
+    g.a.b(bail)
+}
+
+/// Emit `R[ra] = R[rb] (ADD|SUB|MUL) R[rc]` with compact 32-bit fast path
+/// and out-of-line cold f64 fallback stub.
+priv fn ba_emit_arith_rr(mut g: BaGen, op_kind: u8, ra: u64, rb: u64, rc: u64) {
+    let bail: u64 = ba_bail_lbl(mut g)
+    let f64_lbl: u64 = g.a.new_label()
+    let done_lbl: u64 = g.a.new_label()
+    g.arith_stubs.push(BaArithStub {
+        lbl: f64_lbl,
+        done_lbl,
+        bail_lbl: bail,
+        op_kind,
+        is_const: false,
+        ra,
+        kv_bits: 0u64,
+    })
+    ba_load_reg(mut g, 0u32, rb)
+    ba_load_reg(mut g, 1u32, rc)
+    ba_check_int2(mut g, 0u32, 1u32, f64_lbl)
+    if op_kind == bloodjs.OP_ADD {
+        g.a.adds_w(2u32, 0u32, 1u32)
+        g.a.b_cond(COND_VS, f64_lbl)
+    } else if op_kind == bloodjs.OP_SUB {
+        g.a.subs_w(2u32, 0u32, 1u32)
+        g.a.b_cond(COND_VS, f64_lbl)
+    } else {
+        g.a.smull(2u32, 0u32, 1u32)
+        g.a.sxtw(10u32, 2u32)
+        g.a.cmp_x(2u32, 10u32)
+        g.a.b_cond(COND_NE, f64_lbl)
+        let nz_lbl: u64 = g.a.new_label()
+        g.a.cbnz_x(2u32, nz_lbl)
+        ba_orr_w(mut g.a, 10u32, 0u32, 1u32)
+        g.a.tbnz(10u32, 31u32, f64_lbl) // 0 * neg or neg * 0 -> -0.0
+        g.a.bind(nz_lbl)
+        ba_mov_w(mut g.a, 2u32, 2u32)
+    }
+    g.a.orr_x(2u32, 2u32, BA_TAGI)
+    ba_store_reg(mut g, 2u32, ra)
+    g.a.bind(done_lbl)
+}
+
+/// Emit checked dense array element load (expects `X1` = container, `X2` = index value).
+/// Optionally falls back to `obj[str]` via `bjs_jit_obj_get` when `allow_obj_str` is true.
+priv fn ba_emit_get_elem_checked(mut g: BaGen, ra: u64, off: u32, allow_obj_str: bool, bail: u64) {
+    let done_lbl: u64 = g.a.new_label()
+    let not_arr: u64 = if allow_obj_str { g.a.new_label() } else { bail }
+    // Guard container is TAG_ARR and index is TAG_INT
+    ba_check_tag(mut g, 1u32, bloodjs.TAG_ARR, not_arr)
+    ba_check_int(mut g, 2u32, 10u32, bail)
+    g.a.sxtw(9u32, 2u32)
+    if off != 0u32 {
+        ba_add_x_imm_any(mut g.a, 9u32, 9u32, off.to_i64())
+    }
+    ba_mov_w(mut g.a, 12u32, 1u32)
+    ba_arr_ptr(mut g, 12u32, 12u32)
+    // Require plain array (no custom props_oid)
+    g.a.ldr_w_off(10u32, 12u32, g.lay.a_props, BA_SCR)
+    g.a.mov_imm64(11u32, bloodjs.NO_PID.to_u64())
+    g.a.cmp_x(10u32, 11u32)
+    g.a.b_cond(COND_NE, bail)
+    // Unsigned bounds check: 0 <= idx < len
+    g.a.ldr_x_off(10u32, 12u32, g.lay.a_len, BA_SCR)
+    g.a.cmp_x(9u32, 10u32)
+    g.a.b_cond(COND_HS, bail)
+    g.a.ldr_x_off(10u32, 12u32, g.lay.a_elems, BA_SCR)
+    g.a.ldr_x_reg_lsl3(0u32, 10u32, 9u32)
+    // Bail on hole (VAL_TDZ)
+    g.a.cmp_x(0u32, BA_TDZ)
+    g.a.b_cond(COND_EQ, bail)
+    ba_store_reg(mut g, 0u32, ra)
+    if allow_obj_str {
+        g.a.b(done_lbl)
+        g.a.bind(not_arr)
+        // Dynamic object string-key lookup: obj[str] via bjs_jit_obj_get(BA_ST, obj, key, 0)
+        ba_check_tag(mut g, 1u32, bloodjs.TAG_OBJ, bail)
+        ba_check_tag(mut g, 2u32, bloodjs.TAG_STR, bail)
+        g.a.mov_x(0u32, BA_ST)
+        // X1 = obj, X2 = key already in place
+        g.a.mov_imm64(3u32, 0u64)
+        g.a.mov_imm64(BA_SCR, g.addrs.obj_get)
+        g.a.blr(BA_SCR)
+        g.a.cmp_x(0u32, BA_TDZ)
+        g.a.b_cond(COND_EQ, bail)
+        ba_store_reg(mut g, 0u32, ra)
+        g.a.bind(done_lbl)
+    }
+}
+
+/// Emit checked dense array element store (expects `X1` = container, `X2` = index, `X3` = value).
+/// Runs all fallible GC write-barrier checks BEFORE widening `a_kind` or mutating the array.
+priv fn ba_emit_set_elem_checked(mut g: BaGen, off: u32, bail: u64) {
+    let do_store: u64 = g.a.new_label()
+    let not_int_val: u64 = g.a.new_label()
+    let skip_kind: u64 = g.a.new_label()
+    // Guard container is TAG_ARR and index is TAG_INT
+    ba_check_tag(mut g, 1u32, bloodjs.TAG_ARR, bail)
+    ba_check_int(mut g, 2u32, 10u32, bail)
+    g.a.sxtw(9u32, 2u32)
+    if off != 0u32 {
+        ba_add_x_imm_any(mut g.a, 9u32, 9u32, off.to_i64())
+    }
+    ba_mov_w(mut g.a, 12u32, 1u32)
+    ba_arr_ptr(mut g, 12u32, 12u32)
+    // Require plain open array (props_oid == NO_PID && level == 0)
+    g.a.ldr_w_off(10u32, 12u32, g.lay.a_props, BA_SCR)
+    g.a.mov_imm64(11u32, bloodjs.NO_PID.to_u64())
+    g.a.cmp_x(10u32, 11u32)
+    g.a.b_cond(COND_NE, bail)
+    g.a.ldrb_off(10u32, 12u32, g.lay.a_level, BA_SCR)
+    g.a.cbnz_x(10u32, bail)
+    // Unsigned bounds check: 0 <= idx < len
+    g.a.ldr_x_off(10u32, 12u32, g.lay.a_len, BA_SCR)
+    g.a.cmp_x(9u32, 10u32)
+    g.a.b_cond(COND_HS, bail)
+    g.a.ldr_x_off(13u32, 12u32, g.lay.a_elems, BA_SCR)
+    // Do not overwrite a hole (prototype might have a setter)
+    g.a.ldr_x_reg_lsl3(10u32, 13u32, 9u32)
+    g.a.cmp_x(10u32, BA_TDZ)
+    g.a.b_cond(COND_EQ, bail)
+    // Fast path for TAG_INT: never widens elems_kind and never needs a GC write barrier
+    ba_check_int(mut g, 3u32, 10u32, not_int_val)
+    g.a.b(do_store)
+    // Non-int value: run all fallible GC write-barrier checks BEFORE mutating elems_kind or array state
+    g.a.bind(not_int_val)
+    let widen_kind: u64 = g.a.new_label()
+    g.a.mov_imm64(11u32, bloodjs.TAG_STR)
+    g.a.cmp_x(3u32, 11u32)
+    g.a.b_cond(COND_LO, widen_kind)
+    g.a.ldrb_off(10u32, 12u32, g.lay.a_mark, BA_SCR)
+    g.a.ldrb_off(11u32, BA_ST, ST_EPOCH, BA_SCR)
+    g.a.cmp_x(10u32, 11u32)
+    g.a.b_cond(COND_NE, widen_kind)
+    // Record dirty array inline in ST_DIRTY_BUF (bail only if buffer is full, before any mutation)
+    g.a.ldr_x_off(10u32, BA_ST, ST_DIRTY_LEN, BA_SCR)
+    ba_cmp_x_imm_any(mut g.a, 10u32, 4096i64)
+    g.a.b_cond(COND_HS, bail)
+    g.a.ldr_x_off(11u32, BA_ST, ST_DIRTY_BUF, BA_SCR)
+    g.a.str_x_reg_lsl3(1u32, 11u32, 10u32)
+    g.a.add_x_imm(10u32, 10u32, 1u32)
+    g.a.str_x_off(10u32, BA_ST, ST_DIRTY_LEN, BA_SCR)
+    g.a.mov_imm32(10u32, 3u32) // GC_DIRTY
+    g.a.strb_off(10u32, 12u32, g.lay.a_mark, BA_SCR)
+    // Now commit non-int elems_kind widening (preserving EK_HOLEY) and store element
+    g.a.bind(widen_kind)
+    g.a.ldrb_off(10u32, 12u32, g.lay.a_kind, BA_SCR)
+    g.a.cmp_x_imm(10u32, bloodjs.EK_PACKED_ANY.to_u32())
+    g.a.b_cond(COND_HS, skip_kind)
+    g.a.mov_imm32(10u32, bloodjs.EK_PACKED_ANY.to_u32())
+    g.a.strb_off(10u32, 12u32, g.lay.a_kind, BA_SCR)
+    g.a.bind(skip_kind)
+    g.a.bind(do_store)
+    g.a.str_x_reg_lsl3(3u32, 13u32, 9u32)
+}
+
+/// Emit numeric relational comparison `R[rb] (LT|LE|GT|GE) R[rc]` -> bool in `R[ra]`.
+/// i32 fast path + f64 fallback (NaN -> false); bails on non-number.
+priv fn ba_emit_rel_cmp(mut g: BaGen, op: u8, ra: u64, rb: u64, rc: u64) {
+    let bail: u64 = ba_bail_lbl(mut g)
+    let f64_lbl: u64 = g.a.new_label()
+    let done_lbl: u64 = g.a.new_label()
+    ba_load_reg(mut g, 0u32, rb)
+    ba_load_reg(mut g, 1u32, rc)
+    ba_check_int2(mut g, 0u32, 1u32, f64_lbl)
+    g.a.subs_w(XZR, 0u32, 1u32) // CMP W0, W1
+    let icc: u32 = match op {
+        bloodjs.OP_LT => COND_LT,
+        bloodjs.OP_LE => COND_LE,
+        bloodjs.OP_GT => COND_GT,
+        _ => COND_GE,
+    }
+    ba_store_bool_cc(mut g, icc, ra)
+    g.a.b(done_lbl)
+    g.a.bind(f64_lbl)
+    ba_unbox_num(mut g, 0u32, 0u32, bail)
+    ba_unbox_num(mut g, 1u32, 1u32, bail)
+    g.a.fcmp_d(0u32, 1u32)
+    // ARM64 FCMP ordered-true conditions (all false when unordered/NaN):
+    //   LT: MI (N=1), LE: LS (C=0||Z=1), GT: GT (Z=0&&N=V), GE: GE (N=V)
+    let fcc: u32 = match op {
+        bloodjs.OP_LT => COND_MI,
+        bloodjs.OP_LE => COND_LS,
+        bloodjs.OP_GT => COND_GT,
+        _ => COND_GE,
+    }
+    ba_store_bool_cc(mut g, fcc, ra)
+    g.a.bind(done_lbl)
+}
+
+/// Call `bjs_jit_compare(BA_ST, X1, X2, mode)` -> result (`VAL_TRUE`/`VAL_FALSE`) in `X0`,
+/// bailing if it returns `VAL_TDZ`. Expects `lhs` in `X1`, `rhs` in `X2`.
+priv fn ba_call_compare(mut g: BaGen, mode: u64, bail: u64) {
+    g.a.mov_x(0u32, BA_ST)
+    g.a.mov_imm64(3u32, mode)
+    g.a.mov_imm64(BA_SCR, g.addrs.compare)
+    g.a.blr(BA_SCR)
+    g.a.cmp_x(0u32, BA_TDZ)
+    g.a.b_cond(COND_EQ, bail)
+}
+
+// ---------------------------------------------------------------------------
+// 1-Pass Template Emitter (per bytecode instruction)
+// ---------------------------------------------------------------------------
+
+priv fn ba_emit_insn(mut g: BaGen, proto: bloodjs.RuntimeProto, ins: u64) {
+    let op: u8 = bloodjs.dec_op(ins)
+    let ra: u64 = bloodjs.dec_a(ins)
+    let rb: u64 = bloodjs.dec_b(ins)
+    let rc: u64 = bloodjs.dec_c(ins)
+    let imm: u32 = bloodjs.dec_imm(ins)
+    let imm_u64: u64 = imm.to_u64()
+
+    match op {
+        // charge_runs inserts these steps in long straight-line code.
+        bloodjs.OP_NOP => ba_charge_step(mut g, g.cur_pc + 1u64),
+
+        // --- Moves, Constants & Environment ---
+        bloodjs.OP_MOVE => {
+            if ra == rb { return }
+            ba_load_reg(mut g, 0u32, rb)
+            ba_store_reg(mut g, 0u32, ra)
+        },
+        bloodjs.OP_LOAD_K => {
+            if imm_u64 < proto.consts.len() {
+                g.a.mov_imm64(0u32, proto.consts[imm_u64])
+                ba_store_reg(mut g, 0u32, ra)
+            } else {
+                let bail: u64 = ba_bail_lbl(mut g)
+                g.a.b(bail)
+            }
+        },
+        bloodjs.OP_LOAD_INT => {
+            g.a.mov_imm64(0u32, bloodjs.TAG_INT | imm_u64)
+            ba_store_reg(mut g, 0u32, ra)
+        },
+        bloodjs.OP_LOAD_PRIM => {
+            g.a.mov_imm64(0u32, bloodjs.TAG_PRIM | rb)
+            ba_store_reg(mut g, 0u32, ra)
+        },
+        bloodjs.OP_LOAD_STR => {
+            if imm_u64 < proto.str_ids.len() {
+                g.a.mov_imm64(0u32, bloodjs.val_str(proto.str_ids[imm_u64]))
+                ba_store_reg(mut g, 0u32, ra)
+            } else {
+                let bail: u64 = ba_bail_lbl(mut g)
+                g.a.b(bail)
+            }
+        },
+        bloodjs.OP_LOAD_GLOBAL => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            let gslot: u32 = g.global_pcs.get(g.cur_pc) ?? bloodjs.NO_PID
+            if gslot == bloodjs.NO_PID { g.a.b(bail); return }
+            g.a.ldr_x_off(9u32, BA_ST, ST_GLOBALS_OFF, BA_SCR)
+            g.a.cbz_x(9u32, bail)
+            g.a.ldr_x_off(0u32, 9u32, (gslot.to_u64() * 8u64).to_i64(), BA_SCR)
+            g.a.cmp_x(0u32, BA_TDZ)
+            g.a.b_cond(COND_EQ, bail)
+            ba_store_reg(mut g, 0u32, ra)
+        },
+        bloodjs.OP_TYPEOF => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            if g.typeof_names.len() < 8u64 { g.a.b(bail); return }
+            let done_lbl: u64 = g.a.new_label()
+            let ret_num: u64 = g.a.new_label()
+            let ret_str: u64 = g.a.new_label()
+            let ret_undef: u64 = g.a.new_label()
+            let ret_bool: u64 = g.a.new_label()
+            let ret_fn: u64 = g.a.new_label()
+            let ret_obj: u64 = g.a.new_label()
+            let ret_big: u64 = g.a.new_label()
+            let ret_sym: u64 = g.a.new_label()
+            let not_prim: u64 = g.a.new_label()
+            let not_obj: u64 = g.a.new_label()
+            ba_load_reg(mut g, 1u32, rb)
+            // Unboxed float64: X1 < TAG_BASE -> "number"
+            g.a.cmp_x(1u32, BA_TAG_BASE)
+            g.a.b_cond(COND_LO, ret_num)
+            // BigInt (both heap TAG_BIG and inline TAG_BIG_SMALL): X1 >= TAG_BIG -> "bigint"
+            g.a.mov_imm64(11u32, bloodjs.TAG_BIG)
+            g.a.cmp_x(1u32, 11u32)
+            g.a.b_cond(COND_HS, ret_big)
+            // Extract upper 32-bit tag into X9
+            g.a.lsr_x_imm(9u32, 1u32, 32u32)
+            ba_cmp_x_imm_any(mut g.a, 9u32, (bloodjs.TAG_INT >> 32u64).to_i64())
+            g.a.b_cond(COND_EQ, ret_num)
+            ba_cmp_x_imm_any(mut g.a, 9u32, (bloodjs.TAG_STR >> 32u64).to_i64())
+            g.a.b_cond(COND_EQ, ret_str)
+            ba_cmp_x_imm_any(mut g.a, 9u32, (bloodjs.TAG_PRIM >> 32u64).to_i64())
+            g.a.b_cond(COND_NE, not_prim)
+            g.a.cmp_x(1u32, BA_TAG_BASE) // VAL_UNDEFINED
+            g.a.b_cond(COND_EQ, ret_undef)
+            g.a.add_x_imm(11u32, BA_TAG_BASE, 1u32) // VAL_NULL
+            g.a.cmp_x(1u32, 11u32)
+            g.a.b_cond(COND_EQ, ret_obj)
+            g.a.add_x_imm(11u32, BA_TAG_BASE, 2u32) // VAL_FALSE
+            g.a.cmp_x(1u32, 11u32)
+            g.a.b_cond(COND_EQ, ret_bool)
+            g.a.add_x_imm(11u32, BA_TAG_BASE, 3u32) // VAL_TRUE
+            g.a.cmp_x(1u32, 11u32)
+            g.a.b_cond(COND_EQ, ret_bool)
+            g.a.b(bail)
+            g.a.bind(not_prim)
+            ba_cmp_x_imm_any(mut g.a, 9u32, (bloodjs.TAG_FN >> 32u64).to_i64())
+            g.a.b_cond(COND_EQ, ret_fn)
+            ba_cmp_x_imm_any(mut g.a, 9u32, ((bloodjs.TAG_FN | bloodjs.FN_NATIVE_BIT) >> 32u64).to_i64())
+            g.a.b_cond(COND_EQ, ret_fn)
+            ba_cmp_x_imm_any(mut g.a, 9u32, (bloodjs.TAG_ARR >> 32u64).to_i64())
+            g.a.b_cond(COND_EQ, ret_obj)
+            ba_cmp_x_imm_any(mut g.a, 9u32, (bloodjs.TAG_OBJ >> 32u64).to_i64())
+            g.a.b_cond(COND_NE, not_obj)
+            ba_mov_w(mut g.a, 10u32, 1u32) // oid
+            ba_cmp_x_imm_any(mut g.a, 10u32, g.last_ctor.to_i64())
+            g.a.b_cond(COND_LS, bail)
+            g.a.ldr_x_off(11u32, BA_ST, (ST_OBJS_N * 8u64).to_i64(), BA_SCR)
+            g.a.cmp_x(10u32, 11u32)
+            g.a.b_cond(COND_HS, bail)
+            ba_obj_ptr(mut g, 12u32, 10u32)
+            g.a.ldrb_off(10u32, 12u32, g.lay.o_kind, BA_SCR)
+            g.a.cbnz_x(10u32, bail)
+            g.a.b(ret_obj)
+            g.a.bind(not_obj)
+            ba_cmp_x_imm_any(mut g.a, 9u32, ((bloodjs.TAG_TA >> 32u64) | bloodjs.TA_SYMBOL).to_i64())
+            g.a.b_cond(COND_EQ, ret_sym)
+            g.a.b(bail)
+            g.a.bind(ret_num)
+            g.a.mov_imm64(0u32, g.typeof_names[0])
+            g.a.b(done_lbl)
+            g.a.bind(ret_str)
+            g.a.mov_imm64(0u32, g.typeof_names[1])
+            g.a.b(done_lbl)
+            g.a.bind(ret_undef)
+            g.a.mov_imm64(0u32, g.typeof_names[2])
+            g.a.b(done_lbl)
+            g.a.bind(ret_bool)
+            g.a.mov_imm64(0u32, g.typeof_names[3])
+            g.a.b(done_lbl)
+            g.a.bind(ret_big)
+            g.a.mov_imm64(0u32, g.typeof_names[4])
+            g.a.b(done_lbl)
+            g.a.bind(ret_fn)
+            g.a.mov_imm64(0u32, g.typeof_names[5])
+            g.a.b(done_lbl)
+            g.a.bind(ret_obj)
+            g.a.mov_imm64(0u32, g.typeof_names[6])
+            g.a.b(done_lbl)
+            g.a.bind(ret_sym)
+            g.a.mov_imm64(0u32, g.typeof_names[7])
+            g.a.bind(done_lbl)
+            ba_store_reg(mut g, 0u32, ra)
+        },
+        bloodjs.OP_LOAD_THIS => {
+            ba_store_reg(mut g, BA_THIS, ra)
+        },
+        bloodjs.OP_GET_UPVAL => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            g.a.cbz_x(BA_UPV, bail)
+            g.a.ldr_w_off(9u32, BA_UPV, (rb * 4u64).to_i64(), BA_SCR)
+            g.a.ldr_x_off(10u32, BA_ST, ST_CELLS, BA_SCR)
+            g.a.ldr_x_reg_lsl3(0u32, 10u32, 9u32)
+            g.a.cmp_x(0u32, BA_TDZ)
+            g.a.b_cond(COND_EQ, bail)
+            ba_store_reg(mut g, 0u32, ra)
+        },
+        bloodjs.OP_SET_UPVAL => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            let store_lbl: u64 = g.a.new_label()
+            g.a.cbz_x(BA_UPV, bail)
+            g.a.ldr_w_off(9u32, BA_UPV, (ra * 4u64).to_i64(), BA_SCR)
+            ba_load_reg(mut g, 0u32, rb)
+            // GC write barrier: if val >= TAG_STR && cell_mark[cid] == epoch -> bail
+            g.a.mov_imm64(11u32, bloodjs.TAG_STR)
+            g.a.cmp_x(0u32, 11u32)
+            g.a.b_cond(COND_LO, store_lbl)
+            g.a.ldr_x_off(10u32, BA_ST, ST_CELL_MARKS, BA_SCR)
+            g.a.ldrb_reg(10u32, 10u32, 9u32)
+            g.a.ldrb_off(11u32, BA_ST, ST_EPOCH, BA_SCR)
+            g.a.cmp_x(10u32, 11u32)
+            g.a.b_cond(COND_EQ, bail)
+            g.a.bind(store_lbl)
+            g.a.ldr_x_off(10u32, BA_ST, ST_CELLS, BA_SCR)
+            g.a.str_x_reg_lsl3(0u32, 10u32, 9u32)
+        },
+        bloodjs.OP_GET_CELL => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 9u32, rb)
+            ba_check_tag(mut g, 9u32, bloodjs.TAG_CELL, bail)
+            ba_mov_w(mut g.a, 9u32, 9u32)
+            g.a.ldr_x_off(10u32, BA_ST, ST_CELLS, BA_SCR)
+            g.a.ldr_x_reg_lsl3(0u32, 10u32, 9u32)
+            g.a.cmp_x(0u32, BA_TDZ)
+            g.a.b_cond(COND_EQ, bail)
+            ba_store_reg(mut g, 0u32, ra)
+        },
+        bloodjs.OP_SET_CELL => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            let store_lbl: u64 = g.a.new_label()
+            ba_load_reg(mut g, 9u32, ra)
+            ba_check_tag(mut g, 9u32, bloodjs.TAG_CELL, bail)
+            ba_mov_w(mut g.a, 9u32, 9u32)
+            ba_load_reg(mut g, 0u32, rb)
+            g.a.mov_imm64(11u32, bloodjs.TAG_STR)
+            g.a.cmp_x(0u32, 11u32)
+            g.a.b_cond(COND_LO, store_lbl)
+            g.a.ldr_x_off(10u32, BA_ST, ST_CELL_MARKS, BA_SCR)
+            g.a.ldrb_reg(10u32, 10u32, 9u32)
+            g.a.ldrb_off(11u32, BA_ST, ST_EPOCH, BA_SCR)
+            g.a.cmp_x(10u32, 11u32)
+            g.a.b_cond(COND_EQ, bail)
+            g.a.bind(store_lbl)
+            g.a.ldr_x_off(10u32, BA_ST, ST_CELLS, BA_SCR)
+            g.a.str_x_reg_lsl3(0u32, 10u32, 9u32)
+        },
+
+        // --- Int32 & Float64 Arithmetic ---
+        bloodjs.OP_ADD | bloodjs.OP_SUB | bloodjs.OP_MUL => {
+            ba_emit_arith_rr(mut g, op, ra, rb, rc)
+        },
+        bloodjs.OP_DIV => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 0u32, rb)
+            ba_load_reg(mut g, 1u32, rc)
+            ba_unbox_num(mut g, 0u32, 0u32, bail)
+            ba_unbox_num(mut g, 1u32, 1u32, bail)
+            g.a.fdiv_d(0u32, 0u32, 1u32)
+            ba_store_f64(mut g, 0u32, ra)
+        },
+        bloodjs.OP_MOD => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            let store_mod: u64 = g.a.new_label()
+            ba_load_reg(mut g, 0u32, rb)
+            ba_load_reg(mut g, 1u32, rc)
+            ba_check_int2(mut g, 0u32, 1u32, bail)
+            ba_mov_w(mut g.a, 9u32, 1u32)
+            g.a.cbz_x(9u32, bail) // divisor == 0 -> NaN via interpreter
+            // ARM64 SDIV never traps on INT32_MIN / -1 (returns INT32_MIN -> rem == 0),
+            // and the negative-zero check below catches INT32_MIN % -1 cleanly!
+            ba_sdiv_w(mut g.a, 3u32, 0u32, 1u32)
+            ba_msub_w(mut g.a, 2u32, 3u32, 1u32, 0u32) // W2 = W0 - W3 * W1, zero-extended
+            g.a.cbnz_x(2u32, store_mod)
+            g.a.tbnz(0u32, 31u32, bail) // rem == 0 && dividend < 0 -> -0.0
+            g.a.bind(store_mod)
+            g.a.orr_x(2u32, 2u32, BA_TAGI)
+            ba_store_reg(mut g, 2u32, ra)
+        },
+        bloodjs.OP_ADD_I32 => {
+            ba_emit_arith_const(mut g, bloodjs.OP_ADD, ra, rb, bloodjs.val_int(imm.to_i32()))
+        },
+        bloodjs.OP_SUB_I32 => {
+            ba_emit_arith_const(mut g, bloodjs.OP_SUB, ra, rb, bloodjs.val_int(imm.to_i32()))
+        },
+        bloodjs.OP_MUL_I32 => {
+            ba_emit_arith_const(mut g, bloodjs.OP_MUL, ra, rb, bloodjs.val_int(imm.to_i32()))
+        },
+        bloodjs.OP_ADD_RK | bloodjs.OP_SUB_RK | bloodjs.OP_MUL_RK => {
+            if imm_u64 < proto.consts.len() {
+                let kind: u8 = if op == bloodjs.OP_ADD_RK { bloodjs.OP_ADD }
+                    else if op == bloodjs.OP_SUB_RK { bloodjs.OP_SUB }
+                    else { bloodjs.OP_MUL }
+                ba_emit_arith_const(mut g, kind, ra, rb, proto.consts[imm_u64])
+            } else {
+                let bail: u64 = ba_bail_lbl(mut g)
+                g.a.b(bail)
+            }
+        },
+        bloodjs.OP_DIV_RK => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            if imm_u64 < proto.consts.len() && bloodjs.is_number(proto.consts[imm_u64]) {
+                let kv: u64 = proto.consts[imm_u64]
+                let kb: u64 = if bloodjs.is_int(kv) { std.f64.to_bits(bloodjs.as_i32_raw(kv).to_f64()) } else { kv }
+                ba_load_reg(mut g, 0u32, rb)
+                ba_unbox_num(mut g, 0u32, 0u32, bail)
+                g.a.mov_imm64(1u32, kb)
+                g.a.fmov_d_x(1u32, 1u32)
+                g.a.fdiv_d(0u32, 0u32, 1u32)
+                ba_store_f64(mut g, 0u32, ra)
+            } else {
+                g.a.b(bail)
+            }
+        },
+        bloodjs.OP_SUB_KR | bloodjs.OP_DIV_KR => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            if imm_u64 < proto.consts.len() && bloodjs.is_number(proto.consts[imm_u64]) {
+                let kv: u64 = proto.consts[imm_u64]
+                let kb: u64 = if bloodjs.is_int(kv) { std.f64.to_bits(bloodjs.as_i32_raw(kv).to_f64()) } else { kv }
+                ba_load_reg(mut g, 0u32, rb)
+                ba_unbox_num(mut g, 0u32, 1u32, bail)
+                g.a.mov_imm64(1u32, kb)
+                g.a.fmov_d_x(0u32, 1u32)
+                if op == bloodjs.OP_SUB_KR {
+                    g.a.fsub_d(0u32, 0u32, 1u32)
+                } else {
+                    g.a.fdiv_d(0u32, 0u32, 1u32)
+                }
+                ba_store_f64(mut g, 0u32, ra)
+            } else {
+                g.a.b(bail)
+            }
+        },
+        bloodjs.OP_INC_REG => {
+            ba_emit_arith_const(mut g, bloodjs.OP_ADD, ra, ra, bloodjs.val_int(1i32))
+        },
+        bloodjs.OP_DEC_REG => {
+            ba_emit_arith_const(mut g, bloodjs.OP_SUB, ra, ra, bloodjs.val_int(1i32))
+        },
+        bloodjs.OP_NEG => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            let f64_lbl: u64 = g.a.new_label()
+            let done_lbl: u64 = g.a.new_label()
+            g.arith_stubs.push(BaArithStub {
+                lbl: f64_lbl,
+                done_lbl,
+                bail_lbl: bail,
+                op_kind: bloodjs.OP_NEG,
+                is_const: false,
+                ra,
+                kv_bits: 0u64,
+            })
+            ba_load_reg(mut g, 0u32, rb)
+            ba_check_int(mut g, 0u32, 10u32, f64_lbl)
+            g.a.subs_w(2u32, XZR, 0u32) // NEGS W2, W0: Z=1 on 0 (-0.0), V=1 on INT32_MIN
+            g.a.b_cond(COND_EQ, f64_lbl)
+            g.a.b_cond(COND_VS, f64_lbl)
+            g.a.orr_x(2u32, 2u32, BA_TAGI)
+            ba_store_reg(mut g, 2u32, ra)
+            g.a.bind(done_lbl)
+        },
+        bloodjs.OP_POS => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            let not_int_lbl: u64 = g.a.new_label()
+            let store_lbl: u64 = g.a.new_label()
+            ba_load_reg(mut g, 0u32, rb)
+            ba_check_int(mut g, 0u32, 10u32, not_int_lbl)
+            g.a.b(store_lbl)
+            g.a.bind(not_int_lbl)
+            g.a.cmp_x(0u32, BA_TAG_BASE)
+            g.a.b_cond(COND_HS, bail)
+            g.a.bind(store_lbl)
+            ba_store_reg(mut g, 0u32, ra)
+        },
+        bloodjs.OP_FMADD | bloodjs.OP_FMADD_L => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 0u32, rb)
+            ba_load_reg(mut g, 1u32, rc)
+            ba_load_reg(mut g, 2u32, imm_u64 & 0xFFu64)
+            ba_unbox_num(mut g, 0u32, 0u32, bail)
+            ba_unbox_num(mut g, 1u32, 1u32, bail)
+            ba_unbox_num(mut g, 2u32, 2u32, bail)
+            g.a.fmul_d(0u32, 0u32, 1u32)
+            g.a.fadd_d(0u32, 0u32, 2u32)
+            ba_store_f64(mut g, 0u32, ra)
+        },
+        bloodjs.OP_FMADD_K | bloodjs.OP_FMSUB_K => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            if imm_u64 < proto.consts.len() && bloodjs.is_number(proto.consts[imm_u64]) {
+                let kv: u64 = proto.consts[imm_u64]
+                let kb: u64 = if bloodjs.is_int(kv) { std.f64.to_bits(bloodjs.as_i32_raw(kv).to_f64()) } else { kv }
+                ba_load_reg(mut g, 0u32, rb)
+                ba_load_reg(mut g, 1u32, rc)
+                ba_unbox_num(mut g, 0u32, 0u32, bail)
+                ba_unbox_num(mut g, 1u32, 1u32, bail)
+                g.a.fmul_d(0u32, 0u32, 1u32)
+                g.a.mov_imm64(2u32, kb)
+                g.a.fmov_d_x(2u32, 2u32)
+                if op == bloodjs.OP_FMADD_K {
+                    g.a.fadd_d(0u32, 0u32, 2u32)
+                } else {
+                    g.a.fsub_d(0u32, 2u32, 0u32)
+                }
+                ba_store_f64(mut g, 0u32, ra)
+            } else {
+                g.a.b(bail)
+            }
+        },
+        bloodjs.OP_FMADD_RK => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            if imm_u64 < proto.consts.len() && bloodjs.is_number(proto.consts[imm_u64]) {
+                let kv: u64 = proto.consts[imm_u64]
+                let kb: u64 = if bloodjs.is_int(kv) { std.f64.to_bits(bloodjs.as_i32_raw(kv).to_f64()) } else { kv }
+                ba_load_reg(mut g, 0u32, rb)
+                ba_load_reg(mut g, 1u32, rc)
+                ba_unbox_num(mut g, 0u32, 0u32, bail)
+                ba_unbox_num(mut g, 1u32, 2u32, bail)
+                g.a.mov_imm64(2u32, kb)
+                g.a.fmov_d_x(1u32, 2u32)
+                g.a.fmul_d(0u32, 0u32, 1u32)
+                g.a.fadd_d(0u32, 0u32, 2u32)
+                ba_store_f64(mut g, 0u32, ra)
+            } else {
+                g.a.b(bail)
+            }
+        },
+        bloodjs.OP_FMA_RKK => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            if rc < proto.consts.len() && imm_u64 < proto.consts.len()
+                && bloodjs.is_number(proto.consts[rc]) && bloodjs.is_number(proto.consts[imm_u64])
+            {
+                let k1: u64 = proto.consts[rc]
+                let k2: u64 = proto.consts[imm_u64]
+                let b1: u64 = if bloodjs.is_int(k1) { std.f64.to_bits(bloodjs.as_i32_raw(k1).to_f64()) } else { k1 }
+                let b2: u64 = if bloodjs.is_int(k2) { std.f64.to_bits(bloodjs.as_i32_raw(k2).to_f64()) } else { k2 }
+                ba_load_reg(mut g, 0u32, rb)
+                ba_unbox_num(mut g, 0u32, 0u32, bail)
+                g.a.mov_imm64(1u32, b1)
+                g.a.fmov_d_x(1u32, 1u32)
+                g.a.mov_imm64(2u32, b2)
+                g.a.fmov_d_x(2u32, 2u32)
+                g.a.fmul_d(0u32, 0u32, 1u32)
+                g.a.fadd_d(0u32, 0u32, 2u32)
+                ba_store_f64(mut g, 0u32, ra)
+            } else {
+                g.a.b(bail)
+            }
+        },
+
+        // --- Math Intrinsics ---
+        bloodjs.OP_MATH_SQRT => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 0u32, rb)
+            ba_unbox_num(mut g, 0u32, 0u32, bail)
+            g.a.fsqrt_d(0u32, 0u32)
+            if rc != 0u64 {
+                if imm_u64 < proto.consts.len() && bloodjs.is_number(proto.consts[imm_u64]) {
+                    let kv: u64 = proto.consts[imm_u64]
+                    let kb: u64 = if bloodjs.is_int(kv) { std.f64.to_bits(bloodjs.as_i32_raw(kv).to_f64()) } else { kv }
+                    g.a.mov_imm64(1u32, kb)
+                    g.a.fmov_d_x(1u32, 1u32)
+                    g.a.fdiv_d(0u32, 1u32, 0u32)
+                } else {
+                    g.a.b(bail)
+                }
+            }
+            ba_store_f64(mut g, 0u32, ra)
+        },
+        bloodjs.OP_MATH_ABS => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 0u32, rb)
+            ba_unbox_num(mut g, 0u32, 0u32, bail)
+            ba_fabs_d(mut g.a, 0u32, 0u32)
+            ba_store_f64(mut g, 0u32, ra)
+        },
+        bloodjs.OP_MATH_FLOOR | bloodjs.OP_MATH_CEIL => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 0u32, rb)
+            ba_unbox_num(mut g, 0u32, 0u32, bail)
+            if op == bloodjs.OP_MATH_FLOOR {
+                ba_frintm_d(mut g.a, 0u32, 0u32)
+            } else {
+                ba_frintp_d(mut g.a, 0u32, 0u32)
+            }
+            ba_store_f64(mut g, 0u32, ra)
+        },
+        bloodjs.OP_MATH_MIN | bloodjs.OP_MATH_MAX => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 0u32, rb)
+            ba_load_reg(mut g, 1u32, rc)
+            ba_unbox_num(mut g, 0u32, 0u32, bail)
+            ba_unbox_num(mut g, 1u32, 1u32, bail)
+            g.a.fcmp_d(0u32, 1u32)
+            // Bail on NaN or equal (handles -0 vs +0 exact JS semantics cleanly)
+            g.a.b_cond(COND_VS, bail)
+            g.a.b_cond(COND_EQ, bail)
+            g.a.fcsel_d(0u32, 0u32, 1u32, if op == bloodjs.OP_MATH_MIN { COND_MI } else { COND_GT })
+            ba_store_f64(mut g, 0u32, ra)
+        },
+
+        // --- Bitwise & Shifts (i32 fast path) ---
+        bloodjs.OP_BIT_AND | bloodjs.OP_BIT_OR | bloodjs.OP_BIT_XOR => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 0u32, rb)
+            ba_load_reg(mut g, 1u32, rc)
+            ba_check_int2(mut g, 0u32, 1u32, bail)
+            if op == bloodjs.OP_BIT_AND {
+                ba_and_w(mut g.a, 2u32, 0u32, 1u32)
+            } else if op == bloodjs.OP_BIT_OR {
+                ba_orr_w(mut g.a, 2u32, 0u32, 1u32)
+            } else {
+                ba_eor_w(mut g.a, 2u32, 0u32, 1u32)
+            }
+            g.a.orr_x(2u32, 2u32, BA_TAGI)
+            ba_store_reg(mut g, 2u32, ra)
+        },
+        bloodjs.OP_BIT_NOT => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 0u32, rb)
+            ba_check_int(mut g, 0u32, 10u32, bail)
+            ba_mvn_w(mut g.a, 2u32, 0u32)
+            g.a.orr_x(2u32, 2u32, BA_TAGI)
+            ba_store_reg(mut g, 2u32, ra)
+        },
+        bloodjs.OP_BIT_AND_I32 => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 0u32, rb)
+            ba_check_int(mut g, 0u32, 10u32, bail)
+            g.a.mov_imm32(1u32, imm)
+            ba_and_w(mut g.a, 2u32, 0u32, 1u32)
+            g.a.orr_x(2u32, 2u32, BA_TAGI)
+            ba_store_reg(mut g, 2u32, ra)
+        },
+        bloodjs.OP_SHL | bloodjs.OP_SHR => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 0u32, rb)
+            ba_load_reg(mut g, 1u32, rc)
+            ba_check_int2(mut g, 0u32, 1u32, bail)
+            if op == bloodjs.OP_SHL {
+                g.a.lslv_w(2u32, 0u32, 1u32)
+            } else {
+                g.a.asrv_w(2u32, 0u32, 1u32)
+            }
+            g.a.orr_x(2u32, 2u32, BA_TAGI)
+            ba_store_reg(mut g, 2u32, ra)
+        },
+        bloodjs.OP_USHR => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 0u32, rb)
+            ba_load_reg(mut g, 1u32, rc)
+            ba_check_int2(mut g, 0u32, 1u32, bail)
+            g.a.lsrv_w(2u32, 0u32, 1u32)
+            // Unsigned result >= 2^31 does not fit signed TAG_INT -> bail for f64
+            g.a.tbnz(2u32, 31u32, bail)
+            g.a.orr_x(2u32, 2u32, BA_TAGI)
+            ba_store_reg(mut g, 2u32, ra)
+        },
+        bloodjs.OP_USHR_I32 => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 0u32, rb)
+            ba_check_int(mut g, 0u32, 10u32, bail)
+            g.a.mov_imm32(1u32, imm & 31u32)
+            g.a.lsrv_w(2u32, 0u32, 1u32)
+            g.a.tbnz(2u32, 31u32, bail)
+            g.a.orr_x(2u32, 2u32, BA_TAGI)
+            ba_store_reg(mut g, 2u32, ra)
+        },
+        bloodjs.OP_NOT => {
+            let truthy_lbl: u64 = g.a.new_label()
+            let falsy_lbl: u64 = g.a.new_label()
+            let done_lbl: u64 = g.a.new_label()
+            ba_load_reg(mut g, 1u32, rb)
+            ba_emit_truthy(mut g, truthy_lbl, falsy_lbl)
+            g.a.bind(truthy_lbl)
+            g.a.add_x_imm(0u32, BA_TAG_BASE, 2u32) // VAL_FALSE
+            g.a.b(done_lbl)
+            g.a.bind(falsy_lbl)
+            g.a.add_x_imm(0u32, BA_TAG_BASE, 3u32) // VAL_TRUE
+            g.a.bind(done_lbl)
+            ba_store_reg(mut g, 0u32, ra)
+        },
+
+        // --- Comparisons ---
+        bloodjs.OP_LT | bloodjs.OP_LE | bloodjs.OP_GT | bloodjs.OP_GE => {
+            ba_emit_rel_cmp(mut g, op, ra, rb, rc)
+        },
+        bloodjs.OP_SEQ | bloodjs.OP_SNE => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            let slow_lbl: u64 = g.a.new_label()
+            let done_lbl: u64 = g.a.new_label()
+            ba_load_reg(mut g, 1u32, rb)
+            ba_load_reg(mut g, 2u32, rc)
+            ba_check_int2(mut g, 1u32, 2u32, slow_lbl)
+            g.a.cmp_x(1u32, 2u32)
+            ba_store_bool_cc(mut g, if op == bloodjs.OP_SEQ { COND_EQ } else { COND_NE }, ra)
+            g.a.b(done_lbl)
+            g.a.bind(slow_lbl)
+            ba_call_compare(mut g, 0u64, bail)
+            if op == bloodjs.OP_SNE {
+                // Flip VAL_TRUE (..3) <-> VAL_FALSE (..2) with XOR 1
+                g.a.mov_imm64(11u32, 1u64)
+                g.a.eor_x(0u32, 0u32, 11u32)
+            }
+            ba_store_reg(mut g, 0u32, ra)
+            g.a.bind(done_lbl)
+        },
+        bloodjs.OP_EQ | bloodjs.OP_NE => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            let not_int: u64 = g.a.new_label()
+            let done_lbl: u64 = g.a.new_label()
+            ba_load_reg(mut g, 0u32, rb)
+            ba_load_reg(mut g, 1u32, rc)
+            ba_check_int2(mut g, 0u32, 1u32, not_int)
+            g.a.cmp_x(0u32, 1u32)
+            ba_store_bool_cc(mut g, if op == bloodjs.OP_EQ { COND_EQ } else { COND_NE }, ra)
+            g.a.b(done_lbl)
+            g.a.bind(not_int)
+            // Fast path: identical non-f64 values (>= TAG_BASE) are always ==
+            g.a.cmp_x(0u32, 1u32)
+            g.a.b_cond(COND_NE, bail)
+            g.a.cmp_x(0u32, BA_TAG_BASE)
+            g.a.b_cond(COND_LO, bail)
+            g.a.add_x_imm(0u32, BA_TAG_BASE, if op == bloodjs.OP_EQ { 3u32 } else { 2u32 })
+            ba_store_reg(mut g, 0u32, ra)
+            g.a.bind(done_lbl)
+        },
+
+        // --- Control Flow ---
+        bloodjs.OP_JMP => {
+            ba_emit_jump(mut g, imm_u64)
+        },
+        bloodjs.OP_JMP_FALSE => {
+            let taken_lbl: u64 = g.a.new_label()
+            let fall_lbl: u64 = g.a.new_label()
+            ba_load_reg(mut g, 1u32, ra)
+            ba_emit_truthy(mut g, fall_lbl, taken_lbl)
+            g.a.bind(taken_lbl)
+            ba_emit_jump(mut g, imm_u64)
+            g.a.bind(fall_lbl)
+        },
+        bloodjs.OP_JMP_TRUE => {
+            let taken_lbl: u64 = g.a.new_label()
+            let fall_lbl: u64 = g.a.new_label()
+            ba_load_reg(mut g, 1u32, ra)
+            ba_emit_truthy(mut g, taken_lbl, fall_lbl)
+            g.a.bind(taken_lbl)
+            ba_emit_jump(mut g, imm_u64)
+            g.a.bind(fall_lbl)
+        },
+        bloodjs.OP_JMP_NULLISH => {
+            let taken_lbl: u64 = g.a.new_label()
+            let fall_lbl: u64 = g.a.new_label()
+            ba_load_reg(mut g, 0u32, ra)
+            g.a.cmp_x(0u32, BA_TAG_BASE) // VAL_UNDEFINED
+            g.a.b_cond(COND_EQ, taken_lbl)
+            g.a.add_x_imm(11u32, BA_TAG_BASE, 1u32) // VAL_NULL
+            g.a.cmp_x(0u32, 11u32)
+            g.a.b_cond(COND_NE, fall_lbl)
+            g.a.bind(taken_lbl)
+            ba_emit_jump(mut g, imm_u64)
+            g.a.bind(fall_lbl)
+        },
+
+        // --- Fused Register-Register Compare-and-Jump (i32 + f64) ---
+        bloodjs.OP_JMP_LT | bloodjs.OP_JMP_GE | bloodjs.OP_JMP_LE | bloodjs.OP_JMP_GT => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            let f64_lbl: u64 = g.a.new_label()
+            let fall_lbl: u64 = g.a.new_label()
+            ba_load_reg(mut g, 0u32, ra)
+            ba_load_reg(mut g, 1u32, rb)
+            ba_check_int2(mut g, 0u32, 1u32, f64_lbl)
+            g.a.subs_w(XZR, 0u32, 1u32) // CMP W0, W1
+            let icc: u32 = match op {
+                bloodjs.OP_JMP_LT => COND_LT,
+                bloodjs.OP_JMP_GE => COND_GE,
+                bloodjs.OP_JMP_LE => COND_LE,
+                _ => COND_GT,
+            }
+            ba_emit_cond_jump(mut g, icc, imm_u64)
+            g.a.b(fall_lbl)
+            g.a.bind(f64_lbl)
+            ba_unbox_num(mut g, 0u32, 0u32, bail)
+            ba_unbox_num(mut g, 1u32, 1u32, bail)
+            g.a.fcmp_d(0u32, 1u32)
+            // Exact BloodJS NaN semantics on ARM64 FCMP D0, D1:
+            //   JMP_LT: a < b    (NaN -> false) -> COND_MI
+            //   JMP_GE: !(a < b) (NaN -> true)  -> COND_PL
+            //   JMP_LE: !(a > b) (NaN -> true)  -> COND_LE
+            //   JMP_GT: a > b    (NaN -> false) -> COND_GT
+            let fcc: u32 = match op {
+                bloodjs.OP_JMP_LT => COND_MI,
+                bloodjs.OP_JMP_GE => COND_PL,
+                bloodjs.OP_JMP_LE => COND_LE,
+                _ => COND_GT,
+            }
+            ba_emit_cond_jump(mut g, fcc, imm_u64)
+            g.a.bind(fall_lbl)
+        },
+        bloodjs.OP_JMP_SEQ | bloodjs.OP_JMP_SNE => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            let slow_lbl: u64 = g.a.new_label()
+            let fall_lbl: u64 = g.a.new_label()
+            ba_load_reg(mut g, 1u32, ra)
+            ba_load_reg(mut g, 2u32, rb)
+            ba_check_int2(mut g, 1u32, 2u32, slow_lbl)
+            g.a.cmp_x(1u32, 2u32)
+            ba_emit_cond_jump(mut g, if op == bloodjs.OP_JMP_SEQ { COND_EQ } else { COND_NE }, imm_u64)
+            g.a.b(fall_lbl)
+            g.a.bind(slow_lbl)
+            ba_call_compare(mut g, 0u64, bail)
+            g.a.add_x_imm(11u32, BA_TAG_BASE, 3u32) // VAL_TRUE
+            g.a.cmp_x(0u32, 11u32)
+            ba_emit_cond_jump(mut g, if op == bloodjs.OP_JMP_SEQ { COND_EQ } else { COND_NE }, imm_u64)
+            g.a.bind(fall_lbl)
+        },
+
+        // --- Fused Register-Const Compare-and-Jump ---
+        bloodjs.OP_JMP_SEQ_K | bloodjs.OP_JMP_SNE_K => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            if rb >= proto.consts.len() { g.a.b(bail); return }
+            let kv: u64 = proto.consts[rb]
+            let slow_lbl: u64 = g.a.new_label()
+            let fall_lbl: u64 = g.a.new_label()
+            ba_load_reg(mut g, 1u32, ra)
+            if bloodjs.is_int(kv) {
+                ba_check_int(mut g, 1u32, 10u32, slow_lbl)
+                g.a.mov_imm64(11u32, kv)
+                g.a.cmp_x(1u32, 11u32)
+                ba_emit_cond_jump(mut g, if op == bloodjs.OP_JMP_SEQ_K { COND_EQ } else { COND_NE }, imm_u64)
+                g.a.b(fall_lbl)
+            }
+            g.a.bind(slow_lbl)
+            g.a.mov_imm64(2u32, kv)
+            ba_call_compare(mut g, 0u64, bail)
+            g.a.add_x_imm(11u32, BA_TAG_BASE, 3u32) // VAL_TRUE
+            g.a.cmp_x(0u32, 11u32)
+            ba_emit_cond_jump(mut g, if op == bloodjs.OP_JMP_SEQ_K { COND_EQ } else { COND_NE }, imm_u64)
+            g.a.bind(fall_lbl)
+        },
+        bloodjs.OP_JMP_LT_K | bloodjs.OP_JMP_GE_K | bloodjs.OP_JMP_LE_K | bloodjs.OP_JMP_GT_K
+        | bloodjs.OP_JMP_NLE_K | bloodjs.OP_JMP_NGE_K => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            if rb >= proto.consts.len() || !bloodjs.is_number(proto.consts[rb]) {
+                g.a.b(bail)
+                return
+            }
+            let kv: u64 = proto.consts[rb]
+            let f64_lbl: u64 = g.a.new_label()
+            let fall_lbl: u64 = g.a.new_label()
+            ba_load_reg(mut g, 0u32, ra)
+            if const_as_i32(kv) is .Some(iv) {
+                ba_check_int(mut g, 0u32, 10u32, f64_lbl)
+                g.a.mov_imm32(1u32, iv.to_u32())
+                g.a.subs_w(XZR, 0u32, 1u32) // CMP W0, W1
+                let icc: u32 = match op {
+                    bloodjs.OP_JMP_LT_K | bloodjs.OP_JMP_NGE_K => COND_LT,
+                    bloodjs.OP_JMP_GE_K => COND_GE,
+                    bloodjs.OP_JMP_LE_K => COND_LE,
+                    _ => COND_GT,
+                }
+                ba_emit_cond_jump(mut g, icc, imm_u64)
+                g.a.b(fall_lbl)
+            }
+            g.a.bind(f64_lbl)
+            let kb: u64 = if bloodjs.is_int(kv) { std.f64.to_bits(bloodjs.as_i32_raw(kv).to_f64()) } else { kv }
+            ba_unbox_num(mut g, 0u32, 0u32, bail)
+            g.a.mov_imm64(1u32, kb)
+            g.a.fmov_d_x(1u32, 1u32)
+            g.a.fcmp_d(0u32, 1u32)
+            // Exact BloodJS NaN semantics on ARM64 FCMP D0, D1:
+            //   JMP_LT_K:  a < k     (NaN -> false) -> COND_MI
+            //   JMP_GE_K:  !(a < k)  (NaN -> true)  -> COND_PL
+            //   JMP_LE_K:  !(a > k)  (NaN -> true)  -> COND_LE
+            //   JMP_GT_K:  a > k     (NaN -> false) -> COND_GT
+            //   JMP_NLE_K: !(a <= k) (NaN -> true)  -> COND_HI
+            //   JMP_NGE_K: !(a >= k) (NaN -> true)  -> COND_LT
+            let fcc: u32 = match op {
+                bloodjs.OP_JMP_LT_K => COND_MI,
+                bloodjs.OP_JMP_GE_K => COND_PL,
+                bloodjs.OP_JMP_LE_K => COND_LE,
+                bloodjs.OP_JMP_GT_K => COND_GT,
+                bloodjs.OP_JMP_NLE_K => COND_HI,
+                _ => COND_LT,
+            }
+            ba_emit_cond_jump(mut g, fcc, imm_u64)
+            g.a.bind(fall_lbl)
+        },
+
+        // --- Fused For-Loop Increment-and-Branch ---
+        bloodjs.OP_FOR_LT_INC | bloodjs.OP_FOR_LE_INC => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 0u32, ra)
+            ba_load_reg(mut g, 1u32, rb)
+            ba_check_int2(mut g, 0u32, 1u32, bail)
+            g.a.sxtw(2u32, 0u32)
+            g.a.sxtw(3u32, 1u32)
+            g.a.add_x_imm(2u32, 2u32, 1u32)
+            ba_check_i32_range(mut g, 2u32, bail)
+            ba_charge_increment(mut g, bail)
+            g.a.mov_x(9u32, 2u32)
+            ba_box_i32_store(mut g, 9u32, ra)
+            g.a.cmp_x(2u32, 3u32)
+            g.a.b_cond(if op == bloodjs.OP_FOR_LT_INC { COND_LT } else { COND_LE }, g.pc_labels[imm_u64])
+        },
+        bloodjs.OP_FOR_LT_INC_K | bloodjs.OP_FOR_LE_INC_K => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            if rb < proto.consts.len() {
+                if const_as_i32(proto.consts[rb]) is .Some(iv) {
+                    ba_load_reg(mut g, 0u32, ra)
+                    ba_check_int(mut g, 0u32, 10u32, bail)
+                    g.a.sxtw(2u32, 0u32)
+                    g.a.add_x_imm(2u32, 2u32, 1u32)
+                    ba_check_i32_range(mut g, 2u32, bail)
+                    ba_charge_increment(mut g, bail)
+                    g.a.mov_x(9u32, 2u32)
+                    ba_box_i32_store(mut g, 9u32, ra)
+                    ba_cmp_x_imm_any(mut g.a, 2u32, iv.to_i64())
+                    g.a.b_cond(if op == bloodjs.OP_FOR_LT_INC_K { COND_LT } else { COND_LE }, g.pc_labels[imm_u64])
+                    return
+                }
+            }
+            g.a.b(bail)
+        },
+
+        // --- Property & Element IC Fast Paths ---
+        bloodjs.OP_GET_PROP => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            if imm_u64 >= proto.str_ids.len() { g.a.b(bail); return }
+            let name_id: u32 = proto.str_ids[imm_u64]
+            let done_lbl: u64 = g.a.new_label()
+            ba_load_reg(mut g, 1u32, rb) // X1 = receiver (preserved for slow_get)
+            if name_id == g.addrs.wk_length {
+                let not_arr: u64 = g.a.new_label()
+                let try_obj: u64 = g.a.new_label()
+                // Fast inline array.length
+                ba_check_tag(mut g, 1u32, bloodjs.TAG_ARR, not_arr)
+                ba_mov_w(mut g.a, 9u32, 1u32)
+                ba_arr_ptr(mut g, 12u32, 9u32)
+                g.a.ldr_w_off(10u32, 12u32, g.lay.a_props, BA_SCR)
+                g.a.mov_imm64(11u32, bloodjs.NO_PID.to_u64())
+                g.a.cmp_x(10u32, 11u32)
+                g.a.b_cond(COND_NE, bail)
+                g.a.ldr_x_off(9u32, 12u32, g.lay.a_len, BA_SCR)
+                g.a.mov_imm64(11u32, 0x7FFF_FFFFu64)
+                g.a.cmp_x(9u32, 11u32)
+                g.a.b_cond(COND_HI, bail)
+                g.a.orr_x(9u32, 9u32, BA_TAGI)
+                ba_store_reg(mut g, 9u32, ra)
+                g.a.b(done_lbl)
+                // Fast inline string.length
+                g.a.bind(not_arr)
+                ba_check_tag(mut g, 1u32, bloodjs.TAG_STR, try_obj)
+                ba_mov_w(mut g.a, 9u32, 1u32)
+                g.a.ldr_x_off(10u32, BA_ST, ST_STR_U16, BA_SCR)
+                g.a.ldr_w_reg_lsl2(9u32, 10u32, 9u32)
+                g.a.orr_x(9u32, 9u32, BA_TAGI)
+                ba_store_reg(mut g, 9u32, ra)
+                g.a.b(done_lbl)
+                g.a.bind(try_obj)
+            }
+            // Inline 2-way Shape PIC fast path (pre-seeded from interpreter IC)
+            if g.pics.get_view(g.cur_pc) is .Some(entries) && !entries.is_empty() {
+                let slow_get: u64 = g.a.new_label()
+                ba_check_tag(mut g, 1u32, bloodjs.TAG_OBJ, slow_get)
+                ba_mov_w(mut g.a, 9u32, 1u32) // oid
+                g.a.ldr_x_off(11u32, BA_ST, (ST_OBJS_N * 8u64).to_i64(), BA_SCR)
+                g.a.cmp_x(9u32, 11u32)
+                g.a.b_cond(COND_HS, slow_get)
+                g.a.ldr_x_off(11u32, BA_ST, (ST_GLOBAL_OID * 8u64).to_i64(), BA_SCR)
+                g.a.cmp_x(9u32, 11u32)
+                g.a.b_cond(COND_EQ, slow_get)
+                ba_obj_ptr(mut g, 12u32, 9u32)
+                g.a.ldrb_off(10u32, 12u32, g.lay.o_kind, BA_SCR)
+                g.a.cbnz_x(10u32, slow_get)
+                // X13 = o_shape; X14 = o_bits & 7 (inline slot count)
+                g.a.ldr_w_off(13u32, 12u32, g.lay.o_shape, BA_SCR)
+                g.a.ldrb_off(14u32, 12u32, g.lay.o_bits, BA_SCR)
+                ba_and_x_imm7(mut g.a, 14u32, 14u32)
+                for ei in 0u64..entries.len() {
+                    let (sh, sl) = entries[ei]
+                    let next_lbl: u64 = if ei + 1u64 < entries.len() { g.a.new_label() } else { slow_get }
+                    ba_cmp_x_imm_any(mut g.a, 13u32, sh.to_i64())
+                    g.a.b_cond(COND_NE, next_lbl)
+                    if sl.to_u64() < bloodjs.OBJ_INLINE {
+                        ba_cmp_x_imm_any(mut g.a, 14u32, sl.to_i64())
+                        g.a.b_cond(COND_LS, slow_get)
+                        g.a.ldr_x_imm(0u32, 12u32, (sl.to_u64() * 8u64).to_u32())
+                    } else {
+                        // Only an own data read can reach here. Check live length, not reserved capacity.
+                        let sp_idx: i64 = (sl.to_u64() - bloodjs.OBJ_INLINE).to_i64()
+                        g.a.ldr_w_off(10u32, 12u32, g.lay.o_spill, BA_SCR)
+                        g.a.mov_imm64(11u32, bloodjs.NO_PID.to_u64())
+                        g.a.cmp_x(10u32, 11u32)
+                        g.a.b_cond(COND_EQ, slow_get)
+                        g.a.ldr_x_off(11u32, BA_ST, ST_SPILLS, BA_SCR)
+                        g.a.cbz_x(11u32, slow_get)
+                        if g.lay.spill_size == 16u64 {
+                            g.a.add_x_lsl(10u32, 11u32, 10u32, 4u32)
+                        } else {
+                            g.a.mov_imm64(15u32, g.lay.spill_size)
+                            g.a.mul_x(10u32, 10u32, 15u32)
+                            g.a.add_x(10u32, 10u32, 11u32)
+                        }
+                        g.a.ldr_w_off(11u32, 10u32, g.lay.sp_len, BA_SCR)
+                        ba_cmp_x_imm_any(mut g.a, 11u32, sp_idx)
+                        g.a.b_cond(COND_LS, slow_get)
+                        g.a.ldr_w_off(10u32, 10u32, g.lay.sp_off, BA_SCR)
+                        g.a.ldr_x_off(11u32, BA_ST, ST_SPILL_VALUES, BA_SCR)
+                        g.a.cbz_x(11u32, slow_get)
+                        g.a.add_x_lsl(11u32, 11u32, 10u32, 3u32)
+                        g.a.ldr_x_off(0u32, 11u32, sp_idx * 8i64, BA_SCR)
+                    }
+                    ba_store_reg(mut g, 0u32, ra)
+                    g.a.b(done_lbl)
+                    if ei + 1u64 < entries.len() { g.a.bind(next_lbl) }
+                }
+                g.a.bind(slow_get)
+            }
+            // Polymorphic shape/line-slot cached C helper: bjs_jit_obj_get(BA_ST, obj, key, 0)
+            g.a.mov_x(0u32, BA_ST)
+            // X1 already holds receiver
+            g.a.mov_imm64(2u32, bloodjs.val_str(name_id))
+            g.a.mov_imm64(3u32, 0u64)
+            g.a.mov_imm64(BA_SCR, g.addrs.obj_get)
+            g.a.blr(BA_SCR)
+            g.a.cmp_x(0u32, BA_TDZ)
+            g.a.b_cond(COND_EQ, bail)
+            ba_store_reg(mut g, 0u32, ra)
+            g.a.bind(done_lbl)
+        },
+        bloodjs.OP_SET_PROP => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            if imm_u64 >= proto.str_ids.len() { g.a.b(bail); return }
+            let name_id: u32 = proto.str_ids[imm_u64]
+            let done_lbl: u64 = g.a.new_label()
+            ba_load_reg(mut g, 1u32, ra) // X1 = obj (preserved for slow_set)
+            ba_load_reg(mut g, 3u32, rb) // X3 = val (preserved for slow_set)
+            // Inline 2-way Shape PIC fast path (pre-seeded from interpreter IC)
+            if g.pics.get_view(g.cur_pc) is .Some(entries) && !entries.is_empty() {
+                let slow_set: u64 = g.a.new_label()
+                ba_check_tag(mut g, 1u32, bloodjs.TAG_OBJ, slow_set)
+                ba_mov_w(mut g.a, 9u32, 1u32) // oid
+                g.a.ldr_x_off(11u32, BA_ST, (ST_OBJS_N * 8u64).to_i64(), BA_SCR)
+                g.a.cmp_x(9u32, 11u32)
+                g.a.b_cond(COND_HS, slow_set)
+                g.a.ldr_x_off(11u32, BA_ST, (ST_GLOBAL_OID * 8u64).to_i64(), BA_SCR)
+                g.a.cmp_x(9u32, 11u32)
+                g.a.b_cond(COND_EQ, slow_set)
+                ba_obj_ptr(mut g, 12u32, 9u32)
+                g.a.ldrb_off(10u32, 12u32, g.lay.o_kind, BA_SCR)
+                g.a.cbnz_x(10u32, slow_set)
+                // If val >= TAG_STR and obj.mark == epoch, defer to slow_set for GC write barrier
+                let no_bar: u64 = g.a.new_label()
+                g.a.mov_imm64(11u32, bloodjs.TAG_STR)
+                g.a.cmp_x(3u32, 11u32)
+                g.a.b_cond(COND_LO, no_bar)
+                g.a.ldrb_off(10u32, 12u32, g.lay.o_mark, BA_SCR)
+                g.a.ldrb_off(11u32, BA_ST, ST_EPOCH, BA_SCR)
+                g.a.cmp_x(10u32, 11u32)
+                g.a.b_cond(COND_EQ, slow_set)
+                g.a.bind(no_bar)
+                // X13 = o_shape; X14 = o_bits & 7 (inline slot count)
+                g.a.ldr_w_off(13u32, 12u32, g.lay.o_shape, BA_SCR)
+                g.a.ldrb_off(14u32, 12u32, g.lay.o_bits, BA_SCR)
+                ba_and_x_imm7(mut g.a, 14u32, 14u32)
+                for ei in 0u64..entries.len() {
+                    let (sh, sl) = entries[ei]
+                    let next_lbl: u64 = if ei + 1u64 < entries.len() { g.a.new_label() } else { slow_set }
+                    ba_cmp_x_imm_any(mut g.a, 13u32, sh.to_i64())
+                    g.a.b_cond(COND_NE, next_lbl)
+                    ba_cmp_x_imm_any(mut g.a, 14u32, sl.to_i64())
+                    g.a.b_cond(COND_LS, slow_set)
+                    g.a.str_x_imm(3u32, 12u32, (sl.to_u64() * 8u64).to_u32())
+                    g.a.b(done_lbl)
+                    if ei + 1u64 < entries.len() { g.a.bind(next_lbl) }
+                }
+                g.a.bind(slow_set)
+            }
+            // Polymorphic shape/line-slot cached C helper: bjs_jit_obj_set(BA_ST, obj, key, val)
+            g.a.mov_x(0u32, BA_ST)
+            // X1 = obj, X3 = val already loaded
+            g.a.mov_imm64(2u32, bloodjs.val_str(name_id))
+            g.a.mov_imm64(BA_SCR, g.addrs.obj_set)
+            g.a.blr(BA_SCR)
+            g.a.cmp_x(0u32, BA_TDZ)
+            g.a.b_cond(COND_EQ, bail)
+            g.a.bind(done_lbl)
+        },
+        bloodjs.OP_GET_ELEM | bloodjs.OP_GET_ELEM_OFF => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 1u32, rb)
+            ba_load_reg(mut g, 2u32, rc)
+            let off: u32 = if op == bloodjs.OP_GET_ELEM_OFF { imm } else { 0u32 }
+            ba_emit_get_elem_checked(mut g, ra, off, op == bloodjs.OP_GET_ELEM, bail)
+        },
+        bloodjs.OP_GET_UPVAL_ELEM => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            g.a.cbz_x(BA_UPV, bail)
+            g.a.ldr_w_off(9u32, BA_UPV, (rb * 4u64).to_i64(), BA_SCR)
+            g.a.ldr_x_off(10u32, BA_ST, ST_CELLS, BA_SCR)
+            g.a.ldr_x_reg_lsl3(1u32, 10u32, 9u32)
+            g.a.cmp_x(1u32, BA_TDZ)
+            g.a.b_cond(COND_EQ, bail)
+            ba_load_reg(mut g, 2u32, rc)
+            ba_emit_get_elem_checked(mut g, ra, imm, false, bail)
+        },
+        bloodjs.OP_GET_ELEM_ADD_TO => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            let f64_lbl: u64 = g.a.new_label()
+            let done_lbl: u64 = g.a.new_label()
+            g.arith_stubs.push(BaArithStub {
+                lbl: f64_lbl,
+                done_lbl,
+                bail_lbl: bail,
+                op_kind: bloodjs.OP_ADD,
+                is_const: false,
+                ra,
+                kv_bits: 0u64,
+            })
+            ba_load_reg(mut g, 1u32, rb) // container
+            ba_load_reg(mut g, 2u32, rc) // index
+            ba_check_tag(mut g, 1u32, bloodjs.TAG_ARR, bail)
+            ba_check_int(mut g, 2u32, 10u32, bail)
+            g.a.sxtw(9u32, 2u32)
+            if imm != 0u32 { ba_add_x_imm_any(mut g.a, 9u32, 9u32, imm.to_i64()) }
+            ba_mov_w(mut g.a, 12u32, 1u32)
+            ba_arr_ptr(mut g, 12u32, 12u32)
+            g.a.ldr_w_off(10u32, 12u32, g.lay.a_props, BA_SCR)
+            g.a.mov_imm64(11u32, bloodjs.NO_PID.to_u64())
+            g.a.cmp_x(10u32, 11u32)
+            g.a.b_cond(COND_NE, bail)
+            g.a.ldr_x_off(10u32, 12u32, g.lay.a_len, BA_SCR)
+            g.a.cmp_x(9u32, 10u32)
+            g.a.b_cond(COND_HS, bail)
+            g.a.ldr_x_off(10u32, 12u32, g.lay.a_elems, BA_SCR)
+            g.a.ldr_x_reg_lsl3(1u32, 10u32, 9u32) // X1 = elem
+            g.a.cmp_x(1u32, BA_TDZ)
+            g.a.b_cond(COND_EQ, bail)
+            // X0 = R[ra] (acc), X1 = elem -> compact 32-bit add + cold f64 fallback
+            ba_load_reg(mut g, 0u32, ra)
+            ba_check_int2(mut g, 0u32, 1u32, f64_lbl)
+            g.a.adds_w(2u32, 0u32, 1u32)
+            g.a.b_cond(COND_VS, f64_lbl)
+            g.a.orr_x(2u32, 2u32, BA_TAGI)
+            ba_store_reg(mut g, 2u32, ra)
+            g.a.bind(done_lbl)
+        },
+        bloodjs.OP_SET_ELEM | bloodjs.OP_SET_ELEM_OFF => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 1u32, ra)
+            ba_load_reg(mut g, 2u32, rb)
+            ba_load_reg(mut g, 3u32, rc)
+            let off: u32 = if op == bloodjs.OP_SET_ELEM_OFF { imm } else { 0u32 }
+            ba_emit_set_elem_checked(mut g, off, bail)
+        },
+        bloodjs.OP_SET_UPVAL_ELEM => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            g.a.cbz_x(BA_UPV, bail)
+            g.a.ldr_w_off(9u32, BA_UPV, (ra * 4u64).to_i64(), BA_SCR)
+            g.a.ldr_x_off(10u32, BA_ST, ST_CELLS, BA_SCR)
+            g.a.ldr_x_reg_lsl3(1u32, 10u32, 9u32)
+            g.a.cmp_x(1u32, BA_TDZ)
+            g.a.b_cond(COND_EQ, bail)
+            ba_load_reg(mut g, 2u32, rb)
+            ba_load_reg(mut g, 3u32, rc)
+            ba_emit_set_elem_checked(mut g, imm, bail)
+        },
+
+        // --- Direct Calls via ST_CODE_TAB ---
+        bloodjs.OP_CALL => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            ba_load_reg(mut g, 3u32, rb) // X3 = fn_val
+            g.a.mov_x(4u32, BA_TAG_BASE) // X4 = VAL_UNDEFINED
+            ba_emit_direct_call(mut g, proto, ra, imm_u64, rc, false, bail)
+        },
+        bloodjs.OP_CALL_UV1 => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            g.a.cbz_x(BA_UPV, bail)
+            g.a.ldr_w_off(9u32, BA_UPV, (rb * 4u64).to_i64(), BA_SCR)
+            g.a.ldr_x_off(10u32, BA_ST, ST_CELLS, BA_SCR)
+            g.a.ldr_x_reg_lsl3(3u32, 10u32, 9u32) // X3 = fn_val
+            g.a.cmp_x(3u32, BA_TDZ)
+            g.a.b_cond(COND_EQ, bail)
+            g.a.mov_x(4u32, BA_TAG_BASE) // X4 = VAL_UNDEFINED
+            let simm: i64 = (imm.to_i32()).to_i64()
+            ba_emit_direct_call(mut g, proto, ra, 0u64, 1u64, false, bail, .Some((rc, simm)))
+        },
+        bloodjs.OP_CALL_METHOD => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            if imm_u64 >= proto.str_ids.len() { g.a.b(bail); return }
+            let name_id: u32 = proto.str_ids[imm_u64]
+            let do_call: u64 = g.a.new_label()
+            ba_load_reg(mut g, 1u32, rb) // X1 = receiver
+            if g.method_pics.get_view(g.cur_pc) is .Some(entries) && !entries.is_empty() {
+                let slow_method: u64 = g.a.new_label()
+                ba_check_tag(mut g, 1u32, bloodjs.TAG_OBJ, slow_method)
+                ba_mov_w(mut g.a, 9u32, 1u32) // oid
+                g.a.ldr_x_off(11u32, BA_ST, (ST_OBJS_N * 8u64).to_i64(), BA_SCR)
+                g.a.cmp_x(9u32, 11u32)
+                g.a.b_cond(COND_HS, slow_method)
+                g.a.ldr_x_off(11u32, BA_ST, (ST_GLOBAL_OID * 8u64).to_i64(), BA_SCR)
+                g.a.cmp_x(9u32, 11u32)
+                g.a.b_cond(COND_EQ, slow_method)
+                ba_obj_ptr(mut g, 12u32, 9u32)
+                g.a.ldrb_off(10u32, 12u32, g.lay.o_kind, BA_SCR)
+                g.a.cbnz_x(10u32, slow_method)
+                g.a.ldr_w_off(13u32, 12u32, g.lay.o_shape, BA_SCR)
+                g.a.ldr_w_off(14u32, 12u32, g.lay.o_proto, BA_SCR)
+                for ei in 0u64..entries.len() {
+                    let e: BaMethodPic = entries[ei]
+                    let next_lbl: u64 = if ei + 1u64 < entries.len() { g.a.new_label() } else { slow_method }
+                    ba_cmp_x_imm_any(mut g.a, 13u32, e.shape.to_i64())
+                    g.a.b_cond(COND_NE, next_lbl)
+                    if e.holder != bloodjs.NO_PID {
+                        ba_cmp_x_imm_any(mut g.a, 14u32, e.proto.to_i64())
+                        g.a.b_cond(COND_NE, next_lbl)
+                        // Guard proto_epoch unchanged since compile time
+                        g.a.mov_imm64(11u32, g.proto_epoch_word)
+                        g.a.ldr_x_off(10u32, BA_ST, ST_PROTO_EPOCH, BA_SCR)
+                        g.a.cmp_x(11u32, 10u32)
+                        g.a.b_cond(COND_NE, slow_method)
+                        // Load method closure live from holder's inline slot inside its ObjCell
+                        g.a.ldr_x_off(11u32, BA_ST, ST_OBJS, BA_SCR)
+                        let hoff: i64 = (e.holder.to_u64() * g.lay.obj_size + e.slot.to_u64() * 8u64).to_i64()
+                        g.a.ldr_x_off(3u32, 11u32, hoff, BA_SCR)
+                    } else {
+                        // Own method: guard inline slot count > slot
+                        g.a.ldrb_off(10u32, 12u32, g.lay.o_bits, BA_SCR)
+                        ba_and_x_imm7(mut g.a, 10u32, 10u32)
+                        ba_cmp_x_imm_any(mut g.a, 10u32, e.slot.to_i64())
+                        g.a.b_cond(COND_LS, slow_method)
+                        g.a.ldr_x_imm(3u32, 12u32, (e.slot.to_u64() * 8u64).to_u32())
+                    }
+                    g.a.mov_x(4u32, 1u32) // X4 = receiver
+                    g.a.b(do_call)
+                    if ei + 1u64 < entries.len() { g.a.bind(next_lbl) }
+                }
+                g.a.bind(slow_method)
+            }
+            // Slow path: bjs_jit_method_get(BA_ST, recv, name)
+            g.a.mov_x(0u32, BA_ST)
+            // X1 already holds receiver
+            g.a.mov_imm64(2u32, bloodjs.val_str(name_id))
+            g.a.mov_imm64(BA_SCR, g.addrs.method_get)
+            g.a.blr(BA_SCR)
+            g.a.cmp_x(0u32, BA_TDZ)
+            g.a.b_cond(COND_EQ, bail)
+            g.a.mov_x(3u32, 0u32) // X3 = method closure
+            ba_load_reg(mut g, 4u32, rb) // X4 = receiver
+            g.a.bind(do_call)
+            ba_emit_direct_call(mut g, proto, ra, rb + 1u64, rc, true, bail)
+        },
+        bloodjs.OP_NEW_CALL => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            if rc > 16u64 || proto.max_regs.to_u64() > 192u64 { g.a.b(bail); return }
+            let .Some(pool_k) = ba_alloc_pool(mut g, Spare { kind: bloodjs.SPARE_NEW, of: bloodjs.NO_PID, n: 6u32 }) else {
+                g.a.b(bail)
+                return
+            }
+            g.uses_calls = true
+            ba_load_reg(mut g, 3u32, rb) // X3 = callee
+            // Guard callee is a non-native JS closure (TAG_FN)
+            ba_check_tag(mut g, 3u32, bloodjs.TAG_FN, bail)
+            // Load closure header and guard same context
+            ba_mov_w(mut g.a, 9u32, 3u32)
+            ba_clo_ptr(mut g, 9u32, 9u32)
+            g.a.ldr_w_off(10u32, 9u32, g.lay.c_ctx, BA_SCR)
+            g.a.mov_imm64(11u32, bloodjs.NO_PID.to_u64())
+            g.a.cmp_x(10u32, 11u32)
+            g.a.b_cond(COND_NE, bail)
+            // Require materialized props_oid (holds `.prototype`)
+            g.a.ldr_w_off(1u32, 9u32, g.lay.c_props, BA_SCR)
+            g.a.cmp_x(1u32, 11u32)
+            g.a.b_cond(COND_EQ, bail)
+            // Guard pid < ST_CODE_TAB_N and plain_ctor bit (bit 33) + param_count <= max_p
+            g.a.ldr_w_off(12u32, 9u32, g.lay.c_proto, BA_SCR)
+            g.a.ldr_x_off(10u32, BA_ST, ST_CODE_TAB_N_OFF, BA_SCR)
+            g.a.cmp_x(12u32, 10u32)
+            g.a.b_cond(COND_HS, bail)
+            g.a.ldr_x_off(10u32, BA_ST, ST_CODE_TAB_OFF, BA_SCR)
+            g.a.add_x_lsl(12u32, 10u32, 12u32, CODE_TAB_SHIFT.to_u32())
+            g.a.ldr_x_imm(10u32, 12u32, CODE_TAB_OFF_META.to_u32())
+            g.a.tbz(10u32, CODE_META_PLAIN_CTOR_SHIFT.to_u32(), bail)
+            let max_p: u64 = std.num.max(rc, 4u64)
+            g.a.and_x_imm_ff(11u32, 10u32)
+            ba_cmp_x_imm_any(mut g.a, 11u32, max_p.to_i64())
+            g.a.b_cond(COND_HI, bail)
+            // Guard recursion depth and dynamic callee max_regs headroom BEFORE calling obj_get or popping pool
+            g.a.ldr_x_imm(11u32, SP, BA_SLOT_DEPTH)
+            g.a.ldr_x_off(12u32, BA_ST, ST_REC_LIMIT, BA_SCR)
+            g.a.cmp_x(11u32, 12u32)
+            g.a.b_cond(COND_HS, bail)
+            let frame_bytes: i64 = proto.max_regs.to_i64() * 8i64
+            g.a.lsr_x_imm(11u32, 10u32, CODE_META_MAX_REGS_SHIFT.to_u32())
+            g.a.and_x_imm_ff(11u32, 11u32)
+            let have_new_req: u64 = g.a.new_label()
+            ba_cmp_x_imm_any(mut g.a, 11u32, max_p.to_i64())
+            g.a.b_cond(COND_HS, have_new_req)
+            g.a.mov_imm64(11u32, max_p)
+            g.a.bind(have_new_req)
+            ba_add_x_imm_any(mut g.a, 10u32, BA_REGS, frame_bytes)
+            g.a.add_x_lsl(11u32, 10u32, 11u32, 3u32)
+            g.a.ldr_x_off(12u32, BA_ST, ST_REGS_END, BA_SCR)
+            g.a.cmp_x(11u32, 12u32)
+            g.a.b_cond(COND_HI, bail)
+            // Resolve Fn.prototype via bjs_jit_obj_get(BA_ST, TAG_OBJ | props_oid, wk_prototype, 0)
+            g.a.mov_imm64(11u32, bloodjs.TAG_OBJ)
+            g.a.orr_x(1u32, 1u32, 11u32)
+            g.a.mov_x(0u32, BA_ST)
+            g.a.mov_imm64(2u32, bloodjs.val_str(g.addrs.wk_prototype))
+            g.a.mov_imm64(3u32, 0u64)
+            g.a.mov_imm64(BA_SCR, g.addrs.obj_get)
+            g.a.blr(BA_SCR)
+            // Guard Fn.prototype is TAG_OBJ
+            ba_check_tag(mut g, 0u32, bloodjs.TAG_OBJ, bail)
+            ba_mov_w(mut g.a, 0u32, 0u32)
+            g.a.str_x_imm(0u32, SP, BA_SLOT_SCRATCH) // save proto_oid
+            ba_take_spare(mut g, pool_k, bail)
+            // Attach Fn.prototype onto new instance's o_proto
+            ba_obj_ptr(mut g, 12u32, 0u32)
+            g.a.ldr_x_imm(10u32, SP, BA_SLOT_SCRATCH)
+            g.a.str_w_off(10u32, 12u32, g.lay.o_proto, BA_SCR)
+            // X4 = TAG_OBJ | oid (`this_obj`)
+            g.a.mov_imm64(11u32, bloodjs.TAG_OBJ)
+            g.a.orr_x(4u32, 0u32, 11u32)
+            // Reload callee X3 = R[rb] and code_ptr X5 = ST_CODE_TAB[pid].native
+            ba_load_reg(mut g, 3u32, rb)
+            ba_mov_w(mut g.a, 9u32, 3u32)
+            ba_clo_ptr(mut g, 9u32, 9u32)
+            g.a.ldr_w_off(9u32, 9u32, g.lay.c_proto, BA_SCR)
+            g.a.ldr_x_off(10u32, BA_ST, ST_CODE_TAB_OFF, BA_SCR)
+            g.a.add_x_lsl(9u32, 10u32, 9u32, CODE_TAB_SHIFT.to_u32())
+            g.a.ldr_x_imm(5u32, 9u32, CODE_TAB_OFF_NATIVE.to_u32())
+            // Copy arguments R[imm..imm+rc] to next_regs (X1)
+            ba_add_x_imm_any(mut g.a, 1u32, BA_REGS, frame_bytes)
+            for i in 0u64..rc {
+                ba_load_reg(mut g, 9u32, imm_u64 + i)
+                g.a.str_x_imm(9u32, 1u32, (i * 8u64).to_u32())
+            }
+            if rc < max_p {
+                for i in rc..max_p {
+                    g.a.str_x_imm(BA_TAG_BASE, 1u32, (i * 8u64).to_u32())
+                }
+            }
+            // Save pre-call step, fn_val, this_obj, and REC_CTOR unwind meta; call constructor
+            g.a.str_x_imm(BA_STEP, SP, BA_SLOT_PRE_STEP)
+            g.a.str_x_imm(3u32, SP, BA_SLOT_CHILD_CLO)
+            g.a.str_x_imm(4u32, SP, BA_SLOT_CHILD_THIS)
+            g.a.mov_imm64(11u32, (ra & 255u64) | REC_INLINE.to_u64() | REC_CTOR)
+            g.a.str_x_imm(11u32, SP, BA_SLOT_CALL_META)
+            g.a.add_x_imm(BA_STEP, BA_STEP, 1u32)
+            g.a.str_x_off(BA_STEP, BA_ST, ST_STEPS, BA_SCR)
+            g.a.ldr_x_imm(2u32, SP, BA_SLOT_DEPTH)
+            g.a.add_x_imm(2u32, 2u32, 1u32)
+            g.a.mov_x(0u32, BA_ST)
+            g.a.blr(5u32)
+            g.a.ldr_x_off(BA_STEP, BA_ST, ST_STEPS, BA_SCR)
+            let ok_lbl: u64 = g.a.new_label()
+            let unwind_lbl: u64 = ba_unwind_lbl(mut g)
+            g.a.cbz_x(0u32, ok_lbl)
+            g.a.mov_imm64(11u32, X_MISFIT)
+            g.a.cmp_x(0u32, 11u32)
+            g.a.b_cond(COND_NE, unwind_lbl)
+            g.a.ldr_x_imm(BA_STEP, SP, BA_SLOT_PRE_STEP)
+            g.a.b(bail)
+            // Constructor returned normally in X1: return X1 if object/fn/arr/non-symbol TA, else this_obj
+            g.a.bind(ok_lbl)
+            let use_this: u64 = g.a.new_label()
+            let store_res: u64 = g.a.new_label()
+            g.a.cmp_x(1u32, BA_TAG_BASE) // f64 (< TAG_BASE) or VAL_UNDEFINED (== TAG_BASE)
+            g.a.b_cond(COND_LS, use_this)
+            g.a.mov_imm64(11u32, bloodjs.TAG_BIG) // BigInt (heap or inline TAG_BIG_SMALL)
+            g.a.cmp_x(1u32, 11u32)
+            g.a.b_cond(COND_HS, use_this)
+            g.a.lsr_x_imm(10u32, 1u32, 32u32)
+            ba_cmp_x_imm_any(mut g.a, 10u32, (bloodjs.TAG_INT >> 32u64).to_i64())
+            g.a.b_cond(COND_EQ, use_this)
+            ba_cmp_x_imm_any(mut g.a, 10u32, (bloodjs.TAG_PRIM >> 32u64).to_i64())
+            g.a.b_cond(COND_EQ, use_this)
+            ba_cmp_x_imm_any(mut g.a, 10u32, (bloodjs.TAG_STR >> 32u64).to_i64())
+            g.a.b_cond(COND_EQ, use_this)
+            ba_cmp_x_imm_any(mut g.a, 10u32, ((bloodjs.TAG_TA >> 32u64) | bloodjs.TA_SYMBOL).to_i64())
+            g.a.b_cond(COND_EQ, use_this)
+            g.a.b(store_res)
+            g.a.bind(use_this)
+            g.a.ldr_x_imm(1u32, SP, BA_SLOT_CHILD_THIS)
+            g.a.bind(store_res)
+            ba_store_reg(mut g, 1u32, ra)
+        },
+
+        // --- Fast Bump-Pool Allocations (OP_NEW_OBJ / OP_NEW_OBJ_LIT / OP_NEW_ARR / OP_NEW_CONST_ARR / OP_CLOSURE) ---
+        bloodjs.OP_NEW_OBJ => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            let .Some(pool_k) = ba_alloc_pool(mut g, Spare { kind: bloodjs.SPARE_OBJ, of: 0u32, n: 0u32 }) else {
+                g.a.b(bail)
+                return
+            }
+            ba_take_spare(mut g, pool_k, bail)
+            g.a.mov_imm64(11u32, bloodjs.TAG_OBJ)
+            g.a.orr_x(0u32, 0u32, 11u32)
+            ba_store_reg(mut g, 0u32, ra)
+        },
+        bloodjs.OP_NEW_OBJ_LIT => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            let .Some(sh) = g.valid_tpl.get_cloned(g.cur_pc) else { g.a.b(bail); return }
+            let .Some(pool_k) = ba_alloc_pool(mut g, Spare { kind: bloodjs.SPARE_OBJ, of: sh, n: rc.to_u32() }) else {
+                g.a.b(bail)
+                return
+            }
+            ba_take_spare(mut g, pool_k, bail)
+            // Initialize inline slots 0..rc directly inside the ObjCell
+            if rc > 0u64 {
+                ba_obj_ptr(mut g, 12u32, 0u32)
+                for i in 0u64..rc {
+                    ba_load_reg(mut g, 9u32, rb + i)
+                    g.a.str_x_imm(9u32, 12u32, (i * 8u64).to_u32())
+                }
+            }
+            g.a.mov_imm64(11u32, bloodjs.TAG_OBJ)
+            g.a.orr_x(0u32, 0u32, 11u32)
+            ba_store_reg(mut g, 0u32, ra)
+        },
+        bloodjs.OP_NEW_ARR => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            if rc > 8u64 { g.a.b(bail); return }
+            let .Some(pool_k) = ba_alloc_pool(mut g, Spare { kind: bloodjs.SPARE_ARR, of: 0u32, n: rc.to_u32() }) else {
+                g.a.b(bail)
+                return
+            }
+            // Bail before popping from the pool if any element is a hole (VAL_TDZ),
+            // so the interpreter allocates it with `elems_kind = EK_HOLEY`.
+            if rc > 0u64 {
+                for i in 0u64..rc {
+                    ba_load_reg(mut g, 9u32, rb + i)
+                    g.a.cmp_x(9u32, BA_TDZ)
+                    g.a.b_cond(COND_EQ, bail)
+                }
+            }
+            ba_take_spare(mut g, pool_k, bail)
+            if rc > 0u64 {
+                ba_arr_ptr(mut g, 12u32, 0u32)
+                g.a.ldr_x_off(11u32, 12u32, g.lay.a_elems, BA_SCR)
+                for i in 0u64..rc {
+                    ba_load_reg(mut g, 9u32, rb + i)
+                    g.a.str_x_imm(9u32, 11u32, (i * 8u64).to_u32())
+                }
+            }
+            g.a.mov_imm64(11u32, bloodjs.TAG_ARR)
+            g.a.orr_x(0u32, 0u32, 11u32)
+            ba_store_reg(mut g, 0u32, ra)
+        },
+        bloodjs.OP_NEW_CONST_ARR => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            if imm_u64 >= proto.arr_templates.len() { g.a.b(bail); return }
+            let n: u64 = proto.arr_templates[imm_u64].elems.len()
+            let ek: u8 = proto.arr_templates[imm_u64].elems_kind
+            if n > 8u64 || ek == bloodjs.EK_HOLEY { g.a.b(bail); return }
+            let .Some(pool_k) = ba_alloc_pool(mut g, Spare { kind: bloodjs.SPARE_ARR, of: 0u32, n: n.to_u32() }) else {
+                g.a.b(bail)
+                return
+            }
+            ba_take_spare(mut g, pool_k, bail)
+            if n > 0u64 {
+                ba_arr_ptr(mut g, 12u32, 0u32)
+                g.a.mov_imm32(10u32, ek.to_u32())
+                g.a.strb_off(10u32, 12u32, g.lay.a_kind, BA_SCR)
+                g.a.ldr_x_off(11u32, 12u32, g.lay.a_elems, BA_SCR)
+                for i in 0u64..n {
+                    g.a.mov_imm64(9u32, proto.arr_templates[imm_u64].elems[i])
+                    g.a.str_x_imm(9u32, 11u32, (i * 8u64).to_u32())
+                }
+            }
+            g.a.mov_imm64(11u32, bloodjs.TAG_ARR)
+            g.a.orr_x(0u32, 0u32, 11u32)
+            ba_store_reg(mut g, 0u32, ra)
+        },
+        bloodjs.OP_CLOSURE => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            let .Some(ups) = g.closure_ups.get_cloned(g.cur_pc) else { g.a.b(bail); return }
+            let uv_len: u64 = ups.len()
+            // Leave shared table indices for other kinds of allocation.
+            let want: Spare = Spare { kind: bloodjs.SPARE_FUN, of: imm, n: uv_len.to_u32() }
+            if !g.pool_spares.contains(want) && g.pool_spares.len() >= 48u64 { g.a.b(bail); return }
+            let .Some(pool_k) = ba_alloc_pool(mut g, want) else {
+                g.a.b(bail)
+                return
+            }
+            g.uses_closures = true
+            // Validate all captures BEFORE popping from ST_POOL_TAB
+            let needs_upv: bool = false
+            for u in ups {
+                if u.is_local {
+                    ba_load_reg(mut g, 9u32, u.idx.to_u64())
+                    ba_check_tag(mut g, 9u32, bloodjs.TAG_CELL, bail)
+                } else {
+                    needs_upv = true
+                }
+            }
+            if needs_upv {
+                g.a.cbz_x(BA_UPV, bail)
+            }
+            ba_take_spare(mut g, pool_k, bail)
+            if uv_len > 0u64 {
+                ba_clo_ptr(mut g, 12u32, 0u32)
+                g.a.ldr_x_off(11u32, 12u32, g.lay.c_upvals, BA_SCR)
+                for i in 0u64..uv_len {
+                    let u: bloodjs.UpvalDesc = ups[i]
+                    if u.is_local {
+                        ba_load_reg(mut g, 9u32, u.idx.to_u64())
+                    } else {
+                        g.a.ldr_w_off(9u32, BA_UPV, (u.idx.to_u64() * 4u64).to_i64(), BA_SCR)
+                    }
+                    g.a.str_w_imm(9u32, 11u32, (i * 4u64).to_u32())
+                }
+            }
+            g.a.mov_imm64(11u32, bloodjs.TAG_FN)
+            g.a.orr_x(0u32, 0u32, 11u32)
+            ba_store_reg(mut g, 0u32, ra)
+        },
+
+        // --- Returns ---
+        bloodjs.OP_RET => {
+            ba_load_reg(mut g, 1u32, ra)
+            g.a.mov_imm64(0u32, g.cur_pc)
+            g.a.b(g.epilogue_lbl)
+        },
+        bloodjs.OP_RET_UNDEF => {
+            g.a.mov_x(1u32, BA_TAG_BASE) // VAL_UNDEFINED
+            g.a.mov_imm64(0u32, g.cur_pc)
+            g.a.b(g.epilogue_lbl)
+        },
+
+        // --- Any other opcode: clean zero-metadata bailout at current pc ---
+        _ => {
+            let bail: u64 = ba_bail_lbl(mut g)
+            g.a.b(bail)
+        },
+    }
+}
+
+/// Emit frame prologue (shared layout for VM-entry and direct-entry).
+priv fn ba_emit_frame_prologue(mut a: Arm64Asm) {
+    a.sub_x_imm(SP, SP, BA_FRAME_BYTES)
+    a.stp_x_off(19u32, 20u32, SP, 80i32)
+    a.stp_x_off(21u32, 22u32, SP, 96i32)
+    a.stp_x_off(23u32, 24u32, SP, 112i32)
+    a.stp_x_off(25u32, 26u32, SP, 128i32)
+    a.stp_x_off(27u32, 28u32, SP, 144i32)
+    a.stp_x_off(FP, LR, SP, 160i32)
+    a.add_x_imm(FP, SP, 160u32)
+}
+
+/// Emit inline 80-byte `NativeFrame` push into `ST_NATIVE_FRAMES[ST_NATIVE_TOP++]` and save
+/// the prior `ST_NATIVE_TOP` index into `[SP + BA_SLOT_NF_IDX]`. Clobbers `X9..X13`, `BA_SCR`.
+priv fn ba_emit_push_native_frame(mut a: Arm64Asm, pid: u64, gen: u32, p_max_regs: u8) {
+    a.ldr_x_off(10u32, BA_ST, ST_NATIVE_TOP_OFF, BA_SCR)
+    a.ldr_x_off(11u32, BA_ST, ST_NATIVE_FRAMES_OFF, BA_SCR)
+    a.str_x_imm(10u32, SP, BA_SLOT_NF_IDX)
+    a.mov_imm64(9u32, bloodjs.NATIVE_FRAME_BYTES)
+    a.mul_x(12u32, 10u32, 9u32)
+    a.add_x(12u32, 12u32, 11u32)
+    // +00: prev = idx (1-based cur = idx + 1 satisfies prev < cur)
+    a.str_x_imm(10u32, 12u32, 0u32)
+    // +08: regs_base_index = (BA_REGS - ST_BL_REGS_BASE) >> 3
+    a.ldr_x_off(13u32, BA_ST, ST_BL_REGS_BASE_OFF, BA_SCR)
+    a.sub_x(13u32, BA_REGS, 13u32)
+    a.lsr_x_imm(13u32, 13u32, 3u32)
+    a.str_x_imm(13u32, 12u32, 8u32)
+    // +16: boxed_closure, +24: this_val, +32: new_target = VAL_UNDEFINED
+    a.ldr_x_imm(13u32, SP, BA_SLOT_CUR_CLO)
+    a.str_x_imm(13u32, 12u32, 16u32)
+    a.str_x_imm(BA_THIS, 12u32, 24u32)
+    a.str_x_imm(BA_TAG_BASE, 12u32, 32u32)
+    // +40: unit_id = NO_PID, +44: proto_id = pid
+    let w40: u64 = ((pid & 0xFFFF_FFFFu64) << 32u64) | bloodjs.NO_PID.to_u64()
+    a.mov_imm64(13u32, w40)
+    a.str_x_imm(13u32, 12u32, 40u32)
+    // +48: pc = 0, +52: safepoint_id = NO_PID (scan full write-through register window)
+    let w48: u64 = bloodjs.NO_PID.to_u64() << 32u64
+    a.mov_imm64(13u32, w48)
+    a.str_x_imm(13u32, 12u32, 48u32)
+    // +56: return_pc = 0, try_base = 0; +64: root_start = 0, root_count = 0
+    a.str_x_imm(XZR, 12u32, 56u32)
+    a.str_x_imm(XZR, 12u32, 64u32)
+    // +72: max_regs (u16), +74: ret_reg = 0, +75: flags = NATIVE_FLAG_BASELINE, +76: generation (u32)
+    let w72: u64 = p_max_regs.to_u64()
+        | (bloodjs.NATIVE_FLAG_BASELINE.to_u64() << 24u64)
+        | (gen.to_u64() << 32u64)
+    a.mov_imm64(13u32, w72)
+    a.str_x_imm(13u32, 12u32, 72u32)
+    // Publish ST_NATIVE_TOP = idx + 1
+    a.add_x_imm(10u32, 10u32, 1u32)
+    a.str_x_off(10u32, BA_ST, ST_NATIVE_TOP_OFF, BA_SCR)
+}
+
+/// Pop this activation's `NativeFrame` if pushed (`[SP + BA_SLOT_NF_IDX] != -1`). Preserves `X0` and `X1`.
+priv fn ba_emit_pop_native_frame(mut a: Arm64Asm) {
+    let skip_pop: u64 = a.new_label()
+    a.ldr_x_imm(10u32, SP, BA_SLOT_NF_IDX)
+    a.mov_imm64(11u32, (-1i64).to_u64())
+    a.cmp_x(10u32, 11u32)
+    a.b_cond(COND_EQ, skip_pop)
+    a.str_x_off(10u32, BA_ST, ST_NATIVE_TOP_OFF, BA_SCR)
+    a.bind(skip_pop)
+}
+
+/// Compile a `RuntimeProto` into ARM64 baseline machine code in one O(N) pass.
+fn compile_baseline_arm64(mut vm: bloodjs.Vm, pid: u64, lay: Lay, wk_length: u32, wk_prototype: u32, mut pool_spares: Vec<Spare>) -> Option<BaselineUnit> needs { JitMem } {
+    let code_len: u64 = vm.protos[pid].code.len()
+    if lay.x64 || vm.protos[pid].later != 0u32 || vm.protos[pid].gen != 0u8 || code_len == 0u64 || code_len > 32768u64 || vm.protos[pid].max_regs == 0u8 {
+        return .None
+    }
+    let direct_callable: bool = bx_is_direct_callable_proto(vm.protos[pid])
+    let plain_ctor_ok: bool = direct_callable && is_plain_ctor_proto(vm.protos[pid])
+    let gen: u32 = vm.jit_proto_generation(pid)
+    let has_backedge: bool = false
+    let uses_props: bool = false
+    let uses_str_cmp: bool = false
+    let uses_typeof: bool = false
+    let uses_upvals: bool = false
+    let pics: Map<u64, Vec<(u32, u32)>> = Map.new()
+    let method_pics: Map<u64, Vec<BaMethodPic>> = Map.new()
+    let global_pcs: Map<u64, u32> = Map.new()
+    let global_slots: Vec<(u32, u32)> = []
+    let valid_tpl: Map<u64, u32> = Map.new()
+    let closure_ups: Map<u64, Vec<bloodjs.UpvalDesc>> = Map.new()
+    for pc in 0u64..code_len {
+        let ins: u64 = vm.protos[pid].code[pc]
+        let op: u8 = bloodjs.dec_op(ins)
+        if bloodjs.is_jump(op) && bloodjs.dec_imm(ins).to_u64() <= pc { has_backedge = true }
+        if op == bloodjs.OP_GET_UPVAL || op == bloodjs.OP_SET_UPVAL || op == bloodjs.OP_GET_UPVAL_ELEM || op == bloodjs.OP_SET_UPVAL_ELEM || op == bloodjs.OP_CALL_UV1 { uses_upvals = true }
+        if op == bloodjs.OP_CLOSURE {
+            let child: u64 = bloodjs.dec_imm(ins).to_u64()
+            if child < vm.protos.len() && vm.protos[child].upvals.len() <= 4u64 {
+                for u in vm.protos[child].upvals {
+                    if !u.is_local { uses_upvals = true; break }
+                }
+                closure_ups.insert(pc, vm.protos[child].upvals.clone())
+            }
+        }
+        if op == bloodjs.OP_NEW_OBJ_LIT {
+            let cnt: u64 = bloodjs.dec_c(ins)
+            let tpl: u64 = bloodjs.dec_imm(ins).to_u64()
+            if cnt <= 6u64 && tpl < vm.protos[pid].tpl_shapes.len() {
+                let sh: u32 = vm.protos[pid].tpl_shapes[tpl]
+                if sh.to_u64() < vm.shapes.len() && cnt == vm.shapes[sh.to_u64()].keys.len() && vm.shapes[sh.to_u64()].owner == bloodjs.NO_PID {
+                    valid_tpl.insert(pc, sh)
+                }
+            }
+        }
+        if op == bloodjs.OP_GET_PROP || op == bloodjs.OP_SET_PROP {
+            uses_props = true
+            let imm_u: u64 = bloodjs.dec_imm(ins).to_u64()
+            if imm_u < vm.protos[pid].str_ids.len() {
+                let name_id: u32 = vm.protos[pid].str_ids[imm_u]
+                let is_write: bool = op == bloodjs.OP_SET_PROP
+                let (ic_es, _) = vm.jit_ic_shapes(pid, bloodjs.dec_c(ins), name_id, is_write)
+                let inline_es: Vec<(u32, u32)> = []
+                for e in ic_es {
+                    let spill_read: bool = !is_write && e.slot < 64u32 && !vm.shapes[e.shape.to_u64()].marked
+                    if e.depth == 0u8 && e.kind == bloodjs.CHAIN_DATA && (e.slot.to_u64() < bloodjs.OBJ_INLINE || spill_read) {
+                        inline_es.push((e.shape, e.slot))
+                        if inline_es.len() == 2u64 { break }
+                    }
+                }
+                if !inline_es.is_empty() { pics.insert(pc, move inline_es) }
+            }
+        }
+        if op == bloodjs.OP_LOAD_GLOBAL {
+            let imm_u: u64 = bloodjs.dec_imm(ins).to_u64()
+            if imm_u < vm.protos[pid].str_ids.len() {
+                let sid: u32 = vm.protos[pid].str_ids[imm_u]
+                let gslot: u32 = vm.jit_global_read_slot(sid)
+                if gslot != bloodjs.NO_PID {
+                    global_pcs.insert(pc, gslot)
+                    let pair: (u32, u32) = (sid, gslot)
+                    if !global_slots.contains(pair) { global_slots.push(pair) }
+                }
+            }
+        }
+        if op == bloodjs.OP_NEW_CALL { uses_props = true }
+        if op == bloodjs.OP_CALL_METHOD {
+            uses_props = true
+            let imm_u: u64 = bloodjs.dec_imm(ins).to_u64()
+            if imm_u < vm.protos[pid].str_ids.len() {
+                let name_id: u32 = vm.protos[pid].str_ids[imm_u]
+                let rids: Vec<u32> = []
+                vm.jit_receivers((pid << 24u64) | pc, mut rids)
+                let mpics: Vec<BaMethodPic> = []
+                for oid in rids {
+                    if vm.jit_chain(oid, name_id, false) is .Some(chain) && chain.kind == bloodjs.CHAIN_DATA && chain.depth <= 2u8 {
+                        if vm.jit_spot(oid, name_id) is .Some(spot) && !spot.missing && spot.slot < 6u32 {
+                            let target_oid: u32 = if spot.holder == bloodjs.NO_PID { oid } else { spot.holder }
+                            let sample: u64 = vm.slot_at(target_oid.to_u64(), spot.slot.to_u64())
+                            if bloodjs.is_fn(sample) && !bloodjs.is_native_fn(sample) {
+                                let dup: bool = for prev in mpics {
+                                    if prev.shape == spot.shape && prev.proto == spot.proto { break true }
+                                } else { false }
+                                if !dup {
+                                    mpics.push(BaMethodPic { shape: spot.shape, proto: spot.proto, holder: spot.holder, slot: spot.slot })
+                                    if mpics.len() == 2u64 { break }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !mpics.is_empty() { method_pics.insert(pc, move mpics) }
+            }
+        }
+        if op == bloodjs.OP_GET_ELEM { uses_props = true }
+        if op == bloodjs.OP_TYPEOF { uses_typeof = true }
+        if op == bloodjs.OP_SEQ || op == bloodjs.OP_SNE || op == bloodjs.OP_JMP_SEQ || op == bloodjs.OP_JMP_SNE || op == bloodjs.OP_JMP_SEQ_K || op == bloodjs.OP_JMP_SNE_K { uses_str_cmp = true }
+    }
+    // Avoid reserving a pool per prototype for one-shot setup closures.
+    if !has_backedge { closure_ups.clear() }
+    // Compile loopy functions, substantial straight-line bodies (>= 20 bytecodes),
+    // or any direct-callable function eligible for ST_CODE_TAB v2 publication.
+    if !has_backedge && code_len < 20u64 && !direct_callable {
+        return .None
+    }
+    let typeof_names: Vec<u64> = []
+    if uses_typeof {
+        let t_undef: u64 = vm.jit_typeof(bloodjs.VAL_UNDEFINED)
+        if t_undef != bloodjs.VAL_TDZ {
+            typeof_names.push(vm.jit_typeof(bloodjs.val_int(0i32)))
+            typeof_names.push(vm.jit_typeof(bloodjs.val_str(wk_length)))
+            typeof_names.push(t_undef)
+            typeof_names.push(vm.jit_typeof(bloodjs.VAL_TRUE))
+            typeof_names.push(vm.jit_typeof(bloodjs.TAG_BIG))
+            typeof_names.push(vm.jit_typeof(bloodjs.TAG_FN))
+            typeof_names.push(vm.jit_typeof(bloodjs.VAL_NULL))
+            typeof_names.push(vm.jit_typeof(bloodjs.TAG_TA | (bloodjs.TA_SYMBOL << 32u64)))
+        }
+    }
+    let last_ctor: u32 = if uses_typeof { vm.jit_last_ctor() } else { 0u32 }
+    let proto_epoch_word: u64 = vm.proto_epoch.to_u64() << 32u64
+    let addrs: BaAddrs = BaAddrs {
+        obj_get: JitMem.obj_get_at(),
+        obj_set: JitMem.obj_set_at(),
+        method_get: JitMem.method_get_at(),
+        truth: JitMem.truth_at(),
+        compare: JitMem.compare_at(),
+        wk_length,
+        wk_prototype,
+    }
+    let a: Arm64Asm = Arm64Asm.new()
+    let pc_labels: Vec<u64> = Vec.with_capacity(code_len)
+    for _ in 0u64..code_len {
+        pc_labels.push(a.new_label())
+    }
+    let body_lbl: u64 = a.new_label()
+    let epilogue_lbl: u64 = a.new_label()
+    let bail_epilogue_lbl: u64 = a.new_label()
+    let budget_epilogue_lbl: u64 = a.new_label()
+    let unwind_epilogue_lbl: u64 = a.new_label()
+    let direct_entry_lbl: u64 = a.new_label()
+    let direct_misfit_lbl: u64 = a.new_label()
+    let pop_epilogue_lbl: u64 = a.new_label()
+    let p_param_count: u8 = vm.protos[pid].param_count
+    let p_max_regs: u8 = vm.protos[pid].max_regs
+
+    // VM-entry prologue (offset 0, mode == 0):
+    // AAPCS64 args: X0=st, X1=regs, X2=entry_off, X3=this_val, X4=upvals_addr, X5=boxed_closure
+    ba_emit_frame_prologue(mut a)
+    a.str_x_imm(XZR, SP, BA_SLOT_MODE)
+    a.str_x_imm(XZR, SP, BA_SLOT_DEPTH)
+    a.str_x_imm(5u32, SP, BA_SLOT_CUR_CLO)
+    a.str_x_imm(2u32, SP, BA_SLOT_SCRATCH) // entry_off
+    a.mov_x(BA_ST, 0u32)
+    a.mov_x(BA_REGS, 1u32)
+    a.mov_x(BA_THIS, 3u32)
+    a.mov_x(BA_UPV, 4u32)
+    a.mov_imm64(BA_TAGI, bloodjs.TAG_INT)
+    a.mov_imm64(BA_TDZ, bloodjs.VAL_TDZ)
+    a.mov_imm64(BA_TAG_BASE, bloodjs.TAG_BASE)
+    a.ldr_x_off(BA_STEP, BA_ST, ST_STEPS, BA_SCR)
+    // Push NativeFrame if stack has room and pointers are configured
+    let skip_nf_vm: u64 = a.new_label()
+    a.mov_imm64(11u32, (-1i64).to_u64())
+    a.str_x_imm(11u32, SP, BA_SLOT_NF_IDX)
+    a.ldr_x_off(10u32, BA_ST, ST_NATIVE_TOP_OFF, BA_SCR)
+    a.ldr_x_off(11u32, BA_ST, ST_NATIVE_LIMIT_OFF, BA_SCR)
+    a.cmp_x(10u32, 11u32)
+    a.b_cond(COND_HS, skip_nf_vm)
+    a.ldr_x_off(11u32, BA_ST, ST_NATIVE_FRAMES_OFF, BA_SCR)
+    a.cbz_x(11u32, skip_nf_vm)
+    a.ldr_x_off(11u32, BA_ST, ST_BL_REGS_BASE_OFF, BA_SCR)
+    a.cbz_x(11u32, skip_nf_vm)
+    ba_emit_push_native_frame(mut a, pid, gen, p_max_regs)
+    a.bind(skip_nf_vm)
+    // Jump directly to `body_lbl + entry_off`
+    a.adr(BA_SCR, body_lbl)
+    a.ldr_x_imm(10u32, SP, BA_SLOT_SCRATCH)
+    a.add_x(BA_SCR, BA_SCR, 10u32)
+    a.br(BA_SCR)
+
+    if direct_callable {
+        // 16-byte align direct entry (published at both ST_CODE_TAB +0 and +24 on ARM64;
+        // both normal and asking private-frame callers enter via `BLR` and rely on preserved X29/X30).
+        while (a.pos() & 3u64) != 0u64 { a.emit(0xD503_201Fu32) }
+        // Direct entry (mode == 1):
+        // AAPCS64 args: X0=st, X1=next_regs, X2=depth+1, X3=TAG_FN|cid, X4=this_val
+        a.bind(direct_entry_lbl)
+        ba_emit_frame_prologue(mut a)
+        a.mov_imm64(11u32, 1u64)
+        a.str_x_imm(11u32, SP, BA_SLOT_MODE)
+        a.str_x_imm(2u32, SP, BA_SLOT_DEPTH)
+        a.str_x_imm(3u32, SP, BA_SLOT_CUR_CLO)
+        a.mov_x(BA_ST, 0u32)
+        a.mov_x(BA_REGS, 1u32)
+        a.mov_x(BA_THIS, 4u32)
+        a.mov_imm64(BA_TAGI, bloodjs.TAG_INT)
+        a.mov_imm64(BA_TDZ, bloodjs.VAL_TDZ)
+        a.mov_imm64(BA_TAG_BASE, bloodjs.TAG_BASE)
+        a.ldr_x_off(BA_STEP, BA_ST, ST_STEPS, BA_SCR)
+        // Pre-body entry guards (all jump to direct_misfit_lbl with ZERO observable effects):
+        // 1. Step budget / deadline
+        a.ldr_x_off(11u32, BA_ST, ST_BUDGET, BA_SCR)
+        a.cmp_x(BA_STEP, 11u32)
+        a.b_cond(COND_HI, direct_misfit_lbl)
+        // 2. Upvalue table pointer if needed
+        if uses_upvals {
+            ba_mov_w(mut a, 9u32, 3u32)
+            a.mov_imm64(11u32, lay.clo_size)
+            a.mul_x(9u32, 9u32, 11u32)
+            a.ldr_x_off(11u32, BA_ST, ST_CLOSURES, BA_SCR)
+            a.add_x(9u32, 9u32, 11u32)
+            a.ldr_x_off(BA_UPV, 9u32, lay.c_upvals, BA_SCR)
+            a.cbz_x(BA_UPV, direct_misfit_lbl)
+        } else {
+            a.mov_imm64(BA_UPV, 0u64)
+        }
+        // 3. Shadow NativeFrame stack capacity & regs base
+        a.ldr_x_off(10u32, BA_ST, ST_NATIVE_TOP_OFF, BA_SCR)
+        a.ldr_x_off(11u32, BA_ST, ST_NATIVE_LIMIT_OFF, BA_SCR)
+        a.cmp_x(10u32, 11u32)
+        a.b_cond(COND_HS, direct_misfit_lbl)
+        a.ldr_x_off(11u32, BA_ST, ST_NATIVE_FRAMES_OFF, BA_SCR)
+        a.cbz_x(11u32, direct_misfit_lbl)
+        a.ldr_x_off(11u32, BA_ST, ST_BL_REGS_BASE_OFF, BA_SCR)
+        a.cbz_x(11u32, direct_misfit_lbl)
+        // Initialize non-parameter JS registers `param_count..max_regs` to VAL_UNDEFINED BEFORE publishing NativeFrame.
+        let init_from: u64 = std.num.min(p_param_count.to_u64(), p_max_regs.to_u64())
+        let init_to: u64 = p_max_regs.to_u64()
+        if init_from < init_to {
+            if init_to - init_from <= 8u64 {
+                for r in init_from..init_to {
+                    a.str_x_imm(BA_TAG_BASE, BA_REGS, (r * 8u64).to_u32())
+                }
+            } else {
+                let init_loop: u64 = a.new_label()
+                a.mov_imm64(10u32, init_from)
+                a.bind(init_loop)
+                a.str_x_reg_lsl3(BA_TAG_BASE, BA_REGS, 10u32)
+                a.add_x_imm(10u32, 10u32, 1u32)
+                ba_cmp_x_imm_any(mut a, 10u32, init_to.to_i64())
+                a.b_cond(COND_LO, init_loop)
+            }
+        }
+        // Push 80-byte GC-visible NativeFrame and fall straight through to `body_lbl` (`pc == 0`)!
+        ba_emit_push_native_frame(mut a, pid, gen, p_max_regs)
+    }
+
+    a.bind(body_lbl)
+
+    let g: BaGen = BaGen {
+        a: move a,
+        lay,
+        addrs,
+        pc_labels: move pc_labels,
+        arith_stubs: [],
+        bail_stubs: [],
+        budget_stubs: [],
+        unwind_stubs: [],
+        epilogue_lbl,
+        bail_epilogue_lbl,
+        budget_epilogue_lbl,
+        unwind_epilogue_lbl,
+        cur_pc: 0u64,
+        cur_bail_lbl: .None,
+        cur_budget_lbl: .None,
+        cur_unwind_lbl: .None,
+        pics: move pics,
+        method_pics: move method_pics,
+        proto_epoch_word,
+        global_pcs: move global_pcs,
+        typeof_names: move typeof_names,
+        last_ctor,
+        valid_tpl: move valid_tpl,
+        closure_ups: move closure_ups,
+        pool_spares: std.mem.take(mut pool_spares),
+        pool_ids: [],
+        uses_calls: false,
+        uses_pools: false,
+        uses_closures: false,
+    }
+
+    let proto: view bloodjs.RuntimeProto = vm.protos[pid]
+    for pc in 0u64..code_len {
+        g.cur_pc = pc
+        g.cur_bail_lbl = .None
+        g.cur_budget_lbl = .None
+        g.cur_unwind_lbl = .None
+        g.a.bind(g.pc_labels[pc])
+        ba_emit_insn(mut g, proto, proto.code[pc])
+    }
+    pool_spares = std.mem.take(mut g.pool_spares)
+
+    // Out-of-line cold double arithmetic fallback stubs (keeps hot i32 body compact for I-cache)
+    let astubs: Vec<BaArithStub> = std.mem.take(mut g.arith_stubs)
+    for st in astubs {
+        g.a.bind(st.lbl)
+        if st.op_kind == bloodjs.OP_NEG {
+            ba_unbox_num(mut g, 0u32, 0u32, st.bail_lbl)
+            g.a.fneg_d(0u32, 0u32)
+            ba_store_f64(mut g, 0u32, st.ra)
+            g.a.b(st.done_lbl)
+        } else if st.is_const {
+            ba_unbox_num(mut g, 0u32, 0u32, st.bail_lbl)
+            g.a.mov_imm64(1u32, st.kv_bits)
+            g.a.fmov_d_x(1u32, 1u32)
+            if st.op_kind == bloodjs.OP_ADD {
+                g.a.fadd_d(0u32, 0u32, 1u32)
+            } else if st.op_kind == bloodjs.OP_SUB {
+                g.a.fsub_d(0u32, 0u32, 1u32)
+            } else {
+                g.a.fmul_d(0u32, 0u32, 1u32)
+            }
+            ba_store_f64(mut g, 0u32, st.ra)
+            g.a.b(st.done_lbl)
+        } else {
+            ba_unbox_num(mut g, 0u32, 0u32, st.bail_lbl)
+            ba_unbox_num(mut g, 1u32, 1u32, st.bail_lbl)
+            if st.op_kind == bloodjs.OP_ADD {
+                g.a.fadd_d(0u32, 0u32, 1u32)
+            } else if st.op_kind == bloodjs.OP_SUB {
+                g.a.fsub_d(0u32, 0u32, 1u32)
+            } else {
+                g.a.fmul_d(0u32, 0u32, 1u32)
+            }
+            ba_store_f64(mut g, 0u32, st.ra)
+            g.a.b(st.done_lbl)
+        }
+    }
+
+    // Compact cold bailout, budget & unwind stubs:
+    // - bail/budget pass `cur_pc` in X0
+    // - unwind preserves child's 64-bit exit status in X0 and passes caller's `cur_pc` in X9
+    for st in g.bail_stubs {
+        g.a.bind(st.lbl)
+        g.a.mov_imm64(0u32, st.pc)
+        g.a.b(g.bail_epilogue_lbl)
+    }
+    for st in g.budget_stubs {
+        g.a.bind(st.lbl)
+        g.a.mov_imm64(0u32, st.pc)
+        g.a.b(g.budget_epilogue_lbl)
+    }
+    for st in g.unwind_stubs {
+        g.a.bind(st.lbl)
+        g.a.mov_imm64(9u32, st.pc)
+        g.a.b(g.unwind_epilogue_lbl)
+    }
+
+    // Unified epilogues (committed X_BASELINE exit contract + ST_REC_BUF caller unwind):
+    // 1. Child unwind propagation (`unwind_epilogue_lbl`):
+    //    Appends caller's 32-byte record to ST_REC_BUF (deepest-first), commits BA_STEP,
+    //    retains NativeFrames until driver materialization, and propagates X0 (mode==1)
+    //    or writes ST_EXIT=X0 and returns (BL_X64_UNWIND << 32) | cur_pc (mode==0).
+    if !g.unwind_stubs.is_empty() {
+        g.a.bind(g.unwind_epilogue_lbl)
+        g.a.ldr_x_off(10u32, BA_ST, ST_REC_EXITED, BA_SCR)
+        g.a.ldr_x_off(11u32, BA_ST, ST_REC_BUF, BA_SCR)
+        g.a.add_x_lsl(11u32, 11u32, 10u32, REC_FRAME_SHIFT.to_u32())
+        g.a.add_x_imm(12u32, 9u32, 1u32) // ret_pc = cur_pc + 1
+        g.a.str_x_imm(12u32, 11u32, 0u32)
+        g.a.ldr_x_imm(12u32, SP, BA_SLOT_CALL_META)
+        g.a.str_x_imm(12u32, 11u32, 8u32)
+        g.a.ldr_x_imm(12u32, SP, BA_SLOT_CHILD_CLO)
+        g.a.str_x_imm(12u32, 11u32, 16u32)
+        g.a.ldr_x_imm(12u32, SP, BA_SLOT_CHILD_THIS)
+        g.a.str_x_imm(12u32, 11u32, 24u32)
+        g.a.add_x_imm(10u32, 10u32, 1u32)
+        g.a.str_x_off(10u32, BA_ST, ST_REC_EXITED, BA_SCR)
+        g.a.str_x_off(BA_STEP, BA_ST, ST_STEPS, BA_SCR)
+        let uw_vm_lbl: u64 = g.a.new_label()
+        g.a.ldr_x_imm(11u32, SP, BA_SLOT_MODE)
+        g.a.cbz_x(11u32, uw_vm_lbl)
+        // mode == 1: propagate child's 64-bit exit status (Tier-2 exit ID or X_BASELINE) unchanged
+        g.a.mov_imm64(1u32, 0u64)
+        g.a.b(pop_epilogue_lbl)
+        // mode == 0: write ST_EXIT = X0, return (BL_X64_UNWIND << 32) | cur_pc
+        g.a.bind(uw_vm_lbl)
+        g.a.str_x_off(0u32, BA_ST, ST_EXIT, BA_SCR)
+        g.a.mov_imm64(11u32, BL_X64_UNWIND.to_u64() << 32u64)
+        g.a.orr_x(0u32, 9u32, 11u32)
+        g.a.b(pop_epilogue_lbl)
+    }
+
+    // 2. Committed body budget exit (`budget_epilogue_lbl`):
+    //    NEVER returns X_MISFIT; in mode == 1 stores ST_BL_EXIT_* and returns (X_BASELINE, 0).
+    if !g.budget_stubs.is_empty() {
+        g.a.bind(g.budget_epilogue_lbl)
+        g.a.str_x_off(BA_STEP, BA_ST, ST_STEPS, BA_SCR)
+        if direct_callable {
+            let bud_vm_lbl: u64 = g.a.new_label()
+            g.a.ldr_x_imm(11u32, SP, BA_SLOT_MODE)
+            g.a.cbz_x(11u32, bud_vm_lbl)
+            g.a.mov_imm64(11u32, pid)
+            g.a.str_x_off(11u32, BA_ST, ST_BL_EXIT_PID_OFF, BA_SCR)
+            g.a.str_x_off(0u32, BA_ST, ST_BL_EXIT_PC_OFF, BA_SCR)
+            g.a.mov_imm64(11u32, BL_EXIT_BUDGET)
+            g.a.str_x_off(11u32, BA_ST, ST_BL_EXIT_REASON_OFF, BA_SCR)
+            g.a.mov_imm64(11u32, gen.to_u64())
+            g.a.str_x_off(11u32, BA_ST, ST_BL_EXIT_GEN_OFF, BA_SCR)
+            g.a.mov_imm64(0u32, X_BASELINE)
+            g.a.mov_imm64(1u32, 0u64)
+            g.a.b(pop_epilogue_lbl)
+            g.a.bind(bud_vm_lbl)
+        }
+        ba_emit_pop_native_frame(mut g.a)
+        g.a.mov_imm64(11u32, BL_X64_BUDGET.to_u64() << 32u64)
+        g.a.orr_x(0u32, 0u32, 11u32)
+        g.a.b(pop_epilogue_lbl)
+    }
+
+    // 3. Committed body bailout (`bail_epilogue_lbl`):
+    //    NEVER returns X_MISFIT; in mode == 1 stores ST_BL_EXIT_* and returns (X_BASELINE, 0).
+    if !g.bail_stubs.is_empty() {
+        g.a.bind(g.bail_epilogue_lbl)
+        g.a.str_x_off(BA_STEP, BA_ST, ST_STEPS, BA_SCR)
+        if direct_callable {
+            let bail_vm_lbl: u64 = g.a.new_label()
+            g.a.ldr_x_imm(11u32, SP, BA_SLOT_MODE)
+            g.a.cbz_x(11u32, bail_vm_lbl)
+            g.a.mov_imm64(11u32, pid)
+            g.a.str_x_off(11u32, BA_ST, ST_BL_EXIT_PID_OFF, BA_SCR)
+            g.a.str_x_off(0u32, BA_ST, ST_BL_EXIT_PC_OFF, BA_SCR)
+            g.a.mov_imm64(11u32, BL_EXIT_BAIL)
+            g.a.str_x_off(11u32, BA_ST, ST_BL_EXIT_REASON_OFF, BA_SCR)
+            g.a.mov_imm64(11u32, gen.to_u64())
+            g.a.str_x_off(11u32, BA_ST, ST_BL_EXIT_GEN_OFF, BA_SCR)
+            g.a.mov_imm64(0u32, X_BASELINE)
+            g.a.mov_imm64(1u32, 0u64)
+            g.a.b(pop_epilogue_lbl)
+            g.a.bind(bail_vm_lbl)
+        }
+        ba_emit_pop_native_frame(mut g.a)
+        g.a.mov_imm64(11u32, BL_X64_BAIL.to_u64() << 32u64)
+        g.a.orr_x(0u32, 0u32, 11u32)
+        g.a.b(pop_epilogue_lbl)
+    }
+
+    // 4. Normal return (`epilogue_lbl`): X1 = boxed return value, X0 = cur_pc
+    g.a.bind(g.epilogue_lbl)
+    g.a.str_x_off(BA_STEP, BA_ST, ST_STEPS, BA_SCR)
+    ba_emit_pop_native_frame(mut g.a)
+    if direct_callable {
+        let direct_ret_lbl: u64 = g.a.new_label()
+        g.a.ldr_x_imm(11u32, SP, BA_SLOT_MODE)
+        g.a.cbnz_x(11u32, direct_ret_lbl)
+        g.a.str_x_off(1u32, BA_ST, ST_RET, BA_SCR)
+        g.a.b(pop_epilogue_lbl)
+        g.a.bind(direct_ret_lbl)
+        // Published baseline targets increment ST_LEAF_RETURNS[pid] on successful direct returns.
+        let skip_leaf_inc: u64 = g.a.new_label()
+        g.a.ldr_x_off(11u32, BA_ST, (ST_LEAF_RETURNS * 8u64).to_i64(), BA_SCR)
+        g.a.cbz_x(11u32, skip_leaf_inc)
+        g.a.ldr_x_off(12u32, 11u32, (pid * 8u64).to_i64(), BA_SCR)
+        g.a.add_x_imm(12u32, 12u32, 1u32)
+        g.a.str_x_off(12u32, 11u32, (pid * 8u64).to_i64(), BA_SCR)
+        g.a.bind(skip_leaf_inc)
+        g.a.mov_imm64(0u32, 0u64)
+        g.a.b(pop_epilogue_lbl)
+        // Entry guard rejection only (before any body instruction or NativeFrame push):
+        g.a.bind(direct_misfit_lbl)
+        g.a.mov_imm64(0u32, X_MISFIT)
+        g.a.mov_imm64(1u32, 0u64)
+    } else {
+        g.a.str_x_off(1u32, BA_ST, ST_RET, BA_SCR)
+    }
+
+    g.a.bind(pop_epilogue_lbl)
+    g.a.ldp_x_off(19u32, 20u32, SP, 80i32)
+    g.a.ldp_x_off(21u32, 22u32, SP, 96i32)
+    g.a.ldp_x_off(23u32, 24u32, SP, 112i32)
+    g.a.ldp_x_off(25u32, 26u32, SP, 128i32)
+    g.a.ldp_x_off(27u32, 28u32, SP, 144i32)
+    g.a.ldp_x_off(FP, LR, SP, 160i32)
+    g.a.add_x_imm(SP, SP, BA_FRAME_BYTES)
+    g.a.ret()
+
+    if (try g.a.resolve_fixups()) is .Err(_) {
+        return .None
+    }
+    let body_pos: i64 = g.a.label_pos(body_lbl)
+    let pc_offs: Vec<u32> = Vec.with_capacity(code_len)
+    for pc in 0u64..code_len {
+        pc_offs.push(((g.a.label_pos(g.pc_labels[pc]) - body_pos) * 4i64).to_u32())
+    }
+    let direct_entry_off: u32 = if direct_callable { (g.a.label_pos(direct_entry_lbl) * 4i64).to_u32() } else { std.u32.MAX }
+    let reg_entry_off: u32 = std.u32.MAX
+    let ask_entry_off: u32 = direct_entry_off
+    let .Ok(code) = try JitCode.publish(g.a.code) else { return .None }
+    let needs: UnitNeeds = UnitNeeds {
+        ctx: uses_props || uses_typeof || g.uses_calls || g.uses_closures,
+        maps: false,
+        sets: false,
+        regexes: false,
+        tiny: false,
+        room: uses_props || g.uses_pools || g.uses_calls,
+        still_fast: true,
+        uses_this: false,
+        names: false,
+        add_cache: false,
+        concat_bytes: 0u32,
+    }
+    .Some(BaselineUnit {
+        code,
+        pc_offs: move pc_offs,
+        code_len: code_len.to_u32(),
+        max_regs: proto.max_regs,
+        direct_entry_off,
+        reg_entry_off,
+        ask_entry_off,
+        generation: gen,
+        global_epoch: vm.global_epoch,
+        layout_epoch: vm.layout_epoch,
+        needs,
+        pool_ids: move g.pool_ids,
+        global_slots: move global_slots,
+        uses_props,
+        uses_str_cmp,
+        uses_calls: g.uses_calls,
+        uses_pools: g.uses_pools,
+        uses_typeof,
+        uses_closures: g.uses_closures,
+        uses_upvals,
+        direct_callable,
+        plain_ctor_ok,
+        has_backedge,
+        may_suspend: false,
+        has_safepoints: true,
+    })
+}
