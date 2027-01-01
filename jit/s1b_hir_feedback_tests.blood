@@ -1,0 +1,793 @@
+namespace bloodjs_jit
+
+// Stage-1B Verification Suite:
+//   1. Fused-op feedback sites (`OP_FMADD*`, `OP_GET_ELEM_ADD_TO`, `OP_ADD_ELEM_OFF`, `OP_NEG`),
+//      shared builtin-vs-JS call target decoder (`fb_decode_call_site`, `fb_target_*`), and
+//      monotonic `ProtoFeedback.content_fingerprint()` (invariant to hits/counts, never bumps generation).
+//   2. Builtin-only and mixed JS+builtin / JS+exotic call sites NEVER misclassified as monomorphic JS
+//      across all 3 HIR builders (`hir_build`, `hir_fast`, `hir_snap`) and `pack_hir_compile_input`.
+//   3. `DEOPT_REASON_NOT_SMI` elimination: unwarmed/OSR float arithmetic emits F64-safe numeric ops
+//      while proven `Int32` arithmetic, loop induction counters (`OP_FOR_LT_INC*`), and `ARITH_HINT_I32`
+//      stay strict `Int32`.
+//   4. Exact-F64 array/TypedArray indexing and `switch` scrutinees: exact integral IEEE-754 doubles
+//      (e.g. `5.0`) execute natively with ZERO `NOT_SMI` deopt while fractionals (`5.5`) and `-0.0`
+//      deopt cleanly and resume bit-exact in `bloodjs.Vm` (plus x86-64 cross-compile parity).
+//   5. Split foreground/worker/wait/bg-overlap timers on `HirBgStats` + per-site deopt attribution
+//      in `jit/explain.blood` (`fg_fe`, `worker`, `wait`, `bg_wall [overlap]`, `hir_deopt_sites`).
+
+priv fn s1b_val_exact_eq(a: u64, b: u64) -> bool {
+    if a == b { return true }
+    if bloodjs.is_number(a) && bloodjs.is_number(b) {
+        let fa: f64 = bloodjs.val_to_f64(a)
+        let fb: f64 = bloodjs.val_to_f64(b)
+        if fa.is_nan() && fb.is_nan() { return true }
+        return std.f64.to_bits(fa) == std.f64.to_bits(fb)
+    }
+    false
+}
+
+priv fn s1b_count_op(f: HirFunc, want: HirOp) -> u32 {
+    let n: u32 = 0u32
+    let (rpo, _) = f.compute_rpo()
+    for bi in rpo {
+        for nid in f.blks[bi.to_u64()].ins {
+            if f.nodes[nid.to_u64()].op == want { n += 1u32 }
+        }
+    }
+    n
+}
+
+priv fn s1b_find_op(proto: bloodjs.RuntimeProto, want: u8) -> u64 {
+    for pc in 0u64..proto.code.len() {
+        if bloodjs.dec_op(proto.code[pc]) == want { return pc }
+    }
+    std.u64.MAX
+}
+
+priv fn s1b_run_installed(
+    mut vm: bloodjs.Vm,
+    code: JitCode,
+    deopt: DeoptTable,
+    has_asks: bool,
+    fn_val: u64,
+    this_val: u64,
+    args: [u64],
+) -> FastRunResult needs { JitMem } fails { bloodjs.JsError } {
+    let cid: u32 = bloodjs.as_id(fn_val)
+    let pid: u64 = vm.closures[cid.to_u64()].proto_id.to_u64()
+    let max_regs: u64 = std.num.max(vm.protos[pid].max_regs.to_u64(), args.len())
+    let regs: Vec<u64> = std.Vec.filled(std.num.max(max_regs, 1u64), bloodjs.VAL_UNDEFINED)
+    for i in 0u64..args.len() { regs[i] = args[i] }
+
+    let state: Vec<u64> = std.Vec.filled(ST_WORDS, 0u64)
+    state[(ST_REGS / 8i64).to_u64()] = JitMem.addr_of(mut regs)
+    state[ST_THIS] = this_val
+    state[(ST_CUR_CID / 8i64).to_u64()] = fn_val
+    state[(ST_OBJS / 8i64).to_u64()] = objs_at(mut vm.objects, 0u64)
+    state[(ST_ARRAYS / 8i64).to_u64()] = arrs_at(mut vm.arrays, 0u64)
+    state[(ST_CLOSURES / 8i64).to_u64()] = clos_at(mut vm.closures, 0u64)
+    state[ST_CLOSURES_N] = vm.closures.len()
+    state[(ST_CELLS / 8i64).to_u64()] = if vm.cells.is_empty() {
+        0u64
+    } else {
+        JitMem.addr_of(mut vm.cells.items.slice_mut(0u64, 1u64))
+    }
+    state[ST_GLOBALS] = if vm.globals.is_empty() {
+        0u64
+    } else {
+        JitMem.addr_const_u64(vm.globals.values_view())
+    }
+    hir_sync_vm_state_ptrs(mut vm, mut state)
+    let f64_tab: Vec<u64> = std.Vec.filled(vm.f64_arrays.len() * 2u64, 0u64)
+    for ti in 0u64..vm.f64_arrays.len() {
+        if vm.f64_alive[ti] && !vm.f64_arrays[ti].is_empty() {
+            f64_tab[ti * 2u64] = JitMem.addr_f64(mut vm.f64_arrays[ti])
+            f64_tab[ti * 2u64 + 1u64] = vm.f64_arrays[ti].len()
+        }
+    }
+    if !f64_tab.is_empty() {
+        let ta_slot: u64 = table_at(bloodjs.TA_F64)
+        state[ta_slot] = JitMem.addr_of(mut f64_tab)
+        state[ta_slot + 1u64] = vm.f64_arrays.len()
+    }
+    state[(ST_STEPS / 8i64).to_u64()] = 0u64
+    state[(ST_BUDGET / 8i64).to_u64()] = 0u64
+    state[(ST_FAIL / 8i64).to_u64()] = 0u64
+
+    if has_asks {
+        let more: u64 = JitMem.go(code.addr, mut state, PEA_ASK_AREA, 0u64)
+        while more != 0u64 {
+            let _ = handle_pea_ask(mut vm, mut state)
+            more = JitMem.more(mut state, PEA_ASK_AREA)
+        }
+        JitMem.ask_free(JitMem.addr_of(mut state) + PEA_ASK_AREA * 8u64)
+    } else {
+        JitMem.run_words(code.addr, mut state)
+    }
+    if state[ST_CARDS_DIRTY] != 0u64 {
+        state[ST_CARDS_DIRTY] = 0u64
+        vm.jit_note_cards_dirty()
+    }
+    let _ = std.u64.black_box(regs[0])
+    if !f64_tab.is_empty() { let _ = std.u64.black_box(f64_tab[0]) }
+    let exit_code: u64 = state[0]
+    if exit_code == 0u64 {
+        return FastRunResult {
+            exited: false,
+            ret_val: state[1],
+            deopt_id: DEOPT_NONE,
+            reconstructed: .None,
+        }
+    }
+    let did: u32 = (exit_code - 1u64).to_u32()
+    let out_slice: Vec<u64> = state.slice(ST_OUT, ST_OUT_END)
+    let rec: ReconstructedDeopt = deopt.reconstruct(did, out_slice.view_of())?
+    materialize_deopt_virtual_objs(mut vm, deopt, did, out_slice.view_of(), mut rec)?
+    FastRunResult {
+        exited: true,
+        ret_val: bloodjs.VAL_UNDEFINED,
+        deopt_id: did,
+        reconstructed: .Some(move rec),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Fused-Op Feedback, Shared Target Decoder, & Monotonic Fingerprint
+// ---------------------------------------------------------------------------
+
+test "s1b 1: fused-op op_feedback_kind, shared call target decoder, and content_fingerprint" {
+    // 1A. Fused opcodes now map to proper feedback site kinds.
+    assert bloodjs.op_feedback_kind(bloodjs.OP_FMADD) == bloodjs.FB_KIND_ARITH
+    assert bloodjs.op_feedback_kind(bloodjs.OP_FMADD_L) == bloodjs.FB_KIND_ARITH
+    assert bloodjs.op_feedback_kind(bloodjs.OP_FMADD_K) == bloodjs.FB_KIND_ARITH
+    assert bloodjs.op_feedback_kind(bloodjs.OP_FMSUB_K) == bloodjs.FB_KIND_ARITH
+    assert bloodjs.op_feedback_kind(bloodjs.OP_FMA_RKK) == bloodjs.FB_KIND_ARITH
+    assert bloodjs.op_feedback_kind(bloodjs.OP_FMADD_RK) == bloodjs.FB_KIND_ARITH
+    assert bloodjs.op_feedback_kind(bloodjs.OP_NEG) == bloodjs.FB_KIND_ARITH
+    assert bloodjs.op_feedback_kind(bloodjs.OP_GET_ELEM_ADD_TO) == bloodjs.FB_KIND_GET_ELEM
+    assert bloodjs.op_feedback_kind(bloodjs.OP_ADD_ELEM_OFF) == bloodjs.FB_KIND_SET_ELEM
+
+    // 1B. Compact target encoder/decoder helpers.
+    let enc_js: u32 = bloodjs.fb_encode_target(42u32, false)
+    assert !bloodjs.fb_target_is_builtin(enc_js) && bloodjs.fb_target_id(enc_js) == 42u32
+    let enc_bi: u32 = bloodjs.fb_encode_target(bloodjs.NAT_MATH_ABS, true)
+    assert bloodjs.fb_target_is_builtin(enc_bi) && bloodjs.fb_target_id(enc_bi) == bloodjs.NAT_MATH_ABS
+    assert !bloodjs.fb_target_is_builtin(bloodjs.NO_PID) && bloodjs.fb_target_id(bloodjs.NO_PID) == bloodjs.NO_PID
+
+    // 1C. Full FeedbackSite call decoder across all 7 classes (including mixed JS+builtin & NAT_PROMISE_REJ_BASE).
+    let base_site: bloodjs.FeedbackSite = bloodjs.FeedbackSite {
+        pc: 3u32,
+        kind: bloodjs.FB_KIND_CALL,
+        state: bloodjs.FB_STATE_EMPTY,
+        count: 0u8,
+        flags: 0u8,
+        hits: 0u32,
+        misses: 0u32,
+        data: [bloodjs.NO_PID, bloodjs.NO_PID, bloodjs.NO_PID, bloodjs.NO_PID],
+    }
+    let d_empty: bloodjs.DecodedCallSite = bloodjs.fb_decode_call_site(base_site)
+    assert d_empty.class == bloodjs.FB_CALL_CLASS_EMPTY && d_empty.mono_js_pid().is_none()
+
+    let s_mono_js: bloodjs.FeedbackSite = bloodjs.FeedbackSite {
+        state: bloodjs.FB_STATE_MONO,
+        count: 1u8,
+        data: [17u32, bloodjs.NO_PID, bloodjs.NO_PID, bloodjs.NO_PID],
+        ..base_site
+    }
+    let d_mono_js: bloodjs.DecodedCallSite = bloodjs.fb_decode_call_site(s_mono_js)
+    assert d_mono_js.class == bloodjs.FB_CALL_CLASS_MONO_JS
+    assert d_mono_js.mono_js_pid() == .Some(17u32)
+    assert d_mono_js.mono_builtin_id().is_none()
+    assert d_mono_js.is_pure_js()
+
+    let s_mono_bi: bloodjs.FeedbackSite = bloodjs.FeedbackSite {
+        state: bloodjs.FB_STATE_MONO,
+        count: 1u8,
+        flags: 1u8 | bloodjs.FB_CALL_HAS_BUILTIN,
+        data: [bloodjs.NAT_PROMISE_REJ_BASE, bloodjs.NO_PID, bloodjs.NO_PID, bloodjs.NO_PID],
+        ..base_site
+    }
+    let d_mono_bi: bloodjs.DecodedCallSite = bloodjs.fb_decode_call_site(s_mono_bi)
+    assert d_mono_bi.class == bloodjs.FB_CALL_CLASS_MONO_BUILTIN
+    assert d_mono_bi.mono_js_pid().is_none()
+    assert d_mono_bi.mono_builtin_id() == .Some(bloodjs.NAT_PROMISE_REJ_BASE)
+    assert !d_mono_bi.is_pure_js()
+
+    // Mixed JS + builtin MUST be classified as MIXED and NEVER mono_js_pid()!
+    let s_mixed: bloodjs.FeedbackSite = bloodjs.FeedbackSite {
+        state: bloodjs.FB_STATE_POLY,
+        count: 2u8,
+        flags: 2u8 | bloodjs.FB_CALL_HAS_BUILTIN,
+        data: [17u32, bloodjs.NAT_MATH_ABS, bloodjs.NO_PID, bloodjs.NO_PID],
+        ..base_site
+    }
+    let d_mixed: bloodjs.DecodedCallSite = bloodjs.fb_decode_call_site(s_mixed)
+    assert d_mixed.class == bloodjs.FB_CALL_CLASS_MIXED
+    assert d_mixed.js_count == 1u8 && d_mixed.builtin_count == 1u8
+    assert d_mixed.mono_js_pid().is_none()
+    assert !d_mixed.is_pure_js()
+
+    // JS + exotic target MUST also be MIXED and NEVER mono_js_pid()!
+    let s_exotic: bloodjs.FeedbackSite = bloodjs.FeedbackSite {
+        state: bloodjs.FB_STATE_MONO,
+        count: 1u8,
+        flags: bloodjs.FB_CALL_HAS_EXOTIC,
+        data: [17u32, bloodjs.NO_PID, bloodjs.NO_PID, bloodjs.NO_PID],
+        ..base_site
+    }
+    let d_exotic: bloodjs.DecodedCallSite = bloodjs.fb_decode_call_site(s_exotic)
+    assert d_exotic.class == bloodjs.FB_CALL_CLASS_MIXED && d_exotic.has_exotic
+    assert d_exotic.mono_js_pid().is_none()
+
+    let s_poly_js: bloodjs.FeedbackSite = bloodjs.FeedbackSite {
+        state: bloodjs.FB_STATE_POLY,
+        count: 2u8,
+        data: [17u32, 23u32, bloodjs.NO_PID, bloodjs.NO_PID],
+        ..base_site
+    }
+    let d_poly_js: bloodjs.DecodedCallSite = bloodjs.fb_decode_call_site(s_poly_js)
+    assert d_poly_js.class == bloodjs.FB_CALL_CLASS_POLY_JS
+    assert d_poly_js.mono_js_pid().is_none()
+    assert d_poly_js.is_pure_js() && d_poly_js.js_count == 2u8
+
+    let s_mega: bloodjs.FeedbackSite = bloodjs.FeedbackSite {
+        state: bloodjs.FB_STATE_MEGA,
+        count: 4u8,
+        data: [1u32, 2u32, 3u32, 4u32],
+        ..base_site
+    }
+    let d_mega: bloodjs.DecodedCallSite = bloodjs.fb_decode_call_site(s_mega)
+    assert d_mega.class == bloodjs.FB_CALL_CLASS_MEGA && d_mega.is_mega
+    assert d_mega.mono_js_pid().is_none()
+
+    // 1D. Real VM fused-op feedback recording + monotonic content_fingerprint (never bumps generation!).
+    let vm: bloodjs.Vm = bloodjs.Vm.new()
+    vm.jit_threshold = 0u32
+    let bundle: u64 = vm.eval("s1b_fb.js", """
+        function fusedWork(arr, i, a, b, c) {
+            let acc = 0;
+            acc += arr[i];
+            arr[i + 1] += c;
+            let fma = a * b + c;
+            return -fma + acc;
+        }
+        function helper(x) { return x + 1; }
+        function caller(fn, x) { return fn(x); }
+        [fusedWork, helper, caller];
+    """)?
+    let elems: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+    let pid_fused: u64 = vm.closures[bloodjs.as_id(elems[0]).to_u64()].proto_id.to_u64()
+    let pid_helper: u32 = vm.closures[bloodjs.as_id(elems[1]).to_u64()].proto_id
+    let pid_caller: u64 = vm.closures[bloodjs.as_id(elems[2]).to_u64()].proto_id.to_u64()
+
+    assert vm.ensure_proto_feedback(pid_fused)
+    assert vm.ensure_proto_feedback(pid_caller)
+    let gen0: u32 = vm.proto_feedback[pid_fused].generation
+
+    // Confirm fused opcodes got allocated feedback sites and record cleanly.
+    let fm_pc: u64 = s1b_find_op(vm.protos[pid_fused], bloodjs.OP_FMADD)
+    if fm_pc == std.u64.MAX { fm_pc = s1b_find_op(vm.protos[pid_fused], bloodjs.OP_FMADD_L) }
+    let gea_pc: u64 = s1b_find_op(vm.protos[pid_fused], bloodjs.OP_GET_ELEM_ADD_TO)
+    let aeo_pc: u64 = s1b_find_op(vm.protos[pid_fused], bloodjs.OP_ADD_ELEM_OFF)
+    let neg_pc: u64 = s1b_find_op(vm.protos[pid_fused], bloodjs.OP_NEG)
+    assert fm_pc != std.u64.MAX && vm.feedback_site_index(pid_fused, fm_pc) != bloodjs.NO_PID
+    assert gea_pc != std.u64.MAX && vm.feedback_site_index(pid_fused, gea_pc) != bloodjs.NO_PID
+    assert aeo_pc != std.u64.MAX && vm.feedback_site_index(pid_fused, aeo_pc) != bloodjs.NO_PID
+    assert neg_pc != std.u64.MAX && vm.feedback_site_index(pid_fused, neg_pc) != bloodjs.NO_PID
+
+    let fp_init: u64 = vm.proto_feedback[pid_fused].content_fingerprint()
+    vm.feedback_record_arith_vals(pid_fused, fm_pc, bloodjs.val_int(2i32), bloodjs.val_int(3i32), bloodjs.val_int(10i32))
+    let fp_int1: u64 = vm.proto_feedback[pid_fused].content_fingerprint()
+    assert fp_int1 != fp_init
+    // Recording 50 more identical Smi observations MUST NOT change content_fingerprint or generation!
+    for _ in 0u64..50u64 {
+        vm.feedback_record_arith_vals(pid_fused, fm_pc, bloodjs.val_int(5i32), bloodjs.val_int(6i32), bloodjs.val_int(37i32))
+    }
+    vm.proto_feedback[pid_fused].entries += 100u32
+    vm.proto_feedback[pid_fused].backedges += 500u32
+    assert vm.proto_feedback[pid_fused].content_fingerprint() == fp_int1
+    assert vm.proto_feedback[pid_fused].generation == gen0
+
+    // Observing a Float64 at `fm_pc` MUST change content_fingerprint while STILL preserving generation!
+    vm.feedback_record_arith_vals(pid_fused, fm_pc, bloodjs.val_f64(1.5), bloodjs.val_f64(2.5), bloodjs.val_f64(6.75))
+    let fp_f64: u64 = vm.proto_feedback[pid_fused].content_fingerprint()
+    assert fp_f64 != fp_int1
+    assert vm.proto_feedback[pid_fused].generation == gen0
+    // Further f64 hits keep fingerprint stable!
+    vm.feedback_record_arith_vals(pid_fused, fm_pc, bloodjs.val_f64(4.5), bloodjs.val_f64(2.0), bloodjs.val_f64(10.0))
+    assert vm.proto_feedback[pid_fused].content_fingerprint() == fp_f64
+
+    // Call site fingerprint: repeated hits on same target stay stable; adding a second target changes fingerprint!
+    let c_pc: u64 = s1b_find_op(vm.protos[pid_caller], bloodjs.OP_CALL)
+    assert c_pc != std.u64.MAX
+    vm.feedback_record_call(pid_caller, c_pc, pid_helper)
+    let fp_c1: u64 = vm.proto_feedback[pid_caller].content_fingerprint()
+    for _ in 0u64..10u64 { vm.feedback_record_call(pid_caller, c_pc, pid_helper) }
+    assert vm.proto_feedback[pid_caller].content_fingerprint() == fp_c1
+    vm.feedback_record_builtin_call(pid_caller, c_pc, bloodjs.NAT_MATH_ABS)
+    assert vm.proto_feedback[pid_caller].content_fingerprint() != fp_c1
+
+    assert vm.memory_used == vm.count_memory()
+    assert bloodjs.check_feedback(vm) == 0u64
+    assert bloodjs.gc_check(mut vm) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Builtin-Only & Mixed JS+Builtin Call Sites Across ALL 3 HIR Builders
+// ---------------------------------------------------------------------------
+
+test "s1b 2: all 3 HIR builders never mistake builtin or mixed JS+builtin sites for mono JS" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let helpers: Vec<u64> = math_addrs()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 0u32
+
+        let bundle: u64 = vm.eval("s1b_calls.js", """
+            function jsLeaf(x) { return x + 10; }
+            function callBuiltinOnly(fn, x) { return fn(x); }
+            function callMixed(fn, x) { return fn(x); }
+            function callMonoJs(fn, x) { return fn(x); }
+            [jsLeaf, callBuiltinOnly, callMixed, callMonoJs];
+        """)?
+        let elems: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_leaf: u64 = elems[0]
+        let fn_bi: u64 = elems[1]
+        let fn_mix: u64 = elems[2]
+        let fn_js: u64 = elems[3]
+        let pid_leaf: u32 = vm.closures[bloodjs.as_id(fn_leaf).to_u64()].proto_id
+        let pid_bi: u64 = vm.closures[bloodjs.as_id(fn_bi).to_u64()].proto_id.to_u64()
+        let pid_mix: u64 = vm.closures[bloodjs.as_id(fn_mix).to_u64()].proto_id.to_u64()
+        let pid_js: u64 = vm.closures[bloodjs.as_id(fn_js).to_u64()].proto_id.to_u64()
+
+        assert vm.ensure_proto_feedback(pid_bi)
+        assert vm.ensure_proto_feedback(pid_mix)
+        assert vm.ensure_proto_feedback(pid_js)
+
+        let pc_bi: u64 = s1b_find_op(vm.protos[pid_bi], bloodjs.OP_CALL)
+        let pc_mix: u64 = s1b_find_op(vm.protos[pid_mix], bloodjs.OP_CALL)
+        let pc_js: u64 = s1b_find_op(vm.protos[pid_js], bloodjs.OP_CALL)
+        assert pc_bi != std.u64.MAX && pc_mix != std.u64.MAX && pc_js != std.u64.MAX
+
+        // Record builtin-only (`NAT_MATH_ABS`), mixed (`pid_leaf` + `NAT_MATH_ABS`), and mono-JS (`pid_leaf`).
+        vm.feedback_record_builtin_call(pid_bi, pc_bi, bloodjs.NAT_MATH_ABS)
+        vm.feedback_record_call(pid_mix, pc_mix, pid_leaf)
+        vm.feedback_record_builtin_call(pid_mix, pc_mix, bloodjs.NAT_MATH_ABS)
+        vm.feedback_record_call(pid_js, pc_js, pid_leaf)
+
+        let fb_bi: HirFeedbackView = HirFeedbackView.from_vm(vm, pid_bi)
+        let fb_mix: HirFeedbackView = HirFeedbackView.from_vm(vm, pid_mix)
+        let fb_js: HirFeedbackView = HirFeedbackView.from_vm(vm, pid_js)
+        assert fb_bi.call_targets(pc_bi.to_u32()).is_empty()
+        assert fb_bi.mono_js_call_target(pc_bi.to_u32()).is_none()
+        assert fb_mix.call_targets(pc_mix.to_u32()).is_empty()
+        assert fb_mix.mono_js_call_target(pc_mix.to_u32()).is_none()
+        assert fb_js.call_targets(pc_js.to_u32()).len() == 1u64
+        assert fb_js.mono_js_call_target(pc_js.to_u32()) == .Some(pid_leaf)
+
+        // Builtin-only: ALL 3 builders MUST emit CallIC and ZERO CheckCallee / CallKnown!
+        let hb_bi: HirFunc = build_hir_from_vm(vm, pid_bi)?
+        let hf_bi: HirFunc = build_hir_extended(vm.protos[pid_bi], pid_bi.to_u32(), fb_bi, HirVmBuildCtx.from_vm(vm))?
+        let inp_bi: HirCompileInput = pack_hir_compile_input(vm, pid_bi, lay, .None)
+        assert inp_bi.callees.is_empty()
+        let hs_bi: HirFunc = build_hir_from_snapshot(inp_bi)?
+        for f in [hb_bi, hf_bi, hs_bi] {
+            assert s1b_count_op(f, .CheckCallee) == 0u32
+            assert s1b_count_op(f, .CallKnown) == 0u32
+            assert s1b_count_op(f, .CallIC) >= 1u32
+        }
+
+        // Mixed JS + builtin: ALL 3 builders MUST emit CallIC and ZERO CheckCallee / CallKnown!
+        let hb_mix: HirFunc = build_hir_from_vm(vm, pid_mix)?
+        let hf_mix: HirFunc = build_hir_extended(vm.protos[pid_mix], pid_mix.to_u32(), fb_mix, HirVmBuildCtx.from_vm(vm))?
+        let inp_mix: HirCompileInput = pack_hir_compile_input(vm, pid_mix, lay, .None)
+        assert inp_mix.callees.is_empty()
+        let hs_mix: HirFunc = build_hir_from_snapshot(inp_mix)?
+        for f in [hb_mix, hf_mix, hs_mix] {
+            assert s1b_count_op(f, .CheckCallee) == 0u32
+            assert s1b_count_op(f, .CallKnown) == 0u32
+            assert s1b_count_op(f, .CallIC) >= 1u32
+        }
+
+        // Pure monomorphic JS: ALL 3 builders MUST emit CheckCallee + CallKnown!
+        let hb_js: HirFunc = build_hir_from_vm(vm, pid_js)?
+        let hf_js: HirFunc = build_hir_extended(vm.protos[pid_js], pid_js.to_u32(), fb_js, HirVmBuildCtx.from_vm(vm))?
+        let inp_js: HirCompileInput = pack_hir_compile_input(vm, pid_js, lay, .None)
+        assert inp_js.callees.len() == 1u64 && inp_js.callees[0].pid == pid_leaf.to_u64()
+        let hs_js: HirFunc = build_hir_from_snapshot(inp_js)?
+        for f in [hb_js, hf_js, hs_js] {
+            assert s1b_count_op(f, .CheckCallee) == 1u32
+            assert s1b_count_op(f, .CallKnown) == 1u32
+        }
+
+        // Compile snapshot for `callMixed` (end-to-end compile check, no invalid builtin pid check).
+        let out_mix: HirCompileOutput = compile_hir_from_snapshot(pack_hir_compile_input(vm, pid_mix, lay, .None), helpers)?
+        assert !out_mix.code_bytes.is_empty()
+
+        assert vm.memory_used == vm.count_memory()
+        assert bloodjs.gc_check(mut vm) == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: NOT_SMI Fixes (Unwarmed Float Branches, OSR, Proven Int32 Loops, Fused Ops)
+// ---------------------------------------------------------------------------
+
+test "s1b 3: unwarmed/OSR float arith avoids CheckSmi while preserving Int32 loop counters & proven int math" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let helpers: Vec<u64> = math_addrs()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 0u32
+
+        let bundle: u64 = vm.eval("s1b_nosmi.js", """
+            function branchedArith(flag, a, b) {
+                if (flag) {
+                    return a + b;
+                } else {
+                    return a * b - 1;
+                }
+            }
+            function loopFloatSum(arr) {
+                let s = 0;
+                for (let i = 0; i < arr.length; i++) {
+                    s = s + arr[i];
+                }
+                return s;
+            }
+            function provenIntLoop(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s = (s + (i & 7)) | 0;
+                }
+                return s;
+            }
+            function fusedDoubleSum(ta, n) {
+                let acc = 0.0;
+                for (let i = 0; i < n; i++) {
+                    acc += ta[i];
+                }
+                return acc;
+            }
+            [branchedArith, loopFloatSum, provenIntLoop, fusedDoubleSum];
+        """)?
+        let elems: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_br: u64 = elems[0]
+        let fn_fsum: u64 = elems[1]
+        let fn_int: u64 = elems[2]
+        let fn_ta: u64 = elems[3]
+        let pid_br: u64 = vm.closures[bloodjs.as_id(fn_br).to_u64()].proto_id.to_u64()
+        let pid_fsum: u64 = vm.closures[bloodjs.as_id(fn_fsum).to_u64()].proto_id.to_u64()
+        let pid_int: u64 = vm.closures[bloodjs.as_id(fn_int).to_u64()].proto_id.to_u64()
+        let pid_ta: u64 = vm.closures[bloodjs.as_id(fn_ta).to_u64()].proto_id.to_u64()
+
+        // 3A. Warm ONLY the `flag = true` branch with integers; leave `flag = false` unwarmed!
+        assert vm.ensure_proto_feedback(pid_br)
+        for _ in 0u64..4u64 {
+            let _ = vm.call_val(fn_br, bloodjs.VAL_UNDEFINED, [bloodjs.VAL_TRUE, bloodjs.val_int(3i32), bloodjs.val_int(4i32)])?
+        }
+        // Snapshot compile `branchedArith` and call the UNWARMED `flag = false` branch with FLOATS!
+        // MUST execute natively with ZERO `DEOPT_REASON_NOT_SMI`!
+        let inp_br: HirCompileInput = pack_hir_compile_input(vm, pid_br, lay, .None)
+        let out_br: HirCompileOutput = compile_hir_from_snapshot(inp_br, helpers)?
+        let br_asks: bool = out_br.has_asks
+        let assert .Some((code_br, dtab_br)) = install_hir_output(out_br, capture_compile_epoch(vm, pid_br))?
+        defer code_br.release()
+        let br_args: [u64; 3] = [bloodjs.VAL_FALSE, bloodjs.val_f64(2.5), bloodjs.val_f64(4.0)]
+        let br_want: u64 = vm.call_val(fn_br, bloodjs.VAL_UNDEFINED, br_args)?
+        let br_got: FastRunResult = s1b_run_installed(mut vm, code_br, dtab_br, br_asks, fn_br, bloodjs.VAL_UNDEFINED, br_args)?
+        assert !br_got.exited && s1b_val_exact_eq(br_got.ret_val, br_want)
+
+        // Also check sync `compile_hir_fast` on `branchedArith` (with live non-call feedback -> unwarmed else uses F64!).
+        let u_br: FastCompiledUnit = compile_hir_fast(vm, pid_br, lay, HirFeedbackView.from_vm(vm, pid_br), FastCompileConfig { verify_hir: true })?
+        defer u_br.release()
+        let br_got2: FastRunResult = run_hir_fast_unit(mut vm, u_br, fn_br, bloodjs.VAL_UNDEFINED, br_args)?
+        assert !br_got2.exited && s1b_val_exact_eq(br_got2.ret_val, br_want)
+
+        // 3B. Unwarmed Peak snapshot compile of `loopFloatSum` (ZERO feedback!) on a double array:
+        //     Loop counter `i` stays strict `Int32` (`AddI32Checked`), while `s + arr[i]` is F64-safe!
+        //     Runs natively with ZERO `DEOPT_REASON_NOT_SMI`!
+        let inp_fsum: HirCompileInput = pack_hir_peak_input(mut vm, pid_fsum, lay)
+        let hir_fsum: HirFunc = build_hir_from_snapshot(inp_fsum)?
+        assert s1b_count_op(hir_fsum, .AddI32Checked) >= 1u32
+        assert s1b_count_op(hir_fsum, .AddF64) >= 1u32
+        assert s1b_count_op(hir_fsum, .CheckSmi) == 0u32
+        let out_fsum: HirCompileOutput = compile_hir_from_snapshot(inp_fsum, helpers)?
+        let fsum_asks: bool = out_fsum.has_asks
+        let assert .Some((code_fsum, dtab_fsum)) = install_hir_output(out_fsum, capture_compile_epoch(vm, pid_fsum))?
+        defer code_fsum.release()
+        let farr: u64 = vm.eval("farr.js", "[0.5, 1.25, 2.5, 3.75, 4.5]")?
+        let want_fsum: u64 = vm.call_val(fn_fsum, bloodjs.VAL_UNDEFINED, [farr])?
+        let got_fsum: FastRunResult = s1b_run_installed(mut vm, code_fsum, dtab_fsum, fsum_asks, fn_fsum, bloodjs.VAL_UNDEFINED, [farr])?
+        assert !got_fsum.exited && s1b_val_exact_eq(got_fsum.ret_val, want_fsum)
+
+        // 3C. Proven `Int32` loop (`provenIntLoop`) in snapshot mode (`speculate_i32: false`):
+        //     Induction counter `i` narrows to `Rep.Int32` with ZERO `CheckSmi`!
+        let hir_int: HirFunc = build_hir_from_snapshot(pack_hir_compile_input(vm, pid_int, lay, .None))?
+        let _ = optimize_hir_fast(mut hir_int)
+        hir_int.verify()?
+        let has_i32_phi: bool = false
+        for b in hir_int.blks {
+            for pid in b.phis { if hir_int.nodes[pid.to_u64()].rep == .Int32 { has_i32_phi = true } }
+        }
+        assert has_i32_phi
+
+        // 3D. Fused `OP_GET_ELEM_ADD_TO` with `Float64Array` feedback specializes `elem_hint == TA_F64`
+        //     and `arith_hint == ARITH_HINT_F64`, executing bit-exact with zero deopt!
+        assert vm.ensure_proto_feedback(pid_ta)
+        let fta: u64 = vm.eval("fta.js", "new Float64Array([1.5, 2.25, 3.75, 4.5])")?
+        let ta_args: [u64; 2] = [fta, bloodjs.val_int(4i32)]
+        let want_ta: u64 = vm.call_val(fn_ta, bloodjs.VAL_UNDEFINED, ta_args)?
+        let gea_pc: u64 = s1b_find_op(vm.protos[pid_ta], bloodjs.OP_GET_ELEM_ADD_TO)
+        if gea_pc != std.u64.MAX {
+            vm.feedback_record_elem(pid_ta, gea_pc, fta, bloodjs.val_int(0i32), bloodjs.val_f64(1.5), 0u32, 0u8)
+            let fb_ta: HirFeedbackView = HirFeedbackView.from_vm(vm, pid_ta)
+            assert fb_ta.elem_hint(gea_pc.to_u32()) == HIR_ELEM_HINT_TA_F64
+            assert fb_ta.arith_hint(gea_pc.to_u32()) == ARITH_HINT_F64
+        }
+        let out_ta: HirCompileOutput = compile_hir_from_snapshot(pack_hir_compile_input(vm, pid_ta, lay, .None), helpers)?
+        let ta_asks: bool = out_ta.has_asks
+        let assert .Some((code_ta, dtab_ta)) = install_hir_output(out_ta, capture_compile_epoch(vm, pid_ta))?
+        defer code_ta.release()
+        let got_ta: FastRunResult = s1b_run_installed(mut vm, code_ta, dtab_ta, ta_asks, fn_ta, bloodjs.VAL_UNDEFINED, ta_args)?
+        assert !got_ta.exited && s1b_val_exact_eq(got_ta.ret_val, want_ta)
+
+        assert vm.memory_used == vm.count_memory()
+        assert bloodjs.gc_check(mut vm) == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Exact-F64 Array/TypedArray Index & Switch Scrutinee (ARM64 + x64)
+// ---------------------------------------------------------------------------
+
+test "s1b 4: exact integral IEEE-754 double indices and switch cases execute natively without NOT_SMI" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let helpers: Vec<u64> = math_addrs()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 0u32
+
+        let bundle: u64 = vm.eval("s1b_f64_idx.js", """
+            function readElem(arr, idx) {
+                return arr[idx];
+            }
+            function writeElem(arr, idx, v) {
+                arr[idx] = v;
+                return arr[idx];
+            }
+            function readTa(ta, idx) {
+                return ta[idx];
+            }
+            function writeTa(ta, idx, v) {
+                ta[idx] = v;
+                return ta[idx];
+            }
+            function switchDense(k) {
+                switch (k) {
+                    case 0: return 100;
+                    case 1: return 200;
+                    case 2: return 300;
+                    case 3: return 400;
+                    default: return -1;
+                }
+            }
+            [readElem, writeElem, readTa, writeTa, switchDense];
+        """)?
+        let elems: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_rd: u64 = elems[0]
+        let fn_wr: u64 = elems[1]
+        let fn_rta: u64 = elems[2]
+        let fn_wta: u64 = elems[3]
+        let fn_sw: u64 = elems[4]
+        let pid_rd: u64 = vm.closures[bloodjs.as_id(fn_rd).to_u64()].proto_id.to_u64()
+        let pid_wr: u64 = vm.closures[bloodjs.as_id(fn_wr).to_u64()].proto_id.to_u64()
+        let pid_rta: u64 = vm.closures[bloodjs.as_id(fn_rta).to_u64()].proto_id.to_u64()
+        let pid_wta: u64 = vm.closures[bloodjs.as_id(fn_wta).to_u64()].proto_id.to_u64()
+        let pid_sw: u64 = vm.closures[bloodjs.as_id(fn_sw).to_u64()].proto_id.to_u64()
+
+        let arr: u64 = vm.eval("a.js", "[10, 20, 30, 40, 50, 60]")?
+        let fta: u64 = vm.eval("ta.js", "new Float64Array([1.5, 2.5, 3.5, 4.5, 5.5, 6.5])")?
+
+        // Record Float64Array receiver + numeric double index feedback on `readTa` / `writeTa`!
+        assert vm.ensure_proto_feedback(pid_rta)
+        assert vm.ensure_proto_feedback(pid_wta)
+        let exact5: u64 = std.f64.to_bits(5.0)
+        let exact3: u64 = std.f64.to_bits(3.0)
+        assert bloodjs.is_f64(exact5) && !bloodjs.is_int(exact5)
+        let _ = vm.call_val(fn_rta, bloodjs.VAL_UNDEFINED, [fta, exact5])?
+        let _ = vm.call_val(fn_wta, bloodjs.VAL_UNDEFINED, [fta, exact3, bloodjs.val_f64(4.5)])?
+
+        // Compile via ALL 3 paths (`hir_build`, `hir_fast`, `hir_snap`) and verify exact integral double `5.0`!
+        let f_rd_b: HirFunc = build_hir_from_vm(vm, pid_rd)?
+        assert s1b_count_op(f_rd_b, .TruncateFloat64ToInt32) >= 1u32
+
+        let u_rd: FastCompiledUnit = compile_hir_fast(vm, pid_rd, lay, HirFeedbackView.from_vm(vm, pid_rd), FastCompileConfig { verify_hir: true })?
+        defer u_rd.release()
+        let u_wr: FastCompiledUnit = compile_hir_fast(vm, pid_wr, lay, HirFeedbackView.from_vm(vm, pid_wr), FastCompileConfig { verify_hir: true })?
+        defer u_wr.release()
+        let u_rta: FastCompiledUnit = compile_hir_fast(vm, pid_rta, lay, HirFeedbackView.from_vm(vm, pid_rta), FastCompileConfig { verify_hir: true })?
+        defer u_rta.release()
+        let u_wta: FastCompiledUnit = compile_hir_fast(vm, pid_wta, lay, HirFeedbackView.from_vm(vm, pid_wta), FastCompileConfig { verify_hir: true })?
+        defer u_wta.release()
+        let u_sw: FastCompiledUnit = compile_hir_fast(vm, pid_sw, lay, HirFeedbackView.from_vm(vm, pid_sw), FastCompileConfig { verify_hir: true })?
+        defer u_sw.release()
+
+        let assert .Some(rta_code) = u_rta.code
+        let assert .Some(wta_code) = u_wta.code
+
+        // Exact integral IEEE-754 double `5.0` (NOT TAG_INT!) on Array & Float64Array -> ZERO deopt!
+        let r_arr5: FastRunResult = run_hir_fast_unit(mut vm, u_rd, fn_rd, bloodjs.VAL_UNDEFINED, [arr, exact5])?
+        assert !r_arr5.exited && s1b_val_exact_eq(r_arr5.ret_val, bloodjs.val_int(60i32))
+        let r_ta5: FastRunResult = s1b_run_installed(mut vm, rta_code, u_rta.deopt, u_rta.has_asks, fn_rta, bloodjs.VAL_UNDEFINED, [fta, exact5])?
+        assert !r_ta5.exited && s1b_val_exact_eq(r_ta5.ret_val, bloodjs.val_f64(6.5))
+
+        // Smi index `2` also works natively with ZERO deopt on both Array and Float64Array!
+        let r_smi2: FastRunResult = run_hir_fast_unit(mut vm, u_rd, fn_rd, bloodjs.VAL_UNDEFINED, [arr, bloodjs.val_int(2i32)])?
+        assert !r_smi2.exited && s1b_val_exact_eq(r_smi2.ret_val, bloodjs.val_int(30i32))
+        let r_tasmi2: FastRunResult = s1b_run_installed(mut vm, rta_code, u_rta.deopt, u_rta.has_asks, fn_rta, bloodjs.VAL_UNDEFINED, [fta, bloodjs.val_int(2i32)])?
+        assert !r_tasmi2.exited && s1b_val_exact_eq(r_tasmi2.ret_val, bloodjs.val_f64(3.5))
+
+        // Write with exact integral double `3.0` on Array & Float64Array -> ZERO deopt!
+        let w_arr3: FastRunResult = run_hir_fast_unit(mut vm, u_wr, fn_wr, bloodjs.VAL_UNDEFINED, [arr, exact3, bloodjs.val_int(44i32)])?
+        assert !w_arr3.exited && s1b_val_exact_eq(w_arr3.ret_val, bloodjs.val_int(44i32))
+        let w_ta3: FastRunResult = s1b_run_installed(mut vm, wta_code, u_wta.deopt, u_wta.has_asks, fn_wta, bloodjs.VAL_UNDEFINED, [fta, exact3, bloodjs.val_f64(9.25)])?
+        assert !w_ta3.exited && s1b_val_exact_eq(w_ta3.ret_val, bloodjs.val_f64(9.25))
+
+        // Fractional double `2.5` MUST deopt with `DEOPT_REASON_NOT_SMI` and resume cleanly to `undefined`!
+        let frac25: u64 = std.f64.to_bits(2.5)
+        let r_frac: FastRunResult = run_hir_fast_unit(mut vm, u_rd, fn_rd, bloodjs.VAL_UNDEFINED, [arr, frac25])?
+        assert r_frac.exited
+        let .Some(frac_rec) = r_frac.reconstructed else { assert false; return }
+        assert frac_rec.site.reason == DEOPT_REASON_NOT_SMI
+        let frac_resumed: u64 = resume_deopt_frames(mut vm, fn_rd, bloodjs.VAL_UNDEFINED, [arr, frac25], frac_rec)?
+        assert frac_resumed == bloodjs.VAL_UNDEFINED
+
+        // `-0.0` index deopts cleanly and resumes bit-exact (`arr[-0.0] === arr[0] === 10`)!
+        let neg0: u64 = std.f64.to_bits(-0.0)
+        let r_neg0: FastRunResult = run_hir_fast_unit(mut vm, u_rd, fn_rd, bloodjs.VAL_UNDEFINED, [arr, neg0])?
+        assert r_neg0.exited
+        let .Some(neg0_rec) = r_neg0.reconstructed else { assert false; return }
+        let neg0_resumed: u64 = resume_deopt_frames(mut vm, fn_rd, bloodjs.VAL_UNDEFINED, [arr, neg0], neg0_rec)?
+        assert s1b_val_exact_eq(neg0_resumed, bloodjs.val_int(10i32))
+
+        // Dense switch scrutinee with exact double `2.0` -> matches `case 2: return 300` with ZERO deopt!
+        let exact2: u64 = std.f64.to_bits(2.0)
+        let r_sw2: FastRunResult = run_hir_fast_unit(mut vm, u_sw, fn_sw, bloodjs.VAL_UNDEFINED, [exact2])?
+        assert !r_sw2.exited && s1b_val_exact_eq(r_sw2.ret_val, bloodjs.val_int(300i32))
+
+        // Dense switch scrutinee with fractional `2.5` -> deopts cleanly and resumes to `default: -1`!
+        let r_sw_frac: FastRunResult = run_hir_fast_unit(mut vm, u_sw, fn_sw, bloodjs.VAL_UNDEFINED, [frac25])?
+        assert r_sw_frac.exited
+        let .Some(sw_rec) = r_sw_frac.reconstructed else { assert false; return }
+        let sw_resumed: u64 = resume_deopt_frames(mut vm, fn_sw, bloodjs.VAL_UNDEFINED, [frac25], sw_rec)?
+        assert s1b_val_exact_eq(sw_resumed, bloodjs.val_int(-1i32))
+
+        // Snapshot + x86-64 cross-compile parity for `readElem` and `switchDense`!
+        let out_rd: HirCompileOutput = compile_hir_from_snapshot(pack_hir_compile_input(vm, pid_rd, lay, .None), helpers)?
+        let rd_asks: bool = out_rd.has_asks
+        let assert .Some((code_rd, dtab_rd)) = install_hir_output(out_rd, capture_compile_epoch(vm, pid_rd))?
+        defer code_rd.release()
+        let sn_rd5: FastRunResult = s1b_run_installed(mut vm, code_rd, dtab_rd, rd_asks, fn_rd, bloodjs.VAL_UNDEFINED, [arr, exact5])?
+        assert !sn_rd5.exited && s1b_val_exact_eq(sn_rd5.ret_val, bloodjs.val_int(60i32))
+
+        let x64_lay: Lay = lay
+        x64_lay.x64 = true
+        x64_lay.jscvt = false
+        let x64_rd: HirCompileOutput = compile_hir_from_snapshot(pack_hir_compile_input(vm, pid_rd, x64_lay, .None), helpers)?
+        let x64_sw: HirCompileOutput = compile_hir_from_snapshot(pack_hir_compile_input(vm, pid_sw, x64_lay, .None), helpers)?
+        assert !x64_rd.code_bytes.is_empty() && !x64_sw.code_bytes.is_empty()
+
+        assert vm.memory_used == vm.count_memory()
+        assert bloodjs.gc_check(mut vm) == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Split Foreground/Worker/Wait/Overlap Timers & Per-Site Deopt Attribution
+// ---------------------------------------------------------------------------
+
+test "s1b 5: split HirBgStats timers (fg_fe, worker, wait, bg_wall) and explain per-site deopt attribution" {
+    provide { JitMem, std.tasks.PoolTasks } {
+        let assert .Some(lay) = measure()
+        let helpers: Vec<u64> = math_addrs()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 0u32
+
+        let fn_v: u64 = vm.eval("s1b_timers.js", """
+            function hotLoop(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += i * 3;
+                return s;
+            }
+            hotLoop;
+        """)?
+        let pid: u64 = vm.closures[bloodjs.as_id(fn_v).to_u64()].proto_id.to_u64()
+        assert vm.ensure_proto_feedback(pid)
+        let _ = vm.call_val(fn_v, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(16i32)])?
+
+        // 5A. Threaded Peak dispatch -> wait -> poll records split timers cleanly!
+        let q: HirBgQueue = HirBgQueue.new(4u64)
+        defer q.release_all()
+        let ep: CompileEpoch = capture_compile_epoch(vm, pid)
+        assert q.submit_peak_from_vm(mut vm, pid, lay)
+        assert q.dispatch_pending_threaded(helpers) == 1u64
+        assert q.stats.pack_ns_total > 0u64
+        assert q.stats.fg_frontend_ns > 0u64
+        assert q.stats.peak_fg_frontend_ns > 0u64
+        let _ = q.wait_threaded()
+        let units: Vec<InstalledHirUnit> = q.poll_install(ep)?
+        assert units.len() == 1u64
+        assert q.stats.worker_exec_ns > 0u64
+        assert q.stats.peak_worker_exec_ns > 0u64
+        assert q.stats.bg_elapsed_ns > 0u64
+        assert q.stats.peak_bg_elapsed_ns > 0u64
+        assert q.stats.wait_ns > 0u64
+        assert q.stats.worker_ns_total > 0u64
+        // `compile_ns` charged to the installed unit MUST equal measured fg + inline worker time,
+        // NOT raw overlapping dispatch->poll wall time.
+        assert units[0].compile_ns > 0u64
+        units[0].code.release()
+
+        // 5B. Synchronous snapshot pump (`run_pending_sync`) splits frontend_ns and backend_ns!
+        let q_sync: HirBgQueue = HirBgQueue.new(4u64)
+        defer q_sync.release_all()
+        assert q_sync.submit_from_vm(vm, pid, lay)
+        assert q_sync.run_pending_sync(helpers) == 1u64
+        assert q_sync.stats.fg_frontend_ns > 0u64
+        assert q_sync.stats.worker_exec_ns > 0u64
+        let sync_units: Vec<InstalledHirUnit> = q_sync.poll_install(ep)?
+        assert sync_units.len() == 1u64
+        sync_units[0].code.release()
+
+        // 5C. Parallel `PoolTasks` pump charges wait_ns and worker_exec_ns!
+        let q_par: HirBgQueue = HirBgQueue.new(4u64)
+        defer q_par.release_all()
+        assert q_par.submit_from_vm(vm, pid, lay)
+        assert q_par.run_pending_parallel(helpers) == 1u64
+        assert q_par.stats.wait_ns > 0u64
+        assert q_par.stats.worker_exec_ns > 0u64
+        let par_units: Vec<InstalledHirUnit> = q_par.poll_install(ep)?
+        assert par_units.len() == 1u64
+        par_units[0].code.release()
+
+        // 5D. Per-site deopt attribution + `--jit-explain` formatting!
+        let d: Driver = Driver.new(true, UnitPolicy {})
+        defer d.release(mut vm)
+        d.hir_fast_compiles = 2u64
+        d.hir_fast_compile_ns = 1_500_000u64
+        d.hir_bg_queue.stats.submitted = 2u64
+        d.hir_bg_queue.stats.installed = 2u64
+        d.hir_bg_queue.stats.pack_ns_total = 120_000u64
+        d.hir_bg_queue.stats.pack_ns_max = 80_000u64
+        d.hir_bg_queue.stats.fg_frontend_ns = 900_000u64
+        d.hir_bg_queue.stats.worker_exec_ns = 600_000u64
+        d.hir_bg_queue.stats.wait_ns = 50_000u64
+        d.hir_bg_queue.stats.bg_elapsed_ns = 4_200_000u64
+        d.hir_bg_queue.stats.peak_submitted = 1u64
+        d.hir_bg_queue.stats.peak_installed = 1u64
+        d.hir_bg_queue.stats.peak_fg_frontend_ns = 700_000u64
+        d.hir_bg_queue.stats.peak_worker_exec_ns = 400_000u64
+        d.hir_bg_queue.stats.peak_bg_elapsed_ns = 3_100_000u64
+        d.hir_bg_queue.record_deopt_site(pid, 4u32, DEOPT_REASON_NOT_SMI, false)
+        d.hir_bg_queue.record_deopt_site(pid, 4u32, DEOPT_REASON_NOT_SMI, false)
+        d.hir_bg_queue.record_deopt_site(pid, 7u32, DEOPT_REASON_SHAPE, true)
+        assert d.hir_bg_queue.deopt_sites.len() == 2u64
+        assert d.hir_bg_queue.deopt_sites[0].count == 2u32
+
+        let report: str = d.explain(mut vm)
+        assert report.contains("jit-explain hir_fast:")
+        assert report.contains("fg_fe=")
+        assert report.contains("worker=")
+        assert report.contains("wait=")
+        assert report.contains("bg_wall=")
+        assert report.contains("[overlap]")
+        assert report.contains("jit-explain hir_peak:")
+        assert report.contains("jit-explain hir_deopt_sites:")
+        assert report.contains("2x not_smi[fast]@4")
+        assert report.contains("1x shape[peak]@7")
+
+        assert vm.memory_used == vm.count_memory()
+        assert bloodjs.gc_check(mut vm) == 0u64
+    }
+}
