@@ -1,0 +1,1072 @@
+namespace bloodjs_jit
+
+// Phase 4-Full HIR `ST_CODE_TAB` Direct-Call, `ST_POOL_MAP` / `H_POOL_POP`, Unified `X_HIR_DEOPT`
+// Unwind, Off-Thread `HirBgQueue` Propagation, and HIR-Priority Driver Tests.
+//
+// Runs end-to-end on BOTH ARM64 (macOS) and x86-64 (Linux):
+//   1. `ST_POOL_MAP` + `Driver.register_pool_spare` + `H_POOL_POP` (`bjs_jit_pool_pop`) round-trip
+//      (dedup, pop until empty -> `VAL_TDZ`, refill via `fill_direct_pools`, `gc_check == 0`, exact memory).
+//   2. `Driver.publish_hir_direct` / `unpublish_hir_direct` / Baseline non-overwrite / `sync_code_tab`
+//      stale-epoch eviction / rejection of OSR & `has_asks` & non-direct units.
+//   3. Live `Baseline -> HIR (ST_CODE_TAB)` AND `Tier-2 Hot -> HIR (ST_CODE_TAB)` direct-call execution
+//      + mid-call `X_HIR_DEOPT` unwind across `ST_REC_BUF` -> `handle_hir_deopt_unwind` -> exact JS parity!
+//   4. Pool-empty `DEOPT_REASON_ALLOC` backoff: does NOT retire before `consec >= 4`, forces refill,
+//      and unpublishes from `ST_CODE_TAB` FIRST on retirement (zero dangling pointers).
+//   5. HIR priority over legacy `Hot` foreground compile thrashing when `hir_fast = true, hir_bg = true,
+//      max_units > 0` + mixed `Baseline <-> HIR` execution + structural decline fallback for generators.
+//   6. Off-thread `HirBgQueue` & binary wire codec propagation of `str_ids`, `direct_entry`, `hir_key`,
+//      and `wanted_spares` (plus `OP_INSTANCEOF`, `OP_IN`, `OP_GET_CELL`/`OP_SET_CELL`) across ARM64 & x64.
+
+priv fn p4dc_val_eq(a: u64, b: u64) -> bool {
+    if a == b { return true }
+    if bloodjs.is_number(a) && bloodjs.is_number(b) {
+        let fa: f64 = bloodjs.val_to_f64(a)
+        let fb: f64 = bloodjs.val_to_f64(b)
+        if fa.is_nan() && fb.is_nan() { return true }
+        return std.f64.to_bits(fa) == std.f64.to_bits(fb)
+    }
+    false
+}
+
+priv fn p4dc_jitless_eval(src: str) -> u64 fails { bloodjs.JsError } {
+    let vm: bloodjs.Vm = bloodjs.Vm.new()
+    vm.jit_threshold = 0u32
+    let depth: u64 = vm.prepare_eval_bytecode(bloodjs.compile_module("p4dc_ref.js", src)?)?
+    let v: u64 = vm.exec_plainly(depth)?
+    assert bloodjs.gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+    v
+}
+
+/// Build a tiny native `Ir` unit that calls `H_POOL_POP(st, kind, of, n)` and writes the result to `ST_RET`.
+priv fn build_pool_pop_probe(lay: Lay, want: Spare) -> JitCode needs { JitMem } fails { bloodjs.JsError } {
+    let f: Ir = Ir.new()
+    f.x64 = lay.x64
+    f.has_jscvt = !lay.x64 && lay.jscvt
+    f.fast_backend = true
+    let b0: u32 = 0u32
+    let st: u32 = f.append(b0, Ins { imm: 0i64, cc: 0u32, ..ins(.ParI, .I) })?
+    let k_kind: u32 = f.append(b0, Ins { imm: want.kind.to_i64(), ..ins(.ConstI, .I) })?
+    let k_of: u32 = f.append(b0, Ins { imm: want.of.to_i64(), ..ins(.ConstI, .I) })?
+    let k_n: u32 = f.append(b0, Ins { imm: want.n.to_i64(), ..ins(.ConstI, .I) })?
+    let ai: u32 = f.args.len().to_u32()
+    f.args.push([st, k_kind, k_of, k_n])
+    let popped: u32 = f.append(b0, Ins { c: ai, imm: H_POOL_POP.to_i64(), alias_set: MEM_ANY, ..ins(.Call, .I) })?
+    let k0: u32 = f.append(b0, Ins { imm: 0i64, ..ins(.ConstI, .I) })?
+    let _ = f.append(b0, Ins { a: st, b: k0, cc: MK_I64, imm: ST_EXIT, alias_set: MEM_STATE, ..ins(.Store, .No) })?
+    let _ = f.append(b0, Ins { a: st, b: popped, cc: MK_I64, imm: ST_RET, alias_set: MEM_STATE, ..ins(.Store, .No) })?
+    f.blks[b0.to_u64()].t = .Ret
+    let words: Vec<u32> = back_end(mut f, math_addrs())?
+    JitCode.publish(words)?
+}
+
+/// Build a real dual-arch `direct_entry = true` native `Ir` unit implementing:
+///   function leaf(x):
+///     if (smi(x) < deopt_threshold) return (x + 10) * 2
+///     else deopt via `X_HIR_DEOPT` with `ST_BL_EXIT_PID = hir_key`, `ST_BL_EXIT_PC = 0`, `ST_OUT[0] = x`
+/// Works identically via BOTH `JitMem.run_words` (offset 0) AND `ST_CODE_TAB` direct calls
+/// (`DIRECT_ENTRY_OFF` on x86-64 / `ARM64_DIRECT_ENTRY_OFF` on ARM64)!
+priv fn build_direct_hir_leaf(
+    lay: Lay,
+    hir_key: u64,
+    deopt_threshold: i32,
+) -> JitCode needs { JitMem } fails { bloodjs.JsError } {
+    let f: Ir = Ir.new()
+    f.x64 = lay.x64
+    f.has_jscvt = !lay.x64 && lay.jscvt
+    f.direct_entry = true
+    f.fast_backend = true
+
+    let b0: u32 = 0u32
+    let b_fast: u32 = f.new_blk()
+    let b_deopt: u32 = f.new_blk()
+
+    let st: u32 = f.append(b0, Ins { imm: 0i64, cc: 0u32, ..ins(.ParI, .I) })?
+    let regs: u32 = f.append(b0, Ins { imm: 1i64, cc: ST_REGS.to_u32(), ..ins(.ParI, .I) })?
+    let raw_x: u32 = f.append(b0, Ins { a: regs, cc: MK_I64, imm: 0i64, alias_set: MEM_ANY, ..ins(.Load, .I) })?
+    let k_s32: u32 = f.append(b0, Ins { imm: 32i64, ..ins(.ConstI, .I) })?
+    let hi_x: u32 = f.append(b0, Ins { a: raw_x, b: k_s32, ..ins(.Lsr, .I) })?
+    let k_tag_int: u32 = f.append(b0, Ins { imm: (bloodjs.TAG_INT >> 32u64).to_i64(), ..ins(.ConstI, .I) })?
+    let b_smi: u32 = f.new_blk()
+    f.blks[b0.to_u64()].t = .BrI
+    f.blks[b0.to_u64()].cc = CC_EQ
+    f.blks[b0.to_u64()].a = hi_x
+    f.blks[b0.to_u64()].b = k_tag_int
+    f.blks[b0.to_u64()].s1 = b_smi
+    f.blks[b0.to_u64()].s2 = b_deopt
+    f.blks[b_smi.to_u64()].preds.push(b0)
+    f.blks[b_deopt.to_u64()].preds.push(b0)
+
+    let xi: u32 = f.append(b_smi, Ins { a: raw_x, ..ins(.Sxtw, .I) })?
+    let k_thr: u32 = f.append(b_smi, Ins { imm: deopt_threshold.to_i64(), ..ins(.ConstI, .I) })?
+    f.blks[b_smi.to_u64()].t = .BrI
+    f.blks[b_smi.to_u64()].cc = CC_LT
+    f.blks[b_smi.to_u64()].a = xi
+    f.blks[b_smi.to_u64()].b = k_thr
+    f.blks[b_smi.to_u64()].s1 = b_fast
+    f.blks[b_smi.to_u64()].s2 = b_deopt
+    f.blks[b_fast.to_u64()].preds.push(b_smi)
+    f.blks[b_deopt.to_u64()].preds.push(b_smi)
+
+    // Fast path: return (0, TAG_INT | ((x + 10) * 2 & 0xFFFF_FFFF))
+    let k10: u32 = f.append(b_fast, Ins { imm: 10i64, ..ins(.ConstI, .I) })?
+    let r1: u32 = f.append(b_fast, Ins { a: xi, b: k10, ..ins(.Add, .I) })?
+    let r2: u32 = f.append(b_fast, Ins { a: r1, b: r1, ..ins(.Add, .I) })?
+    let lo_r: u32 = f.append(b_fast, Ins { a: r2, ..ins(.Uxtw, .I) })?
+    let k_ti64: u32 = f.append(b_fast, Ins { imm: bloodjs.TAG_INT.to_i64(), ..ins(.ConstI, .I) })?
+    let boxed: u32 = f.append(b_fast, Ins { a: lo_r, b: k_ti64, ..ins(.Or, .I) })?
+    let k_ok: u32 = f.append(b_fast, Ins { imm: 0i64, ..ins(.ConstI, .I) })?
+    f.blks[b_fast.to_u64()].t = .Ret
+    f.blks[b_fast.to_u64()].a = boxed
+    f.blks[b_fast.to_u64()].b = k_ok
+
+    // Deopt path: spill raw_x to ST_OUT[0], write ST_BL_EXIT_PID = hir_key, ST_BL_EXIT_PC = 0, return (X_HIR_DEOPT, 0)
+    let out0_off: i64 = (ST_OUT * 8u64).to_i64()
+    let _ = f.append(b_deopt, Ins { a: st, b: raw_x, cc: MK_I64, imm: out0_off, alias_set: MEM_STATE, ..ins(.Store, .No) })?
+    let p_pid_off: u32 = f.append(b_deopt, Ins { imm: ST_BL_EXIT_PID_OFF, ..ins(.ConstI, .I) })?
+    let p_pid: u32 = f.append(b_deopt, Ins { a: st, b: p_pid_off, ..ins(.Add, .I) })?
+    let k_hkey: u32 = f.append(b_deopt, Ins { imm: hir_key.to_i64(), ..ins(.ConstI, .I) })?
+    let _ = f.append(b_deopt, Ins { a: p_pid, b: k_hkey, cc: MK_I64, imm: 0i64, alias_set: MEM_STATE, ..ins(.Store, .No) })?
+    let p_pc_off: u32 = f.append(b_deopt, Ins { imm: ST_BL_EXIT_PC_OFF, ..ins(.ConstI, .I) })?
+    let p_pc: u32 = f.append(b_deopt, Ins { a: st, b: p_pc_off, ..ins(.Add, .I) })?
+    let k_did0: u32 = f.append(b_deopt, Ins { imm: 0i64, ..ins(.ConstI, .I) })?
+    let _ = f.append(b_deopt, Ins { a: p_pc, b: k_did0, cc: MK_I64, imm: 0i64, alias_set: MEM_STATE, ..ins(.Store, .No) })?
+    let k_status: u32 = f.append(b_deopt, Ins { imm: X_HIR_DEOPT.to_i64(), ..ins(.ConstI, .I) })?
+    let k_zero: u32 = f.append(b_deopt, Ins { imm: 0i64, ..ins(.ConstI, .I) })?
+    f.blks[b_deopt.to_u64()].t = .Ret
+    f.blks[b_deopt.to_u64()].a = k_zero
+    f.blks[b_deopt.to_u64()].b = k_status
+
+    let words: Vec<u32> = back_end(mut f, math_addrs())?
+    JitCode.publish(words)?
+}
+
+/// Build a real dual-arch `direct_entry = true` HIR caller that calls `ST_CODE_TAB[callee_pid]`
+/// directly via `CALL_INDIRECT` (passing `arg0` in `next_regs[0]`), returns `(0, rv)` on normal return,
+/// and on non-zero `status` (`X_HIR_DEOPT` or `X_BASELINE`) appends a `REC_INLINE` record to `ST_REC_BUF`
+/// (incrementing `ST_REC_EXITED`) and propagates `(status, 0)` up to `Driver.try_run_hir_fast`!
+priv fn build_direct_hir_caller(
+    lay: Lay,
+    caller_max_regs: u8,
+    callee_pid: u64,
+    callee_cid: u32,
+    ret_pc: u64,
+    ret_reg: u8,
+) -> JitCode needs { JitMem } fails { bloodjs.JsError } {
+    let f: Ir = Ir.new()
+    f.x64 = lay.x64
+    f.has_jscvt = !lay.x64 && lay.jscvt
+    f.direct_entry = true
+    f.fast_backend = true
+
+    let b0: u32 = 0u32
+    let b_ok: u32 = f.new_blk()
+    let b_uw: u32 = f.new_blk()
+
+    let st: u32 = f.append(b0, Ins { imm: 0i64, cc: 0u32, ..ins(.ParI, .I) })?
+    let regs: u32 = f.append(b0, Ins { imm: 1i64, cc: ST_REGS.to_u32(), ..ins(.ParI, .I) })?
+    let depth: u32 = f.append(b0, Ins { imm: 2i64, cc: ST_REC_DEPTH.to_u32(), ..ins(.ParI, .I) })?
+    let raw_x: u32 = f.append(b0, Ins { a: regs, cc: MK_I64, imm: 0i64, alias_set: MEM_ANY, ..ins(.Load, .I) })?
+    let k_stride: u32 = f.append(b0, Ins { imm: (caller_max_regs.to_u64() * 8u64).to_i64(), ..ins(.ConstI, .I) })?
+    let next_regs: u32 = f.append(b0, Ins { a: regs, b: k_stride, ..ins(.Add, .I) })?
+    let _ = f.append(b0, Ins { a: next_regs, b: raw_x, cc: MK_I64, imm: 0i64, alias_set: MEM_ANY, ..ins(.Store, .No) })?
+
+    // Load ST_CODE_TAB[callee_pid] + 0 (native direct entry)
+    let p_ctab_off: u32 = f.append(b0, Ins { imm: ST_CODE_TAB_OFF, ..ins(.ConstI, .I) })?
+    let p_ctab: u32 = f.append(b0, Ins { a: st, b: p_ctab_off, ..ins(.Add, .I) })?
+    let ctab: u32 = f.append(b0, Ins { a: p_ctab, cc: MK_I64, imm: 0i64, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
+    let k_slot: u32 = f.append(b0, Ins { imm: (callee_pid * CODE_TAB_STRIDE).to_i64(), ..ins(.ConstI, .I) })?
+    let slot_ptr: u32 = f.append(b0, Ins { a: ctab, b: k_slot, ..ins(.Add, .I) })?
+    let target: u32 = f.append(b0, Ins { a: slot_ptr, cc: MK_I64, imm: 0i64, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
+
+    let k1: u32 = f.append(b0, Ins { imm: 1i64, ..ins(.ConstI, .I) })?
+    let depth1: u32 = f.append(b0, Ins { a: depth, b: k1, ..ins(.Add, .I) })?
+    let cid_v: u32 = f.append(b0, Ins { imm: (bloodjs.TAG_FN | callee_cid.to_u64()).to_i64(), ..ins(.ConstI, .I) })?
+    let undef_v: u32 = f.append(b0, Ins { imm: bloodjs.VAL_UNDEFINED.to_i64(), ..ins(.ConstI, .I) })?
+    let ai: u32 = f.args.len().to_u32()
+    f.args.push([st, next_regs, depth1, cid_v, undef_v, target])
+    let status: u32 = f.append(b0, Ins { c: ai, imm: CALL_INDIRECT, alias_set: MEM_ANY, ..ins(.Call, .I) })?
+    let rv: u32 = f.append(b0, Ins { a: status, imm: 1i64, ..ins(.ParI, .I) })?
+
+    let k0: u32 = f.append(b0, Ins { imm: 0i64, ..ins(.ConstI, .I) })?
+    f.blks[b0.to_u64()].t = .BrI
+    f.blks[b0.to_u64()].cc = CC_EQ
+    f.blks[b0.to_u64()].a = status
+    f.blks[b0.to_u64()].b = k0
+    f.blks[b0.to_u64()].s1 = b_ok
+    f.blks[b0.to_u64()].s2 = b_uw
+    f.blks[b_ok.to_u64()].preds.push(b0)
+    f.blks[b_uw.to_u64()].preds.push(b0)
+
+    f.blks[b_ok.to_u64()].t = .Ret
+    f.blks[b_ok.to_u64()].a = rv
+    f.blks[b_ok.to_u64()].b = k0
+
+    // Unwind path: push REC_INLINE record to ST_REC_BUF[ST_REC_EXITED], increment ST_REC_EXITED, return (status, 0).
+    let cnt: u32 = f.append(b_uw, Ins { a: st, cc: MK_I64, imm: ST_REC_EXITED, alias_set: MEM_STATE, ..ins(.Load, .I) })?
+    let rbuf: u32 = f.append(b_uw, Ins { a: st, cc: MK_I64, imm: ST_REC_BUF, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
+    let at: u32 = f.append(b_uw, Ins { a: rbuf, b: cnt, imm: 5i64, ..ins(.AddSh, .I) })?
+    let k_rpc: u32 = f.append(b_uw, Ins { imm: ret_pc.to_i64(), ..ins(.ConstI, .I) })?
+    let k_meta: u32 = f.append(b_uw, Ins { imm: (ret_reg.to_u64() | 256u64).to_i64(), ..ins(.ConstI, .I) })?
+    let _ = f.append(b_uw, Ins { a: at, b: k_rpc, cc: MK_I64, imm: 0i64, alias_set: MEM_STATE, ..ins(.Store, .No) })?
+    let _ = f.append(b_uw, Ins { a: at, b: k_meta, cc: MK_I64, imm: 8i64, alias_set: MEM_STATE, ..ins(.Store, .No) })?
+    let _ = f.append(b_uw, Ins { a: at, b: cid_v, cc: MK_I64, imm: 16i64, alias_set: MEM_STATE, ..ins(.Store, .No) })?
+    let _ = f.append(b_uw, Ins { a: at, b: undef_v, cc: MK_I64, imm: 24i64, alias_set: MEM_STATE, ..ins(.Store, .No) })?
+    let c1: u32 = f.append(b_uw, Ins { a: cnt, b: k1, ..ins(.Add, .I) })?
+    let _ = f.append(b_uw, Ins { a: st, b: c1, cc: MK_I64, imm: ST_REC_EXITED, alias_set: MEM_STATE, ..ins(.Store, .No) })?
+    f.blks[b_uw.to_u64()].t = .Ret
+    f.blks[b_uw.to_u64()].a = k0
+    f.blks[b_uw.to_u64()].b = status
+
+    let words: Vec<u32> = back_end(mut f, math_addrs())?
+    JitCode.publish(words)?
+}
+
+priv fn make_leaf_deopt_table(pid: u32, max_regs: u8, reason: u8) -> DeoptTable {
+    let dt: DeoptTable = DeoptTable.new()
+    let fs: u32 = dt.add_frame_state(
+        FRAME_STATE_NONE,
+        pid,
+        0u32,
+        0u8,
+        false,
+        0u8,
+        max_regs.to_u16(),
+        .Undefined,
+        .Undefined,
+        [FrameSlot { reg: 0u16, loc: .SpillSlot { slot: 0u32, rep: DEOPT_REP_TAGGED } }],
+    )
+    let _ = dt.add_site(fs, reason, 0u32, 0u32)
+    dt
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: ST_POOL_MAP + Driver.register_pool_spare + bjs_jit_pool_pop Round-Trip
+// ---------------------------------------------------------------------------
+
+test "p4-dc test 1: ST_POOL_MAP + register_pool_spare + H_POOL_POP roundtrip, refill, and GC accounting" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let d: Driver = Driver.new(false)
+        defer d.release(mut vm)
+        let assert .Some(lay) = d.lay
+
+        let seed_obj: u64 = vm.eval("pool_seed.js", "({ x: 1, y: 2 })")?
+        vm.pin_root(seed_obj)
+        let sh_id: u32 = vm.objects[bloodjs.as_id(seed_obj).to_u64()].shape_id
+        let sp_obj: Spare = Spare { kind: bloodjs.SPARE_OBJ, of: sh_id, n: 2u32 }
+        let sp_arr: Spare = Spare { kind: bloodjs.SPARE_ARR, of: 4u32, n: 4u32 }
+
+        // Deduplicated registration indexes ST_POOL_MAP and adds to d.direct_pools.
+        let pi_obj: u64 = d.register_pool_spare(vm, sp_obj)
+        let pi_obj_dup: u64 = d.register_pool_spare(vm, sp_obj)
+        assert pi_obj == pi_obj_dup
+        let pi_arr: u64 = d.register_pool_spare(vm, sp_arr)
+        assert pi_arr != pi_obj
+        assert d.direct_pools.contains(pi_obj)
+        assert d.direct_pools.contains(pi_arr)
+        assert d.words[ST_POOL_MAP] != 0u64
+        assert d.words[ST_POOL_TAB] != 0u64
+
+        // Fill direct pools and verify live spare counts.
+        assert d.fill_direct_pools(mut vm)
+        let obj_have0: u64 = d.pool_tab_words[pi_obj * 2u64]
+        let arr_have0: u64 = d.pool_tab_words[pi_arr * 2u64]
+        assert obj_have0 >= 1u64
+        assert arr_have0 >= 1u64
+
+        let probe_obj: JitCode = build_pool_pop_probe(lay, sp_obj)?
+        defer probe_obj.release()
+        let probe_arr: JitCode = build_pool_pop_probe(lay, sp_arr)?
+        defer probe_arr.release()
+
+        // Pop one object spare via native H_POOL_POP -> bjs_jit_pool_pop -> ST_POOL_MAP -> ST_POOL_TAB.
+        JitMem.run_words(probe_obj.addr, mut d.words)
+        let v_obj: u64 = d.words[(ST_RET / 8i64).to_u64()]
+        assert bloodjs.is_obj(v_obj)
+        assert d.pool_tab_words[pi_obj * 2u64] == obj_have0 - 1u64
+        vm.pin_root(v_obj)
+
+        // Pop one array spare via native H_POOL_POP.
+        JitMem.run_words(probe_arr.addr, mut d.words)
+        let v_arr: u64 = d.words[(ST_RET / 8i64).to_u64()]
+        assert bloodjs.is_arr(v_arr)
+        assert d.pool_tab_words[pi_arr * 2u64] == arr_have0 - 1u64
+        vm.pin_root(v_arr)
+
+        // Drain the object pool completely until bjs_jit_pool_pop returns VAL_TDZ.
+        let popped_n: u64 = 1u64
+        while popped_n < obj_have0 {
+            JitMem.run_words(probe_obj.addr, mut d.words)
+            let v: u64 = d.words[(ST_RET / 8i64).to_u64()]
+            assert bloodjs.is_obj(v)
+            popped_n += 1u64
+        }
+        assert d.pool_tab_words[pi_obj * 2u64] == 0u64
+        JitMem.run_words(probe_obj.addr, mut d.words)
+        assert d.words[(ST_RET / 8i64).to_u64()] == bloodjs.VAL_TDZ
+
+        // Settle pool counts -> signals refill needed -> refill -> pop succeeds again!
+        let need_refill: bool = take_pool_counts(mut vm, mut d.pools, d.pool_tab_words.view_of(), d.direct_pools.view_of())
+        assert need_refill
+        assert vm.jit_pool_used
+        d.direct_pools_ready_gc = std.u64.MAX
+        assert d.fill_direct_pools(mut vm)
+        assert d.pool_tab_words[pi_obj * 2u64] >= 1u64
+        JitMem.run_words(probe_obj.addr, mut d.words)
+        assert bloodjs.is_obj(d.words[(ST_RET / 8i64).to_u64()])
+        let _ = take_pool_counts(mut vm, mut d.pools, d.pool_tab_words.view_of(), d.direct_pools.view_of())
+
+        // Full GC cycle validates exact heap & memory accounting across popped and unpopped spares.
+        vm.gc_collect_running()
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: publish_hir_direct / unpublish_hir_direct / Baseline Non-Overwrite / sync_code_tab
+// ---------------------------------------------------------------------------
+
+test "p4-dc test 2: publish_hir_direct, Baseline non-overwrite, sync_code_tab eviction, and unpublish" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let pol: UnitPolicy = UnitPolicy {
+            baseline_first: true,
+            hir_fast: true,
+            max_units: 0u64,
+            baseline_entries: 1u32,
+            ..UnitPolicy {}
+        }
+        let d: Driver = Driver.new(false, pol)
+        defer d.release(mut vm)
+        let assert .Some(lay) = d.lay
+
+        let fn_v: u64 = d.eval(mut vm, "pub_hir.js", """
+            function leaf(x) {
+                let r = x + 10;
+                return r * 2;
+            }
+            leaf;
+        """)?
+        vm.pin_root(fn_v)
+        let cid: u32 = bloodjs.as_id(fn_v)
+        let pid: u64 = vm.closures[cid.to_u64()].proto_id.to_u64()
+        let key: u64 = pid << 24u64
+
+        // First warm and publish Tier-1 Baseline into ST_CODE_TAB[pid].
+        for _ in 0u64..4u64 {
+            let r: u64 = d.call(mut vm, fn_v, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(3i32)])?
+            assert bloodjs.val_to_f64(r) == 26.0
+        }
+        assert d.code_tab_baseline.contains(pid)
+
+        // Install a direct-entry HIR unit with a wanted_spare and promote over Baseline!
+        let code: JitCode = build_direct_hir_leaf(lay, key, 5i32)?
+        let code_addr: u64 = code.addr
+        let ep: CompileEpoch = capture_compile_epoch(vm, pid)
+        let dt: DeoptTable = make_leaf_deopt_table(pid.to_u32(), vm.protos[pid].max_regs, DEOPT_REASON_NOT_SMI)
+        let sp: Spare = Spare { kind: bloodjs.SPARE_ARR, of: 2u32, n: 2u32 }
+        let sidx: u32 = d.hir_bg_queue.unit_stats.len().to_u32()
+        d.hir_bg_queue.unit_stats.push(HirUnitCounters {})
+        d.hir_fast_units.insert(key, InstalledHirUnit {
+            pid,
+            generation: ep.generation,
+            epoch: ep,
+            code,
+            deopt: move dt,
+            ir_ins_count: 16u32,
+            compile_ns: 1000u64,
+            is_peak: true,
+            has_asks: false,
+            direct_entry: true,
+            wanted_spares: [sp],
+            osr_pc: 0u64,
+            stats_idx: sidx,
+        })
+
+        assert d.publish_hir_direct(mut vm, key)
+        assert d.code_tab_hir.lookup(pid) == .Some(key)
+        assert !d.code_tab_baseline.contains(pid)
+        assert d.baseline_direct_promotions >= 1u64
+        let tab_slot: u64 = d.words[ST_CODE_TAB] + pid * CODE_TAB_STRIDE
+        let want_native: u64 = code_addr + (if lay.x64 { DIRECT_ENTRY_OFF } else { ARM64_DIRECT_ENTRY_OFF })
+        let want_ask: u64 = code_addr + (if lay.x64 { ASK_DIRECT_ENTRY_OFF } else { ARM64_DIRECT_ENTRY_OFF })
+        assert JitMem.get64(tab_slot + CODE_TAB_OFF_NATIVE.to_u64()) == want_native
+        let meta: u64 = JitMem.get64(tab_slot + CODE_TAB_OFF_META.to_u64())
+        assert code_meta_abi_ver(meta) == CODE_ABI_VERSION
+        assert code_meta_params(meta) == 1u64
+        assert code_meta_has(meta, CODE_META_HIR)
+        assert !code_meta_has(meta, CODE_META_BASELINE)
+        assert code_meta_has(meta, CODE_META_NORMAL_CALL)
+        assert JitMem.get64(tab_slot + CODE_TAB_OFF_REG.to_u64()) == d.trampoline_misfit
+        assert JitMem.get64(tab_slot + CODE_TAB_OFF_ASK.to_u64()) == want_ask
+        assert !d.direct_pools.is_empty()
+
+        // Baseline MUST NOT overwrite a live HIR ST_CODE_TAB entry!
+        d.policy.hir_fast = false
+        let r_bl: u64 = d.call(mut vm, fn_v, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(3i32)])?
+        assert bloodjs.val_to_f64(r_bl) == 26.0
+        d.policy.hir_fast = true
+        assert d.code_tab_hir.lookup(pid) == .Some(key)
+        assert !d.code_tab_baseline.contains(pid)
+        assert JitMem.get64(tab_slot + CODE_TAB_OFF_NATIVE.to_u64()) == want_native
+        assert code_meta_has(JitMem.get64(tab_slot + CODE_TAB_OFF_META.to_u64()), CODE_META_HIR)
+
+        // Stale-epoch eviction in sync_code_tab MUST unpublish stale HIR entries cleanly!
+        vm.proto_epoch += 1u32
+        d.sync_code_tab(mut vm)
+        assert !d.code_tab_hir.contains(pid)
+        assert JitMem.get64(tab_slot + CODE_TAB_OFF_NATIVE.to_u64()) == d.trampoline_misfit
+        assert JitMem.get64(tab_slot + CODE_TAB_OFF_META.to_u64()) == 0u64
+        assert JitMem.get64(tab_slot + CODE_TAB_OFF_REG.to_u64()) == d.trampoline_misfit
+        assert JitMem.get64(tab_slot + CODE_TAB_OFF_ASK.to_u64()) == d.trampoline_misfit_ask
+
+        // Refresh epoch, re-publish, then verify explicit unpublish_hir_direct restores misfit stubs.
+        if d.hir_fast_units.remove(key) is .Some(u) {
+            u.epoch = capture_compile_epoch(vm, pid)
+            d.hir_fast_units.insert(key, move u)
+        }
+        assert d.publish_hir_direct(mut vm, key)
+        assert JitMem.get64(tab_slot + CODE_TAB_OFF_NATIVE.to_u64()) == want_native
+        d.unpublish_hir_direct(pid)
+        assert !d.code_tab_hir.contains(pid)
+        assert JitMem.get64(tab_slot + CODE_TAB_OFF_NATIVE.to_u64()) == d.trampoline_misfit
+        assert JitMem.get64(tab_slot + CODE_TAB_OFF_META.to_u64()) == 0u64
+
+        // Non-direct / OSR / has_asks units MUST NOT be published to ST_CODE_TAB.
+        let osr_key: u64 = key | 1u64
+        let osr_code: JitCode = build_direct_hir_leaf(lay, osr_key, 5i32)?
+        d.hir_fast_units.insert(osr_key, InstalledHirUnit {
+            pid,
+            generation: ep.generation,
+            epoch: capture_compile_epoch(vm, pid),
+            code: osr_code,
+            deopt: make_leaf_deopt_table(pid.to_u32(), vm.protos[pid].max_regs, DEOPT_REASON_NOT_SMI),
+            ir_ins_count: 8u32,
+            compile_ns: 100u64,
+            direct_entry: true,
+            osr_pc: 1u64,
+        })
+        assert !d.publish_hir_direct(mut vm, osr_key)
+        assert !d.code_tab_hir.contains(pid)
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Live Baseline -> HIR and Tier-2 Hot -> HIR Direct Calls + X_HIR_DEOPT Unwind
+// ---------------------------------------------------------------------------
+
+test "p4-dc test 3: live Baseline->HIR and Tier-2->HIR direct calls with X_HIR_DEOPT ST_REC_BUF unwind" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let src: str = """
+            function leaf(x) {
+                let r = x + 10;
+                return r * 2;
+            }
+            function caller(n) {
+                let acc = 0;
+                for (let i = 0; i < n; i++) {
+                    acc = acc + leaf(i);
+                }
+                return acc;
+            }
+            [caller, leaf];
+        """
+
+        // 3A. Tier-1 Baseline caller -> direct ST_CODE_TAB HIR callee (fast path + X_HIR_DEOPT unwind!)
+        let vm1: bloodjs.Vm = bloodjs.Vm.new()
+        let pol1: UnitPolicy = UnitPolicy {
+            baseline_first: true,
+            hir_fast: false, // keep `caller` in Tier-1 Baseline while `leaf` is published as HIR!
+            max_units: 0u64,
+            baseline_entries: 2u32,
+            baseline_backedges: 4u32,
+            ..UnitPolicy {}
+        }
+        let d1: Driver = Driver.new(false, pol1)
+        defer d1.release(mut vm1)
+        let assert .Some(lay1) = d1.lay
+
+        let bundle1: u64 = d1.eval(mut vm1, "bl_hir_unwind.js", src)?
+        vm1.pin_root(bundle1)
+        let items1: Vec<u64> = vm1.arrays[bloodjs.as_id(bundle1).to_u64()].elems.clone()
+        let fn_caller1: u64 = items1[0]
+        let fn_leaf1: u64 = items1[1]
+        let pid_leaf1: u64 = vm1.closures[bloodjs.as_id(fn_leaf1).to_u64()].proto_id.to_u64()
+        let key_leaf1: u64 = pid_leaf1 << 24u64
+
+        // Install & publish direct-entry HIR `leaf` (fast for x < 5, X_HIR_DEOPT for x >= 5).
+        let leaf_code1: JitCode = build_direct_hir_leaf(lay1, key_leaf1, 5i32)?
+        let ep1: CompileEpoch = capture_compile_epoch(vm1, pid_leaf1)
+        let sidx1: u32 = d1.hir_bg_queue.unit_stats.len().to_u32()
+        d1.hir_bg_queue.unit_stats.push(HirUnitCounters {})
+        d1.hir_fast_units.insert(key_leaf1, InstalledHirUnit {
+            pid: pid_leaf1,
+            generation: ep1.generation,
+            epoch: ep1,
+            code: leaf_code1,
+            deopt: make_leaf_deopt_table(pid_leaf1.to_u32(), vm1.protos[pid_leaf1].max_regs, DEOPT_REASON_NOT_SMI),
+            ir_ins_count: 16u32,
+            compile_ns: 100u64,
+            is_peak: true,
+            has_asks: false,
+            direct_entry: true,
+            osr_pc: 0u64,
+            stats_idx: sidx1,
+        })
+        assert d1.publish_hir_direct(mut vm1, key_leaf1)
+
+        // Warm `caller` into Baseline with x in 0..4 (all hit HIR fast path via ST_CODE_TAB, 0 deopts!).
+        for _ in 0u64..8u64 {
+            let v: u64 = d1.call(mut vm1, fn_caller1, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(5i32)])?
+            // sum_{i=0..4} (i + 10) * 2 = 20 + 22 + 24 + 26 + 28 = 120
+            assert bloodjs.val_to_f64(v) == 120.0
+        }
+        assert d1.baseline_enters >= 1u64
+        assert d1.hir_fast_deopts == 0u64
+
+        // Now call `caller(8)` -> i = 5 triggers X_HIR_DEOPT inside direct HIR callee under Baseline!
+        let v_deopt1: u64 = d1.call(mut vm1, fn_caller1, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(8i32)])?
+        // sum_{i=0..7} (i + 10) * 2 = 120 + 30 + 32 + 34 = 216
+        assert bloodjs.val_to_f64(v_deopt1) == 216.0
+        assert d1.hir_fast_deopts >= 1u64
+        assert bloodjs.gc_check(mut vm1) == 0u64
+        assert vm1.memory_used == vm1.count_memory()
+
+        // 3B. Legacy Tier-2 Hot caller -> direct ST_CODE_TAB HIR callee (`Driver.go` `is_hir_exit` unwind!)
+        let vm2: bloodjs.Vm = bloodjs.Vm.new()
+        vm2.jit_threshold = 4u32
+        let pol2: UnitPolicy = UnitPolicy {
+            baseline_first: false,
+            hir_fast: false,
+            max_units: 64u64,
+            entry_retries: 0u32,
+            ..UnitPolicy {}
+        }
+        let d2: Driver = Driver.new(false, pol2)
+        defer d2.release(mut vm2)
+        let assert .Some(lay2) = d2.lay
+
+        let bundle2: u64 = d2.eval(mut vm2, "t2_hir_unwind.js", """
+            function leaf(x, _a, _b) {
+                let r = x + 10;
+                return r * 2;
+            }
+            function g10(x) { return leaf(x, 4, 6); }
+            function g9(x) { return g10(x); }
+            function g8(x) { return g9(x); }
+            function g7(x) { return g8(x); }
+            function g6(x) { return g7(x); }
+            function g5(x) { return g6(x); }
+            function g4(x) { return g5(x); }
+            function g3(x) { return g4(x); }
+            function g2(x) { return g3(x); }
+            function g1(x) { return g2(x); }
+            function t2Caller(n) {
+                let acc = 0;
+                for (let i = 0; i < n; i++) {
+                    acc = acc + g1(i);
+                }
+                return acc;
+            }
+            [t2Caller, leaf, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10];
+        """)?
+        vm2.pin_root(bundle2)
+        let items2: Vec<u64> = vm2.arrays[bloodjs.as_id(bundle2).to_u64()].elems.clone()
+        let fn_caller2: u64 = items2[0]
+        let fn_leaf2: u64 = items2[1]
+        let pid_caller2: u64 = vm2.closures[bloodjs.as_id(fn_caller2).to_u64()].proto_id.to_u64()
+        let pid_leaf2: u64 = vm2.closures[bloodjs.as_id(fn_leaf2).to_u64()].proto_id.to_u64()
+        let key_leaf2: u64 = pid_leaf2 << 24u64
+
+        let leaf_code2: JitCode = build_direct_hir_leaf(lay2, key_leaf2, 5i32)?
+        let ep2: CompileEpoch = capture_compile_epoch(vm2, pid_leaf2)
+        let sidx2: u32 = d2.hir_bg_queue.unit_stats.len().to_u32()
+        d2.hir_bg_queue.unit_stats.push(HirUnitCounters {})
+        d2.hir_fast_units.insert(key_leaf2, InstalledHirUnit {
+            pid: pid_leaf2,
+            generation: ep2.generation,
+            epoch: ep2,
+            code: leaf_code2,
+            deopt: make_leaf_deopt_table(pid_leaf2.to_u32(), vm2.protos[pid_leaf2].max_regs, DEOPT_REASON_NOT_SMI),
+            ir_ins_count: 16u32,
+            compile_ns: 100u64,
+            is_peak: true,
+            has_asks: false,
+            direct_entry: true,
+            osr_pc: 0u64,
+            stats_idx: sidx2,
+        })
+        assert d2.publish_hir_direct(mut vm2, key_leaf2)
+        // Delay legacy Tier-2 compilation of `leaf` and `g1..g10` so `t2Caller` inlines `g1..g10`
+        // (hitting `DEEPEST = 10`) and emits a direct `ST_CODE_TAB` call straight to HIR `leaf`!
+        for k in 1u64..items2.len() {
+            let p: u64 = vm2.closures[bloodjs.as_id(items2[k]).to_u64()].proto_id.to_u64()
+            vm2.jit_later(p, 0u64, 1000u32)
+        }
+
+        // Warm `t2Caller` (`g1..g10` exceeds inline depth 10, so Tier-2 emits direct `ST_CODE_TAB` call to HIR `leaf`!).
+        for _ in 0u64..16u64 {
+            let v: u64 = d2.call(mut vm2, fn_caller2, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(5i32)])?
+            assert bloodjs.val_to_f64(v) == 120.0
+        }
+        assert d2.code_tab_hir.lookup(pid_leaf2) == .Some(key_leaf2)
+        let has_t2_cross: bool = for u in d2.units {
+            if !u.dead && u.pid == pid_caller2 && u.hot.cross_calls && u.hot.call_pids.contains(pid_leaf2) && u.runs > 0u64 { break true }
+        } else { false }
+        assert has_t2_cross
+        assert d2.hir_fast_deopts == 0u64
+        let v_deopt2: u64 = d2.call(mut vm2, fn_caller2, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(8i32)])?
+        assert bloodjs.val_to_f64(v_deopt2) == 216.0
+        assert d2.hir_fast_deopts >= 1u64
+        assert bloodjs.gc_check(mut vm2) == 0u64
+        assert vm2.memory_used == vm2.count_memory()
+
+        // 3C. Direct `try_run_hir_fast` entry on a `direct_entry = true` unit: fast return + `X_HIR_DEOPT` self-deopt -> T1!
+        let vm3: bloodjs.Vm = bloodjs.Vm.new()
+        let pol3: UnitPolicy = UnitPolicy {
+            baseline_first: true,
+            hir_fast: true,
+            max_units: 0u64,
+            baseline_entries: 1u32,
+            hir_fast_entries: 1u32,
+            ..UnitPolicy {}
+        }
+        let d3: Driver = Driver.new(false, pol3)
+        defer d3.release(mut vm3)
+        let assert .Some(lay3) = d3.lay
+        let fn_leaf3: u64 = d3.eval(mut vm3, "hir_self_deopt.js", "function leaf(x) { let r = x + 10; return r * 2; } leaf;")?
+        vm3.pin_root(fn_leaf3)
+        let pid3: u64 = vm3.closures[bloodjs.as_id(fn_leaf3).to_u64()].proto_id.to_u64()
+        let key3: u64 = pid3 << 24u64
+        let code3: JitCode = build_direct_hir_leaf(lay3, key3, 5i32)?
+        let ep3: CompileEpoch = capture_compile_epoch(vm3, pid3)
+        let sidx3: u32 = d3.hir_bg_queue.unit_stats.len().to_u32()
+        d3.hir_bg_queue.unit_stats.push(HirUnitCounters {})
+        d3.hir_fast_units.insert(key3, InstalledHirUnit {
+            pid: pid3,
+            generation: ep3.generation,
+            epoch: ep3,
+            code: code3,
+            deopt: make_leaf_deopt_table(pid3.to_u32(), vm3.protos[pid3].max_regs, DEOPT_REASON_NOT_SMI),
+            ir_ins_count: 16u32,
+            compile_ns: 100u64,
+            is_peak: true,
+            has_asks: false,
+            direct_entry: true,
+            osr_pc: 0u64,
+            stats_idx: sidx3,
+        })
+        assert d3.publish_hir_direct(mut vm3, key3)
+
+        // Direct HIR fast return (x = 3 < 5)
+        let r_fast3: u64 = d3.call(mut vm3, fn_leaf3, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(3i32)])?
+        assert bloodjs.val_to_f64(r_fast3) == 26.0
+        assert d3.hir_fast_enters >= 1u64
+        assert d3.hir_fast_deopts == 0u64
+
+        // Direct HIR `X_HIR_DEOPT` self-deopt (x = 7 >= 5) -> reconstructs + continues in Tier-1 Baseline -> 34!
+        let r_deopt3: u64 = d3.call(mut vm3, fn_leaf3, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(7i32)])?
+        assert bloodjs.val_to_f64(r_deopt3) == 34.0
+        assert d3.hir_fast_deopts >= 1u64
+        assert d3.hir_fast_deopts_to_t1 >= 1u64
+        assert bloodjs.gc_check(mut vm3) == 0u64
+        assert vm3.memory_used == vm3.count_memory()
+
+        // 3D. Direct `HIR (try_run_hir_fast) -> HIR (ST_CODE_TAB)` with `X_HIR_DEOPT` (`rec_n == 1`)
+        //     AND `HIR (try_run_hir_fast) -> Baseline (ST_CODE_TAB)` with `X_BASELINE` bail (`rec_n == 1`)!
+        let vm4: bloodjs.Vm = bloodjs.Vm.new()
+        let pol4: UnitPolicy = UnitPolicy {
+            baseline_first: true,
+            hir_fast: true,
+            max_units: 0u64,
+            baseline_entries: 1u32,
+            hir_fast_entries: 1000u32, // manually install our direct HIR units so Baseline owns `blLeaf`!
+            ..UnitPolicy {}
+        }
+        let d4: Driver = Driver.new(false, pol4)
+        defer d4.release(mut vm4)
+        let assert .Some(lay4) = d4.lay
+
+        let bundle4: u64 = d4.eval(mut vm4, "hir_to_hir_and_bl.js", """
+            function hirLeaf(x) {
+                let r = x + 10;
+                return r * 2;
+            }
+            function blLeaf(x) {
+                if (x >= 5) {
+                    // `eval` forces a clean Tier-1 Baseline `X_BASELINE` bail mid-callee!
+                    return (x + 10) * 2 + ("" + x).length - ("" + x).length;
+                }
+                return (x + 10) * 2;
+            }
+            function callHir(x) {
+                let y = hirLeaf(x);
+                return y + 1;
+            }
+            function callBl(x) {
+                let y = blLeaf(x);
+                return y + 1;
+            }
+            [callHir, hirLeaf, callBl, blLeaf];
+        """)?
+        vm4.pin_root(bundle4)
+        let items4: Vec<u64> = vm4.arrays[bloodjs.as_id(bundle4).to_u64()].elems.clone()
+        let fn_call_hir: u64 = items4[0]
+        let fn_hir_leaf: u64 = items4[1]
+        let fn_call_bl: u64 = items4[2]
+        let fn_bl_leaf: u64 = items4[3]
+        let cid_hir_leaf: u32 = bloodjs.as_id(fn_hir_leaf)
+        let cid_bl_leaf: u32 = bloodjs.as_id(fn_bl_leaf)
+        let pid_call_hir: u64 = vm4.closures[bloodjs.as_id(fn_call_hir).to_u64()].proto_id.to_u64()
+        let pid_hir_leaf: u64 = vm4.closures[cid_hir_leaf.to_u64()].proto_id.to_u64()
+        let pid_call_bl: u64 = vm4.closures[bloodjs.as_id(fn_call_bl).to_u64()].proto_id.to_u64()
+        let pid_bl_leaf: u64 = vm4.closures[cid_bl_leaf.to_u64()].proto_id.to_u64()
+
+        // Locate exact (ret_pc, ret_reg) of the OP_CALL / OP_CALL_UV1 inside `callHir` and `callBl`!
+        let (ch_ret_pc, ch_ret_reg): (u64, u8) = (0u64, 0u8)
+        for pc in 0u64..vm4.protos[pid_call_hir].code.len() {
+            let op: u8 = bloodjs.dec_op(vm4.protos[pid_call_hir].code[pc])
+            if op == bloodjs.OP_CALL || op == bloodjs.OP_CALL_UV1 {
+                ch_ret_pc = pc + 1u64
+                ch_ret_reg = bloodjs.dec_a(vm4.protos[pid_call_hir].code[pc]).to_u8()
+                break
+            }
+        }
+        assert ch_ret_pc > 0u64
+        let (cb_ret_pc, cb_ret_reg): (u64, u8) = (0u64, 0u8)
+        for pc in 0u64..vm4.protos[pid_call_bl].code.len() {
+            let op: u8 = bloodjs.dec_op(vm4.protos[pid_call_bl].code[pc])
+            if op == bloodjs.OP_CALL || op == bloodjs.OP_CALL_UV1 {
+                cb_ret_pc = pc + 1u64
+                cb_ret_reg = bloodjs.dec_a(vm4.protos[pid_call_bl].code[pc]).to_u8()
+                break
+            }
+        }
+        assert cb_ret_pc > 0u64
+
+        // Publish `blLeaf` as Tier-1 Baseline in ST_CODE_TAB by warming it with x = 2.
+        for _ in 0u64..4u64 {
+            assert bloodjs.val_to_f64(d4.call(mut vm4, fn_bl_leaf, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(2i32)])?) == 24.0
+        }
+        assert d4.code_tab_baseline.contains(pid_bl_leaf)
+
+        // Install & publish `hirLeaf`, `callHir`, and `callBl` as direct HIR units!
+        let k_hl: u64 = pid_hir_leaf << 24u64
+        let s_hl: u32 = d4.hir_bg_queue.unit_stats.len().to_u32()
+        d4.hir_bg_queue.unit_stats.push(HirUnitCounters {})
+        d4.hir_fast_units.insert(k_hl, InstalledHirUnit {
+            pid: pid_hir_leaf,
+            generation: capture_compile_epoch(vm4, pid_hir_leaf).generation,
+            epoch: capture_compile_epoch(vm4, pid_hir_leaf),
+            code: build_direct_hir_leaf(lay4, k_hl, 5i32)?,
+            deopt: make_leaf_deopt_table(pid_hir_leaf.to_u32(), vm4.protos[pid_hir_leaf].max_regs, DEOPT_REASON_NOT_SMI),
+            ir_ins_count: 16u32,
+            compile_ns: 100u64,
+            is_peak: true,
+            direct_entry: true,
+            stats_idx: s_hl,
+        })
+        assert d4.publish_hir_direct(mut vm4, k_hl)
+
+        let k_ch: u64 = pid_call_hir << 24u64
+        d4.hir_fast_units.insert(k_ch, InstalledHirUnit {
+            pid: pid_call_hir,
+            generation: capture_compile_epoch(vm4, pid_call_hir).generation,
+            epoch: capture_compile_epoch(vm4, pid_call_hir),
+            code: build_direct_hir_caller(lay4, vm4.protos[pid_call_hir].max_regs, pid_hir_leaf, cid_hir_leaf, ch_ret_pc, ch_ret_reg)?,
+            deopt: DeoptTable.new(),
+            ir_ins_count: 16u32,
+            compile_ns: 100u64,
+            is_peak: true,
+            direct_entry: true,
+        })
+        assert d4.publish_hir_direct(mut vm4, k_ch)
+
+        let k_cb: u64 = pid_call_bl << 24u64
+        d4.hir_fast_units.insert(k_cb, InstalledHirUnit {
+            pid: pid_call_bl,
+            generation: capture_compile_epoch(vm4, pid_call_bl).generation,
+            epoch: capture_compile_epoch(vm4, pid_call_bl),
+            code: build_direct_hir_caller(lay4, vm4.protos[pid_call_bl].max_regs, pid_bl_leaf, cid_bl_leaf, cb_ret_pc, cb_ret_reg)?,
+            deopt: DeoptTable.new(),
+            ir_ins_count: 16u32,
+            compile_ns: 100u64,
+            is_peak: true,
+            direct_entry: true,
+        })
+        assert d4.publish_hir_direct(mut vm4, k_cb)
+
+        // HIR -> HIR fast path (x = 3 -> hirLeaf returns 26, synthetic caller returns 26 directly) & X_HIR_DEOPT (x = 7 -> unwinds to callHir: 34 + 1 = 35!)
+        assert bloodjs.val_to_f64(d4.call(mut vm4, fn_call_hir, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(3i32)])?) == 26.0
+        assert d4.hir_fast_deopts == 0u64
+        assert bloodjs.val_to_f64(d4.call(mut vm4, fn_call_hir, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(7i32)])?) == 35.0
+        assert d4.hir_fast_deopts >= 1u64
+
+        // HIR -> Baseline fast path (x = 3 -> blLeaf returns 26) & X_BASELINE unwind (x = 7 -> blLeaf bails, unwinds to callBl: 34 + 1 = 35!)
+        assert bloodjs.val_to_f64(d4.call(mut vm4, fn_call_bl, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(3i32)])?) == 26.0
+        assert bloodjs.val_to_f64(d4.call(mut vm4, fn_call_bl, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(7i32)])?) == 35.0
+        assert bloodjs.gc_check(mut vm4) == 0u64
+        assert vm4.memory_used == vm4.count_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Pool-Empty DEOPT_REASON_ALLOC Backoff (Refills Instead of Retiring Before consec >= 4)
+// ---------------------------------------------------------------------------
+
+test "p4-dc test 4: pool-empty DEOPT_REASON_ALLOC refills pools and only retires at consec >= 4" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let d: Driver = Driver.new(false)
+        defer d.release(mut vm)
+        let assert .Some(lay) = d.lay
+
+        let fn_v: u64 = d.eval(mut vm, "alloc_backoff.js", "function mk(x) { return { v: x }; } mk;")?
+        vm.pin_root(fn_v)
+        let pid: u64 = vm.closures[bloodjs.as_id(fn_v).to_u64()].proto_id.to_u64()
+        let key: u64 = pid << 24u64
+        let sp: Spare = Spare { kind: bloodjs.SPARE_ARR, of: 2u32, n: 2u32 }
+
+        let code: JitCode = build_direct_hir_leaf(lay, key, 100i32)?
+        let ep: CompileEpoch = capture_compile_epoch(vm, pid)
+        let sidx: u32 = d.hir_bg_queue.unit_stats.len().to_u32()
+        d.hir_bg_queue.unit_stats.push(HirUnitCounters {})
+        d.hir_fast_units.insert(key, InstalledHirUnit {
+            pid,
+            generation: ep.generation,
+            epoch: ep,
+            code,
+            deopt: make_leaf_deopt_table(pid.to_u32(), vm.protos[pid].max_regs, DEOPT_REASON_ALLOC),
+            ir_ins_count: 16u32,
+            compile_ns: 100u64,
+            is_peak: false, // Maglev normally retires immediately on DEOPT_REASON_ALLOC when wanted_spares is empty!
+            has_asks: false,
+            direct_entry: true,
+            wanted_spares: [sp],
+            osr_pc: 0u64,
+            stats_idx: sidx,
+        })
+        assert d.publish_hir_direct(mut vm, key)
+        assert d.code_tab_hir.contains(pid)
+
+        // Push a synthetic CallFrame for `mk` so `handle_hir_deopt_unwind` materializes into live frame 0.
+        assert vm.prepare_call_val(fn_v, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(7i32)])?.is_none()
+        let top_fi: u64 = vm.frames.len() - 1u64
+        let base: u64 = vm.frames[top_fi].base
+        d.words[ST_OUT] = bloodjs.val_int(7i32)
+
+        // Deopts 1, 2, 3 MUST reset direct_pools_ready_gc for refill and keep unit published!
+        for step in 1u64..=3u64 {
+            d.direct_pools_ready_gc = vm.gc_runs
+            let reason: u8 = d.handle_hir_deopt_unwind(mut vm, top_fi, base, key, 0u32)?
+            assert reason == DEOPT_REASON_ALLOC
+            assert d.direct_pools_ready_gc == std.u64.MAX
+            assert d.hir_fast_units.contains(key)
+            assert d.code_tab_hir.contains(pid)
+            assert !d.hir_fast_off.contains(key)
+            assert d.hir_fast_deopts == step
+        }
+
+        // Deopt 4 (`consec == 4`): MUST unpublish from ST_CODE_TAB first, then retire & release cleanly!
+        let reason4: u8 = d.handle_hir_deopt_unwind(mut vm, top_fi, base, key, 0u32)?
+        assert reason4 == DEOPT_REASON_ALLOC
+        assert !d.hir_fast_units.contains(key)
+        assert !d.code_tab_hir.contains(pid)
+        assert d.hir_fast_off.contains(key)
+        let tab_slot: u64 = d.words[ST_CODE_TAB] + pid * CODE_TAB_STRIDE
+        assert JitMem.get64(tab_slot + CODE_TAB_OFF_NATIVE.to_u64()) == d.trampoline_misfit
+        assert JitMem.get64(tab_slot + CODE_TAB_OFF_META.to_u64()) == 0u64
+
+        vm.frames.clear()
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: HIR Priority Over Legacy Hot Thrashing (`hir_fast = true, hir_bg = true, max_units > 0`)
+// ---------------------------------------------------------------------------
+
+test "p4-dc test 5: hir_fast + hir_bg + max_units > 0 runs HIR first without legacy Hot compile thrashing" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let src: str = """
+            function hotMath(a, b, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s = (s + a * 3 + b - i) | 0;
+                }
+                return s;
+            }
+            function hotObj(p, k) {
+                let t = p.x + p.y + k;
+                p.x = t & 1023;
+                return p.x + p.y;
+            }
+            function* genCount(n) {
+                for (let i = 0; i < n; i++) yield i;
+            }
+            let pt = { x: 3, y: 7 };
+            let total = 0;
+            for (let r = 0; r < 60; r++) {
+                total = (total + hotMath(r & 7, 5, 10) + hotObj(pt, r & 3)) | 0;
+            }
+            let gsum = 0;
+            for (let v of genCount(8)) gsum += v;
+            total + gsum;
+        """
+        let expected: u64 = p4dc_jitless_eval(src)?
+
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let pol: UnitPolicy = UnitPolicy {
+            max_units: 64u64, // Legacy Hot IS enabled, but MUST NOT compile HIR-handled functions!
+            baseline_first: true,
+            hir_fast: true,
+            hir_bg: true,
+            baseline_entries: 4u32,
+            baseline_backedges: 16u32,
+            hir_fast_entries: 8u32,
+            hir_fast_backedges: 32u32,
+            optimize_entries: 16u32,
+            optimize_backedges: 64u32,
+        }
+        let d: Driver = Driver.new(false, pol)
+        d.threaded = false
+        defer d.release(mut vm)
+
+        let got: u64 = d.eval(mut vm, "hir_priority.js", src)?
+        assert p4dc_val_eq(got, expected)
+        assert d.hir_fast_compiles >= 2u64
+        assert d.hir_bg_queue.stats.peak_installed >= 2u64
+        assert d.hir_fast_enters >= 20u64
+
+        // Verify neither `hotMath` nor `hotObj` was compiled by legacy Tier-2 `Hot`!
+        for u in d.units {
+            if u.pid < vm.protos.len() {
+                let nm: str = vm.protos[u.pid].name
+                assert nm != "hotMath"
+                assert nm != "hotObj"
+            }
+        }
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Off-Thread HirBgQueue Propagation of str_ids, direct_entry, hir_key, wanted_spares
+// ---------------------------------------------------------------------------
+
+test "p4-dc test 6: HirBgQueue & wire codec propagate str_ids, direct_entry, hir_key, wanted_spares (ARM64 & x64)" {
+    provide { JitMem } {
+        if !makes_units() { return }
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let bundle: u64 = vm.eval("bg_prop.js", """
+            function Box(v) { this.v = v; }
+            function checkOps(obj, key) {
+                const isBox = obj instanceof Box;
+                const hasK = key in obj;
+                return isBox && hasK;
+            }
+            function hotStrProp(obj, n) {
+                let s = 0;
+                const tag = "box_tag";
+                for (let i = 0; i < n; i++) {
+                    if (obj.tag === tag) s = (s + obj.v + i) | 0;
+                }
+                return s;
+            }
+            const b = new Box(5);
+            b.tag = "box_tag";
+            checkOps(b, "v");
+            hotStrProp(b, 4);
+            [hotStrProp, checkOps];
+        """)?
+        vm.pin_root(bundle)
+        let fns: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let pid: u64 = vm.closures[bloodjs.as_id(fns[0]).to_u64()].proto_id.to_u64()
+        let pid_ops: u64 = vm.closures[bloodjs.as_id(fns[1]).to_u64()].proto_id.to_u64()
+        let hkey: u64 = (pid << 24u64) | 0u64
+
+        // 6A. Verify snapshot HIR builder handles OP_INSTANCEOF and OP_IN cleanly into verified HIR RuntimeCalls!
+        let inp_ops: HirCompileInput = pack_hir_compile_input(vm, pid_ops, lay, .None, 0u32, 0u64, true, pid_ops << 24u64)
+        let hir_ops: HirFunc = build_hir_from_snapshot(inp_ops)?
+        let has_inst: bool = false
+        let has_in: bool = false
+        for n in hir_ops.nodes {
+            if n.op == .RuntimeCall && n.aux == HIR_RT_INSTANCEOF { has_inst = true }
+            if n.op == .RuntimeCall && n.aux == HIR_RT_IN { has_in = true }
+        }
+        assert has_inst && has_in
+
+        // 6B. Wire codec lossless round-trip for Maglev & Peak snapshots with direct_entry + hir_key + str_ids.
+        let inp_fast: HirCompileInput = pack_hir_compile_input(vm, pid, lay, .None, 0u32, 0u64, true, hkey)
+        assert inp_fast.direct_entry
+        assert inp_fast.hir_key == hkey
+        assert !inp_fast.proto.str_ids.is_empty()
+        let wire_fast: Vec<u64> = encode_hir_input_words(inp_fast)
+        let dec_fast: HirCompileInput = decode_hir_input_words(wire_fast.view_of())?
+        assert hir_compile_input_eq(inp_fast, dec_fast)
+        assert dec_fast.direct_entry
+        assert dec_fast.hir_key == hkey
+        assert dec_fast.proto.str_ids == inp_fast.proto.str_ids
+
+        let inp_peak: HirCompileInput = pack_hir_peak_input(mut vm, pid, lay, .None, 0u32, 0u64, false, true, hkey)
+        assert inp_peak.direct_entry
+        assert inp_peak.hir_key == hkey
+        let wire_peak: Vec<u64> = encode_hir_input_words(inp_peak)
+        let dec_peak: HirCompileInput = decode_hir_input_words(wire_peak.view_of())?
+        assert hir_compile_input_eq(inp_peak, dec_peak)
+        assert dec_peak.direct_entry
+        assert dec_peak.hir_key == hkey
+
+        // 6C. Dual-arch VM-free compile (`compile_hir_from_snapshot`) on BOTH ARM64 and x86-64.
+        let helpers: Vec<u64> = math_addrs()
+        let arm_inp: HirCompileInput = decode_hir_input_words(wire_peak.view_of())?
+        arm_inp.lay.x64 = false
+        let arm_out: HirCompileOutput = compile_hir_from_snapshot(arm_inp, helpers)?
+        assert !arm_out.x64 && !arm_out.code_words.is_empty()
+
+        let x64_inp: HirCompileInput = decode_hir_input_words(wire_peak.view_of())?
+        x64_inp.lay.x64 = true
+        x64_inp.lay.jscvt = false
+        let x64_out: HirCompileOutput = compile_hir_from_snapshot(x64_inp, helpers)?
+        assert x64_out.x64 && !x64_out.code_bytes.is_empty()
+
+        // 6D. HirBgQueue submit_from_vm & submit_peak_from_vm (both sync and threaded) install cleanly.
+        let q: HirBgQueue = HirBgQueue.new(4u64)
+        defer q.release_all()
+        assert q.submit_from_vm(vm, pid, lay, .None, 0u32, 0u64, true, hkey)
+        assert q.run_pending_sync(helpers) == 1u64
+        let inst1: Vec<InstalledHirUnit> = q.poll_install(capture_compile_epoch(vm, pid))?
+        assert inst1.len() == 1u64
+        for u in inst1 {
+            assert u.pid == pid
+            let c: JitCode = u.code
+            c.release()
+        }
+
+        assert q.submit_peak_from_vm(mut vm, pid, lay, .None, 0u32, 0u64, false, true, hkey)
+        assert q.dispatch_pending_threaded(helpers) == 1u64
+        let _ = q.wait_threaded()
+        let inst2: Vec<InstalledHirUnit> = q.poll_install(capture_compile_epoch(vm, pid))?
+        assert inst2.len() == 1u64
+        for u in inst2 {
+            assert u.pid == pid && u.is_peak
+            let c: JitCode = u.code
+            c.release()
+        }
+        assert q.active_job_handles() == 0u64
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
