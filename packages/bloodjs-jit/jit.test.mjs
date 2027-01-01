@@ -190,6 +190,18 @@ await test("api: a 200 KB source compiles", async () => {
   assert.deepEqual([r.value, r.usedJit], [2, true]);
 });
 
+await test("api: large UTF-8 programs keep their evaluation limits and kernel arguments", async () => {
+  const pad = `/* ${"界".repeat(50000)} */ `;
+  assert.equal((await evalNative(pad + "'café'")).value, "café");
+  assert.match((await evalNative(pad + "while (true) {}", { maxSteps: 1234 })).error, /StepBudgetExceeded \{ limit: 1234 \}/);
+  const r = await runKernel(pad + kernel("ctx.hud.score = ctx.transforms.length + ctx.tick + ctx.dt;"), { entities: 2, frames: 3, dt: 0.5 });
+  assert.equal(r.score, 27.5); // 24 transform slots + tick 3 + dt
+});
+
+await test("api: a source with an embedded NUL reaches the evaluator intact", async () => {
+  assert.equal((await evalNative("'a\0b'.length")).value, 3);
+});
+
 await test("api: runaway recursion ends with an error instead of a crash", async () => {
   for (const src of ["function f(n) { return 1 + f(n + 1); }", "function f(n) { return f(n) + f(n); }", "function f(n) { return f(n + 0.5); }"]) assert.equal((await compileAndRunFn(src, "f", 1)).ok, false, src);
 });

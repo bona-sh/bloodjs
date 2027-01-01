@@ -1,6 +1,7 @@
 // BloodJS ARM64 + NEON JIT — native bindings for Bun (`bun:ffi` in-process) and Node (native CLI).
 // Zero native compilation on install; prebuilt platform packages installed via optionalDependencies.
 
+import { Buffer } from "node:buffer";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -128,6 +129,14 @@ function toCount(name, value, max) {
 // Node stops a program whose output is longer than `maxBuffer`, 1 MB by default.
 const CLI_OPTIONS = { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 };
 
+function execSource(bin, args, code, flags = []) {
+  // Linux with 4 KiB pages limits a single argument to 128 KiB including NUL.
+  if (Buffer.byteLength(code) >= 128 * 1024 || code.includes("\0")) {
+    return execFileSync(bin, [...args, "--stdin", ...flags], { ...CLI_OPTIONS, input: code });
+  }
+  return execFileSync(bin, [...args, "-e", code, ...flags], CLI_OPTIONS);
+}
+
 function numberArg(n) {
   return Object.is(n, -0) ? "-0" : String(n);
 }
@@ -174,7 +183,7 @@ export async function compileAndRunFn(code, fnName, arg0) {
     return { ok: false, error: `bloodjs-jit is not available on ${process.platform}-${process.arch}` };
   }
   try {
-    const out = execFileSync(native.binPath, ["--eval-fn", fnName, numberArg(arg), "-e", code], CLI_OPTIONS);
+    const out = execSource(native.binPath, ["--eval-fn", fnName, numberArg(arg)], code);
     return decodeResult(out.trim(), "native-cli");
   } catch (err) {
     return { ok: false, error: String(err.stderr || err.message || err).trim() };
@@ -221,7 +230,7 @@ export async function runKernel(code, options = {}) {
     return { ok: false, error: `bloodjs-jit is not available on ${process.platform}-${process.arch}` };
   }
   try {
-    const out = execFileSync(native.binPath, ["--kernel", String(entities), String(frames), "-e", code, "--dt", numberArg(dt)], CLI_OPTIONS).trim();
+    const out = execSource(native.binPath, ["--kernel", String(entities), String(frames)], code, ["--dt", numberArg(dt)]).trim();
     return decodeResult(out, "native-cli", "score");
   } catch (err) {
     return { ok: false, error: String(err.stderr || err.message || err).trim() };
@@ -258,7 +267,7 @@ export async function evalNative(code, options = {}) {
     return { ok: false, error: `bloodjs-jit is not available on ${process.platform}-${process.arch}` };
   }
   try {
-    const out = execFileSync(native.binPath, ["-e", code, "--max-steps", String(maxSteps), "--max-mem-kb", String(maxMemKb)], CLI_OPTIONS).trim();
+    const out = execSource(native.binPath, [], code, ["--max-steps", String(maxSteps), "--max-mem-kb", String(maxMemKb)]).trim();
     return { ok: true, value: out === "" ? undefined : JSON.parse(out), backend: "native-cli" };
   } catch (err) {
     return { ok: false, error: String(err.stderr || err.message || err).trim() };
