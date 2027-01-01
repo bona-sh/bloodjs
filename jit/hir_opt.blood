@@ -20,7 +20,7 @@ pub fn should_admit_peak_hir(proto: bloodjs.RuntimeProto) -> bool {
     let clen: u64 = proto.code.len()
     if clen == 0u64 || clen > PEAK_MAX_OPS || proto.later != 0u32 { return false }
     if proto.is_async || proto.gen != bloodjs.GEN_NONE || proto.has_rest || !proto.captured_params.is_empty() { return false }
-    if proto.max_regs > PEAK_MAX_REGS { return false }
+    if proto.max_regs > PEAK_MAX_REGS || (proto_has_check_new(proto) && !is_plain_ctor_proto(proto)) { return false }
     true
 }
 
@@ -1224,6 +1224,738 @@ pub fn optimize_hir_peak_snap(
 }
 
 // ---------------------------------------------------------------------------
+// Peak HIR Backend IR Normalization, `Ir.improve()`, & Graph-Coloring RegAlloc
+// ---------------------------------------------------------------------------
+
+/// Summary metrics for Peak HIR backend optimization (`Ir.improve()` + register allocation).
+@derive(Copy, Eq)
+pub struct PeakBackendMetrics {
+    pub ran_improve: bool = false
+    pub used_graph_alloc: bool = false
+    pub pre_improve_ins: u32 = 0u32
+    pub post_improve_ins: u32 = 0u32
+    pub pre_improve_loop_ins: u32 = 0u32
+    pub post_improve_loop_ins: u32 = 0u32
+    pub pre_improve_loop_loads: u32 = 0u32
+    pub post_improve_loop_loads: u32 = 0u32
+    pub pre_improve_loop_hdr_loads: u32 = 0u32
+    pub post_improve_loop_hdr_loads: u32 = 0u32
+}
+
+priv fn ir_live_ins_count(f: Ir) -> u32 {
+    let n: u32 = 0u32
+    for b in f.blks {
+        for v in b.ins {
+            if f.ins[v.to_u64()].op != .Nop { n += 1u32 }
+        }
+    }
+    n
+}
+
+/// Count instructions, loads, and header loads inside the deepest non-cold loop blocks of `f`.
+/// When `f` has nested loops (e.g. `depth == 2`), counts at `max_depth` so inner-loop LICM
+/// reductions are measured cleanly without outer-loop preheader noise.
+pub fn count_ir_inner_loop_stats(f: Ir) -> (u32, u32, u32) {
+    let max_d: u32 = 0u32
+    for b in f.blks {
+        if !b.cold && b.depth > max_d { max_d = b.depth }
+    }
+    if max_d == 0u32 { return (0u32, 0u32, 0u32) }
+    let ins_cnt: u32 = 0u32
+    let load_cnt: u32 = 0u32
+    let hdr_load_cnt: u32 = 0u32
+    for b in f.blks {
+        if b.cold || b.depth != max_d { continue }
+        for v in b.ins {
+            let x: Ins = f.ins[v.to_u64()]
+            if x.op == .Nop { continue }
+            ins_cnt += 1u32
+            if x.op == .Load {
+                load_cnt += 1u32
+                if is_header(x.alias_set) { hdr_load_cnt += 1u32 }
+            }
+        }
+    }
+    (ins_cnt, load_cnt, hdr_load_cnt)
+}
+
+/// True iff `f` contains any non-forward CFG edge (accurate after RPO ordering).
+pub fn hir_ir_may_loop(f: Ir) -> bool {
+    for i in 0u64..f.blks.len() {
+        let b: view Blk = f.blks[i]
+        if b.s1.to_u64() <= i || b.s2.to_u64() <= i { return true }
+        if b.t == .Switch && b.cc.to_u64() < f.switches.len() {
+            for t in f.switches[b.cc.to_u64()] {
+                if t.to_u64() <= i { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Inline small shared cold `.Ret` trampolines (e.g. `hir_lower`'s `deopt_tramp`) directly into
+/// each cold deopt stub so every cold exit satisfies `b.cold && b.t == .Ret` for `Ir.improve()`.
+priv fn inline_cold_ret_trampolines(mut f: Ir) fails { bloodjs.JsError } {
+    let nb: u64 = f.blks.len()
+    for ti in 1u64..nb {
+        let tr: u32 = ti.to_u32()
+        if !f.blks[ti].cold || f.blks[ti].t != .Ret { continue }
+        if f.blks[ti].phis.len() > 1u64 || f.blks[ti].ins.len() > 4u64 { continue }
+        let np: u64 = f.blks[ti].preds.len()
+        if np == 0u64 || np > 256u64 { continue }
+        let nins: u64 = f.blks[ti].ins.len()
+        if f.ins.len() + np * nins + 64u64 >= IR_MAX_INS { continue }
+
+        let all_cold_jump: bool = for p in f.blks[ti].preds {
+            let pu: u64 = p.to_u64()
+            if p == tr || pu >= nb || !f.blks[pu].cold || f.blks[pu].t != .Jump || f.blks[pu].s1 != tr {
+                break false
+            }
+        } else { true }
+        if !all_cold_jump { continue }
+
+        let ins_ok: bool = for v in f.blks[ti].ins {
+            let op: JOp = f.ins[v.to_u64()].op
+            if op is .Call | .Ask | .Phi { break false }
+        } else { true }
+        if !ins_ok { continue }
+
+        let has_phi: bool = f.blks[ti].phis.len() == 1u64
+        let phi_id: u32 = if has_phi { f.blks[ti].phis[0] } else { NONE }
+        let phi_args: Vec<u32> = if has_phi { f.args[f.ins[phi_id.to_u64()].c.to_u64()].clone() } else { [] }
+        if has_phi && phi_args.len() != np { continue }
+
+        let preds_copy: Vec<u32> = f.blks[ti].preds.clone()
+        let tr_ins: Vec<u32> = f.blks[ti].ins.clone()
+        let tr_a: u32 = f.blks[ti].a
+        let tr_b: u32 = f.blks[ti].b
+
+        for k in 0u64..np {
+            let p: u32 = preds_copy[k]
+            let pu: u64 = p.to_u64()
+            let phi_val: u32 = if has_phi { phi_args[k] } else { NONE }
+            let local_orig: Vec<u32> = []
+            let local_new: Vec<u32> = []
+            for v in tr_ins {
+                let x: Ins = f.ins[v.to_u64()]
+                if has_phi {
+                    if x.a == phi_id { x.a = phi_val }
+                    if x.b == phi_id { x.b = phi_val }
+                    if x.c == phi_id { x.c = phi_val }
+                    if x.d == phi_id { x.d = phi_val }
+                }
+                for j in 0u64..local_orig.len() {
+                    let o: u32 = local_orig[j]
+                    let r: u32 = local_new[j]
+                    if x.a == o { x.a = r }
+                    if x.b == o { x.b = r }
+                    if x.c == o { x.c = r }
+                    if x.d == o { x.d = r }
+                }
+                let nv: u32 = f.append(p, x)?
+                local_orig.push(v)
+                local_new.push(nv)
+            }
+            let ra: u32 = if has_phi && tr_a == phi_id { phi_val } else { tr_a }
+            let rb: u32 = if has_phi && tr_b == phi_id { phi_val } else { tr_b }
+            for j in 0u64..local_orig.len() {
+                if ra == local_orig[j] { ra = local_new[j] }
+                if rb == local_orig[j] { rb = local_new[j] }
+            }
+            f.blks[pu].t = .Ret
+            f.blks[pu].s1 = NONE
+            f.blks[pu].s2 = NONE
+            f.blks[pu].a = ra
+            f.blks[pu].b = rb
+        }
+
+        // Neutralize detached trampoline instructions and phis so `f.ins` has no dangling refs.
+        for v in f.blks[ti].phis {
+            let nop: Ins = ins(.Nop, .No)
+            nop.blk = 0u32
+            f.ins[v.to_u64()] = nop
+        }
+        for v in f.blks[ti].ins {
+            let nop: Ins = ins(.Nop, .No)
+            nop.blk = 0u32
+            f.ins[v.to_u64()] = nop
+        }
+        f.blks[ti].preds.clear()
+        f.blks[ti].phis.clear()
+        f.blks[ti].ins.clear()
+        f.blks[ti].t = .Halt
+        f.blks[ti].a = NONE
+        f.blks[ti].b = NONE
+        f.blks[ti].s1 = NONE
+        f.blks[ti].s2 = NONE
+    }
+}
+
+/// Refine coarse `MEM_HEADER` (`0x3F01`) alias masks emitted by `hir_lower` into per-word
+/// record masks (`header_word`) and read-only VM state loads (`1u16`), matching `Hot.word_of`.
+/// This allows LICM/GVN/`copy_loops` to hoist `a_elems`, `a_len`, `a_props`, `a_level`, and
+/// `o_shape` across `StoreElem`'s `a_kind` byte update (word 5).
+priv fn refine_hir_header_aliases(mut f: Ir, lay: Lay) {
+    let has_st: bool = !f.ins.is_empty() && f.ins[0].op == .ParI && f.ins[0].imm == 0i64
+    let st_hdr_store: bool = false
+    if has_st {
+        for x in f.ins {
+            if x.op == .Store && x.a == 0u32 && x.alias_set == MEM_HEADER {
+                st_hdr_store = true
+                break
+            }
+        }
+    }
+    for i in 0u64..f.ins.len() {
+        let x: Ins = f.ins[i]
+        if !(x.op is .Load | .Store) || x.alias_set != MEM_HEADER || x.c != NONE || x.a == NONE { continue }
+        if x.op == .Load && has_st && !st_hdr_store && x.a == 0u32 {
+            f.ins[i].alias_set = 1u16
+            continue
+        }
+        if !lay.header_words { continue }
+        let base: Ins = f.ins[x.a.to_u64()]
+        if base.op == .Add && (f.is_const_i(base.b) || f.is_const_i(base.a)) { continue }
+        let w: i64 = match x.cc {
+            MK_U8 => 1i64,
+            MK_U32 | MK_I32 => 4i64,
+            _ => 8i64,
+        }
+        f.ins[i].alias_set = header_word(x.imm, w)
+    }
+}
+
+priv fn dummy_empty_blk() -> Blk {
+    Blk {
+        ins: [],
+        phis: [],
+        preds: [],
+        t: .Halt,
+        cc: 0u32,
+        a: NONE,
+        b: NONE,
+        bit: NONE,
+        s1: NONE,
+        s2: NONE,
+        loop_id: NONE,
+        depth: 0u32,
+        cold: false,
+    }
+}
+
+/// Reorder reachable blocks from block 0 into true Reverse Postorder (RPO), compacting away
+/// unreachable blocks, remapping all CFG edges/switches/preds/`ins.blk`, and placing cold
+/// exit stubs at the tail while keeping loop bodies contiguous immediately after their header.
+priv fn peak_reorder_ir_rpo(mut f: Ir) {
+    let nb: u64 = f.blks.len()
+    if nb <= 1u64 { return }
+
+    // Iterative postorder DFS from block 0.
+    // Visiting cold/lower-depth successors FIRST causes them to finish first and land LAST in RPO.
+    let visited: Vec<bool> = std.Vec.filled(nb, false)
+    let post: Vec<u32> = Vec.with_capacity(nb)
+    let stk_blk: Vec<u32> = [0u32]
+    let stk_idx: Vec<u64> = [0u64]
+    let stk_succs: Vec<Vec<u32>> = [[]]
+    visited[0] = true
+
+    // Helper: collect ordered successors for a block (cold first, then shallower depth, then s2 before s1).
+    let raw_s: Vec<u32> = []
+    f.blk_succs(0u64, mut raw_s)
+    // Order so first visited = cold / lower depth / s2 (lands last in RPO).
+    let ord0: Vec<u32> = []
+    for s in raw_s {
+        if s.to_u64() < nb && !ord0.contains(s) { ord0.push(s) }
+    }
+    if ord0.len() >= 2u64 {
+        ord0.sort_by({ a, b =>
+            let ba: view Blk = f.blks[a.to_u64()]
+            let bb: view Blk = f.blks[b.to_u64()]
+            if ba.cold != bb.cold {
+                if ba.cold { Ordering.Less } else { Ordering.Greater }
+            } else if ba.depth != bb.depth {
+                ba.depth.cmp(bb.depth)
+            } else if a == f.blks[0].s1 && b != f.blks[0].s1 {
+                Ordering.Greater
+            } else if b == f.blks[0].s1 && a != f.blks[0].s1 {
+                Ordering.Less
+            } else {
+                a.cmp(b)
+            }
+        })
+    }
+    stk_succs[0] = move ord0
+
+    while !stk_blk.is_empty() {
+        let top: u64 = stk_blk.len() - 1u64
+        let idx: u64 = stk_idx[top]
+        if idx < stk_succs[top].len() {
+            let nxt: u32 = stk_succs[top][idx]
+            stk_idx[top] = idx + 1u64
+            let nu: u64 = nxt.to_u64()
+            if nu < nb && !visited[nu] {
+                visited[nu] = true
+                raw_s.clear()
+                f.blk_succs(nu, mut raw_s)
+                let ord: Vec<u32> = []
+                for s in raw_s {
+                    if s.to_u64() < nb && !ord.contains(s) { ord.push(s) }
+                }
+                if ord.len() >= 2u64 {
+                    let s1_n: u32 = f.blks[nu].s1
+                    ord.sort_by({ a, b =>
+                        let ba: view Blk = f.blks[a.to_u64()]
+                        let bb: view Blk = f.blks[b.to_u64()]
+                        if ba.cold != bb.cold {
+                            if ba.cold { Ordering.Less } else { Ordering.Greater }
+                        } else if ba.depth != bb.depth {
+                            ba.depth.cmp(bb.depth)
+                        } else if a == s1_n && b != s1_n {
+                            Ordering.Greater
+                        } else if b == s1_n && a != s1_n {
+                            Ordering.Less
+                        } else {
+                            a.cmp(b)
+                        }
+                    })
+                }
+                stk_blk.push(nxt)
+                stk_idx.push(0u64)
+                stk_succs.push(move ord)
+            }
+        } else {
+            let done_b: u32 = stk_blk.pop() ?? 0u32
+            let _ = stk_idx.pop() catch { NotFound { .. } => 0u64 }
+            let _ = stk_succs.pop() catch { NotFound { .. } => [] }
+            post.push(done_b)
+        }
+    }
+
+    post.reverse()
+    let new_nb: u64 = post.len()
+    let old_to_new: Vec<u32> = std.Vec.filled(nb, NONE)
+    for ni in 0u64..new_nb {
+        old_to_new[post[ni].to_u64()] = ni.to_u32()
+    }
+
+    // Mark every instruction present in a reachable block, then neutralize all unreachable/orphaned
+    // instructions in `f.ins` (preserving any `.Ask` ABI sentinel) so neither `ins[v].blk` nor
+    // `check_x64_unit`'s full-table scan ever sees a dangling operand or dead block index.
+    let in_live_blk: Vec<bool> = std.Vec.filled(f.ins.len(), false)
+    for ni in 0u64..new_nb {
+        let oi: u64 = post[ni].to_u64()
+        for v in f.blks[oi].phis { in_live_blk[v.to_u64()] = true }
+        for v in f.blks[oi].ins { in_live_blk[v.to_u64()] = true }
+    }
+    for vi in 0u64..f.ins.len() {
+        if !in_live_blk[vi] && f.ins[vi].op != .Ask {
+            let nop: Ins = ins(.Nop, .No)
+            nop.blk = 0u32
+            f.ins[vi] = nop
+        }
+    }
+
+    let old_blks: Vec<Blk> = std.mem.take(mut f.blks)
+    let new_blks: Vec<Blk> = Vec.with_capacity(new_nb)
+    let sw_done: Vec<bool> = std.Vec.filled(f.switches.len(), false)
+
+    for ni in 0u64..new_nb {
+        let oi: u64 = post[ni].to_u64()
+        let b: Blk = std.mem.replace(mut old_blks[oi], dummy_empty_blk())
+        if b.s1 != NONE {
+            b.s1 = if b.s1.to_u64() < nb { old_to_new[b.s1.to_u64()] } else { NONE }
+        }
+        if b.s2 != NONE {
+            b.s2 = if b.s2.to_u64() < nb { old_to_new[b.s2.to_u64()] } else { NONE }
+        }
+        if b.t == .Switch && b.cc.to_u64() < f.switches.len() && !sw_done[b.cc.to_u64()] {
+            sw_done[b.cc.to_u64()] = true
+            let swi: u64 = b.cc.to_u64()
+            for k in 0u64..f.switches[swi].len() {
+                let t: u32 = f.switches[swi][k]
+                if t != NONE && t.to_u64() < nb {
+                    f.switches[swi][k] = old_to_new[t.to_u64()]
+                }
+            }
+        }
+        // Remap predecessors and filter out unreachable preds (and matching phi arguments).
+        let keep_idx: Vec<u64> = Vec.with_capacity(b.preds.len())
+        let new_preds: Vec<u32> = Vec.with_capacity(b.preds.len())
+        for k in 0u64..b.preds.len() {
+            let p: u32 = b.preds[k]
+            if p != NONE && p.to_u64() < nb && old_to_new[p.to_u64()] != NONE {
+                keep_idx.push(k)
+                new_preds.push(old_to_new[p.to_u64()])
+            }
+        }
+        let dropped: bool = new_preds.len() != b.preds.len()
+        b.preds = move new_preds
+        if dropped {
+            for p in b.phis {
+                let ai: u64 = f.ins[p.to_u64()].c.to_u64()
+                let old_args: Vec<u32> = std.mem.take(mut f.args[ai])
+                let filt: Vec<u32> = Vec.with_capacity(keep_idx.len())
+                for k in keep_idx {
+                    if k < old_args.len() { filt.push(old_args[k]) }
+                }
+                f.args[ai] = move filt
+            }
+        }
+        // Normalize 2-pred loop header order: preheader (< ni) in slot 0, backedge (>= ni) in slot 1.
+        if b.preds.len() == 2u64 && b.preds[0].to_u64() >= ni && b.preds[1].to_u64() < ni {
+            let p0: u32 = b.preds[0]
+            b.preds[0] = b.preds[1]
+            b.preds[1] = p0
+            for p in b.phis {
+                let ai: u64 = f.ins[p.to_u64()].c.to_u64()
+                if f.args[ai].len() == 2u64 {
+                    let a0: u32 = f.args[ai][0]
+                    f.args[ai][0] = f.args[ai][1]
+                    f.args[ai][1] = a0
+                }
+            }
+        }
+        let ni32: u32 = ni.to_u32()
+        for v in b.phis { f.ins[v.to_u64()].blk = ni32 }
+        for v in b.ins { f.ins[v.to_u64()].blk = ni32 }
+        new_blks.push(move b)
+    }
+
+    f.blks = move new_blks
+    if f.cur != NONE && f.cur.to_u64() < nb {
+        f.cur = old_to_new[f.cur.to_u64()]
+    } else {
+        f.cur = NONE
+    }
+}
+
+priv fn rpo_idom_intersect(idom: [u32], a0: u32, b0: u32) -> u32 {
+    let a: u32 = a0
+    let b: u32 = b0
+    while a != b {
+        while a > b {
+            let na: u32 = idom[a.to_u64()]
+            if na == NONE || na == a { return 0u32 }
+            a = na
+        }
+        while b > a {
+            let nb2: u32 = idom[b.to_u64()]
+            if nb2 == NONE || nb2 == b { return 0u32 }
+            b = nb2
+        }
+    }
+    a
+}
+
+/// Cooper-Harvey-Kennedy immediate dominators on an already RPO-ordered `Ir` (`0..nb-1`).
+priv fn compute_rpo_idom(f: Ir) -> Vec<u32> {
+    let nb: u64 = f.blks.len()
+    let idom: Vec<u32> = std.Vec.filled(nb, NONE)
+    if nb == 0u64 { return idom }
+    idom[0] = 0u32
+    let changed: bool = true
+    while changed {
+        changed = false
+        for bi in 1u64..nb {
+            let new_d: u32 = NONE
+            for p in f.blks[bi].preds {
+                let pu: u64 = p.to_u64()
+                if pu < nb && idom[pu] != NONE {
+                    new_d = if new_d == NONE { p } else { rpo_idom_intersect(idom.view_of(), p, new_d) }
+                }
+            }
+            if new_d != NONE && idom[bi] != new_d {
+                idom[bi] = new_d
+                changed = true
+            }
+        }
+    }
+    idom
+}
+
+priv fn rpo_dom_by(idom: [u32], a: u32, b: u32) -> bool {
+    let cur: u32 = b
+    while cur != NONE {
+        if cur == a { return true }
+        if cur == 0u32 || cur.to_u64() >= idom.len() { return false }
+        let nxt: u32 = idom[cur.to_u64()]
+        if nxt == cur { return false }
+        cur = nxt
+    }
+    false
+}
+
+priv fn redirect_blk_target(mut f: Ir, src: u32, old_tgt: u32, new_tgt: u32) {
+    let su: u64 = src.to_u64()
+    if f.blks[su].s1 == old_tgt { f.blks[su].s1 = new_tgt }
+    if f.blks[su].s2 == old_tgt { f.blks[su].s2 = new_tgt }
+    if f.blks[su].t == .Switch && f.blks[su].cc.to_u64() < f.switches.len() {
+        let swi: u64 = f.blks[su].cc.to_u64()
+        for k in 0u64..f.switches[swi].len() {
+            if f.switches[swi][k] == old_tgt { f.switches[swi][k] = new_tgt }
+        }
+    }
+}
+
+/// Ensure every single-backedge natural loop header has a dedicated `.Jump` preheader block
+/// (`pre.t == .Jump && pre.s1 == head`) and `preds = [pre, back]`.
+priv fn insert_loop_preheaders(mut f: Ir) -> bool fails { bloodjs.JsError } {
+    let orig_nb: u64 = f.blks.len()
+    if orig_nb < 2u64 { return false }
+    let idom: Vec<u32> = compute_rpo_idom(f)
+    let inserted: bool = false
+
+    for bi in 1u64..orig_nb {
+        if f.blks[bi].cold || f.blks[bi].preds.len() < 2u64 { continue }
+        let head: u32 = bi.to_u32()
+        let entry_pos: Vec<u64> = []
+        let entry_blks: Vec<u32> = []
+        let back_pos: Vec<u64> = []
+        let back_blks: Vec<u32> = []
+        for k in 0u64..f.blks[bi].preds.len() {
+            let p: u32 = f.blks[bi].preds[k]
+            if rpo_dom_by(idom.view_of(), head, p) {
+                back_pos.push(k)
+                back_blks.push(p)
+            } else {
+                entry_pos.push(k)
+                entry_blks.push(p)
+            }
+        }
+        if back_pos.len() != 1u64 || entry_pos.is_empty() { continue }
+        let back: u32 = back_blks[0]
+        let bpos: u64 = back_pos[0]
+
+        if entry_pos.len() == 1u64 {
+            let pre: u32 = entry_blks[0]
+            let pu: u64 = pre.to_u64()
+            // Already has a dedicated `.Jump` preheader!
+            if f.blks[pu].t == .Jump && f.blks[pu].s1 == head && !f.blks[pu].cold {
+                continue
+            }
+            // Insert a dedicated `.Jump` preheader on edge `pre -> head`.
+            if f.ins.len() + 16u64 >= IR_MAX_INS { continue }
+            let pre_blk: u32 = f.new_blk()
+            let pbu: u64 = pre_blk.to_u64()
+            f.blks[pbu].t = .Jump
+            f.blks[pbu].s1 = head
+            f.blks[pbu].cold = false
+            f.blks[pbu].depth = f.blks[pu].depth
+            f.blks[pbu].loop_id = NONE
+            f.blks[pbu].preds.push(pre)
+            redirect_blk_target(mut f, pre, head, pre_blk)
+            let epos: u64 = entry_pos[0]
+            f.blks[bi].preds[epos] = pre_blk
+            // Ensure `preds[0] == pre_blk` and `preds[1] == back`.
+            if epos == 1u64 && bpos == 0u64 {
+                f.blks[bi].preds[0] = pre_blk
+                f.blks[bi].preds[1] = back
+                for p in f.blks[bi].phis {
+                    let ai: u64 = f.ins[p.to_u64()].c.to_u64()
+                    if f.args[ai].len() == 2u64 {
+                        let tmp: u32 = f.args[ai][0]
+                        f.args[ai][0] = f.args[ai][1]
+                        f.args[ai][1] = tmp
+                    }
+                }
+            }
+            inserted = true
+            continue
+        }
+
+        // Multiple entry edges: check all entry blocks are distinct (no multi-edge from one block).
+        let distinct: bool = true
+        for a in 0u64..entry_blks.len() {
+            for b2 in (a + 1u64)..entry_blks.len() {
+                if entry_blks[a] == entry_blks[b2] { distinct = false; break }
+            }
+            if !distinct { break }
+        }
+        if !distinct { continue }
+        if f.ins.len() + f.blks[bi].phis.len() + 16u64 >= IR_MAX_INS { continue }
+
+        let pre_blk: u32 = f.new_blk()
+        let pbu: u64 = pre_blk.to_u64()
+        f.blks[pbu].t = .Jump
+        f.blks[pbu].s1 = head
+        f.blks[pbu].cold = false
+        f.blks[pbu].depth = if f.blks[bi].depth > 0u32 { f.blks[bi].depth - 1u32 } else { 0u32 }
+        f.blks[pbu].loop_id = NONE
+        for eb in entry_blks { f.blks[pbu].preds.push(eb) }
+
+        let phis_copy: Vec<u32> = f.blks[bi].phis.clone()
+        for p in phis_copy {
+            let ai: u64 = f.ins[p.to_u64()].c.to_u64()
+            let old_args: view Vec<u32> = f.args[ai]
+            let back_v: u32 = old_args[bpos]
+            let e_vals: Vec<u32> = Vec.with_capacity(entry_pos.len())
+            let first_ev: u32 = old_args[entry_pos[0]]
+            let all_same: bool = true
+            for ep in entry_pos {
+                let ev: u32 = old_args[ep]
+                if ev != first_ev { all_same = false }
+                e_vals.push(ev)
+            }
+            let pre_v: u32 = if all_same {
+                first_ev
+            } else {
+                f.phi(pre_blk, f.ins[p.to_u64()].ty, move e_vals)?
+            }
+            f.args[ai] = [pre_v, back_v]
+        }
+
+        f.blks[bi].preds = [pre_blk, back]
+        for eb in entry_blks { redirect_blk_target(mut f, eb, head, pre_blk) }
+        inserted = true
+    }
+
+    inserted
+}
+
+/// Populate `f.loops`, `b.loop_id`, and `b.depth` cleanly from natural loops on an RPO `Ir`.
+priv fn assign_rpo_loop_ids(mut f: Ir) {
+    let nb: u64 = f.blks.len()
+    f.loops.clear()
+    for bi in 0u64..nb {
+        f.blks[bi].loop_id = NONE
+        f.blks[bi].depth = 0u32
+    }
+    if nb < 2u64 { return }
+    let idom: Vec<u32> = compute_rpo_idom(f)
+
+    // Collect each natural loop body (union of all backedges to `head`).
+    let heads: Vec<u32> = []
+    let bodies: Vec<Vec<u32>> = []
+    for bi in 1u64..nb {
+        let head: u32 = bi.to_u32()
+        let work: Vec<u32> = []
+        for p in f.blks[bi].preds {
+            if rpo_dom_by(idom.view_of(), head, p) { work.push(p) }
+        }
+        if work.is_empty() { continue }
+        let in_l: Vec<bool> = std.Vec.filled(nb, false)
+        in_l[bi] = true
+        let body: Vec<u32> = [head]
+        while !work.is_empty() {
+            let u: u32 = work.pop() ?? head
+            let uu: u64 = u.to_u64()
+            if uu >= nb || in_l[uu] { continue }
+            in_l[uu] = true
+            body.push(u)
+            for p in f.blks[uu].preds {
+                if p.to_u64() < nb && !in_l[p.to_u64()] { work.push(p) }
+            }
+        }
+        heads.push(head)
+        bodies.push(move body)
+    }
+    if heads.is_empty() { return }
+
+    // Sort outer-to-inner (larger bodies first; smaller RPO header on tie) so inner `loop_id`
+    // overrides outer and `LoopInfo.parent` links inner -> outer accurately.
+    let order: Vec<u64> = Vec.with_capacity(heads.len())
+    for i in 0u64..heads.len() { order.push(i) }
+    order.sort_by({ a, b =>
+        let la: u64 = bodies[a].len()
+        let lb: u64 = bodies[b].len()
+        if la != lb { lb.cmp(la) } else { heads[a].cmp(heads[b]) }
+    })
+
+    for idx in order {
+        let head: u32 = heads[idx]
+        let hu: u64 = head.to_u64()
+        let parent_lid: u32 = f.blks[hu].loop_id
+        let pre: u32 = if !f.blks[hu].preds.is_empty() { f.blks[hu].preds[0] } else { 0u32 }
+        let lid: u32 = f.loops.len().to_u32()
+        f.loops.push(LoopInfo { parent: parent_lid, pos: 0u32, pre, scope: 0u32 })
+        for u in bodies[idx] {
+            let uu: u64 = u.to_u64()
+            if !f.blks[uu].cold {
+                f.blks[uu].loop_id = lid
+                f.blks[uu].depth += 1u32
+            }
+        }
+    }
+}
+
+/// Normalize HIR-lowered `Ir` into the canonical form expected by `Ir.improve()`:
+/// 1. Inline shared cold `.Ret` trampolines (`deopt_tramp`) so cold exits end in `.Ret`.
+/// 2. Refine `MEM_HEADER` into per-word `header_word` masks + read-only VM state loads (`1u16`).
+/// 3. Compact & reorder reachable blocks into true RPO (`pre < head < back`), inserting
+///    dedicated `.Jump` preheaders and accurate `f.loops` / `loop_id` / `depth`.
+pub fn normalize_hir_ir_for_improve(mut f: Ir, lay: Lay) fails { bloodjs.JsError } {
+    inline_cold_ret_trampolines(mut f)?
+    refine_hir_header_aliases(mut f, lay)
+    peak_reorder_ir_rpo(mut f)
+    if insert_loop_preheaders(mut f)? {
+        peak_reorder_ir_rpo(mut f)
+    }
+    assign_rpo_loop_ids(mut f)
+}
+
+/// Run the Peak HIR backend optimization pipeline (`normalize_hir_ir_for_improve` -> `Ir.improve()`
+/// -> loop-weighted graph-coloring `allocate()` with `allocate_fast()` fallback) and return
+/// both the `Alloc` and before/after backend metrics.
+/// NEVER call this on fast Maglev (`!is_peak`) — Peak HIR only!
+pub fn optimize_hir_peak_ir_with_metrics(
+    mut f: Ir,
+    lay: Lay,
+) -> (Alloc, PeakBackendMetrics) fails { bloodjs.JsError } {
+    let m: PeakBackendMetrics = PeakBackendMetrics {}
+    if f.ins.len() <= 8192u64 && !f.asks() {
+        normalize_hir_ir_for_improve(mut f, lay)?
+        let may_loop: bool = hir_ir_may_loop(f)
+        m.pre_improve_ins = ir_live_ins_count(f)
+        let (pre_li, pre_ll, pre_hl) = count_ir_inner_loop_stats(f)
+        m.pre_improve_loop_ins = pre_li
+        m.pre_improve_loop_loads = pre_ll
+        m.pre_improve_loop_hdr_loads = pre_hl
+        if may_loop || f.ins.len() <= 2048u64 {
+            if f.x64 { check_x64_unit(f)? }
+            f.improve()?
+            if f.x64 { check_x64_unit(f)? }
+            m.ran_improve = true
+        } else if f.x64 {
+            check_x64_unit(f)?
+        }
+        m.post_improve_ins = ir_live_ins_count(f)
+        let (post_li, post_ll, post_hl) = count_ir_inner_loop_stats(f)
+        m.post_improve_loop_ins = post_li
+        m.post_improve_loop_loads = post_ll
+        m.post_improve_loop_hdr_loads = post_hl
+    } else {
+        if f.ins.len() <= 4096u64 {
+            peak_reorder_ir_rpo(mut f)
+            assign_rpo_loop_ids(mut f)
+        }
+        if f.x64 { check_x64_unit(f)? }
+        m.pre_improve_ins = ir_live_ins_count(f)
+        m.post_improve_ins = m.pre_improve_ins
+    }
+
+    let al: Alloc = if f.ins.len() <= 4096u64 {
+        f.clean()
+        let try_al: Result<Alloc, bloodjs.JsError> = try allocate(f)
+        match try_al {
+            .Ok(a) => {
+                m.used_graph_alloc = true
+                move a
+            },
+            .Err(_) => allocate_fast(f)?,
+        }
+    } else {
+        allocate_fast(f)?
+    }
+    (move al, m)
+}
+
+/// Convenience wrapper for Peak HIR backend optimization + register allocation.
+pub fn optimize_hir_peak_ir(mut f: Ir, lay: Lay) -> Alloc fails { bloodjs.JsError } {
+    let (al, _) = optimize_hir_peak_ir_with_metrics(mut f, lay)?
+    move al
+}
+
+// ---------------------------------------------------------------------------
 // Dual-Arch Peak HIR Lowerer (`lower_hir_peak`) & Native Runner
 // ---------------------------------------------------------------------------
 
@@ -1241,6 +1973,7 @@ pub fn lower_hir_peak(
 /// Compiled Peak HIR unit carrying atomic `HirFieldDep` and `proto_epoch` invalidation guards.
 pub struct PeakCompiledUnit {
     pub proto_id: u32
+    pub osr_pc: u64 = 0u64
     pub epoch: CompileEpoch
     pub x64: bool
     pub has_asks: bool = false
@@ -1252,6 +1985,7 @@ pub struct PeakCompiledUnit {
     pub deopt: DeoptTable
     pub opt: PeakOptResult
     pub guard_count: u32
+    pub backend: PeakBackendMetrics = PeakBackendMetrics {}
 }
 
 pub fn PeakCompiledUnit.release(mut u: PeakCompiledUnit) needs { JitMem } {
@@ -1295,7 +2029,8 @@ pub struct PeakCompileOptions {
 }
 
 /// Compile `vm.protos[pid]` through the full Peak HIR pipeline (`build_hir_extended`/`build_hir_osr`
-/// -> `optimize_hir_peak` -> `lower_hir_peak` -> `check_x64_unit` (if x64) -> `allocate_fast` -> `emit_code`/`emit_x64`).
+/// -> `optimize_hir_peak` -> `lower_hir_peak` -> `optimize_hir_peak_ir_with_metrics` (`Ir.improve()`
+/// + graph-coloring `allocate()` with `allocate_fast()` fallback) -> `emit_code`/`emit_x64`).
 pub fn compile_hir_peak(
     mut vm: bloodjs.Vm,
     pid: u64,
@@ -1305,6 +2040,9 @@ pub fn compile_hir_peak(
 ) -> PeakCompiledUnit needs { JitMem } fails { bloodjs.JsError } {
     if pid >= vm.protos.len() {
         fail bloodjs.js_compile_err("HIR peak compile: prototype id $pid out of bounds")
+    }
+    if !hir_entry_matches(pid, copts.osr_pc, copts.direct_entry, copts.hir_key) {
+        fail bloodjs.js_compile_err("HIR peak compile: incompatible entry")
     }
     let host_cpu: i32 = JitMem.cpu()
     let target_x64: bool = if copts.force_x64 { true } else { host_cpu == CPU_X64 }
@@ -1337,12 +2075,11 @@ pub fn compile_hir_peak(
         allow_pea_asks: true,
         native_heap_stores: true,
         direct_entry: copts.direct_entry && copts.osr_pc == 0u64,
-        hir_key: copts.hir_key,
+        hir_key: (pid << 24u64) | copts.osr_pc,
         max_regs: vm.protos[pid].max_regs,
     }
     let lowered: LoweredHir = lower_hir_peak(hir, vm, lay, lopts)?
-    if target_x64 { check_x64_unit(lowered.ir)? }
-    let al: Alloc = allocate_fast(lowered.ir)?
+    let (al, backend_m) = optimize_hir_peak_ir_with_metrics(mut lowered.ir, lay)?
     let helpers: Vec<u64> = math_addrs()
     let words: Vec<u32> = []
     let bytes: Vec<u8> = []
@@ -1361,6 +2098,7 @@ pub fn compile_hir_peak(
 
     PeakCompiledUnit {
         proto_id: pid.to_u32(),
+        osr_pc: copts.osr_pc,
         epoch: capture_compile_epoch(vm, pid),
         x64: target_x64,
         has_asks: lowered.has_asks,
@@ -1372,6 +2110,7 @@ pub fn compile_hir_peak(
         deopt: move lowered.deopt,
         opt: move opt,
         guard_count: lowered.guard_count,
+        backend: backend_m,
     }
 }
 
@@ -1428,7 +2167,7 @@ fn run_hir_peak_with_state(
     fail_at: u64 = 0u64,
     step_budget: u64 = 0u64,
 ) -> FastRunResult needs { JitMem } fails { bloodjs.JsError } {
-    if !hir_live_closure(vm, fn_val, unit.proto_id) || !unit.is_valid_for_vm(vm) {
+    if unit.osr_pc != 0u64 || !hir_live_closure(vm, fn_val, unit.proto_id) || !unit.is_valid_for_vm(vm) {
         fail bloodjs.js_compile_err("HIR peak run: stale or incompatible activation")
     }
     let .Some(jc) = unit.code else {
@@ -1438,7 +2177,7 @@ fn run_hir_peak_with_state(
     let cid = bloodjs.as_id(fn_val)
     let proto: view bloodjs.RuntimeProto = vm.protos[pid]
     if proto.is_async || proto.gen != bloodjs.GEN_NONE || proto.has_rest
-        || !proto.captured_params.is_empty() || vm.jit_needs_box_this(cid, this_val) {
+        || !proto.captured_params.is_empty() || proto_has_check_new(proto) || vm.jit_needs_box_this(cid, this_val) {
         fail bloodjs.js_compile_err("HIR peak run: requires interpreter call setup")
     }
     let max_regs: u64 = std.num.max(vm.protos[pid].max_regs.to_u64(), args.len())
