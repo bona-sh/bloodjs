@@ -716,18 +716,24 @@ _Static_assert(offsetof(jit_fiber, host_sp) == 0 && offsetof(jit_fiber, own_sp) 
 #define BJS_FIBER_MAX_SIZE     (2u * 1024u * 1024u)
 
 static size_t bjs_fiber_page_size(void) {
+    static size_t cached = 0u;
+    size_t c = cached;
+    if (c != 0u) return c;
     long p = sysconf(_SC_PAGESIZE);
-    return (p > 0 && (p & (p - 1)) == 0) ? (size_t)p : 4096u;
+    c = (p > 0 && (p & (p - 1)) == 0) ? (size_t)p : 4096u;
+    cached = c;
+    return c;
 }
 
 static jit_fiber *bjs_fiber_alloc_or_grow(jit_ask *q, size_t min_usable) {
     jit_fiber *f = (jit_fiber *)(uintptr_t)q->room;
     if (min_usable < BJS_FIBER_DEFAULT_SIZE) min_usable = BJS_FIBER_DEFAULT_SIZE;
     if (min_usable > BJS_FIBER_MAX_SIZE) min_usable = BJS_FIBER_MAX_SIZE;
+    if (f && f->usable_bytes >= min_usable) return f;
+    if (f && f->active) return NULL;
     size_t page = bjs_fiber_page_size();
     size_t usable = (min_usable + page - 1u) & ~(page - 1u);
     if (f && f->usable_bytes >= usable) return f;
-    if (f && f->active) return NULL;
     size_t guard = page;
     size_t total = guard + usable;
     void *mem = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
