@@ -671,11 +671,13 @@ void bjs_jit_say(uint64_t x) { fprintf(stderr, "%lld\n", (long long)x); }
 void bjs_jit_say_text(const uint8_t *p, size_t n) { fwrite(p, 1, n, stderr); }
 
 // ---------------------------------------------------------------------------
-// Machine code that asks the VM for something and then goes on
+// ABI v3: Guard-paged reusable JIT Fiber Stack (`bjs_jit_go`/`more`/`ask`)
 //
-// To ask, such code returns to whoever started it; `bjs_jit_more` goes back in where it was. The VM is only
-// ever used by its owner that way. The code keeps what does not fit in registers in memory of its own, not on
-// the stack: to change the stack pointer would cost more than all the rest.
+// Suspending JIT activations run on a dedicated mmap-backed hardware stack with a
+// `PROT_NONE` guard page at the bottom and a 16 KiB soft red-zone above it
+// (`ST_FIBER_LIMIT`). Every frame (Tier-1 Baseline, Tier-2 asking, Tier-2 non-asking)
+// uses standard hardware `CALL`/`RET` (`BL`/`BLR`/`RET`), reclaiming `rbp` (`X_OWN`)
+// on x86-64 and eliminating fixed 16 KiB `ASK_FRAME` allocations and `abort()` calls.
 // ---------------------------------------------------------------------------
 
 typedef struct {
@@ -683,20 +685,109 @@ typedef struct {
     uint64_t a, b, n;
     uint64_t args[8];
     uint64_t answer;
-    uint64_t room;       // the code's own memory; two words in front of what x29 or rbp points to are for its end
+    uint64_t room;       // `jit_fiber *` allocated lazily and reused across runs
     uint64_t shapes, regs;  // ST_KEYS, ST_REGS in the VM state
-    uint64_t host[20];   // registers of the other side while one of them runs, from byte 128
-    uint64_t own[20];    // from byte 288
+    uint64_t host[20];   // host callee-saved registers while fiber runs, from byte 128
+    uint64_t own[20];    // fiber callee-saved registers while host runs, from byte 288
 } jit_ask;
 
-_Static_assert(offsetof(jit_ask, answer) == 96 && offsetof(jit_ask, host) == 128 && offsetof(jit_ask, own) == 288, "the code below names these places by number");
+typedef struct {
+    uint64_t  host_sp;      // offset +0
+    uint64_t  own_sp;       // offset +8
+    uint64_t  active;       // offset +16 (1 while fiber is active/suspended, 0 when idle)
+    void     *map_base;     // offset +24 (mmap base starting with PROT_NONE guard page)
+    size_t    map_bytes;    // offset +32 (guard_bytes + usable_bytes)
+    size_t    usable_bytes; // offset +40
+    uintptr_t soft_limit;   // offset +48 (map_base + guard_bytes + BJS_FIBER_REDZONE)
+    uintptr_t stack_top;    // offset +56 (16-byte aligned top of fiber stack)
+} jit_fiber;
 
-// emit_code and emit_x64 bound each frame including its record and alignment.
-#define ASK_FRAME (16u * 1024u)
+_Static_assert(offsetof(jit_ask, answer) == 96 && offsetof(jit_ask, room) == 104
+    && offsetof(jit_ask, host) == 128 && offsetof(jit_ask, own) == 288,
+    "jit_ask assembly offsets changed");
+_Static_assert(offsetof(jit_fiber, host_sp) == 0 && offsetof(jit_fiber, own_sp) == 8
+    && offsetof(jit_fiber, active) == 16,
+    "jit_fiber assembly offsets changed");
+
+#define BJS_FIBER_OOM          0xFFFFFFFFFFFFFFFEULL
+#define BJS_FIBER_BUSY         0xFFFFFFFFFFFFFFFDULL
+#define BJS_FIBER_REDZONE      (16u * 1024u)
+#define BJS_FIBER_DEFAULT_SIZE (256u * 1024u)
+#define BJS_FIBER_MAX_SIZE     (2u * 1024u * 1024u)
+
+static size_t bjs_fiber_page_size(void) {
+    long p = sysconf(_SC_PAGESIZE);
+    return (p > 0 && (p & (p - 1)) == 0) ? (size_t)p : 4096u;
+}
+
+static size_t bjs_fiber_round(size_t min_usable, size_t page) {
+    if (min_usable < BJS_FIBER_DEFAULT_SIZE) min_usable = BJS_FIBER_DEFAULT_SIZE;
+    if (min_usable > BJS_FIBER_MAX_SIZE) min_usable = BJS_FIBER_MAX_SIZE;
+    return (min_usable + page - 1u) & ~(page - 1u);
+}
+
+// Admission and entry must agree on the mapping size, including on 16 KiB pages.
+static size_t bjs_fiber_min(uint64_t depth) {
+    if (depth <= BJS_FIBER_DEFAULT_SIZE / 4096u - 8u) return BJS_FIBER_DEFAULT_SIZE;
+    if (depth >= BJS_FIBER_MAX_SIZE / 4096u - 8u) return BJS_FIBER_MAX_SIZE;
+    return (size_t)(depth + 8u) * 4096u;
+}
+
+uint64_t bjs_jit_fiber_size(uint64_t depth) {
+    return bjs_fiber_round(bjs_fiber_min(depth), bjs_fiber_page_size());
+}
+
+static jit_fiber *bjs_fiber_alloc_or_grow(jit_ask *q, size_t min_usable) {
+    jit_fiber *f = (jit_fiber *)(uintptr_t)q->room;
+    if (f && f->usable_bytes >= min_usable) return f;
+    size_t page = bjs_fiber_page_size();
+    size_t usable = bjs_fiber_round(min_usable, page);
+    if (f && f->usable_bytes >= usable) return f;
+    if (f && f->active) return NULL;
+    size_t guard = page;
+    size_t total = guard + usable;
+    void *mem = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) return NULL;
+    if (mprotect(mem, guard, PROT_NONE) != 0) {
+        munmap(mem, total);
+        return NULL;
+    }
+    jit_fiber *nf = f ? f : (jit_fiber *)calloc(1u, sizeof(jit_fiber));
+    if (!nf) {
+        munmap(mem, total);
+        return NULL;
+    }
+    if (f && f->map_base) {
+        munmap(f->map_base, f->map_bytes);
+    }
+    nf->map_base = mem;
+    nf->map_bytes = total;
+    nf->usable_bytes = usable;
+    nf->soft_limit = (uintptr_t)mem + guard + BJS_FIBER_REDZONE;
+    nf->stack_top = ((uintptr_t)mem + total) & ~(uintptr_t)15u;
+    q->room = (uint64_t)(uintptr_t)nf;
+    return nf;
+}
+
+uint64_t bjs_jit_fiber_ensure(uint64_t area, uint64_t min_bytes, uint64_t *out_limit, size_t out_n) {
+    jit_ask *q = (jit_ask *)(uintptr_t)area;
+    jit_fiber *f = bjs_fiber_alloc_or_grow(q, (size_t)min_bytes);
+    if (!f) {
+        if (out_limit && out_n > 0u) out_limit[0] = 0u;
+        return 0u;
+    }
+    if (out_limit && out_n > 0u) out_limit[0] = (uint64_t)f->soft_limit;
+    return (uint64_t)f->usable_bytes;
+}
+
+uint64_t bjs_jit_fiber_bytes(uint64_t area) {
+    jit_ask *q = (jit_ask *)(uintptr_t)area;
+    jit_fiber *f = (jit_fiber *)(uintptr_t)q->room;
+    return f ? (uint64_t)f->usable_bytes : 0u;
+}
 
 #if defined(__aarch64__)
 
-#define ASK_OWN_FRAME 10
 #define ASK_OWN_PC 11
 
 #define ASK_SAVE \
@@ -722,25 +813,59 @@ _Static_assert(offsetof(jit_ask, answer) == 96 && offsetof(jit_ask, host) == 128
     "ldp d12, d13, [x9, #128]\n" \
     "ldp d14, d15, [x9, #144]\n"
 
-// Go on with the code. The processor pairs calls with returns to predict them: whoever calls this is
-// returned to by the next `bjs_jit_ask`, and the code is entered and left with plain jumps.
+// Resume (or start) the JIT fiber on its dedicated hardware stack.
 __attribute__((naked, noinline, used)) uint64_t bjs_jit_more(uint64_t area) {
-    __asm__ volatile("add x9, x0, #128\n" ASK_SAVE "add x9, x0, #288\nldr x0, [x0, #96]\n" ASK_TAKE "br x30\n");
+    __asm__ volatile(
+        "add x9, x0, #128\n"
+        ASK_SAVE
+        "ldr x10, [x0, #104]\n"
+        "mov x11, sp\n"
+        "str x11, [x10]\n"
+        "ldr x11, [x10, #8]\n"
+        "mov sp, x11\n"
+        "add x9, x0, #288\n"
+        "ldr x0, [x0, #96]\n"
+        ASK_TAKE
+        "br x30\n"
+    );
 }
 
-// Jumped to with the place to go on at in x30.
+// Suspend the JIT fiber back to the host; called via `blr` (or jump with resume PC in x30).
 __attribute__((naked, noinline, used)) uint64_t bjs_jit_ask(uint64_t area) {
-    __asm__ volatile("add x9, x0, #288\n" ASK_SAVE "add x9, x0, #128\nldr x0, [x0]\n" ASK_TAKE "ret\n");
+    __asm__ volatile(
+        "add x9, x0, #288\n"
+        ASK_SAVE
+        "ldr x10, [x0, #104]\n"
+        "mov x11, sp\n"
+        "str x11, [x10, #8]\n"
+        "ldr x11, [x10]\n"
+        "mov sp, x11\n"
+        "add x9, x0, #128\n"
+        "ldr x0, [x0]\n"
+        ASK_TAKE
+        "ret\n"
+    );
 }
 
-// Jumped to at the end of the code.
-__attribute__((naked, noinline, used)) static void ask_end(uint64_t area) {
-    __asm__ volatile("add x9, x0, #128\nmov x0, #0\n" ASK_TAKE "ret\n");
+// Initial trampoline on the fiber stack: [sp+0] = area, [sp+8] = fn, x0 = state.
+__attribute__((naked, noinline, used)) static void fiber_start(void) {
+    __asm__ volatile(
+        "ldr x16, [sp, #8]\n"
+        "blr x16\n"
+        "ldr x0, [sp]\n"
+        "ldr x10, [x0, #104]\n"
+        "str xzr, [x10, #16]\n"
+        "ldr x11, [x10]\n"
+        "mov sp, x11\n"
+        "add x9, x0, #128\n"
+        "mov x0, #0\n"
+        ASK_TAKE
+        "ret\n"
+    );
 }
 
 #elif defined(__x86_64__)
 
-#define ASK_OWN_FRAME 1
 #define ASK_OWN_PC 6
 
 // The registers that a call keeps, from `at` bytes behind rdi. No vector register is one.
@@ -759,22 +884,47 @@ __attribute__((naked, noinline, used)) static void ask_end(uint64_t area) {
     "movq " #at "+32(%rdi), %r14\n" \
     "movq " #at "+40(%rdi), %r15\n"
 
-// Go on with the code. It runs right below the return address of this call, which is what the next `bjs_jit_ask`
-// or the end returns with: so nothing of the code is on the stack while the VM runs, and the processor sees a call
-// with its return. The 24 bytes make the stack pointer a multiple of 16 for the calls of the code, with 16 bytes
-// (X_SPARE) that parts of its instructions use. It finds the answer in rax, or its state in rdi when it starts.
+// Resume (or start) the JIT fiber on its dedicated hardware stack.
 __attribute__((naked, noinline, used)) uint64_t bjs_jit_more(uint64_t area) {
-    __asm__ volatile(ASK_SAVE(128) ASK_TAKE(288) "movq 336(%rdi), %r11\nmovq 96(%rdi), %rax\nmovq %rax, %rdi\nsubq $24, %rsp\njmpq *%r11\n");
+    __asm__ volatile(
+        ASK_SAVE(128)
+        "movq 104(%rdi), %r10\n"
+        "movq %rsp, (%r10)\n"
+        "movq 8(%r10), %rsp\n"
+        ASK_TAKE(288)
+        "movq 336(%rdi), %r11\n"
+        "movq 96(%rdi), %rax\n"
+        "movq %rax, %rdi\n"
+        "jmpq *%r11\n"
+    );
 }
 
-// Jumped to with the place to go on at in rsi.
+// Suspend the JIT fiber back to the host; jumped to with resume RIP in rsi.
 __attribute__((naked, noinline, used)) uint64_t bjs_jit_ask(uint64_t area) {
-    __asm__ volatile(ASK_SAVE(288) "movq %rsi, 336(%rdi)\n" ASK_TAKE(128) "movq (%rdi), %rax\naddq $24, %rsp\nretq\n");
+    __asm__ volatile(
+        ASK_SAVE(288)
+        "movq %rsi, 336(%rdi)\n"
+        "movq 104(%rdi), %r10\n"
+        "movq %rsp, 8(%r10)\n"
+        "movq (%r10), %rsp\n"
+        "movq (%rdi), %rax\n"
+        ASK_TAKE(128)
+        "retq\n"
+    );
 }
 
-// Jumped to at the end of the code.
-__attribute__((naked, noinline, used)) static void ask_end(uint64_t area) {
-    __asm__ volatile(ASK_TAKE(128) "xorl %eax, %eax\naddq $24, %rsp\nretq\n");
+// Returned to via standard `ret` when the root JIT function finishes on the fiber stack:
+// [rsp] holds `area` (`q`). Clears `fiber->active` and returns 0 to the host caller of `bjs_jit_more`.
+__attribute__((naked, noinline, used)) static void ask_end(void) {
+    __asm__ volatile(
+        "movq (%rsp), %rdi\n"
+        "movq 104(%rdi), %r10\n"
+        "movq $0, 16(%r10)\n"
+        "movq (%r10), %rsp\n"
+        ASK_TAKE(128)
+        "xorl %eax, %eax\n"
+        "retq\n"
+    );
 }
 
 #endif
@@ -785,31 +935,32 @@ uint64_t bjs_jit_go(uint64_t fn, uint64_t *state, size_t n, uint64_t area, uint6
     jit_ask *q = (jit_ask *)(state + area);
     (void)n;
     if (fn == 0) return 0;
-    // Every private stack starts with its capacity. No state word
-    // outside the request itself is available for allocator metadata.
-    if (depth > 128u) abort();
-    size_t bytes = ASK_FRAME * (depth + 1u);
-    uint64_t *room = (uint64_t *)(uintptr_t)q->room;
-    if (!room || *room < bytes) {
-        room = realloc(room, sizeof(*room) + bytes);
-        if (!room) abort();
-        *room = bytes;
-        q->room = (uint64_t)(uintptr_t)room;
-    }
-    uint64_t *f = (uint64_t *)(uintptr_t)((((uintptr_t)(room + 1) + 15) & ~(uintptr_t)15) + 16);
-    f[-2] = (uint64_t)(uintptr_t)q;
-    f[-1] = (uint64_t)(uintptr_t)ask_end;
-    q->own[ASK_OWN_FRAME] = (uint64_t)(uintptr_t)f;
+    jit_fiber *cur = (jit_fiber *)(uintptr_t)q->room;
+    if (cur && cur->active) return BJS_FIBER_BUSY;
+    jit_fiber *fiber = bjs_fiber_alloc_or_grow(q, bjs_fiber_min(depth));
+    if (!fiber) return BJS_FIBER_OOM;
+    fiber->active = 1u;
+    uint64_t *top = (uint64_t *)fiber->stack_top;
+#if defined(__aarch64__)
+    top[-2] = (uint64_t)(uintptr_t)q;
+    top[-1] = fn;
+    fiber->own_sp = (uint64_t)(uintptr_t)(top - 2);
+    q->own[ASK_OWN_PC] = (uint64_t)(uintptr_t)fiber_start;
+#elif defined(__x86_64__)
+    top[-2] = (uint64_t)(uintptr_t)q;
+    top[-3] = (uint64_t)(uintptr_t)ask_end;
+    fiber->own_sp = (uint64_t)(uintptr_t)(top - 3);
     q->own[ASK_OWN_PC] = fn;
+#endif
     q->answer = (uint64_t)(uintptr_t)state;
     return bjs_jit_more((uint64_t)(uintptr_t)q);
 }
 
 #else
 
-uint64_t bjs_jit_go(uint64_t fn, uint64_t *state, size_t n, uint64_t area, uint64_t depth) { (void)fn; (void)state; (void)n; (void)area; (void)depth; abort(); }
-uint64_t bjs_jit_more(uint64_t area) { (void)area; abort(); }
-uint64_t bjs_jit_ask(uint64_t area) { (void)area; abort(); }
+uint64_t bjs_jit_go(uint64_t fn, uint64_t *state, size_t n, uint64_t area, uint64_t depth) { (void)fn; (void)state; (void)n; (void)area; (void)depth; return BJS_FIBER_OOM; }
+uint64_t bjs_jit_more(uint64_t area) { (void)area; return BJS_FIBER_OOM; }
+uint64_t bjs_jit_ask(uint64_t area) { (void)area; return BJS_FIBER_OOM; }
 
 #endif
 
@@ -3581,8 +3732,12 @@ uint64_t bjs_jit_code_point_at_at(void) { return (uint64_t)(uintptr_t)bjs_jit_co
 
 void bjs_jit_ask_free(uint64_t area) {
     jit_ask *q = (jit_ask *)(uintptr_t)area;
-    free((void *)(uintptr_t)q->room);
-    q->room = 0;
+    jit_fiber *f = (jit_fiber *)(uintptr_t)q->room;
+    if (f) {
+        if (f->map_base) munmap(f->map_base, f->map_bytes);
+        free(f);
+        q->room = 0;
+    }
 }
 
 uint64_t bjs_jit_resume(uint64_t *state, size_t n, uint64_t area) {
