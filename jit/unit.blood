@@ -251,10 +251,34 @@ pub struct UnitPolicy {
     pub hir_fast: bool = false
     /// Enable 100% off-thread HIR snapshot compilation (`jit/hir_snap.blood`) for `hir_fast`.
     pub hir_bg: bool = false
+    /// PEA mode for Peak HIR compilation (`HIR_PEA_OFF`, `HIR_PEA_NO_ASK` default, `HIR_PEA_FULL`).
+    pub hir_pea_mode: u8 = HIR_PEA_NO_ASK
     /// Function-entry threshold before submitting Tier-1.5 Maglev compilation.
     pub hir_fast_entries: u32 = 48u32
     /// Taken-backedge threshold before submitting Tier-1.5 Maglev OSR compilation.
     pub hir_fast_backedges: u32 = 128u32
+}
+
+/// Flat O(1) lookup slot for `pc == 0` installed HIR units indexed by `pid` (56 bytes = 1 cache line).
+@derive(Copy)
+struct HirEntryCacheSlot {
+    code_addr: u64 = 0u64
+    proto_epoch: u64 = 0u64
+    layout_epoch: u64 = 0u64
+    global_epoch: u64 = 0u64
+    pea_max_bytes: u64 = 0u64
+    generation: u32 = 0u32
+    proto_epoch_dep: u32 = 0u32
+    stats_idx: u32 = std.u32.MAX
+    flags: u16 = 0u16 // bit0=present, 1=is_peak, 2=has_asks, 3=direct_entry, 4=protos_kept_dep, 5=has_field_deps, 6=has_proto_dep, 7=has_proto_method_deps, 8=epoch_math_clean
+}
+
+/// Per-HIR-unit clean-execution watermark parallel to `hir_bg_queue.unit_stats` so directly-called
+/// nested HIR units receive accurate clean-call credit before deopt retirement checks.
+@derive(Copy)
+struct HirUnitCredit {
+    last_leaf_returns: u64 = 0u64
+    last_deopt_clean_runs: u64 = 0u64
 }
 
 pub struct Driver {
@@ -489,11 +513,21 @@ pub struct Driver {
     pub bl_svc_prop_gets: u64 = 0u64
     pub bl_svc_prop_sets: u64 = 0u64
     pub hir_fast_units: Map<u64, InstalledHirUnit> = Map.new()
+    hir_entry_cache: Vec<HirEntryCacheSlot> = []
+    hir_entry_count: u64 = 0u64
+    hir_osr_count: u64 = 0u64
     pub hir_fast_off: std.Set<u64> = std.Set.new()
     pub hir_bg_queue: HirBgQueue = HirBgQueue { max_inflight: HIR_BG_DEFAULT_MAX_INFLIGHT, jobs: [], stats: HirBgStats {} }
+    hir_unit_credits: Vec<HirUnitCredit> = []
+    pub native_clean_runs: u64 = 0u64
     pub hir_protos_kept_deps: std.Set<u64> = std.Set.new()
     hir_bg_protos_kept: std.Set<u64> = std.Set.new()
     hir_proto_check_new: Vec<u8> = [] // 0=unknown, 1=no OP_CHECK_NEW, 2=has OP_CHECK_NEW
+    hir_proto_numeric_loop: Vec<u8> = [] // 0=unknown, 1=HIR-owned, 2=pure numeric/TypedArray loop deferred to Legacy Hot
+    pub hir_ask_ctx: u64 = 0u64 // persistent reusable HIR fiber area (`d.st + PEA_ASK_AREA * 8`), freed only on release
+    hir_fiber_charged: u64 = 0u64
+    hir_fiber_bytes_cached: u64 = 0u64
+    hir_fiber_limit_cached: u64 = 0u64
     hir_sync_valid: bool = false
     hir_sync_gc: u64 = std.u64.MAX
     hir_sync_code_tab_ep: u64 = 0u64
@@ -518,6 +552,12 @@ pub struct Driver {
     hir_sync_no_fast: bool = false
     hir_sync_mem_limited: bool = false
     hir_sync_gc_stress: bool = false
+    hir_sync_side_prop_kinds: u32 = 0u32
+    hir_sync_obj_cards_cap: u64 = std.u64.MAX
+    hir_sync_arr_cards_cap: u64 = std.u64.MAX
+    hir_sync_cell_cards_cap: u64 = std.u64.MAX
+    hir_sync_map_cards_cap: u64 = std.u64.MAX
+    hir_sync_set_cards_cap: u64 = std.u64.MAX
     hir_sync_maps_len: u64 = std.u64.MAX
     hir_sync_maps_cap: u64 = std.u64.MAX
     hir_sync_sets_len: u64 = std.u64.MAX
@@ -3152,6 +3192,7 @@ priv fn Driver.go(mut d: Driver, mut vm: bloodjs.Vm, si: u64, ui: u64, base: u64
         }
     }
     if id == 0u64 {
+        d.native_clean_runs += 1u64
         d.restore_native_top(mut vm, saved_native_top, saved_roots_top)
         if bigger { d.promote(mut vm, si) } else if retry { d.drop_unit(mut vm, si) }
         return .Some(d.words[ST_RET.to_u64() / 8u64])
@@ -3185,7 +3226,7 @@ priv fn Driver.go(mut d: Driver, mut vm: bloodjs.Vm, si: u64, ui: u64, base: u64
         if reserve > 0u64 { vm.memory_used -= reserve; reserve = 0u64 }
         let hir_key: u64 = d.words[ST_BL_EXIT_PID]
         let did: u32 = d.words[ST_BL_EXIT_PC].to_u32()
-        let _ = d.handle_hir_deopt_unwind(mut vm, fi, top, hir_key, did)?
+        let _ = d.handle_hir_deopt_unwind(mut vm, fi, top, hir_key, did, true)?
         d.restore_native_top(mut vm, saved_native_top, saved_roots_top)
         if !d.units[ui].dead {
             if retry { d.drop_unit(mut vm, si) }
@@ -4376,11 +4417,7 @@ fn Driver.sync_code_tab(mut d: Driver, mut vm: bloodjs.Vm) needs { JitMem } {
                 }
             }
             if ok && need_sync_reps {
-                if d.hir_fast_units.remove(hkey) is .Some(hu) {
-                    hu.last_baseline_enters = d.baseline_enters
-                    hu.last_hot_enters = d.enters
-                    d.hir_fast_units.insert(hkey, move hu)
-                }
+                d.hir_update_unit_enters(hkey)
             }
             if ok {
                 kept.push(pid)
@@ -4388,10 +4425,7 @@ fn Driver.sync_code_tab(mut d: Driver, mut vm: bloodjs.Vm) needs { JitMem } {
                 d.unpublish_hir_direct(pid)
                 if pk_dep && !protos_kept {
                     let _ = d.hir_protos_kept_deps.remove(hkey)
-                    if d.hir_fast_units.remove(hkey) is .Some(old) {
-                        let oc: JitCode = old.code
-                        oc.release()
-                    }
+                    let _ = d.hir_remove_unit(hkey)
                 }
             }
             continue
@@ -4836,7 +4870,8 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
             }
         }
         if use_baseline_first && !has_ready_t2 && vm.jit_gone.is_empty() {
-            if d.policy.hir_fast {
+            let defer_to_hot: bool = d.policy.hir_fast && d.hir_defer_to_hot(vm, pid)
+            if d.policy.hir_fast && !defer_to_hot {
                 if d.try_run_hir_fast(mut vm, pid, cid, base, pc)? is .Some(ret_opt) {
                     ran_unit = true
                     skip_t2_for_t1 = true
@@ -4853,16 +4888,18 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
             let hir_both_off: bool = d.policy.hir_fast
                 && !d.hir_fast_off.is_empty() && d.hir_fast_off.contains(key)
                 && !d.hir_bg_queue.peak_off.is_empty() && d.hir_bg_queue.peak_off.contains(key)
-            let hir_admissible: bool = d.policy.hir_fast && pid < vm.protos.len()
+            let hir_admissible: bool = d.policy.hir_fast && !defer_to_hot && pid < vm.protos.len()
                 && (hir_fast_structurally_admissible(vm.protos[pid]) || should_admit_peak(vm.protos[pid]))
-            let hir_in_flight: bool = d.policy.hir_fast && d.policy.hir_bg && pid < vm.protos.len()
+            let hir_in_flight: bool = d.policy.hir_fast && !defer_to_hot && d.policy.hir_bg && pid < vm.protos.len()
                 && d.hir_bg_queue.has_inflight(pid, if pid < vm.proto_feedback.len() { vm.proto_feedback[pid].generation } else { 0u32 })
-            let hir_owns_site: bool = d.policy.hir_fast && ((hir_admissible && !hir_both_off) || hir_in_flight)
+            // Enforce single optimizing owner: HIR-admissible non-deferred sites stay owned by HIR
+            // (and fall back to Tier-1 Baseline on retirement instead of double-compiling in Legacy `Hot`).
+            let hir_owns_site: bool = d.policy.hir_fast && (hir_admissible || hir_in_flight)
             if hir_owns_site { skip_t2_for_t1 = true }
-            if d.policy.hir_fast && !hir_owns_site && d.list[si].tries >= 2u32 && d.list[si].unit == std.u64.MAX {
+            if d.policy.hir_fast && !hir_owns_site && !defer_to_hot && d.list[si].tries >= 2u32 && d.list[si].unit == std.u64.MAX {
                 d.list[si].off = true
             }
-            let allow_legacy_hot: bool = !d.policy.hir_fast || (!hir_owns_site && d.list[si].tries < 2u32)
+            let allow_legacy_hot: bool = !d.policy.hir_fast || defer_to_hot || (!hir_owns_site && d.list[si].tries < 2u32)
             let opt_ready: bool = !ran_unit && allow_legacy_hot
                 && !d.list[si].off && d.list[si].unit == std.u64.MAX
                 && d.should_optimize(vm, pid, pc)
@@ -4882,9 +4919,10 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
             }
             if !has_ready_t2 && !ran_unit {
                 let osr_pending_t1: bool = (d.list[si].unit != std.u64.MAX && d.units[d.list[si].unit].job != 0u64) || hir_in_flight
-                let tier_up_budget: u64 = if !osr_pending_t1 && !d.list[si].off && d.list[si].unit == std.u64.MAX && (hir_owns_site || d.units.len() < d.policy.max_units) {
+                let want_tier_up: bool = if hir_owns_site { !hir_both_off } else { d.units.len() < d.policy.max_units }
+                let tier_up_budget: u64 = if !osr_pending_t1 && !d.list[si].off && d.list[si].unit == std.u64.MAX && want_tier_up {
                     let cur_b: u32 = vm.jit_backedge_count(pid)
-                    let target_b: u32 = if hir_owns_site && !d.hir_fast_units.contains(key) && !d.hir_fast_off.contains(key) {
+                    let target_b: u32 = if hir_owns_site && !d.hir_has_unit(pid, pc) && !d.hir_fast_off.contains(key) {
                         d.policy.hir_fast_backedges
                     } else {
                         d.policy.optimize_backedges
@@ -4897,6 +4935,7 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
                     ran_unit = true
                     skip_t2_for_t1 = true
                     if ret_opt is .Some(v) {
+                        d.native_clean_runs += 1u64
                         let r: Option<u64> = vm.finish_jit_ret(depth, v)?
                         if r.is_some() { return r }
                         stay = false
@@ -4907,7 +4946,7 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
                         && vm.frames[vm.frames.len() - 1u64].base == base {
                         d.poll_hir_bg(mut vm, pid)
                         let cur_pc_h: u64 = vm.frames[vm.frames.len() - 1u64].pc
-                        if d.hir_fast_units.contains((pid << 24u64) | cur_pc_h) {
+                        if d.hir_has_unit(pid, cur_pc_h) {
                             again = .Some((pid, cid, base, cur_pc_h))
                             behind = false
                         }
@@ -5709,7 +5748,7 @@ fn Driver.try_run_baseline(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, cid: u32
         } else if id == X_HIR_DEOPT {
             let hir_key: u64 = d.words[ST_BL_EXIT_PID]
             let did: u32 = d.words[ST_BL_EXIT_PC].to_u32()
-            let _ = d.handle_hir_deopt_unwind(mut vm, fi, top, hir_key, did)?
+            let _ = d.handle_hir_deopt_unwind(mut vm, fi, top, hir_key, did, true)?
             d.restore_native_top(mut vm, saved_native_top, saved_roots_top)
             if most != 0u64 && vm.steps_used > raw_budget { poll_unit_limits(vm)? }
             return .Some(.None)
@@ -6302,7 +6341,7 @@ pub fn Driver.exec(mut d: Driver, mut vm: bloodjs.Vm, depth: u64) -> u64 needs {
                 direct = .Some((fpid, f.closure_id, f.base, f.pc))
             }
         }
-        if direct.is_none() && d.policy.hir_fast && vm.jit_may_run() && d.hir_fast_units.contains(key) {
+        if direct.is_none() && d.policy.hir_fast && vm.jit_may_run() && d.hir_has_unit(fpid, f.pc) && !d.hir_defer_to_hot(vm, fpid) {
             direct = .Some((fpid, f.closure_id, f.base, f.pc))
             if f.pc == 0u64 { vm.jit_note_baseline_work(fpid, 1u32, 0u32) }
         }
@@ -6329,7 +6368,7 @@ pub fn Driver.exec(mut d: Driver, mut vm: bloodjs.Vm, depth: u64) -> u64 needs {
                 direct = .Some((fpid, f.closure_id, f.base, f.pc))
             }
         }
-        if direct.is_none() && d.policy.hir_fast && vm.jit_may_run() && d.hir_fast_units.contains(key) {
+        if direct.is_none() && d.policy.hir_fast && vm.jit_may_run() && d.hir_has_unit(fpid, f.pc) && !d.hir_defer_to_hot(vm, fpid) {
             direct = .Some((fpid, f.closure_id, f.base, f.pc))
             if f.pc == 0u64 { vm.jit_note_baseline_work(fpid, 1u32, 0u32) }
         }
