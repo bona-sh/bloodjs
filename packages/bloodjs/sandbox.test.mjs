@@ -562,6 +562,28 @@ await test("snapshot v13 keeps constant array templates across a host call", asy
   assert.deepEqual(result.value, [-1, 0, 599, 600]);
 });
 
+await test("snapshot v14 resumes a dense switch after a host call", async () => {
+  const sb = await start(`
+    switch (await f()) {
+      case -2: return 3;
+      case -1: return 5;
+      case 0: return 7;
+      case 1: return 11;
+      case 2: return 13;
+      case 3: return 17;
+      default: return 19;
+    }
+  `);
+  const bytes = sb.toBytes(), [call] = sb.pendingCalls;
+  assert.equal(new DataView(bytes.buffer, bytes.byteOffset).getUint32(4, true), 14);
+  for (const [input, expected] of [[-2, 3], [-0, 7], [3, 17], ["3", 19], [1.5, 19]]) {
+    const restored = await Sandbox.fromBytes(bytes);
+    const result = restored.step([ok(call, input)]);
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.value, expected);
+  }
+});
+
 await test("snapshots without array templates still resume as v12; unsupported versions are refused", async () => {
   const sb = await Sandbox.start("return await host.f(1)", { namespaces: { host: [["f", 1]] } });
   const bytes = sb.toBytes();
@@ -571,7 +593,7 @@ await test("snapshots without array templates still resume as v12; unsupported v
   // A snapshot with no constant array templates has the same payload in both versions.
   header.setUint32(4, 12, true);
   assert.equal((await Sandbox.fromBytes(bytes)).step([ok(call, 42)]).value, 42);
-  for (const version of [3, 5, 7, 14]) {
+  for (const version of [3, 5, 7, 15]) {
     header.setUint32(4, version, true);
     const done = (await Sandbox.fromBytes(bytes)).step([ok(call, 1)]);
     assert.equal(done.ok, false);

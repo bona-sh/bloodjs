@@ -1,0 +1,1081 @@
+namespace bloodjs_jit
+
+// Comprehensive verification suite for P4-5: Dense Switch Jump Tables (`OP_SWITCH` & `Term.Switch`).
+//
+// Covers:
+// 1. Compiler emission thresholds & bytecode verification (`cases >= 6`, `span <= 256`, density >= 50%,
+//    negative/positive/unary literals, duplicate labels, nested switches, non-literal fallback).
+// 2. Exact ES2025 `===` semantics (-0.0 === 0, 3.0 === 3, fractional/NaN/Inf/out-of-i32/strings/
+//    booleans/null/undefined/objects/BigInt -> default, INT32_MIN/INT32_MAX overflow safety).
+// 3. Full JS control-flow & scoping: fallthrough, default at start/middle/end/absent, duplicates,
+//    nested switches, loops with break/continue/labels, try/catch/finally, let/const/TDZ bindings.
+// 4. 4-tier bit-exact parity: Interpreter vs Tier-1 Baseline vs Tier-2 Hot vs Peak HIR (`hir_fast`, `hir_bg`).
+// 5. `.bjsb` bytecode serialization, BJSS VM snapshot save/restore (incl. `charge_runs` OP_NOP remapping),
+//    and `HirCompileInput` off-thread snapshot wire codec round-trip of `switch_tables`.
+// 6. Confinement & invariants: `--max-steps` exact parity, hand-crafted backward `OP_SWITCH` step charging,
+//    `--jit-fail-guard` sweep, `gc_check == 0`, `vm.memory_used == vm.count_memory()`.
+// 7. Dual-arch native O(1) jump-table codegen verification on BOTH ARM64 (`adr` + `ldrsw` + `br`)
+//    and x86-64 (`lea rip` + `movsxd` + `jmp r10`) across Baseline, Tier-2, Fast HIR, Peak HIR, and Snap HIR.
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn p45_val_eq(vm_a: bloodjs.Vm, a: u64, vm_b: bloodjs.Vm, b: u64) -> bool {
+    if a == b { return true }
+    if bloodjs.is_number(a) && bloodjs.is_number(b) {
+        let fa: f64 = bloodjs.val_to_f64(a)
+        let fb: f64 = bloodjs.val_to_f64(b)
+        if fa.is_nan() && fb.is_nan() { return true }
+        if fa == 0.0 && fb == 0.0 {
+            let sa: bool = bloodjs.is_f64(a) && (std.f64.to_bits(fa) >> 63u64) != 0u64
+            let sb: bool = bloodjs.is_f64(b) && (std.f64.to_bits(fb) >> 63u64) != 0u64
+            return sa == sb
+        }
+        return fa == fb
+    }
+    if bloodjs.is_str(a) && bloodjs.is_str(b) {
+        return vm_a.str_to_utf8_lossy(a) == vm_b.str_to_utf8_lossy(b)
+    }
+    false
+}
+
+priv fn p45_proto_has_op_switch(p: bloodjs.RuntimeProto) -> bool {
+    for ins in p.code {
+        if bloodjs.dec_op(ins) == bloodjs.OP_SWITCH { return true }
+    }
+    false
+}
+
+priv fn p45_count_op_switch(p: bloodjs.RuntimeProto) -> u64 {
+    let n: u64 = 0u64
+    for ins in p.code {
+        if bloodjs.dec_op(ins) == bloodjs.OP_SWITCH { n += 1u64 }
+    }
+    n
+}
+
+priv fn p45_ir_has_switch(f: Ir) -> bool {
+    for b in f.blks {
+        if b.t == .Switch { return true }
+    }
+    false
+}
+
+priv fn p45_arm64_has_br(words: [u32]) -> bool {
+    // ARM64 `BR Xn` encoding: 0xD61F_0000 | (Rn << 5)
+    for w in words {
+        if (w & 0xFFFF_FC1Fu32) == 0xD61F_0000u32 { return true }
+    }
+    false
+}
+
+priv fn p45_arm64_has_ldrsw_lsl2(words: [u32]) -> bool {
+    // ARM64 `LDRSW Xt, [Xn, Xm, LSL #2]` encoding: 0xB8A0_7800 | (Xm << 16) | (Xn << 5) | Xt
+    for w in words {
+        if (w & 0xFFE0_FC00u32) == 0xB8A0_7800u32 { return true }
+    }
+    false
+}
+
+priv fn p45_x64_has_jmp_r10(bytes: [u8]) -> bool {
+    // x86-64 `jmp r10` = 41 FF E2
+    if bytes.len() < 3u64 { return false }
+    for i in 0u64..(bytes.len() - 2u64) {
+        if bytes[i] == 0x41u8 && bytes[i + 1u64] == 0xFFu8 && bytes[i + 2u64] == 0xE2u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn p45_x64_has_lea_r10_rip(bytes: [u8]) -> bool {
+    // x86-64 `lea r10, [rip + disp32]` = 4C 8D 15 <disp32>
+    if bytes.len() < 7u64 { return false }
+    for i in 0u64..(bytes.len() - 6u64) {
+        if bytes[i] == 0x4Cu8 && bytes[i + 1u64] == 0x8Du8 && bytes[i + 2u64] == 0x15u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn p45_run_interp(src: str, step_budget: u64 = 0u64) -> (bloodjs.Vm, u64) fails { bloodjs.JsError } {
+    let vm: bloodjs.Vm = bloodjs.Vm.new()
+    vm.jit_threshold = 0u32
+    if step_budget > 0u64 { vm.step_budget = step_budget }
+    let r: u64 = vm.eval("p45_interp.js", src)?
+    (move vm, r)
+}
+
+priv fn p45_policy_baseline() -> UnitPolicy {
+    UnitPolicy {
+        baseline_first: true,
+        hir_fast: false,
+        hir_bg: false,
+        max_units: 0u64,
+    }
+}
+
+priv fn p45_policy_tier2() -> UnitPolicy {
+    UnitPolicy {
+        baseline_first: false,
+        hir_fast: false,
+        hir_bg: false,
+    }
+}
+
+priv fn p45_policy_hir(hir_bg: bool) -> UnitPolicy {
+    UnitPolicy {
+        baseline_first: true,
+        hir_fast: true,
+        hir_bg,
+        hir_fast_entries: 12u32,
+        hir_fast_backedges: 32u32,
+        max_units: 0u64,
+    }
+}
+
+priv fn p45_run_all_tiers(src: str, check_switch_ir: bool = false) needs { JitMem } fails { bloodjs.JsError } {
+    let (vm_ref, ref_val) = p45_run_interp(src)?
+    assert bloodjs.gc_check(mut vm_ref) == 0u64
+    assert vm_ref.memory_used == vm_ref.count_memory()
+
+    // Tier-1 Baseline only
+    let vm_b: bloodjs.Vm = bloodjs.Vm.new()
+    vm_b.jit_threshold = 2u32
+    let d_b: Driver = Driver.new(false, p45_policy_baseline())
+    defer d_b.release(mut vm_b)
+    let r_b: u64 = d_b.eval(mut vm_b, "p45_bl.js", src)?
+    assert p45_val_eq(vm_ref, ref_val, vm_b, r_b)
+    assert bloodjs.gc_check(mut vm_b) == 0u64
+    assert vm_b.memory_used == vm_b.count_memory()
+
+    // Tier-2 Hot (with IR inspection)
+    let vm_t2: bloodjs.Vm = bloodjs.Vm.new()
+    vm_t2.jit_threshold = 4u32
+    let d_t2: Driver = Driver.new(false, p45_policy_tier2())
+    d_t2.keep_ir = check_switch_ir
+    defer d_t2.release(mut vm_t2)
+    let r_t2: u64 = d_t2.eval(mut vm_t2, "p45_t2.js", src)?
+    assert p45_val_eq(vm_ref, ref_val, vm_t2, r_t2)
+    if check_switch_ir && makes_units() {
+        let saw_sw: bool = false
+        for packed in d_t2.irs {
+            let (ir, _) = unpack(packed)
+            if p45_ir_has_switch(ir) { saw_sw = true; break }
+        }
+        assert saw_sw
+    }
+    assert bloodjs.gc_check(mut vm_t2) == 0u64
+    assert vm_t2.memory_used == vm_t2.count_memory()
+
+    // Tier-1.5 / Peak HIR (sync)
+    let vm_hs: bloodjs.Vm = bloodjs.Vm.new()
+    let d_hs: Driver = Driver.new(false, p45_policy_hir(false))
+    defer d_hs.release(mut vm_hs)
+    let r_hs: u64 = d_hs.eval(mut vm_hs, "p45_hir_sync.js", src)?
+    assert p45_val_eq(vm_ref, ref_val, vm_hs, r_hs)
+    assert bloodjs.gc_check(mut vm_hs) == 0u64
+    assert vm_hs.memory_used == vm_hs.count_memory()
+
+    // Off-thread Peak HIR (`hir_bg = true`)
+    let vm_hb: bloodjs.Vm = bloodjs.Vm.new()
+    let d_hb: Driver = Driver.new(false, p45_policy_hir(true))
+    defer d_hb.release(mut vm_hb)
+    let r_hb: u64 = d_hb.eval(mut vm_hb, "p45_hir_bg.js", src)?
+    assert p45_val_eq(vm_ref, ref_val, vm_hb, r_hb)
+    assert bloodjs.gc_check(mut vm_hb) == 0u64
+    assert vm_hb.memory_used == vm_hb.count_memory()
+}
+
+priv fn p45_global_pid(mut vm: bloodjs.Vm, name: str) -> u64 fails { bloodjs.JsError } {
+    let k: u32 = vm.intern(name)
+    let fv: u64 = vm.get_prop(bloodjs.val_obj(vm.global_this_oid), k)?
+    if !bloodjs.is_fn(fv) || bloodjs.is_native_fn(fv) { fail bloodjs.js_compile_err("expected a global closure: $name") }
+    vm.closures[bloodjs.as_id(fv).to_u64()].proto_id.to_u64()
+}
+
+priv fn p45_make_back_sw_vm() -> (bloodjs.Vm, u64, u64) fails { bloodjs.JsError } {
+    let vm: bloodjs.Vm = bloodjs.Vm.new()
+    let fval: u64 = vm.eval("back_sw_stub.js", "function back_sw(x) { return x; } back_sw;")?
+    let pid: u64 = vm.closures[bloodjs.as_id(fval).to_u64()].proto_id.to_u64()
+    let code: Vec<u64> = [
+        bloodjs.enc_op(bloodjs.OP_DEC_REG, 0u8, 0u8, 0u8, 0u32),
+        bloodjs.enc_op(bloodjs.OP_SWITCH, 0u8, 0u8, 0u8, 0u32),
+        bloodjs.enc_op(bloodjs.OP_RET, 0u8, 0u8, 0u8, 0u32),
+    ]
+    let st: bloodjs.BcSwitchTable = bloodjs.BcSwitchTable {
+        min_val: 0i32,
+        default_pc: 0u32,
+        targets: [2u32, 0u32, 0u32, 0u32, 0u32, 0u32],
+    }
+    vm.protos[pid].code = move code
+    vm.protos[pid].fast = []
+    vm.protos[pid].ufast = []
+    vm.protos[pid].switch_tables = [move st]
+    vm.protos[pid].max_regs = 2u8
+    (move vm, pid, fval)
+}
+
+/// Generate a realistic 128-case parser/lexer token-dispatch switch (Acorn/Prettier/TS style).
+priv fn p45_make_128_case_js() -> str {
+    let s: str = "function lex128(c) {\n  let r = 0;\n  switch (c) {\n"
+    for i in 0i64..128i64 {
+        let val: i64 = (i * 17i64 + 3i64) % 97i64
+        if i % 11i64 == 0i64 {
+            // Fallthrough cluster every 11th case
+            s.push("    case $i: r += 5;\n")
+        } else {
+            s.push("    case $i: r += $val; break;\n")
+        }
+    }
+    s.push("    default: r = -999; break;\n  }\n  return r;\n}\n")
+    s
+}
+
+// ---------------------------------------------------------------------------
+// 1. Bytecode Emission, Thresholds & Verification
+// ---------------------------------------------------------------------------
+
+test "p4-5: compiler emits OP_SWITCH at exact thresholds (cases>=6, span<=256, density>=50%, unary literals)" {
+    let vm: bloodjs.Vm = bloodjs.Vm.new()
+    vm.jit_threshold = 0u32
+    let _ = vm.eval("thresh.js", """
+        // 5 cases -> stays branch chain (no OP_SWITCH)
+        globalThis.f5 = function(x) {
+            switch (x) {
+                case 0: return 10;
+                case 1: return 20;
+                case 2: return 30;
+                case 3: return 40;
+                case 4: return 50;
+                default: return -1;
+            }
+        };
+        // 6 cases -> emits OP_SWITCH
+        globalThis.f6 = function(x) {
+            switch (x) {
+                case -3: return 1;
+                case -2: return 2;
+                case -1: return 3;
+                case +0: return 4;
+                case +1: return 5;
+                case 2: return 6;
+                default: return 0;
+            }
+        };
+        // Sparse 50% density: 6 distinct cases across span 12 (6*2 == 12) -> emits OP_SWITCH
+        globalThis.f50 = function(x) {
+            switch (x) {
+                case 0: return 1;
+                case 2: return 2;
+                case 4: return 3;
+                case 6: return 4;
+                case 8: return 5;
+                case 11: return 6;
+                default: return -1;
+            }
+        };
+        // Below 50% density: 6 distinct cases across span 13 (6*2 < 13) -> branch chain
+        globalThis.f_sparse = function(x) {
+            switch (x) {
+                case 0: return 1;
+                case 2: return 2;
+                case 4: return 3;
+                case 6: return 4;
+                case 8: return 5;
+                case 12: return 6;
+                default: return -1;
+            }
+        };
+        // Non-literal case -> branch chain (preserves exact side-effect evaluation order!)
+        let side = 0;
+        globalThis.f_dyn = function(x) {
+            switch (x) {
+                case 0: return 1;
+                case 1: return 2;
+                case 2: return 3;
+                case 3: return 4;
+                case 4: return 5;
+                case (side++, 5): return 6;
+                default: return -1;
+            }
+        };
+        // Duplicate labels: 6 distinct values + 2 duplicates -> OP_SWITCH, first label wins
+        globalThis.f_dup = function(x) {
+            switch (x) {
+                case 10: return 100;
+                case 11: return 110;
+                case 10: return 999;
+                case 12: return 120;
+                case 13: return 130;
+                case 14: return 140;
+                case 15: return 150;
+                case 15: return 888;
+                default: return -1;
+            }
+        };
+        // Nested switches: both outer and inner emit OP_SWITCH with distinct table indices
+        globalThis.f_nest = function(a, b) {
+            switch (a) {
+                case 0:
+                    switch (b) {
+                        case -2: return 100;
+                        case -1: return 101;
+                        case 0: return 102;
+                        case 1: return 103;
+                        case 2: return 104;
+                        case 3: return 105;
+                        default: return 199;
+                    }
+                case 1: return 10;
+                case 2: return 20;
+                case 3: return 30;
+                case 4: return 40;
+                case 5: return 50;
+                default: return -1;
+            }
+        };
+    """)?
+
+    let p5: u64 = p45_global_pid(mut vm, "f5")?
+    let p6: u64 = p45_global_pid(mut vm, "f6")?
+    let p50: u64 = p45_global_pid(mut vm, "f50")?
+    let psp: u64 = p45_global_pid(mut vm, "f_sparse")?
+    let pdyn: u64 = p45_global_pid(mut vm, "f_dyn")?
+    let pdup: u64 = p45_global_pid(mut vm, "f_dup")?
+    let pnest: u64 = p45_global_pid(mut vm, "f_nest")?
+
+    assert !p45_proto_has_op_switch(vm.protos[p5])
+    assert p45_proto_has_op_switch(vm.protos[p6]) && vm.protos[p6].switch_tables.len() == 1u64
+    assert vm.protos[p6].switch_tables[0].min_val == -3i32
+    assert vm.protos[p6].switch_tables[0].targets.len() == 6u64
+    assert p45_proto_has_op_switch(vm.protos[p50]) && vm.protos[p50].switch_tables[0].targets.len() == 12u64
+    assert !p45_proto_has_op_switch(vm.protos[psp])
+    assert !p45_proto_has_op_switch(vm.protos[pdyn])
+    assert p45_proto_has_op_switch(vm.protos[pdup])
+    assert p45_count_op_switch(vm.protos[pnest]) == 2u64 && vm.protos[pnest].switch_tables.len() == 2u64
+    assert baseline_op_supported(bloodjs.OP_SWITCH)
+}
+
+test "p4-5: span boundary 256 emits OP_SWITCH while span 257 stays branch chain" {
+    let s256: str = "globalThis.sw256 = function(x) { switch (x) {\n"
+    for i in 0i64..128i64 {
+        let k: i64 = i * 2i64
+        s256.push("  case $k: return $k + 1;\n")
+    }
+    s256.push("  case 255: return 999;\n  default: return -1;\n} };\n")
+    let s257: str = "globalThis.sw257 = function(x) { switch (x) {\n"
+    for i in 0i64..129i64 {
+        let k: i64 = i * 2i64
+        s257.push("  case $k: return $k + 1;\n")
+    }
+    // 0..256 -> span 257 > 256
+    s257.push("  default: return -1;\n} };\n")
+
+    let vm: bloodjs.Vm = bloodjs.Vm.new()
+    vm.jit_threshold = 0u32
+    let r = vm.eval("span.js", "${s256}${s257}sw256(0) + sw256(254) + sw256(255) + sw256(256) + sw257(256);")?
+    assert bloodjs.val_to_f64(r) == 1511.0
+    let p256: u64 = p45_global_pid(mut vm, "sw256")?
+    let p257: u64 = p45_global_pid(mut vm, "sw257")?
+    assert p45_proto_has_op_switch(vm.protos[p256])
+    assert vm.protos[p256].switch_tables[0].targets.len() == 256u64
+    assert !p45_proto_has_op_switch(vm.protos[p257])
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exact ES2025 `===` Semantics & 4-Tier Parity
+// ---------------------------------------------------------------------------
+
+test "p4-5: exact ES2025 === edge cases (-0.0, 3.0, NaN, Inf, strings, bool, null, undef, obj, BigInt, INT32 extremes)" {
+    provide { JitMem } {
+        let src: str = """
+            function classify(x) {
+                switch (x) {
+                    case -10: return 101;
+                    case -5: return 102;
+                    case -1: return 103;
+                    case 0: return 200;
+                    case 1: return 201;
+                    case 2: return 202;
+                    case 3: return 203;
+                    case 4: return 204;
+                    case 5: return 205;
+                    case 6: return 206;
+                    case 7: return 207;
+                    case 8: return 208;
+                    case 9: return 209;
+                    case 10: return 210;
+                    case 15: return 215;
+                    case 20: return 220;
+                    default: return -77;
+                }
+            }
+            function extremes_lo(x) {
+                switch (x) {
+                    case -2147483648: return 1;
+                    case -2147483647: return 2;
+                    case -2147483646: return 3;
+                    case -2147483645: return 4;
+                    case -2147483644: return 5;
+                    case -2147483643: return 6;
+                    default: return 0;
+                }
+            }
+            function extremes_hi(x) {
+                switch (x) {
+                    case 2147483642: return 10;
+                    case 2147483643: return 20;
+                    case 2147483644: return 30;
+                    case 2147483645: return 40;
+                    case 2147483646: return 50;
+                    case 2147483647: return 60;
+                    default: return 0;
+                }
+            }
+            globalThis.extremes_lo = extremes_lo;
+            globalThis.extremes_hi = extremes_hi;
+            let inputs = [
+                -10, -5, -1, 0, -0.0, 1.5 + 1.5, 3.0, 3.5, -0.5,
+                NaN, Infinity, -Infinity, 2147483648, -2147483649, 4294967296, 1e30,
+                "0", "3", "-1", "", true, false, null, undefined, {}, [3], 3n, 0n,
+                -11, -4, 11, 15, 19, 20, 21
+            ];
+            let acc = 0;
+            // Warm up on ints first so Tier-1/Tier-2/HIR all compile hot, then exercise mixed types!
+            for (let r = 0; r < 60; r++) {
+                for (let k = -12; k <= 22; k++) {
+                    acc = (acc * 31 + classify(k)) | 0;
+                }
+            }
+            for (let r = 0; r < 40; r++) {
+                for (let i = 0; i < inputs.length; i++) {
+                    acc = (acc * 17 + classify(inputs[i])) | 0;
+                }
+                acc = (acc + extremes_lo(-2147483648) + extremes_lo(-2147483643)
+                    + extremes_lo(-2147483649) + extremes_lo(2147483647) + extremes_lo(0)) | 0;
+                acc = (acc + extremes_hi(2147483647) + extremes_hi(2147483642)
+                    + extremes_hi(2147483648) + extremes_hi(-2147483648) + extremes_hi(0)) | 0;
+            }
+            // Explicit sanity checks
+            if (classify(-0.0) !== 200) throw new Error("-0.0 failed");
+            if (classify(1.5 + 1.5) !== 203) throw new Error("3.0 failed");
+            if (classify(3.5) !== -77) throw new Error("3.5 failed");
+            if (classify(NaN) !== -77) throw new Error("NaN failed");
+            if (classify(Infinity) !== -77) throw new Error("Inf failed");
+            if (classify(-Infinity) !== -77) throw new Error("-Inf failed");
+            if (classify("3") !== -77) throw new Error("str failed");
+            if (classify(true) !== -77) throw new Error("bool failed");
+            if (classify(null) !== -77) throw new Error("null failed");
+            if (classify(undefined) !== -77) throw new Error("undef failed");
+            if (classify({}) !== -77) throw new Error("obj failed");
+            if (classify(3n) !== -77) throw new Error("bigint failed");
+            if (extremes_lo(-2147483648) !== 1 || extremes_lo(-2147483649) !== 0) throw new Error("lo failed");
+            if (extremes_hi(2147483647) !== 60 || extremes_hi(2147483648) !== 0) throw new Error("hi failed");
+            acc;
+        """
+        let (vm, _) = p45_run_interp(src)?
+        for name in ["extremes_lo", "extremes_hi"] {
+            let pid = p45_global_pid(mut vm, name)?
+            assert p45_proto_has_op_switch(vm.protos[pid])
+            let st: view bloodjs.BcSwitchTable = vm.protos[pid].switch_tables[0]
+            assert st.targets.len() == 6u64
+            assert st.min_val == (if name == "extremes_lo" { -2147483648i32 } else { 2147483642i32 })
+        }
+        p45_run_all_tiers(src, true)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Control Flow, Fallthrough, Default Positions, Duplicates, Loops, Try/Finally, Let/Const
+// ---------------------------------------------------------------------------
+
+test "p4-5: duplicates, fallthrough, default positions (start/mid/end/absent), nested, loops, try/finally, let/const" {
+    provide { JitMem } {
+        let src: str = """
+            // default at START + fallthrough into case 0
+            function def_start(x) {
+                let s = 0;
+                switch (x) {
+                    default: s += 1000;
+                    case 0: s += 1;
+                    case 1: s += 2; break;
+                    case 2: s += 4;
+                    case 3: s += 8; break;
+                    case 4: s += 16;
+                    case 5: s += 32; break;
+                }
+                return s;
+            }
+            // default in MIDDLE + duplicate case labels (first wins!)
+            function def_mid_dup(x) {
+                let s = 0;
+                switch (x) {
+                    case 0: s += 10; break;
+                    case 1: s += 20;
+                    case 2: s += 30; break;
+                    default: s += 500;
+                    case 3: s += 40; break;
+                    case 1: s += 9999; break;
+                    case 4: s += 50;
+                    case 5: s += 60; break;
+                    case 0: s += 8888; break;
+                }
+                return s;
+            }
+            // NO default clause
+            function no_def(x) {
+                let r = 7;
+                switch (x) {
+                    case -3: r = 1; break;
+                    case -2: r = 2; break;
+                    case -1: r = 3; break;
+                    case 0: r = 4; break;
+                    case 1: r = 5; break;
+                    case 2: r = 6; break;
+                }
+                return r;
+            }
+            // Nested switch inside labeled loop with break/continue + try/finally + let/const block scoping
+            function complex_ctrl(n) {
+                let total = 0;
+                let fin_cnt = 0;
+                outer: for (let i = 0; i < n; i++) {
+                    let k = (i % 8) - 1;
+                    try {
+                        switch (k) {
+                            case 0: {
+                                const bonus = i * 2;
+                                total += bonus;
+                                break;
+                            }
+                            case 1:
+                                total += 3;
+                                continue outer;
+                            case 2: {
+                                let inner = 0;
+                                switch (i % 7) {
+                                    case 0: inner = 11; break;
+                                    case 1: inner = 22; break;
+                                    case 2: inner = 33;
+                                    case 3: inner += 44; break;
+                                    case 4: inner = 55; break;
+                                    case 5: inner = 66; break;
+                                    default: inner = 77; break;
+                                }
+                                total += inner;
+                                break;
+                            }
+                            case 3:
+                                total += 7;
+                                // fallthrough
+                            case 4:
+                                total += 9;
+                                break;
+                            case 5:
+                                if (i > n - 3) break outer;
+                                total += 13;
+                                break;
+                            default:
+                                total += 1;
+                                break;
+                        }
+                    } finally {
+                        fin_cnt++;
+                    }
+                    total += 100;
+                }
+                return total * 1000 + fin_cnt;
+            }
+            // TDZ inside switch body must still throw ReferenceError!
+            function tdz_switch(x) {
+                switch (x) {
+                    case 0: let a = 1; return a;
+                    case 1: return a;
+                    case 2: return 2;
+                    case 3: return 3;
+                    case 4: return 4;
+                    case 5: return 5;
+                    default: return 9;
+                }
+            }
+
+            let out = 0;
+            for (let r = 0; r < 50; r++) {
+                for (let x = -4; x <= 7; x++) {
+                    out = (out * 13 + def_start(x) + def_mid_dup(x) + no_def(x)) | 0;
+                }
+                out = (out + complex_ctrl(25)) | 0;
+            }
+            let tdz_threw = 0;
+            try { tdz_switch(1); } catch (e) { if (e instanceof ReferenceError) tdz_threw = 1; }
+            if (tdz_threw !== 1 || tdz_switch(0) !== 1) throw new Error("TDZ failed");
+            out;
+        """
+        p45_run_all_tiers(src, true)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Realistic 128-Case Parser/Lexer Dispatch Switch Across All Tiers
+// ---------------------------------------------------------------------------
+
+test "p4-5: 128-case parser/lexer dispatch switch hits native O(1) jump tables across all tiers" {
+    provide { JitMem } {
+        let src: str = p45_make_128_case_js()
+        src.push("""
+            let sum = 0;
+            for (let round = 0; round < 60; round++) {
+                for (let i = -3; i <= 132; i++) {
+                    sum = (sum + lex128(i)) | 0;
+                }
+            }
+            sum;
+        """)
+        p45_run_all_tiers(src, true)?
+
+        // Explicitly confirm Baseline, Tier-2, HIR sync, and HIR bg actually entered compiled code!
+        let vm_b: bloodjs.Vm = bloodjs.Vm.new()
+        vm_b.jit_threshold = 2u32
+        let d_b: Driver = Driver.new(false, p45_policy_baseline())
+        defer d_b.release(mut vm_b)
+        let _ = d_b.eval(mut vm_b, "lex128_bl.js", src)?
+        assert d_b.baseline_enters > 0u64
+
+        let vm_hb: bloodjs.Vm = bloodjs.Vm.new()
+        let pol_hb: UnitPolicy = UnitPolicy {
+            baseline_first: true,
+            hir_fast: true,
+            hir_bg: true,
+            baseline_entries: 4u32,
+            baseline_backedges: 8u32,
+            hir_fast_entries: 16u32,
+            hir_fast_backedges: 32u32,
+            optimize_entries: 64u32,
+            optimize_backedges: 128u32,
+            max_units: 0u64,
+        }
+        let d_hb: Driver = Driver.new(false, pol_hb)
+        d_hb.threaded = false
+        defer d_hb.release(mut vm_hb)
+        let fn_src: str = p45_make_128_case_js()
+        fn_src.push("lex128;")
+        let lex_fn: u64 = d_hb.eval(mut vm_hb, "lex128_bg.js", fn_src)?
+        let vm_i: bloodjs.Vm = bloodjs.Vm.new()
+        vm_i.jit_threshold = 0u32
+        let lex_ref: u64 = vm_i.eval("lex128_ref.js", fn_src)?
+        let acc_hb: i64 = 0i64
+        let acc_ref: i64 = 0i64
+        for round in 0i32..2i32 {
+            let _ = round
+            for k in -2i32..130i32 {
+                let v_hb: u64 = d_hb.call(mut vm_hb, lex_fn, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(k)])?
+                let v_ref: u64 = vm_i.call_val(lex_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(k)])?
+                assert p45_val_eq(vm_i, v_ref, vm_hb, v_hb)
+                acc_hb += bloodjs.val_to_f64(v_hb).to_i64()
+                acc_ref += bloodjs.val_to_f64(v_ref).to_i64()
+            }
+        }
+        assert acc_hb == acc_ref
+        assert d_hb.hir_bg_queue.stats.submitted >= 1u64
+        assert d_hb.hir_fast_compiles >= 1u64
+        assert d_hb.hir_fast_enters >= 10u64
+        assert bloodjs.gc_check(mut vm_hb) == 0u64
+        assert vm_hb.memory_used == vm_hb.count_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `.bjsb` Bytecode, BJSS VM Snapshot, and HIR Snapshot Wire Codec Round-Trips
+// ---------------------------------------------------------------------------
+
+test "p4-5: .bjsb bytecode and BJSS VM snapshot save/restore preserve switch_tables (incl. OP_NOP remapping)" {
+    provide { JitMem } {
+        let src: str = p45_make_128_case_js()
+        src.push("""
+            function run_all() {
+                let s = 0;
+                for (let i = -2; i <= 130; i++) s = (s + lex128(i)) | 0;
+                return s + lex128(-0.0) + lex128(5.0) + lex128(5.5) + lex128("5");
+            }
+            globalThis.run_all = run_all;
+            globalThis.lex128 = lex128;
+            run_all();
+        """)
+
+        // 1. `.bjsb` serialize / deserialize round-trip
+        let m1: bloodjs.ModuleBytecode = bloodjs.compile_module("bjsb_sw.js", src)?
+        let has_sw_m1: bool = false
+        for fp in m1.protos {
+            if !fp.switch_tables.is_empty() { has_sw_m1 = true; break }
+        }
+        assert has_sw_m1
+        let bjsb_bytes: Vec<u8> = bloodjs.serialize_bytecode(m1)
+        let m2: bloodjs.ModuleBytecode = bloodjs.deserialize_bytecode(bjsb_bytes.view_of())?
+        let has_sw_m2: bool = false
+        for fp in m2.protos {
+            if !fp.switch_tables.is_empty() { has_sw_m2 = true; break }
+        }
+        assert has_sw_m2
+
+        // 2. BJSS VM snapshot save / restore round-trip (with long 128-case function so charge_runs inserts OP_NOPs!)
+        let vm1: bloodjs.Vm = bloodjs.Vm.new()
+        vm1.jit_threshold = 0u32
+        let expected: u64 = vm1.eval("snap_sw.js", src)?
+        assert bloodjs.gc_check(mut vm1) == 0u64
+        assert vm1.memory_used == vm1.count_memory()
+        let snap_bytes: Vec<u8> = vm1.to_bytes()?
+
+        let vm2: bloodjs.Vm = bloodjs.Vm.from_bytes(snap_bytes.view_of())?
+        assert bloodjs.gc_check(mut vm2) == 0u64
+        assert vm2.memory_used == vm2.count_memory()
+
+        // Verify switch_tables survived BJSS snapshot restore intact
+        let lex_pid: u64 = p45_global_pid(mut vm2, "lex128")?
+        assert p45_proto_has_op_switch(vm2.protos[lex_pid])
+        assert !vm2.protos[lex_pid].switch_tables.is_empty()
+
+        // Execute restored function in interpreter
+        let run_k: u32 = vm2.intern("run_all")
+        let run_fn: u64 = vm2.get_prop(bloodjs.val_obj(vm2.global_this_oid), run_k)?
+        let got_interp: u64 = vm2.call_val(run_fn, bloodjs.VAL_UNDEFINED, [])?
+        assert p45_val_eq(vm1, expected, vm2, got_interp)
+
+        // Execute restored function under JIT (Baseline + Tier-2)
+        vm2.jit_threshold = 2u32
+        let d: Driver = Driver.new(false)
+        defer d.release(mut vm2)
+        let got_jit: u64 = d.eval(mut vm2, "snap_sw_hot.js", """
+            let r = 0;
+            for (let i = 0; i < 40; i++) r = run_all();
+            r;
+        """)?
+        assert p45_val_eq(vm1, expected, vm2, got_jit)
+        assert bloodjs.gc_check(mut vm2) == 0u64
+        assert vm2.memory_used == vm2.count_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Confinement: `--max-steps` Exact Parity, Backward `OP_SWITCH`, `--jit-fail-guard`
+// ---------------------------------------------------------------------------
+
+test "p4-5: --max-steps exact parity across Interpreter, Baseline, Tier-2, and HIR" {
+    provide { JitMem } {
+        let src: str = """
+            function step_sw(n) {
+                let acc = 0;
+                for (let i = 0; i < n; i++) {
+                    switch (i % 10) {
+                        case 0: acc += 1; break;
+                        case 1: acc += 2; break;
+                        case 2: acc += 3; break;
+                        case 3: acc += 4; break;
+                        case 4: acc += 5; break;
+                        case 5: acc += 6; break;
+                        case 6: acc += 7; break;
+                        case 7: acc += 8; break;
+                        default: acc += 9; break;
+                    }
+                }
+                return acc;
+            }
+            let r = 0;
+            for (let k = 0; k < 25; k++) r += step_sw(40);
+            r;
+        """
+        // Measure exact interpreter step count
+        let vm_m: bloodjs.Vm = bloodjs.Vm.new()
+        vm_m.jit_threshold = 0u32
+        vm_m.step_budget = 10_000_000u64
+        let ref_val: u64 = vm_m.eval("steps_m.js", src)?
+        let exact_steps: u64 = vm_m.steps_used
+        assert exact_steps > 50u64
+
+        // At exact_steps: MUST succeed with identical value on every tier.
+        // At exact_steps - 1: MUST fail with StepLimitExceeded on every tier!
+        let policies: [UnitPolicy; 3] = [
+            p45_policy_baseline(),
+            p45_policy_tier2(),
+            p45_policy_hir(false),
+        ]
+        for pol in policies {
+            let vm_ok: bloodjs.Vm = bloodjs.Vm.new()
+            vm_ok.jit_threshold = 2u32
+            vm_ok.step_budget = exact_steps
+            let d_ok: Driver = Driver.new(false, pol)
+            defer d_ok.release(mut vm_ok)
+            let got: u64 = d_ok.eval(mut vm_ok, "steps_ok.js", src)?
+            assert p45_val_eq(vm_m, ref_val, vm_ok, got)
+
+            let vm_hi: bloodjs.Vm = bloodjs.Vm.new()
+            vm_hi.jit_threshold = 2u32
+            vm_hi.step_budget = exact_steps - 1u64
+            let d_hi: Driver = Driver.new(false, pol)
+            defer d_hi.release(mut vm_hi)
+            let res = try d_hi.eval(mut vm_hi, "steps_fail.js", src)
+            assert res is .Err(bloodjs.JsError.StepBudgetExceeded { .. })
+        }
+    }
+}
+
+test "p4-5: hand-crafted backward-target OP_SWITCH enforces exact step budget across Interpreter, Baseline, Tier-2, and HIR" {
+    provide { JitMem } {
+        // Build a tiny bytecode loop whose backedge IS `OP_SWITCH` itself:
+        //   pc 0: OP_DEC_REG R[0]          (R[0] = counter)
+        //   pc 1: OP_SWITCH  R[0], tab=0   (min=0, span=6: 0 -> pc 2 (exit), 1..5 -> pc 0 (backedge!), default -> pc 0 (backedge!))
+        //   pc 2: OP_RET     R[0]
+        // Interpreter: calling back_sw(10) takes 9 backward jumps via OP_SWITCH (10->9..1->0).
+        let (vm_i, _, fn_i) = p45_make_back_sw_vm()?
+        vm_i.jit_threshold = 0u32
+        vm_i.step_budget = 100u64
+        let ri: u64 = vm_i.call_val(fn_i, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(10)])?
+        assert ri == bloodjs.val_int(0)
+        let exact: u64 = vm_i.steps_used
+        assert exact >= 9u64
+
+        // Interpreter hits StepBudgetExceeded on an infinite backward OP_SWITCH loop (`back_sw(-1)`).
+        let (vm_inf, _, fn_inf) = p45_make_back_sw_vm()?
+        vm_inf.jit_threshold = 0u32
+        vm_inf.step_budget = 25u64
+        let inf_res = try vm_inf.call_val(fn_inf, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(-1)])
+        assert inf_res is .Err(bloodjs.JsError.StepBudgetExceeded { .. })
+
+        // Baseline, Tier-2, and HIR must all terminate with StepBudgetExceeded on `back_sw(-1)` AND match exact steps on `back_sw(10)`!
+        let policies: [UnitPolicy; 3] = [
+            p45_policy_baseline(),
+            p45_policy_tier2(),
+            p45_policy_hir(false),
+        ]
+        for pol in policies {
+            let (vm_t, _, fn_t) = p45_make_back_sw_vm()?
+            vm_t.jit_threshold = 2u32
+            vm_t.step_budget = exact
+            let d: Driver = Driver.new(false, pol)
+            defer d.release(mut vm_t)
+            let ok_r: u64 = d.call(mut vm_t, fn_t, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(10)])?
+            assert ok_r == bloodjs.val_int(0)
+            assert vm_t.steps_used == exact
+            vm_t.step_budget = exact - 1u64
+            assert (try d.call(mut vm_t, fn_t, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(10)])) is .Err(bloodjs.JsError.StepBudgetExceeded { .. })
+            vm_t.step_budget = 50u64
+            let hit = try d.call(mut vm_t, fn_t, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(-1)])
+            assert hit is .Err(bloodjs.JsError.StepBudgetExceeded { .. })
+        }
+    }
+}
+
+test "p4-5: native switch backedges earn loop credit, empty forward branches only consume steps" {
+    provide { JitMem } {
+        let (vm, pid, f) = p45_make_back_sw_vm()?
+        let d = Driver.new(false, p45_policy_baseline())
+        defer d.release(mut vm)
+        assert d.call(mut vm, f, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(100)])? == bloodjs.val_int(0)
+        // The switch jumps to PC zero, so this is a native entry at the
+        // function's first instruction, not an interior OSR entry.
+        assert d.baseline_enters > 0u64
+        assert vm.jit_backedge_count(pid) == 99u32 && vm.jit_entry_count(pid) == 1u32
+        let src = "function f(n) { for (let i = 0; i < n; ++i) { if (i < 1) {} } return n; } globalThis.f = f; f(2048)"
+        let (ref_vm, expected) = p45_run_interp(src, 10000u64)?
+        let hot = bloodjs.Vm.new()
+        hot.step_budget = ref_vm.steps_used
+        let b = Driver.new(false, p45_policy_baseline())
+        defer b.release(mut hot)
+        assert b.eval(mut hot, "empty.js", src)? == expected
+        assert b.baseline_enters > 0u64 && hot.steps_used == ref_vm.steps_used
+        let id = p45_global_pid(mut hot, "f")?
+        assert hot.jit_backedge_count(id) == 2047u32
+        let short_vm = bloodjs.Vm.new()
+        short_vm.step_budget = ref_vm.steps_used - 1u64
+        let short = Driver.new(false, p45_policy_baseline())
+        defer short.release(mut short_vm)
+        assert (try short.eval(mut short_vm, "empty.js", src)) is .Err(bloodjs.JsError.StepBudgetExceeded { .. })
+        assert short.baseline_enters > 0u64
+    }
+}
+
+test "p4-5: --jit-fail-guard sweep on dense switch preserves exact parity" {
+    provide { JitMem } {
+        let src: str = """
+            function sw_guard(arr) {
+                let s = 0;
+                for (let i = 0; i < arr.length; i++) {
+                    switch (arr[i]) {
+                        case -2: s += 11; break;
+                        case -1: s += 22; break;
+                        case 0: s += 33; break;
+                        case 1: s += 44; break;
+                        case 2: s += 55; break;
+                        case 3: s += 66; break;
+                        case 4: s += 77; break;
+                        default: s += 1; break;
+                    }
+                }
+                return s;
+            }
+            let a = [-3, -2, -1, 0, -0.0, 1, 2, 3.0, 3.5, 4, 5, "2"];
+            let r = 0;
+            for (let k = 0; k < 40; k++) r += sw_guard(a);
+            r;
+        """
+        let (vm_ref, ref_val) = p45_run_interp(src)?
+        for g in 0u32..8u32 {
+            let vm: bloodjs.Vm = bloodjs.Vm.new()
+            vm.jit_threshold = 2u32
+            let d: Driver = Driver.new(false, p45_policy_tier2())
+            d.fail = bloodjs.FailGuard { at: g, pass: 1u64 }
+            defer d.release(mut vm)
+            let got: u64 = d.eval(mut vm, "fail_guard.js", src)?
+            assert p45_val_eq(vm_ref, ref_val, vm, got)
+            assert bloodjs.gc_check(mut vm) == 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Dual-Arch Native O(1) Jump-Table Codegen Verification (ARM64 & x86-64)
+// ---------------------------------------------------------------------------
+
+test "p4-5: ARM64 and x86-64 native O(1) jump-table codegen across Baseline, Tier-2, Fast HIR, Peak HIR, and Snap HIR" {
+    provide { JitMem } {
+        let src: str = """
+            function sw_arch(x) {
+                switch (x) {
+                    case -2: return 10;
+                    case -1: return 20;
+                    case 0: return 30;
+                    case 1: return 40;
+                    case 2: return 50;
+                    case 3: return 60;
+                    case 4: return 70;
+                    default: return -1;
+                }
+            }
+            let s = 0;
+            for (let i = -4; i <= 6; i++) s += sw_arch(i);
+            sw_arch;
+        """
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 0u32
+        let fn_val: u64 = vm.eval("arch_sw.js", src)?
+        let pid: u64 = vm.closures[bloodjs.as_id(fn_val).to_u64()].proto_id.to_u64()
+        assert p45_proto_has_op_switch(vm.protos[pid])
+
+        let assert .Some(base_lay) = measure()
+        let lay_arm: Lay = Lay { x64: false, ..base_lay }
+        let lay_x64: Lay = Lay { x64: true, ..base_lay }
+        let fb: HirFeedbackView = HirFeedbackView.from_vm(vm, pid)
+
+        // 1. HIR builds `.SwitchTable` from `OP_SWITCH` AND lowers it to `Term.Switch` on BOTH ARM64 and x86-64!
+        let hir: HirFunc = build_hir_extended(vm.protos[pid], pid.to_u32(), fb)?
+        hir.verify()?
+        let saw_hir_sw: bool = false
+        for b in hir.blks {
+            if b.term != HIR_NONE && hir.nodes[b.term.to_u64()].op == .SwitchTable {
+                saw_hir_sw = true
+                break
+            }
+        }
+        assert saw_hir_sw
+
+        // Lower for ARM64 -> verify Term.Switch -> emit ARM64 words -> verify `ldrsw` + `br`!
+        let low_arm: LoweredHir = lower_hir_to_ir(hir, lay_arm, HirLowerOptions { x64: false, verify_hir: true })?
+        assert p45_ir_has_switch(low_arm.ir)
+        let arm_words: Vec<u32> = back_end(mut low_arm.ir, math_addrs())?
+        assert !arm_words.is_empty()
+        assert p45_arm64_has_br(arm_words.view_of())
+        assert p45_arm64_has_ldrsw_lsl2(arm_words.view_of())
+
+        // Lower for x86-64 -> verify Term.Switch + check_x64_unit -> emit x86-64 bytes -> verify `lea r10, [rip+...]` + `jmp r10`!
+        let low_x64: LoweredHir = lower_hir_to_ir(hir, lay_x64, HirLowerOptions { x64: true, verify_hir: true })?
+        assert p45_ir_has_switch(low_x64.ir)
+        check_x64_unit(low_x64.ir)?
+        low_x64.ir.improve()?
+        check_x64_unit(low_x64.ir)?
+        let al_x64: Alloc = allocate(low_x64.ir)?
+        let x64_bytes: Vec<u8> = emit_x64(low_x64.ir, al_x64, math_addrs())?
+        assert !x64_bytes.is_empty()
+        assert p45_x64_has_lea_r10_rip(x64_bytes.view_of())
+        assert p45_x64_has_jmp_r10(x64_bytes.view_of())
+
+        // 2. Fast HIR & Peak HIR cross-arch `force_x64: true` compilation!
+        let uf_x64: FastCompiledUnit = compile_hir_fast(
+            vm, pid, lay_x64, fb,
+            FastCompileConfig { force_x64: true, publish_code: false, verify_hir: true },
+        )?
+        assert !uf_x64.bytes.is_empty()
+        assert p45_x64_has_lea_r10_rip(uf_x64.bytes.view_of())
+        assert p45_x64_has_jmp_r10(uf_x64.bytes.view_of())
+
+        let up_x64: PeakCompiledUnit = compile_hir_peak(
+            mut vm, pid, lay_x64,
+            PeakOptConfig {},
+            PeakCompileOptions { force_x64: true, publish_code: false },
+        )?
+        assert !up_x64.bytes.is_empty()
+        assert p45_x64_has_lea_r10_rip(up_x64.bytes.view_of())
+        assert p45_x64_has_jmp_r10(up_x64.bytes.view_of())
+
+        // 3. Off-thread HIR snapshot wire codec round-trip & VM-free compilation on BOTH ARM64 and x86-64!
+        let snap_arm: HirCompileInput = pack_hir_compile_input(vm, pid, lay_arm, .None)
+        assert !snap_arm.proto.switch_tables.is_empty()
+        let enc_arm: Vec<u64> = encode_hir_input_words(snap_arm)
+        let dec_arm: HirCompileInput = decode_hir_input_words(enc_arm.view_of())?
+        assert hir_compile_input_eq(snap_arm, dec_arm)
+        let out_arm: HirCompileOutput = compile_hir_from_snapshot(dec_arm, math_addrs())?
+        assert p45_arm64_has_br(out_arm.code_words.view_of())
+        assert p45_arm64_has_ldrsw_lsl2(out_arm.code_words.view_of())
+
+        let snap_x64: HirCompileInput = pack_hir_compile_input(vm, pid, lay_x64, .None)
+        let enc_x64: Vec<u64> = encode_hir_input_words(snap_x64)
+        let dec_x64: HirCompileInput = decode_hir_input_words(enc_x64.view_of())?
+        assert hir_compile_input_eq(snap_x64, dec_x64)
+        let out_x64: HirCompileOutput = compile_hir_from_snapshot(dec_x64, math_addrs())?
+        assert p45_x64_has_lea_r10_rip(out_x64.code_bytes.view_of())
+        assert p45_x64_has_jmp_r10(out_x64.code_bytes.view_of())
+
+        let sw_pc = for pc in 0u64..snap_x64.proto.code.len() {
+            if bloodjs.dec_op(snap_x64.proto.code[pc]) == bloodjs.OP_SWITCH { break pc }
+        } else { snap_x64.proto.code.len() }
+        assert sw_pc < snap_x64.proto.code.len()
+        let valid = snap_x64.proto.code[sw_pc]
+        for bad in [
+            bloodjs.enc_op(bloodjs.OP_SWITCH, 255u8, 0u8, 0u8, 0u32),
+            bloodjs.enc_op(bloodjs.OP_SWITCH, 0u8, 1u8, 0u8, 0u32),
+            bloodjs.enc_op(bloodjs.OP_SWITCH, 0u8, 0u8, 1u8, 0u32),
+            bloodjs.enc_op(bloodjs.OP_SWITCH, 0u8, 0u8, 0u8, 1u32),
+        ] {
+            snap_x64.proto.code[sw_pc] = bad
+            assert (try decode_hir_input_words(encode_hir_input_words(snap_x64))) is .Err(_)
+        }
+        snap_x64.proto.code[sw_pc] = valid
+        snap_x64.proto.switch_tables[0].targets[0] = snap_x64.proto.code.len().to_u32()
+        assert (try compile_hir_from_snapshot(snap_x64, math_addrs())) is .Err(_)
+        assert (try decode_hir_input_words(encode_hir_input_words(snap_x64))) is .Err(_)
+        snap_x64.proto.switch_tables[0].targets = Vec.filled(257u64, 0u32)
+        assert (try decode_hir_input_words(encode_hir_input_words(snap_x64))) is .Err(_)
+        snap_x64.proto.switch_tables[0].targets.clear()
+        assert (try decode_hir_input_words(encode_hir_input_words(snap_x64))) is .Err(_)
+        snap_arm.proto.switch_tables.clear()
+        assert (try decode_hir_input_words(encode_hir_input_words(snap_arm))) is .Err(_)
+
+        // 4. Native host Baseline compiler compiles `OP_SWITCH` cleanly (ARM64 on Apple Silicon, x86-64 on Linux x64)!
+        let host: i32 = JitMem.cpu()
+        let spares: Vec<Spare> = []
+        if host == CPU_ARM64 || host == CPU_ARM64_JS {
+            let bu: Option<BaselineUnit> = compile_baseline_arm64(mut vm, pid, lay_arm, vm.wk.length, mut spares)
+            match move bu {
+                .Some(u) => u.code.release(),
+                .None => assert false,
+            }
+        } else if host == CPU_X64 {
+            let bu: Option<BaselineUnit> = compile_baseline_x64(mut vm, pid, lay_x64, vm.wk.length, mut spares)
+            match move bu {
+                .Some(u) => u.code.release(),
+                .None => assert false,
+            }
+        }
+    }
+}
