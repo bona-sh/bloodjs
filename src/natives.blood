@@ -3515,36 +3515,80 @@ priv fn vm_regex_exec(mut vm: Vm, pat: str, flags: str, text: str, start: u64) -
 const REGEX_CACHE: u64 = 128u64
 priv const REGEX_CACHE_WAYS: u64 = 8u64
 priv const REGEX_CACHE_SETS: u64 = 16u64
-const MAX_CACHED_PATTERN: u64 = 512u64
-/// Maximum compiled byte size of a single cached regex. Total cached bytes are capped at `REGEX_CACHE_MAX_BYTES`.
-const MAX_CACHED_REGEX_BYTES: u64 = 75_000u64
+/// Longer patterns can cache an ASCII miss proof in place of their program.
+const ASCII_MISS_MIN_PATTERN: u64 = 512u64
+const MAX_CACHED_PATTERN: u64 = 16_384u64
+/// Maximum compiled byte size of a single cached regex (general / `/v` string-class amplified).
+/// Total cached bytes are capped at `REGEX_CACHE_MAX_BYTES` and `vm.memory_limit`.
+const MAX_CACHED_REGEX_BYTES: u64 = 1_048_576u64
+priv const MAX_CACHED_V_BYTES: u64 = 75_000u64
 const REGEX_CACHE_MAX_BYTES: u64 = 2_500_000u64
+// The shared cache is bounded even when a script keeps making receivers.
+// Moving programs out of it must not turn each live receiver into another
+// unbounded cache. These optional entries never change guest heap charges.
+priv const REGEX_PIN_MAX_BYTES: u64 = 8u64 * 1024u64 * 1024u64
 
 @overflow(wrap)
 priv fn regex_set_base(pat: str, flags: str) -> u64 {
-    let h: u64 = 0xCBF2_9CE4_8422_2325u64 ^ flags.len()
+    let plen: u64 = pat.len()
+    let h: u64 = (0xCBF2_9CE4_8422_2325u64 ^ flags.len()) * 0x100_0000_01B3u64 ^ plen
     let fbytes: [u8] = flags
     for fb in fbytes { h = (h ^ fb.to_u64()) * 0x100_0000_01B3u64 }
     let bytes: [u8] = pat
-    for b in bytes { h = (h ^ b.to_u64()) * 0x100_0000_01B3u64 }
+    if plen <= 64u64 {
+        for b in bytes { h = (h ^ b.to_u64()) * 0x100_0000_01B3u64 }
+    } else {
+        // Sample head, middle, and tail so multi-KB patterns hash in O(1) to select one of 16 sets.
+        let mid: u64 = (plen >> 1u64) - 8u64
+        let tail: u64 = plen - 16u64
+        for i in 0u64..16u64 { h = (h ^ bytes[i].to_u64()) * 0x100_0000_01B3u64 }
+        for i in 0u64..16u64 { h = (h ^ bytes[mid + i].to_u64()) * 0x100_0000_01B3u64 }
+        for i in 0u64..16u64 { h = (h ^ bytes[tail + i].to_u64()) * 0x100_0000_01B3u64 }
+    }
     ((h ^ (h >> 29)) % REGEX_CACHE_SETS) * REGEX_CACHE_WAYS
 }
 
 /// Return the slot of the exact pair, or REGEX_CACHE on a miss.
 priv fn regex_cached(vm: Vm, pat: str, flags: str) -> u64 {
-    if pat.len() > MAX_CACHED_PATTERN || vm.regex_cache.is_empty() { return REGEX_CACHE }
-    let base: u64 = regex_set_base(pat, flags)
     let plen: u64 = pat.len()
+    if plen > MAX_CACHED_PATTERN || flags.len() > 8u64 || vm.regex_cache.is_empty() { return REGEX_CACHE }
+    let base: u64 = regex_set_base(pat, flags)
     let flen: u64 = flags.len()
+    let p_first: u8 = if plen > 0u64 { pat.byte(0u64) } else { 0u8 }
+    let p_mid: u8 = if plen > 0u64 { pat.byte(plen >> 1u64) } else { 0u8 }
+    let p_last: u8 = if plen > 0u64 { pat.byte(plen - 1u64) } else { 0u8 }
     for w in 0u64..REGEX_CACHE_WAYS {
         let slot: u64 = base + w
         if vm.regex_cache[slot] is .Some(re)
             && re.pattern.len() == plen && re.flags.len() == flen
-            && re.pattern == pat && re.flags == flags {
+            && re.flags == flags
+            && (plen == 0u64 || (re.pattern.byte(0u64) == p_first
+                && re.pattern.byte(plen - 1u64) == p_last
+                && re.pattern.byte(plen >> 1u64) == p_mid))
+            && re.pattern == pat {
             return slot
         }
     }
     REGEX_CACHE
+}
+
+/// Charge compile steps, room, and native stack for an already-cached `vm.regex_cache[slot]`
+/// without removing or invalidating the shared cache entry.
+priv fn regex_cache_check_hit(mut vm: Vm, slot: u64) fails { JsError } {
+    let (steps, need_bytes, stack_bytes): (u64, u64, u64) = if vm.regex_cache[slot] is .Some(re) {
+        let mandatory: u64 = if vm.memory_limit != 0u64 && !re.wide_branches.is_empty() && !vm.has_room(re.compiled_bytes) {
+            re.compiled_bytes - re.wide_branches.len()
+        } else {
+            re.compiled_bytes
+        }
+        (re.compile_steps, std.num.max(re.pattern.len() * RE_NODE_BYTES, mandatory), re.stack_bytes)
+    } else {
+        return
+    }
+    charge_steps(mut vm, steps)?
+    vm.check_room(need_bytes)?
+    vm.enter_native(stack_bytes)?
+    vm.native_used -= stack_bytes
 }
 
 /// Invalidate every receiver's hint when a program leaves the shared cache.
@@ -3581,10 +3625,14 @@ priv fn checked_program(mut vm: Vm, move prog: Regex) -> Regex fails { JsError }
     prog
 }
 
+priv fn take_pinned_regex(mut vm: Vm, rid: u64) -> Option<Regex> {
+    let .Some(re) = std.mem.take(mut vm.regexes[rid].prog) else { return .None }
+    vm.regex_pinned_bytes -= re.compiled_bytes
+    .Some(move re)
+}
+
 priv fn vm_regex_take_rid(mut vm: Vm, rid: u64) -> Regex fails { JsError } {
-    if vm.regexes[rid].prog.is_some() {
-        if std.mem.take(mut vm.regexes[rid].prog) is .Some(re) { return checked_program(mut vm, move re)? }
-    }
+    if take_pinned_regex(mut vm, rid) is .Some(re) { return checked_program(mut vm, move re)? }
     // Look up a literal directly. Only a miss needs owned copies across
     // the mutable call to the compiler.
     let slot: u64 = regex_cache_hit(mut vm, rid)
@@ -3594,23 +3642,38 @@ priv fn vm_regex_take_rid(mut vm: Vm, rid: u64) -> Regex fails { JsError } {
     vm_regex_compile(mut vm, vm.regexes[rid].pattern.clone(), vm.regexes[rid].flags.clone())?
 }
 
-/// Never pin amplified `/v` programs or large programs per instance.
-priv fn regex_can_pin(prog: Regex, limit: u64) -> bool {
+/// Never pin amplified `/v` programs or programs that exceed memory limits.
+priv fn regex_can_pin(vm: Vm, prog: Regex) -> bool {
+    let limit = vm.memory_limit
+    let capacity = if limit == 0u64 { REGEX_PIN_MAX_BYTES } else { std.num.min(REGEX_PIN_MAX_BYTES, limit / 8u64) }
     prog.string_classes.is_empty()
         && prog.compiled_bytes <= prog.pattern.len() * RE_NODE_BYTES + 2048u64
+        && vm.regex_pinned_bytes + prog.compiled_bytes <= capacity
         && (limit == 0u64 || prog.compiled_bytes <= limit / 32u64)
+}
+
+priv fn pin_regex(mut vm: Vm, rid: u64, move prog: Regex) {
+    vm.regex_pinned_bytes += prog.compiled_bytes
+    vm.regexes[rid].prog = .Some(move prog)
 }
 
 /// Unicode scratch matching bypasses take/keep. Count a completed borrow
 /// just like a scan, moving the verified shared program on its second use.
 priv fn finish_unicode_borrow(mut vm: Vm, rid: u64, slot: u64) {
+    if vm.regexes[rid].cache_slot.to_u64() != slot || vm.regexes[rid].cache_gen != vm.regex_cache_gen[slot]
+        || vm.regexes[rid].ascii_miss_stack != 0u32 || vm.regexes[rid].prog.is_some() { return }
     let .Some(re) = vm.regex_cache[slot] else { return }
-    if !regex_can_pin(re, vm.memory_limit) { return }
+    if !regex_can_pin(vm, re) { return }
     if vm.regexes[rid].used {
-        vm.regexes[rid].prog = take_regex_slot(mut vm, slot)
+        if take_regex_slot(mut vm, slot) is .Some(prog) { pin_regex(mut vm, rid, move prog) }
     } else {
         vm.regexes[rid].used = true
     }
+}
+
+/// Give repeated large ASCII scans the same promotion policy as Unicode scans.
+priv fn finish_large_borrow(mut vm: Vm, rid: u64, slot: u64) {
+    if vm.regexes[rid].pattern.len() > ASCII_MISS_MIN_PATTERN { finish_unicode_borrow(mut vm, rid, slot) }
 }
 
 priv fn vm_regex_keep_rid(mut vm: Vm, rid: u64, move prog: Regex) {
@@ -3621,12 +3684,24 @@ priv fn vm_regex_keep_rid(mut vm: Vm, rid: u64, move prog: Regex) {
         && vm.regexes[rid].pattern == prog.pattern && vm.regexes[rid].flags == prog.flags {
         vm.regexes[rid].ascii_class = ascii_class_test(prog)
     }
-    if prog.pattern.len() > MAX_CACHED_PATTERN || prog.compiled_bytes > MAX_CACHED_REGEX_BYTES { return }
-    if regex_can_pin(prog, vm.memory_limit) && rid < vm.regexes.len() && vm.regexes[rid].alive
+    // Oversized patterns that already recorded an O(1) ASCII-miss proof on `rid`
+    // keep only that proof rather than pinning or caching the full compiled program.
+    if rid < vm.regexes.len() && vm.regexes[rid].alive && vm.regexes[rid].ascii_miss_stack != 0u32
+        && prog.pattern.len() > ASCII_MISS_MIN_PATTERN
         && vm.regexes[rid].pattern == prog.pattern && vm.regexes[rid].flags == prog.flags {
+        return
+    }
+    if prog.pattern.len() > MAX_CACHED_PATTERN || prog.compiled_bytes > MAX_CACHED_REGEX_BYTES
+        || (!prog.string_classes.is_empty() && prog.compiled_bytes > MAX_CACHED_V_BYTES) { return }
+    if regex_can_pin(vm, prog) && rid < vm.regexes.len() && vm.regexes[rid].alive
+        && vm.regexes[rid].pattern == prog.pattern && vm.regexes[rid].flags == prog.flags {
+        // Reentrant replacement can already have pinned the same receiver.
+        if vm.regexes[rid].prog.is_some() { return }
         if vm.regexes[rid].used {
-            vm.regexes[rid].prog = .Some(move prog)
-            return
+            if vm.memory_limit == 0u64 || vm.regex_cache_bytes + vm.regex_pinned_bytes + prog.compiled_bytes <= vm.memory_limit {
+                pin_regex(mut vm, rid, move prog)
+                return
+            }
         }
         vm.regexes[rid].used = true
     }
@@ -3635,21 +3710,35 @@ priv fn vm_regex_keep_rid(mut vm: Vm, rid: u64, move prog: Regex) {
 
 /// Keep a compiled pattern for the next time.
 priv fn vm_regex_keep(mut vm: Vm, move prog: Regex) {
-    if prog.pattern.len() > MAX_CACHED_PATTERN || prog.compiled_bytes > MAX_CACHED_REGEX_BYTES { return }
-    let cap_bytes: u64 = if vm.memory_limit > 0u64 { std.num.min(vm.memory_limit, REGEX_CACHE_MAX_BYTES) } else { REGEX_CACHE_MAX_BYTES }
+    let plen: u64 = prog.pattern.len()
+    if plen > MAX_CACHED_PATTERN || prog.compiled_bytes > MAX_CACHED_REGEX_BYTES
+        || (!prog.string_classes.is_empty() && prog.compiled_bytes > MAX_CACHED_V_BYTES) { return }
+    let cap_bytes: u64 = if vm.memory_limit == 0u64 { REGEX_CACHE_MAX_BYTES }
+        else if vm.regex_pinned_bytes >= vm.memory_limit { return }
+        else { std.num.min(vm.memory_limit - vm.regex_pinned_bytes, REGEX_CACHE_MAX_BYTES) }
     if prog.compiled_bytes > cap_bytes { return }
+    if vm.memory_limit > 0u64 && !vm.has_room(prog.compiled_bytes) { return }
     if vm.regex_cache.is_empty() {
         vm.regex_cache.reserve(REGEX_CACHE)
         for _ in 0u64..REGEX_CACHE { vm.regex_cache.push(.None) }
     }
     let base: u64 = regex_set_base(prog.pattern, prog.flags)
+    let flen: u64 = prog.flags.len()
+    let p_first: u8 = if plen > 0u64 { prog.pattern.byte(0u64) } else { 0u8 }
+    let p_mid: u8 = if plen > 0u64 { prog.pattern.byte(plen >> 1u64) } else { 0u8 }
+    let p_last: u8 = if plen > 0u64 { prog.pattern.byte(plen - 1u64) } else { 0u8 }
     let slot: u64 = base
     let found_empty: bool = false
     let oldest_gen: u64 = std.u64.MAX
     for w in 0u64..REGEX_CACHE_WAYS {
         let s: u64 = base + w
         if vm.regex_cache[s] is .Some(cur) {
-            if cur.pattern == prog.pattern && cur.flags == prog.flags {
+            if cur.pattern.len() == plen && cur.flags.len() == flen
+                && cur.flags == prog.flags
+                && (plen == 0u64 || (cur.pattern.byte(0u64) == p_first
+                    && cur.pattern.byte(plen - 1u64) == p_last
+                    && cur.pattern.byte(plen >> 1u64) == p_mid))
+                && cur.pattern == prog.pattern {
                 slot = s
                 break
             }
@@ -3664,7 +3753,21 @@ priv fn vm_regex_keep(mut vm: Vm, move prog: Regex) {
     }
     let old_bytes: u64 = if vm.regex_cache[slot] is .Some(old) { old.compiled_bytes } else { 0u64 }
     let base_bytes: u64 = if vm.regex_cache_bytes >= old_bytes { vm.regex_cache_bytes - old_bytes } else { 0u64 }
-    if base_bytes + prog.compiled_bytes > cap_bytes { return }
+    // Generations track insertion order. Evict the oldest other entries
+    // before replacing this slot, invalidating every affected receiver hint.
+    while base_bytes + prog.compiled_bytes > cap_bytes {
+        let victim: u64 = REGEX_CACHE
+        let vic_gen: u64 = std.u64.MAX
+        for s in 0u64..REGEX_CACHE {
+            if s != slot && vm.regex_cache[s].is_some() && vm.regex_cache_gen[s] < vic_gen {
+                vic_gen = vm.regex_cache_gen[s]
+                victim = s
+            }
+        }
+        if victim == REGEX_CACHE { return }
+        let .Some(evicted) = take_regex_slot(mut vm, victim) else { return }
+        base_bytes -= evicted.compiled_bytes
+    }
     vm.regex_cache_bytes = base_bytes + prog.compiled_bytes
     let gen: u64 = vm.regex_cache_epoch
     vm.regex_cache_epoch = gen + 1u64
@@ -4313,6 +4416,7 @@ priv fn regexp_in_loop_with(
             }
             let .Some((start, end)) = found else {
                 if tracked { vm.regexes[rid].last_index = 0u32 }
+                if slot < REGEX_CACHE { finish_large_borrow(mut vm, rid, slot) }
                 return VAL_NULL
             }
             let index: u64 = if ascii { start } else { re_seek(mut vm.text_position, vm.strings[sid], sid, vm.str_u16[sid].to_u64(), start) }
@@ -4320,6 +4424,7 @@ priv fn regexp_in_loop_with(
             if value == VAL_TDZ { return VAL_TDZ }
             if tracked { vm.regexes[rid].last_index = end.to_u32() }
             note_match_slice(mut vm, vm.regexes[rid].ctx, text, groups[0u64..n])
+            if slot < REGEX_CACHE { finish_large_borrow(mut vm, rid, slot) }
             return value
         }
     }
@@ -4357,6 +4462,7 @@ priv fn regexp_in_loop_with(
             }
             let .Some((_, end)) = found else {
                 if tracked { vm.regexes[rid].last_index = 0u32 }
+                if slot < REGEX_CACHE { finish_large_borrow(mut vm, rid, slot) }
                 return VAL_FALSE
             }
             if tracked {
@@ -4365,6 +4471,7 @@ priv fn regexp_in_loop_with(
                 }
             }
             note_match_slice(mut vm, vm.regexes[rid].ctx, text, groups[0u64..n])
+            if slot < REGEX_CACHE { finish_large_borrow(mut vm, rid, slot) }
             return VAL_TRUE
         }
     }
@@ -4392,11 +4499,17 @@ priv fn regexp_in_loop_with(
         if tracked { vm.regexes[rid].last_index = if result is .Some(hit) { hit.end.to_u32() } else { 0u32 } }
         move result
     } else { regex_step_sid(mut vm, rid, sid, ascii, false)? }
-    let .Some(m) = got else { return if key == vm.wk.test_re { VAL_FALSE } else { VAL_NULL } }
+    let .Some(m) = got else {
+        if slot < REGEX_CACHE { finish_large_borrow(mut vm, rid, slot) }
+        return if key == vm.wk.test_re { VAL_FALSE } else { VAL_NULL }
+    }
     let value: u64 = if key == vm.wk.test_re { VAL_TRUE }
         else if ascii && last != VAL_UNDEFINED && m.named_groups.is_empty() && !m.has_indices && match_again(mut vm, m.groups, m.start, text, last) { last }
         else { match_in_loop(mut vm, m, text) }
-    if value == VAL_TDZ { vm.regexes[rid].last_index = before } else { note_match(mut vm, vm.regexes[rid].ctx, text, mut m.groups) }
+    if value == VAL_TDZ { vm.regexes[rid].last_index = before } else {
+        if slot < REGEX_CACHE { finish_large_borrow(mut vm, rid, slot) }
+        note_match(mut vm, vm.regexes[rid].ctx, text, mut m.groups)
+    }
     value
 }
 
@@ -4440,10 +4553,12 @@ priv fn exec_again(
     let .Some((start, end)) = found else {
         if vm.lazy_match.arr != VAL_UNDEFINED { vm.materialize_match() }
         if tracked { vm.regexes[rid].last_index = 0u32 }
+        if slot < REGEX_CACHE { finish_large_borrow(mut vm, rid, slot) }
         return VAL_NULL
     }
     let (ok, value): (bool, u64) = finish_exec_again(mut vm, rid, text, last, len_only, start, end, tracked, groups[0u64..n])
     if !ok { return VAL_TDZ }
+    if slot < REGEX_CACHE { finish_large_borrow(mut vm, rid, slot) }
     value
 }
 
@@ -4530,9 +4645,12 @@ priv fn exec_again_wide_with(
     if status == 2u8 {
         if vm.lazy_match.arr != VAL_UNDEFINED { vm.materialize_match() }
         if tracked { vm.regexes[rid].last_index = 0u32 }
+        if slot < REGEX_CACHE { finish_large_borrow(mut vm, rid, slot) }
         return (true, VAL_NULL)
     }
-    finish_exec_again(mut vm, rid, text, last, len_only, start, end, tracked, groups[0u64..n])
+    let res: (bool, u64) = finish_exec_again(mut vm, rid, text, last, len_only, start, end, tracked, groups[0u64..n])
+    if res.0 && res.1 != VAL_TDZ && slot < REGEX_CACHE { finish_large_borrow(mut vm, rid, slot) }
+    res
 }
 
 /// Non-failing `exec` reuse for compiled patterns with <= 3 capture groups (96B stack buffer);
@@ -4604,9 +4722,12 @@ priv fn exec_again_fast_with(
     if status == 2u8 {
         if vm.lazy_match.arr != VAL_UNDEFINED { vm.materialize_match() }
         if tracked { vm.regexes[rid].last_index = 0u32 }
+        if slot < REGEX_CACHE { finish_large_borrow(mut vm, rid, slot) }
         return (true, VAL_NULL)
     }
-    finish_exec_again(mut vm, rid, text, last, len_only, start, end, tracked, groups[0u64..n])
+    let res: (bool, u64) = finish_exec_again(mut vm, rid, text, last, len_only, start, end, tracked, groups[0u64..n])
+    if res.0 && res.1 != VAL_TDZ && slot < REGEX_CACHE { finish_large_borrow(mut vm, rid, slot) }
+    res
 }
 
 /// First-time setup for a deferred length-only `exec` match array.
@@ -4956,7 +5077,7 @@ priv fn recompile_regex(mut vm: Vm, recv: u64, args: [u64; 2]) -> u64 fails { Js
     vm.regexes[rid].dot_all = flags.contains("s")
     vm.regexes[rid].pattern = move source
     vm.regexes[rid].flags = move flags
-    vm.regexes[rid].prog = .None
+    let _ = take_pinned_regex(mut vm, rid)
     vm.regexes[rid].ascii_class = .None
     vm.regexes[rid].ascii_miss_stack = 0u32
     vm.regexes[rid].used = false
@@ -5079,8 +5200,9 @@ priv fn call_regex_method(mut vm: Vm, recv: u64, key_id: u32, arg_base: u64, arg
                     reset_deadline_clock(mut vm)
                     fail JsError.TimeoutExceeded { limit_ms: vm.deadline_ms }
                 }
-                if !ascii && slot < REGEX_CACHE && (fast_st == 1u8 || fast_st == 2u8) {
-                    finish_unicode_borrow(mut vm, rid, slot)
+                if slot < REGEX_CACHE && (fast_st == 1u8 || fast_st == 2u8) {
+                    if !ascii { finish_unicode_borrow(mut vm, rid, slot) }
+                    else { finish_large_borrow(mut vm, rid, slot) }
                 }
                 if fast_st == 1u8 {
                     if tracked { vm.regexes[rid].last_index = 0u32 }
