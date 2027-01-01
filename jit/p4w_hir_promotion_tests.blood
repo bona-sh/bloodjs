@@ -1,0 +1,648 @@
+namespace bloodjs_jit
+
+// Phase 4 (P4-W) End-to-End Peak HIR + Stadler PEA + Off-Thread `HirBgQueue` Driver Tests.
+//
+// Exercises real-world benchmark kernels directly through `Driver.eval` / `Driver.call` with
+// `UnitPolicy { baseline_first: true, hir_fast: true, hir_bg: false/true, max_units: 0 }` so
+// Tier-1 Baseline -> Tier-1.5 Maglev -> Tier-2 Peak HIR + Stadler PEA promotion runs end-to-end:
+//   1. RayTrace `Vec3` loop (`new Vec3`, `.add`, `.dot`, `Math.sqrt`) -> 0-alloc PEA + bit-exact parity
+//   2. DeltaBlue 3-way polymorphic constraint dispatch -> P4-3 poly-inlining + 4th-shape deopt
+//   3. Richards/Splay object-graph traversal & bytecode coverage (upvals/cells, typeof, nullish,
+//      loose/strict eq, switch, array.length, elem access, Math.*, GC write-barrier stress)
+//   4. Mid-PEA deopt (aliased & cyclic virtual objects -> `materialize_deopt_virtual_objs` -> Tier-1)
+//      and sunk partial-escape `has_asks` ABI v3 fiber execution through `Driver`
+//   5. Confinement (`--max-mem` OOM equivalence), stale-epoch eviction (prototype, `field_reps`,
+//      `Math.sqrt`), off-thread `hir_bg = true` (sync & threaded worker pool + wire codec), zero leaks.
+
+priv fn p4w_val_eq(a: u64, b: u64) -> bool {
+    if a == b { return true }
+    if bloodjs.is_number(a) && bloodjs.is_number(b) {
+        let fa: f64 = bloodjs.val_to_f64(a)
+        let fb: f64 = bloodjs.val_to_f64(b)
+        if fa.is_nan() && fb.is_nan() { return true }
+        return std.f64.to_bits(fa) == std.f64.to_bits(fb)
+    }
+    false
+}
+
+priv fn p4w_jitless_eval(src: str) -> u64 fails { bloodjs.JsError } {
+    let vm: bloodjs.Vm = bloodjs.Vm.new()
+    vm.jit_threshold = 0u32
+    let depth: u64 = vm.prepare_eval_bytecode(bloodjs.compile_module("p4w_ref.js", src)?)?
+    let v: u64 = vm.exec_plainly(depth)?
+    assert bloodjs.gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+    v
+}
+
+priv fn p4w_policy(hir_bg: bool) -> UnitPolicy {
+    UnitPolicy {
+        max_units: 0u64,
+        baseline_first: true,
+        hir_fast: true,
+        hir_bg,
+        baseline_entries: 4u32,
+        baseline_backedges: 16u32,
+        hir_fast_entries: 8u32,
+        hir_fast_backedges: 32u32,
+        optimize_entries: 12u32,
+        optimize_backedges: 64u32,
+    }
+}
+
+priv fn p4w_check_x64_pid(mut vm: bloodjs.Vm, pid: u64, lay: Lay) needs { JitMem } fails { bloodjs.JsError } {
+    let lay_x64: Lay = lay
+    lay_x64.x64 = true
+    let u: PeakCompiledUnit = compile_hir_peak(
+        mut vm,
+        pid,
+        lay_x64,
+        PeakOptConfig {},
+        PeakCompileOptions { force_x64: true, publish_code: false, ..PeakCompileOptions {} },
+    )?
+    assert u.x64
+    assert !u.bytes.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: RayTrace `Vec3` Loop — Peak HIR + Stadler PEA 0-Alloc Promotion
+// ---------------------------------------------------------------------------
+
+test "p4-w test 1: RayTrace Vec3 loop promotes to Peak HIR + PEA through Driver with 0 steady-state allocs" {
+    provide { JitMem } {
+        let src: str = """
+            function Vec3(x, y, z) {
+                this.x = x;
+                this.y = y;
+                this.z = z;
+            }
+            Vec3.prototype.add = function(o) {
+                return new Vec3(this.x + o.x, this.y + o.y, this.z + o.z);
+            };
+            Vec3.prototype.dot = function(o) {
+                return this.x * o.x + this.y * o.y + this.z * o.z;
+            };
+            function traceBatch(seed, n) {
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    const a = new Vec3(seed + i, i + 1, 2);
+                    const b = new Vec3(1, 2, seed - i);
+                    const c = a.add(b);
+                    sum = sum + Math.sqrt(c.dot(c));
+                }
+                return sum;
+            }
+            traceBatch;
+        """
+
+        // 1A. Whole-script `Driver.eval` parity vs `--jitless`
+        let whole_src: str = """
+            function Vec3(x, y, z) { this.x = x; this.y = y; this.z = z; }
+            Vec3.prototype.add = function(o) { return new Vec3(this.x + o.x, this.y + o.y, this.z + o.z); };
+            Vec3.prototype.dot = function(o) { return this.x * o.x + this.y * o.y + this.z * o.z; };
+            function traceBatch(seed, n) {
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    const a = new Vec3(seed + i, i + 1, 2);
+                    const b = new Vec3(1, 2, seed - i);
+                    const c = a.add(b);
+                    sum = sum + Math.sqrt(c.dot(c));
+                }
+                return sum;
+            }
+            let total = 0;
+            for (let r = 0; r < 24; r++) {
+                total = total + traceBatch(r + 1, 8);
+            }
+            total;
+        """
+        let ref_whole: u64 = p4w_jitless_eval(whole_src)?
+        let vm_w: bloodjs.Vm = bloodjs.Vm.new()
+        let d_w: Driver = Driver.new(false, p4w_policy(false))
+        defer d_w.release(mut vm_w)
+        let got_whole: u64 = d_w.eval(mut vm_w, "p4w_raytrace_whole.js", whole_src)?
+        assert p4w_val_eq(got_whole, ref_whole)
+        assert bloodjs.gc_check(mut vm_w) == 0u64
+        assert vm_w.memory_used == vm_w.count_memory()
+
+        // 1B. Direct `Driver.call` steady-state verification: Peak HIR + Stadler PEA eliminates ALL Vec3 allocs!
+        let vm_ref: bloodjs.Vm = bloodjs.Vm.new()
+        vm_ref.jit_threshold = 0u32
+        let fn_ref: u64 = vm_ref.eval("p4w_rt_ref.js", src)?
+        vm_ref.pin_root(fn_ref)
+
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let d: Driver = Driver.new(false, p4w_policy(false))
+        defer d.release(mut vm)
+        let fn_trace: u64 = d.eval(mut vm, "p4w_raytrace.js", src)?
+        vm.pin_root(fn_trace)
+
+        // Warm through Interpreter (1..3) -> Tier-1 Baseline (4..11) -> Peak HIR + PEA (12)
+        for r in 0i32..20i32 {
+            let want: u64 = vm_ref.call_val(fn_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r + 1i32), bloodjs.val_int(12i32)])?
+            let got: u64 = d.call(mut vm, fn_trace, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r + 1i32), bloodjs.val_int(12i32)])?
+            assert p4w_val_eq(got, want)
+        }
+        assert d.hir_bg_queue.stats.peak_sync_compiles >= 1u64
+        assert d.hir_bg_queue.stats.peak_installed >= 1u64
+        assert d.hir_bg_queue.stats.peak_enters >= 5u64
+        assert d.hir_bg_queue.stats.peak_pea_eliminated_allocs >= 3u64
+        assert d.hir_bg_queue.stats.peak_ctor_inlined >= 3u64
+        assert d.hir_bg_queue.stats.peak_method_inlined >= 2u64
+
+        // Steady-state: 20 calls * 12 iterations * 3 `new Vec3` = 720 heap allocations ELIMINATED (delta == 0), 0 deopts!
+        let allocs_before: u64 = vm.allocs_since_gc
+        let enters_before: u64 = d.hir_bg_queue.stats.peak_enters
+        let deopts_before: u64 = d.hir_bg_queue.stats.peak_deopts
+        for r in 20i32..40i32 {
+            let want: u64 = vm_ref.call_val(fn_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r + 1i32), bloodjs.val_int(12i32)])?
+            let got: u64 = d.call(mut vm, fn_trace, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r + 1i32), bloodjs.val_int(12i32)])?
+            assert p4w_val_eq(got, want)
+        }
+        assert d.hir_bg_queue.stats.peak_enters == enters_before + 20u64
+        assert vm.allocs_since_gc == allocs_before
+        assert d.hir_bg_queue.stats.peak_deopts == deopts_before
+
+        // Dual-arch x86-64 Peak codegen parity
+        let pid: u64 = vm.closures[bloodjs.as_id(fn_trace).to_u64()].proto_id.to_u64()
+        let assert .Some(lay) = d.lay
+        p4w_check_x64_pid(mut vm, pid, lay)?
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: DeltaBlue-Style 3-Way Polymorphic Constraint Dispatch
+// ---------------------------------------------------------------------------
+
+test "p4-w test 2: DeltaBlue 3-way polymorphic dispatch inlines through Driver and handles 4th-shape deopt" {
+    provide { JitMem } {
+        let src: str = """
+            function EditC(v, s) { this.v = v; this.s = s; }
+            EditC.prototype.chooseMethod = function(mark) { return this.s + mark; };
+            EditC.prototype.execute = function() { return this.v * 2 + this.s; };
+
+            function StayC(v, tag, s) { this.v = v; this.tag = tag; this.s = s; }
+            StayC.prototype.chooseMethod = function(mark) { return this.s + this.tag + mark; };
+            StayC.prototype.execute = function() { return this.v + this.tag * 3; };
+
+            function ScaleC(v, scale, off) { this.v = v; this.scale = scale; this.off = off; }
+            ScaleC.prototype.chooseMethod = function(mark) { return this.scale + mark; };
+            ScaleC.prototype.execute = function() { return this.v * this.scale + this.off; };
+
+            function EqualC(v, a, b, c) { this.v = v; this.a = a; this.b = b; this.c = c; }
+            EqualC.prototype.chooseMethod = function(mark) { return this.a + this.b + mark; };
+            EqualC.prototype.execute = function() { return this.v + this.c; };
+
+            function runConstraint(c, mark) {
+                const m = c.chooseMethod(mark);
+                const r = c.execute();
+                return m * 3 + r;
+            }
+            [runConstraint, new EditC(7, 2), new StayC(5, 4, 1), new ScaleC(3, 6, 9), new EqualC(11, 2, 3, 4)];
+        """
+
+        let vm_ref: bloodjs.Vm = bloodjs.Vm.new()
+        vm_ref.jit_threshold = 0u32
+        let b_ref: u64 = vm_ref.eval("p4w_db_ref.js", src)?
+        vm_ref.pin_root(b_ref)
+        let ref_items: Vec<u64> = vm_ref.arrays[bloodjs.as_id(b_ref).to_u64()].elems.clone()
+
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let pol: UnitPolicy = p4w_policy(false)
+        pol.baseline_entries = 6u32
+        pol.hir_fast_entries = 10u32
+        pol.optimize_entries = 15u32
+        let d: Driver = Driver.new(false, pol)
+        defer d.release(mut vm)
+        let bundle: u64 = d.eval(mut vm, "p4w_deltablue.js", src)?
+        vm.pin_root(bundle)
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_run: u64 = items[0]
+
+        // Warm round-robin across 3 distinct shapes so interpreter feedback captures all 3 ways before Peak!
+        for r in 0u64..45u64 {
+            let idx: u64 = 1u64 + (r % 3u64)
+            let mark: u64 = bloodjs.val_int((r & 7u64).to_i32())
+            let want: u64 = vm_ref.call_val(ref_items[0], bloodjs.VAL_UNDEFINED, [ref_items[idx], mark])?
+            let got: u64 = d.call(mut vm, fn_run, bloodjs.VAL_UNDEFINED, [items[idx], mark])?
+            assert p4w_val_eq(got, want)
+        }
+        assert d.hir_bg_queue.stats.peak_installed >= 1u64
+        assert d.hir_bg_queue.stats.peak_poly_inlined >= 2u64
+        assert d.hir_bg_queue.stats.peak_method_inlined >= 2u64
+        assert d.hir_bg_queue.stats.peak_enters >= 20u64
+        assert d.hir_bg_queue.stats.peak_deopts == 0u64
+
+        // Pass an unseen 4th shape (`EqualC`) -> clean polymorphic guard deopt -> Tier-1 Baseline continuation!
+        let want4: u64 = vm_ref.call_val(ref_items[0], bloodjs.VAL_UNDEFINED, [ref_items[4], bloodjs.val_int(5i32)])?
+        let got4: u64 = d.call(mut vm, fn_run, bloodjs.VAL_UNDEFINED, [items[4], bloodjs.val_int(5i32)])?
+        assert p4w_val_eq(got4, want4)
+        assert d.hir_bg_queue.stats.peak_deopts >= 1u64
+
+        // Known 3 shapes STILL hit Peak with zero additional deopts!
+        let deopts_after4: u64 = d.hir_bg_queue.stats.peak_deopts
+        let enters_before: u64 = d.hir_bg_queue.stats.peak_enters
+        for r in 0u64..9u64 {
+            let idx: u64 = 1u64 + (r % 3u64)
+            let mark: u64 = bloodjs.val_int((r + 2u64).to_i32())
+            let want: u64 = vm_ref.call_val(ref_items[0], bloodjs.VAL_UNDEFINED, [ref_items[idx], mark])?
+            let got: u64 = d.call(mut vm, fn_run, bloodjs.VAL_UNDEFINED, [items[idx], mark])?
+            assert p4w_val_eq(got, want)
+        }
+        assert d.hir_bg_queue.stats.peak_enters == enters_before + 9u64
+        assert d.hir_bg_queue.stats.peak_deopts == deopts_after4
+
+        let pid: u64 = vm.closures[bloodjs.as_id(fn_run).to_u64()].proto_id.to_u64()
+        let assert .Some(lay) = d.lay
+        p4w_check_x64_pid(mut vm, pid, lay)?
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Richards/Splay Traversal, Expanded Bytecode Coverage & GC Write Barriers
+// ---------------------------------------------------------------------------
+
+test "p4-w test 3: Richards/Splay traversal covers upvals, cells, typeof, nullish, switch, Math, and GC barriers" {
+    provide { JitMem } {
+        let src: str = """
+            (function() {
+                let upCounter = 10;
+                const sharedArr = [1, 2, 3, 4, 5, 6, 7, 8];
+                const holder = { ref: null, count: 0 };
+
+                function makeNode(id, kind, val, next) {
+                    return { id: id, kind: kind, val: val, next: next };
+                }
+
+                // Linked list of 6 nodes covering switch kinds 0..3 + null termination
+                const n5 = makeNode(5, 3, -7, null);
+                const n4 = makeNode(4, 2, 13, n5);
+                const n3 = makeNode(3, 1, 9, n4);
+                const n2 = makeNode(2, 0, 4, n3);
+                const n1 = makeNode(1, 2, -3, n2);
+                const head = makeNode(0, 1, 5, n1);
+
+                function traverseAndScore(root, extra, payload) {
+                    let cur = root;
+                    let acc = 0;
+                    const len = sharedArr.length;
+                    while (cur != null) {
+                        const t = typeof cur;
+                        if (t === "object" && !false) {
+                            let w = 0;
+                            switch (cur.kind) {
+                                case 0: w = Math.abs(cur.val) + 1; break;
+                                case 1: w = Math.floor(cur.val * 1.5) + Math.ceil(0.25); break;
+                                case 2: w = Math.max(cur.val, -2) + Math.min(cur.val, 10); break;
+                                default: w = Math.round(Math.hypot(3, 4)) + Math.pow(2, 3); break;
+                            }
+                            const idx = cur.id % len;
+                            acc = acc + w + sharedArr[idx];
+                            sharedArr[idx] = (sharedArr[idx] + 1) & 1023;
+                            upCounter = upCounter + 1;
+                        }
+                        cur = cur.next;
+                    }
+                    const bonus = (extra == null) ? 7 : (extra === 0 ? 11 : (extra !== 1 ? 13 : 17));
+                    holder.ref = payload;
+                    holder.count = upCounter;
+                    return acc + bonus + upCounter;
+                }
+
+                return [traverseAndScore, head, holder, sharedArr];
+            })();
+        """
+
+        let vm_ref: bloodjs.Vm = bloodjs.Vm.new()
+        vm_ref.jit_threshold = 0u32
+        let b_ref: u64 = vm_ref.eval("p4w_rich_ref.js", src)?
+        vm_ref.pin_root(b_ref)
+        let ref_items: Vec<u64> = vm_ref.arrays[bloodjs.as_id(b_ref).to_u64()].elems.clone()
+
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let d: Driver = Driver.new(false, p4w_policy(false))
+        defer d.release(mut vm)
+        let bundle: u64 = d.eval(mut vm, "p4w_richards.js", src)?
+        vm.pin_root(bundle)
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_trav: u64 = items[0]
+        let head: u64 = items[1]
+        let holder: u64 = items[2]
+
+        // Force `holder` and `sharedArr` into old generation BEFORE JIT writes nursery objects into them!
+        vm.gc_collect()
+        vm_ref.gc_collect()
+
+        for r in 0i32..36i32 {
+            let extra: u64 = match r & 3i32 {
+                0i32 => bloodjs.VAL_NULL,
+                1i32 => bloodjs.VAL_UNDEFINED,
+                2i32 => bloodjs.val_int(0i32),
+                _ => bloodjs.val_int(2i32),
+            }
+            // Fresh nursery object written into tenured `holder.ref` inside Peak HIR -> tests card write barrier!
+            let payload_ref: u64 = vm_ref.eval("p4w_pay_r.js", "({ tag: ${r} })")?
+            let payload: u64 = vm.eval("p4w_pay.js", "({ tag: ${r} })")?
+            let want: u64 = vm_ref.call_val(ref_items[0], bloodjs.VAL_UNDEFINED, [ref_items[1], extra, payload_ref])?
+            let got: u64 = d.call(mut vm, fn_trav, bloodjs.VAL_UNDEFINED, [head, extra, payload])?
+            assert p4w_val_eq(got, want)
+            // Periodically run GC to verify remembered-set / card-bitmap write barriers preserved `holder.ref`!
+            if (r & 7i32) == 7i32 {
+                vm.gc_collect()
+                assert bloodjs.gc_check(mut vm) == 0u64
+                assert vm.memory_used == vm.count_memory()
+                let tag_key: u32 = vm.intern("tag")
+                let ref_key: u32 = vm.intern("ref")
+                let h_oid: u64 = bloodjs.as_id(holder).to_u64()
+                let ref_slot: Option<u32> = vm.shape_find_slot(vm.objects[h_oid].shape_id, ref_key)
+                let assert .Some(rs) = ref_slot
+                let stored_pay: u64 = vm.find_slot(h_oid, rs.to_u64()) ?? bloodjs.VAL_UNDEFINED
+                assert bloodjs.is_obj(stored_pay)
+                let p_oid: u64 = bloodjs.as_id(stored_pay).to_u64()
+                assert vm.objects[p_oid].alive
+                let t_slot: Option<u32> = vm.shape_find_slot(vm.objects[p_oid].shape_id, tag_key)
+                let assert .Some(ts) = t_slot
+                let tag_v: u64 = vm.find_slot(p_oid, ts.to_u64()) ?? bloodjs.VAL_UNDEFINED
+                assert bloodjs.val_to_f64(tag_v) == r.to_f64()
+            }
+        }
+        assert d.hir_bg_queue.stats.peak_installed >= 1u64
+        assert d.hir_bg_queue.stats.peak_enters >= 20u64
+        assert d.hir_bg_queue.stats.peak_deopts == 0u64
+
+        let pid: u64 = vm.closures[bloodjs.as_id(fn_trav).to_u64()].proto_id.to_u64()
+        let assert .Some(lay) = d.lay
+        p4w_check_x64_pid(mut vm, pid, lay)?
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Mid-PEA Deopt (Aliased + Cyclic Virtual Objects) & Sunk `has_asks` Fiber via Driver
+// ---------------------------------------------------------------------------
+
+test "p4-w test 4: Mid-PEA deopt materializes aliased/cyclic virtual objects and sunk has_asks fiber works via Driver" {
+    provide { JitMem } {
+        // 4A. Mid-PEA deopt with live aliased & cyclic virtual objects (`alias === a`, `a.next === b`, `b.next === a`)
+        let src_deopt: str = """
+            function peaDeoptCyclic(x, y) {
+                const a = { val: x, next: null };
+                const b = { val: x + 1, next: a };
+                a.next = b;
+                const alias = a;
+                // Guard point: `x + y` overflows int32 when `y = 2000000000`, deopting mid-PEA while `a`, `b`, `alias` are live!
+                const sum = x + y;
+                const same = (alias === a) ? 1 : 0;
+                const cyc = (a.next === b && b.next === a) ? 10 : 0;
+                return sum + a.val + b.val + a.next.val + b.next.val + same + cyc;
+            }
+            peaDeoptCyclic;
+        """
+
+        let vm_ref: bloodjs.Vm = bloodjs.Vm.new()
+        vm_ref.jit_threshold = 0u32
+        let fn_ref: u64 = vm_ref.eval("p4w_pead_ref.js", src_deopt)?
+        vm_ref.pin_root(fn_ref)
+
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        let d: Driver = Driver.new(false, p4w_policy(false))
+        defer d.release(mut vm)
+        let fn_deopt: u64 = d.eval(mut vm, "p4w_pea_deopt.js", src_deopt)?
+        vm.pin_root(fn_deopt)
+
+        // Warm into Peak HIR + Stadler PEA (0 allocations on non-overflowing inputs!)
+        for r in 0i32..20i32 {
+            let want: u64 = vm_ref.call_val(fn_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r + 5i32), bloodjs.val_int(3i32)])?
+            let got: u64 = d.call(mut vm, fn_deopt, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r + 5i32), bloodjs.val_int(3i32)])?
+            assert p4w_val_eq(got, want)
+        }
+        assert d.hir_bg_queue.stats.peak_installed >= 1u64
+        assert d.hir_bg_queue.stats.peak_pea_eliminated_allocs >= 2u64
+        let allocs_steady: u64 = vm.allocs_since_gc
+        let got_fast: u64 = d.call(mut vm, fn_deopt, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(42i32), bloodjs.val_int(7i32)])?
+        let want_fast: u64 = vm_ref.call_val(fn_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(42i32), bloodjs.val_int(7i32)])?
+        assert p4w_val_eq(got_fast, want_fast)
+        assert vm.allocs_since_gc == allocs_steady
+
+        // Trigger mid-PEA overflow deopt -> `materialize_deopt_virtual_objs` -> Tier-1 Baseline continuation!
+        let want_ovf: u64 = vm_ref.call_val(fn_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(1500000000i32), bloodjs.val_int(1500000000i32)])?
+        let got_ovf: u64 = d.call(mut vm, fn_deopt, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(1500000000i32), bloodjs.val_int(1500000000i32)])?
+        assert p4w_val_eq(got_ovf, want_ovf)
+        assert d.hir_bg_queue.stats.peak_deopts >= 1u64
+        assert d.hir_fast_deopts_to_t1 >= 1u64
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+
+        // 4B. Sunk partial escape (`has_asks == true`) via `Driver`'s ABI v3 fiber loop!
+        let src_sunk: str = """
+            function partialEscape(x, doEscape) {
+                const p = { x: x, y: x * 2, z: x + 7 };
+                p.z = p.x + p.y + p.z;
+                if (doEscape) {
+                    return p;
+                }
+                return p.x + p.y + p.z;
+            }
+            partialEscape;
+        """
+        let fn_sunk: u64 = d.eval(mut vm, "p4w_pea_sunk.js", src_sunk)?
+        vm.pin_root(fn_sunk)
+        let fn_sunk_ref: u64 = vm_ref.eval("p4w_pea_sunk_ref.js", src_sunk)?
+        vm_ref.pin_root(fn_sunk_ref)
+
+        for r in 0i32..18i32 {
+            let esc: u64 = if (r & 3i32) == 3i32 { bloodjs.VAL_TRUE } else { bloodjs.VAL_FALSE }
+            let got: u64 = d.call(mut vm, fn_sunk, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r + 1i32), esc])?
+            if esc == bloodjs.VAL_FALSE {
+                let want: u64 = vm_ref.call_val(fn_sunk_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r + 1i32), esc])?
+                assert p4w_val_eq(got, want)
+            } else {
+                assert bloodjs.is_obj(got)
+            }
+        }
+        assert d.hir_bg_queue.stats.peak_pea_sunk_mats >= 1u64
+
+        // Hot non-escaping path: 0 heap allocations!
+        let allocs_hot: u64 = vm.allocs_since_gc
+        let got_hot: u64 = d.call(mut vm, fn_sunk, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(25i32), bloodjs.VAL_FALSE])?
+        let want_hot: u64 = vm_ref.call_val(fn_sunk_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(25i32), bloodjs.VAL_FALSE])?
+        assert p4w_val_eq(got_hot, want_hot)
+        assert vm.allocs_since_gc == allocs_hot
+
+        // Cold escaping path: executes sunk `MaterializeObject` via `handle_pea_ask` fiber!
+        let got_esc: u64 = d.call(mut vm, fn_sunk, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(25i32), bloodjs.VAL_TRUE])?
+        assert bloodjs.is_obj(got_esc)
+        let check_esc: u64 = vm.eval("p4w_chk_sunk.js", "(function(o){ return o.x === 25 && o.y === 50 && o.z === 107; })")?
+        let ok_esc: u64 = vm.call_val(check_esc, bloodjs.VAL_UNDEFINED, [got_esc])?
+        assert ok_esc == bloodjs.VAL_TRUE
+        assert bloodjs.gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Off-Thread `hir_bg = true` Peak + PEA, Stale-Epoch Eviction, & `--max-mem` Confinement
+// ---------------------------------------------------------------------------
+
+test "p4-w test 5: Off-thread hir_bg Peak + PEA, stale-epoch invalidation, and --max-mem OOM confinement" {
+    provide { JitMem } {
+        let rt_src: str = """
+            function Vec3(x, y, z) { this.x = x; this.y = y; this.z = z; }
+            Vec3.prototype.dot = function(o) { return this.x * o.x + this.y * o.y + this.z * o.z; };
+            globalThis.Vec3 = Vec3;
+            function traceBg(s) {
+                const a = new Vec3(s, s + 1, s + 2);
+                const b = new Vec3(2, 3, 4);
+                return Math.sqrt(a.dot(b));
+            }
+            traceBg;
+        """
+
+        // 5A. Off-thread `hir_bg = true` (sync snapshot worker: `d.threaded = false`) + codec round-trip
+        let vm_ref: bloodjs.Vm = bloodjs.Vm.new()
+        vm_ref.jit_threshold = 0u32
+        let fn_ref: u64 = vm_ref.eval("p4w_bg_ref.js", rt_src)?
+        vm_ref.pin_root(fn_ref)
+
+        let vm_bg: bloodjs.Vm = bloodjs.Vm.new()
+        let d_bg: Driver = Driver.new(false, p4w_policy(true))
+        d_bg.threaded = false
+        defer d_bg.release(mut vm_bg)
+        let fn_bg: u64 = d_bg.eval(mut vm_bg, "p4w_bg_sync.js", rt_src)?
+        vm_bg.pin_root(fn_bg)
+
+        for r in 0i32..24i32 {
+            let want: u64 = vm_ref.call_val(fn_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r + 1i32)])?
+            let got: u64 = d_bg.call(mut vm_bg, fn_bg, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r + 1i32)])?
+            assert p4w_val_eq(got, want)
+        }
+        assert d_bg.hir_bg_queue.stats.peak_submitted >= 1u64
+        assert d_bg.hir_bg_queue.stats.peak_installed >= 1u64
+        assert d_bg.hir_bg_queue.stats.peak_pea_eliminated_allocs >= 2u64
+        assert d_bg.hir_bg_queue.stats.peak_enters >= 10u64
+
+        // Steady-state off-thread Peak PEA: 0 heap allocations!
+        let allocs_bg: u64 = vm_bg.allocs_since_gc
+        for r in 24i32..34i32 {
+            let want: u64 = vm_ref.call_val(fn_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r + 1i32)])?
+            let got: u64 = d_bg.call(mut vm_bg, fn_bg, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r + 1i32)])?
+            assert p4w_val_eq(got, want)
+        }
+        assert vm_bg.allocs_since_gc == allocs_bg
+
+        // Verify lossless Peak wire codec round-trip (`encode_hir_input_words` -> `decode_hir_input_words`)
+        let pid_bg: u64 = vm_bg.closures[bloodjs.as_id(fn_bg).to_u64()].proto_id.to_u64()
+        let assert .Some(lay_bg) = d_bg.lay
+        let packed: HirCompileInput = pack_hir_peak_input(mut vm_bg, pid_bg, lay_bg)
+        let wire: Vec<u64> = encode_hir_input_words(packed)
+        let unpacked: HirCompileInput = decode_hir_input_words(wire.view_of())?
+        assert hir_compile_input_eq(packed, unpacked)
+
+        // 5B. Off-thread `hir_bg = true` with real native worker thread (`d.threaded = true`)
+        let vm_thr: bloodjs.Vm = bloodjs.Vm.new()
+        let d_thr: Driver = Driver.new(false, p4w_policy(true))
+        d_thr.threaded = true
+        defer d_thr.release(mut vm_thr)
+        let fn_thr: u64 = d_thr.eval(mut vm_thr, "p4w_bg_thr.js", rt_src)?
+        vm_thr.pin_root(fn_thr)
+        for r in 0i32..25i32 {
+            if r == 14i32 { let _ = d_thr.hir_bg_queue.wait_threaded() }
+            let want: u64 = vm_ref.call_val(fn_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r + 1i32)])?
+            let got: u64 = d_thr.call(mut vm_thr, fn_thr, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r + 1i32)])?
+            assert p4w_val_eq(got, want)
+        }
+        assert d_thr.hir_bg_queue.stats.peak_submitted >= 1u64
+        assert d_thr.hir_bg_queue.stats.peak_installed >= 1u64
+        assert d_thr.hir_bg_queue.stats.peak_enters >= 5u64
+        assert d_thr.hir_bg_queue.active_job_handles() == 0u64
+
+        // 5C. Stale-epoch eviction: (i) prototype method mutation, (ii) Math.sqrt monkey-patch, (iii) field_reps widening!
+        // (i) Mutate `Vec3.prototype.dot` -> stale Peak unit evicted immediately, new result returned!
+        let _ = d_bg.eval(mut vm_bg, "p4w_mut_proto.js", "Vec3.prototype.dot = function(o) { return this.x + o.x; };")?
+        let _ = vm_ref.eval("p4w_mut_proto_r.js", "Vec3.prototype.dot = function(o) { return this.x + o.x; };")?
+        let got_mut_p: u64 = d_bg.call(mut vm_bg, fn_bg, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(7i32)])?
+        let want_mut_p: u64 = vm_ref.call_val(fn_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(7i32)])?
+        assert p4w_val_eq(got_mut_p, want_mut_p)
+
+        // (ii) Monkey-patch `Math.sqrt` -> `math_clean` flips false -> stale Peak unit evicted cleanly!
+        let _ = d_bg.eval(mut vm_bg, "p4w_mut_math.js", "Math.sqrt = function(v) { return v + 1000; };")?
+        let _ = vm_ref.eval("p4w_mut_math_r.js", "Math.sqrt = function(v) { return v + 1000; };")?
+        let got_mut_m: u64 = d_bg.call(mut vm_bg, fn_bg, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(7i32)])?
+        let want_mut_m: u64 = vm_ref.call_val(fn_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(7i32)])?
+        assert p4w_val_eq(got_mut_m, want_mut_m)
+
+        // (iii) `Shape.field_reps` widening: SMI32 field widened to String invalidates Peak unit!
+        let rep_src: str = """
+            const box = { v: 10 };
+            globalThis.box = box;
+            function readBox(o) { return o.v + 5; }
+            [readBox, box];
+        """
+        let vm_rep: bloodjs.Vm = bloodjs.Vm.new()
+        let d_rep: Driver = Driver.new(false, p4w_policy(false))
+        defer d_rep.release(mut vm_rep)
+        let rb: u64 = d_rep.eval(mut vm_rep, "p4w_rep.js", rep_src)?
+        vm_rep.pin_root(rb)
+        let ritems: Vec<u64> = vm_rep.arrays[bloodjs.as_id(rb).to_u64()].elems.clone()
+        for _ in 0u64..18u64 {
+            let v: u64 = d_rep.call(mut vm_rep, ritems[0], bloodjs.VAL_UNDEFINED, [ritems[1]])?
+            assert bloodjs.val_to_f64(v) == 15.0
+        }
+        assert d_rep.hir_bg_queue.stats.peak_installed >= 1u64
+        // Widen `box.v` from SMI32 to String `"hi"` -> stale Peak unit must evict and return `"hi5"`!
+        let _ = d_rep.eval(mut vm_rep, "p4w_rep_widen.js", "box.v = 'hi';")?
+        let v_str: u64 = d_rep.call(mut vm_rep, ritems[0], bloodjs.VAL_UNDEFINED, [ritems[1]])?
+        assert bloodjs.is_str(v_str)
+        assert vm_rep.strings[bloodjs.as_id(v_str).to_u64()] == "hi5"
+
+        // 5D. `--max-mem` OOM confinement equivalence under Peak HIR + Stadler PEA
+        let oom_src: str = """
+            function allocPoint(x) {
+                const a = { x: x, y: x + 1, z: x + 2, w: x + 3 };
+                const b = { x: x * 2, y: x * 3, z: x * 4, w: x * 5 };
+                return a.x + a.y + a.z + a.w + b.x + b.y + b.z + b.w;
+            }
+            allocPoint;
+        """
+        let vm_oom_ref: bloodjs.Vm = bloodjs.Vm.new()
+        vm_oom_ref.jit_threshold = 0u32
+        let fn_oom_ref: u64 = vm_oom_ref.eval("p4w_oom_ref.js", oom_src)?
+        vm_oom_ref.pin_root(fn_oom_ref)
+
+        let vm_oom: bloodjs.Vm = bloodjs.Vm.new()
+        let d_oom: Driver = Driver.new(false, p4w_policy(false))
+        defer d_oom.release(mut vm_oom)
+        let fn_oom: u64 = d_oom.eval(mut vm_oom, "p4w_oom.js", oom_src)?
+        vm_oom.pin_root(fn_oom)
+        for r in 0i32..18i32 {
+            let v: u64 = d_oom.call(mut vm_oom, fn_oom, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r)])?
+            let vr: u64 = vm_oom_ref.call_val(fn_oom_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(r)])?
+            assert p4w_val_eq(v, vr)
+        }
+        assert d_oom.hir_bg_queue.stats.peak_pea_eliminated_allocs >= 2u64
+        // Tighten `--max-mem` to `memory_used + 16` (< 2 virtual objects!) -> BOTH `--jitless` and Peak PEA fail with OOM!
+        vm_oom.gc_collect()
+        vm_oom_ref.gc_collect()
+        vm_oom.memory_limit = vm_oom.memory_used + 16u64
+        vm_oom_ref.memory_limit = vm_oom_ref.memory_used + 16u64
+        let res_ref: Result<u64, bloodjs.JsError> = try vm_oom_ref.call_val(fn_oom_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(9i32)])
+        let res_jit: Result<u64, bloodjs.JsError> = try d_oom.call(mut vm_oom, fn_oom, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(9i32)])
+        assert res_ref.is_err()
+        assert res_jit.is_err()
+        vm_oom.memory_limit = 0u64
+        vm_oom_ref.memory_limit = 0u64
+        assert bloodjs.gc_check(mut vm_oom) == 0u64
+        assert vm_oom.memory_used == vm_oom.count_memory()
+        assert bloodjs.gc_check(mut vm_bg) == 0u64
+        assert vm_bg.memory_used == vm_bg.count_memory()
+        assert bloodjs.gc_check(mut vm_thr) == 0u64
+        assert vm_thr.memory_used == vm_thr.count_memory()
+        assert bloodjs.gc_check(mut vm_rep) == 0u64
+        assert vm_rep.memory_used == vm_rep.count_memory()
+    }
+}

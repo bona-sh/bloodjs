@@ -1,8 +1,8 @@
 namespace bloodjs_jit
 
-// Tier-1.5 (Maglev) Fast SSA Compiler Pipeline:
-//   `should_admit_fast` -> `build_hir` / `build_hir_osr` -> `inline_hir_fast`
-//   -> `optimize_hir_fast` -> `lower_hir_to_ir` / `lower_hir_fast_extended`
+// Tier-1.5 (Maglev) Fast SSA Compiler Pipeline & Extended Bytecode HIR Builder:
+//   `should_admit_fast` -> `build_hir_extended` / `build_hir_osr` -> `inline_hir_fast`
+//   -> `optimize_hir_fast` -> `lower_hir_with_env`
 //   -> `allocate_fast` -> `emit_code` (ARM64) / `emit_x64` (x86-64) -> `JitCode.publish`
 //
 // Zero `Ir.improve()`, zero `widen_outer_loops`, zero `vec_loop`, zero `le.again` restarts.
@@ -61,6 +61,7 @@ pub struct FastCompiledUnit {
     pub proto_id: u32
     pub osr_pc: u64
     pub x64: bool
+    pub has_asks: bool = false
     pub code: Option<JitCode>
     pub words: Vec<u32>
     pub bytes: Vec<u8>
@@ -107,62 +108,278 @@ pub fn find_osr_loop_headers(proto: bloodjs.RuntimeProto) -> Vec<u64> {
     out
 }
 
+/// Build an enriched `HirFeedbackView` combining `vm.proto_feedback`, `vm.proto_ics`,
+/// and 1..4-way polymorphic own-property shapes from `extract_site_shapes` (plus optional Baseline PIC).
+pub fn hir_feedback_from_vm_full(
+    vm: bloodjs.Vm,
+    pid: u64,
+    pic_opt: Option<BaselinePicTable> = .None,
+) -> HirFeedbackView {
+    let fb: HirFeedbackView = HirFeedbackView.from_vm(vm, pid)
+    if pid >= vm.protos.len() { return fb }
+    let code: view Vec<u64> = vm.protos[pid].code
+    for pc in 0u64..code.len() {
+        let op: u8 = bloodjs.dec_op(code[pc])
+        if op != bloodjs.OP_GET_PROP && op != bloodjs.OP_SET_PROP { continue }
+        let sum: SiteShapeSummary = match pic_opt {
+            .Some(p) => extract_site_shapes(vm, pid, pc, .Some(p)),
+            .None => extract_site_shapes(vm, pid, pc, .None),
+        }
+        let pcu: u32 = pc.to_u32()
+        for w in sum.ways {
+            let is_own: bool = (op == bloodjs.OP_GET_PROP && w.kind == PIC_KIND_GET_OWN)
+                || (op == bloodjs.OP_SET_PROP && w.kind == PIC_KIND_SET_OWN)
+            if !is_own || w.shape_id == bloodjs.IC_INVALID_SHAPE || w.slot.to_u64() >= PEA_MAX_FIELDS { continue }
+            let dup: bool = for cur in fb.prop_shapes {
+                if cur.0 == pcu && cur.1 == w.shape_id && cur.2 == w.slot { break true }
+            } else { false }
+            if !dup { fb.prop_shapes.push((pcu, w.shape_id, w.slot)) }
+        }
+    }
+    fb
+}
+
 // ---------------------------------------------------------------------------
-// OSR Entry HIR Builder (`osr_pc > 0`)
+// Conservative Bytecode Register Liveness (eliminates dead loop/merge Phis & false PEA escapes)
 // ---------------------------------------------------------------------------
 
-priv struct OsrIncoming {
+pub fn bc_live_has(mask: (u64, u64), r: u64) -> bool {
+    if r < 64u64 {
+        (mask.0 & (1u64 << r)) != 0u64
+    } else if r < 128u64 {
+        (mask.1 & (1u64 << (r - 64u64))) != 0u64
+    } else {
+        true
+    }
+}
+
+priv fn bc_set_bit(mask: (u64, u64), r: u64) -> (u64, u64) {
+    if r < 64u64 {
+        (mask.0 | (1u64 << r), mask.1)
+    } else if r < 128u64 {
+        (mask.0, mask.1 | (1u64 << (r - 64u64)))
+    } else {
+        mask
+    }
+}
+
+priv fn bc_clear_bit(mask: (u64, u64), r: u64) -> (u64, u64) {
+    if r < 64u64 {
+        (mask.0 & ~(1u64 << r), mask.1)
+    } else if r < 128u64 {
+        (mask.0, mask.1 & ~(1u64 << (r - 64u64)))
+    } else {
+        mask
+    }
+}
+
+priv fn bc_set_range(mask: (u64, u64), start: u64, count: u64, all_mask: (u64, u64)) -> (u64, u64) {
+    if start + count > 128u64 { return all_mask }
+    let m: (u64, u64) = mask
+    for i in 0u64..count { m = bc_set_bit(m, start + i) }
+    m
+}
+
+/// Apply one bytecode instruction backwards (`live = (live \ def) | use`).
+/// Unknown/exotic opcodes conservatively mark all `0..max_regs` live so liveness can never under-approximate.
+priv fn bc_step_live_back(ins: u64, live: (u64, u64), all_mask: (u64, u64)) -> (u64, u64) {
+    let op: u8 = bloodjs.dec_op(ins)
+    let ra: u64 = bloodjs.dec_a(ins)
+    let rb: u64 = bloodjs.dec_b(ins)
+    let rc: u64 = bloodjs.dec_c(ins)
+    let imm: u64 = bloodjs.dec_imm(ins).to_u64()
+    match op {
+        bloodjs.OP_NOP | bloodjs.OP_JMP | bloodjs.OP_RET_UNDEF | bloodjs.OP_CALLEE | bloodjs.OP_COUNT => live,
+        bloodjs.OP_LOAD_K | bloodjs.OP_LOAD_INT | bloodjs.OP_LOAD_PRIM | bloodjs.OP_LOAD_STR
+        | bloodjs.OP_LOAD_THIS | bloodjs.OP_LOAD_GLOBAL | bloodjs.OP_GET_UPVAL
+        | bloodjs.OP_NEW_OBJ | bloodjs.OP_NEW_CONST_ARR => bc_clear_bit(live, ra),
+        bloodjs.OP_MOVE | bloodjs.OP_NEG | bloodjs.OP_NOT | bloodjs.OP_BIT_NOT | bloodjs.OP_TYPEOF
+        | bloodjs.OP_GET_CELL | bloodjs.OP_GET_PROP
+        | bloodjs.OP_ADD_RK | bloodjs.OP_SUB_RK | bloodjs.OP_SUB_KR | bloodjs.OP_MUL_RK
+        | bloodjs.OP_DIV_RK | bloodjs.OP_DIV_KR
+        | bloodjs.OP_ADD_I32 | bloodjs.OP_SUB_I32 | bloodjs.OP_MUL_I32
+        | bloodjs.OP_BIT_AND_I32 | bloodjs.OP_USHR_I32
+        | bloodjs.OP_MATH_SQRT | bloodjs.OP_MATH_SIN | bloodjs.OP_MATH_COS | bloodjs.OP_MATH_TAN
+        | bloodjs.OP_MATH_ABS | bloodjs.OP_MATH_FLOOR | bloodjs.OP_MATH_CEIL | bloodjs.OP_MATH_ROUND
+        | bloodjs.OP_MATH_SIGN | bloodjs.OP_MATH_EXP | bloodjs.OP_MATH_LOG | bloodjs.OP_FMA_RKK => {
+            bc_set_bit(bc_clear_bit(live, ra), rb)
+        },
+        bloodjs.OP_INC_REG | bloodjs.OP_DEC_REG => bc_set_bit(live, ra),
+        bloodjs.OP_GET_UPVAL_ELEM | bloodjs.OP_CALL_UV1 => bc_set_bit(bc_clear_bit(live, ra), rc),
+        bloodjs.OP_ADD | bloodjs.OP_SUB | bloodjs.OP_MUL | bloodjs.OP_DIV | bloodjs.OP_MOD | bloodjs.OP_POW
+        | bloodjs.OP_BIT_AND | bloodjs.OP_BIT_OR | bloodjs.OP_BIT_XOR
+        | bloodjs.OP_SHL | bloodjs.OP_SHR | bloodjs.OP_USHR
+        | bloodjs.OP_LT | bloodjs.OP_LE | bloodjs.OP_GT | bloodjs.OP_GE
+        | bloodjs.OP_EQ | bloodjs.OP_NE | bloodjs.OP_SEQ | bloodjs.OP_SNE
+        | bloodjs.OP_GET_ELEM | bloodjs.OP_GET_ELEM_OFF
+        | bloodjs.OP_MATH_MIN | bloodjs.OP_MATH_MAX | bloodjs.OP_MATH_POW
+        | bloodjs.OP_MATH_ATAN2 | bloodjs.OP_MATH_HYPOT
+        | bloodjs.OP_FMADD_K | bloodjs.OP_FMSUB_K | bloodjs.OP_FMADD_RK => {
+            bc_set_bit(bc_set_bit(bc_clear_bit(live, ra), rb), rc)
+        },
+        bloodjs.OP_GET_ELEM_ADD_TO => bc_set_bit(bc_set_bit(bc_set_bit(live, ra), rb), rc),
+        bloodjs.OP_FMADD | bloodjs.OP_FMADD_L => {
+            bc_set_bit(bc_set_bit(bc_set_bit(bc_clear_bit(live, ra), rb), rc), imm)
+        },
+        bloodjs.OP_RET | bloodjs.OP_THROW | bloodjs.OP_STORE_GLOBAL
+        | bloodjs.OP_JMP_FALSE | bloodjs.OP_JMP_TRUE | bloodjs.OP_JMP_NULLISH
+        | bloodjs.OP_JMP_LT_K | bloodjs.OP_JMP_LE_K | bloodjs.OP_JMP_GT_K | bloodjs.OP_JMP_GE_K
+        | bloodjs.OP_JMP_NLE_K | bloodjs.OP_JMP_NGE_K
+        | bloodjs.OP_JMP_SEQ_K | bloodjs.OP_JMP_SNE_K => bc_set_bit(live, ra),
+        bloodjs.OP_SET_UPVAL => bc_set_bit(live, rb),
+        bloodjs.OP_SET_PROP | bloodjs.OP_SET_CELL
+        | bloodjs.OP_JMP_LT | bloodjs.OP_JMP_LE | bloodjs.OP_JMP_GT | bloodjs.OP_JMP_GE
+        | bloodjs.OP_JMP_SEQ | bloodjs.OP_JMP_SNE => bc_set_bit(bc_set_bit(live, ra), rb),
+        bloodjs.OP_SET_UPVAL_ELEM => bc_set_bit(bc_set_bit(live, rb), rc),
+        bloodjs.OP_SET_ELEM | bloodjs.OP_SET_ELEM_OFF | bloodjs.OP_ADD_ELEM_OFF => {
+            bc_set_bit(bc_set_bit(bc_set_bit(live, ra), rb), rc)
+        },
+        bloodjs.OP_NEW_OBJ_LIT | bloodjs.OP_NEW_ARR => {
+            bc_set_range(bc_clear_bit(live, ra), rb, rc, all_mask)
+        },
+        bloodjs.OP_CALL_METHOD => {
+            let m: (u64, u64) = bc_set_bit(bc_clear_bit(live, ra), rb)
+            bc_set_range(m, rb + 1u64, rc, all_mask)
+        },
+        bloodjs.OP_CALL | bloodjs.OP_NEW_CALL => {
+            let m: (u64, u64) = bc_set_bit(bc_clear_bit(live, ra), rb)
+            bc_set_range(m, imm, rc, all_mask)
+        },
+        _ => all_mask,
+    }
+}
+
+/// Compute conservative backward register liveness (`live_in[bc_b]`) over bytecode CFG `cfg`.
+pub fn compute_bc_live_in(code: [u64], cfg: HirBcCfg, max_regs: u64) -> Vec<(u64, u64)> {
+    let nb: u64 = cfg.blocks.len()
+    let all_mask: (u64, u64) = if max_regs == 0u64 {
+        (0u64, 0u64)
+    } else if max_regs <= 64u64 {
+        let lo: u64 = if max_regs == 64u64 { std.u64.MAX } else { (1u64 << max_regs) - 1u64 }
+        (lo, 0u64)
+    } else if max_regs <= 128u64 {
+        let rem: u64 = max_regs - 64u64
+        let hi: u64 = if rem == 64u64 { std.u64.MAX } else { (1u64 << rem) - 1u64 }
+        (std.u64.MAX, hi)
+    } else {
+        return std.Vec.filled(nb, (std.u64.MAX, std.u64.MAX))
+    }
+    let live_in: Vec<(u64, u64)> = std.Vec.filled(nb, (0u64, 0u64))
+    let changed: bool = true
+    let iter: u32 = 0u32
+    while changed && iter < 64u32 {
+        changed = false
+        iter += 1u32
+        let bi_rev: u64 = cfg.rpo.len()
+        while bi_rev > 0u64 {
+            bi_rev -= 1u64
+            let b_idx: u64 = cfg.rpo[bi_rev].to_u64()
+            let bb: view HirBcBlock = cfg.blocks[b_idx]
+            let cur: (u64, u64) = (0u64, 0u64)
+            for s in bb.succs {
+                let su: u64 = s.to_u64()
+                if su < nb {
+                    cur = (cur.0 | live_in[su].0, cur.1 | live_in[su].1)
+                }
+            }
+            let pc_i: u64 = std.num.min(bb.end_pc.to_u64(), code.len())
+            let start_u: u64 = bb.start_pc.to_u64()
+            while pc_i > start_u {
+                pc_i -= 1u64
+                cur = bc_step_live_back(code[pc_i], cur, all_mask)
+            }
+            let prev: (u64, u64) = live_in[b_idx]
+            let next: (u64, u64) = (prev.0 | cur.0, prev.1 | cur.1)
+            if next.0 != prev.0 || next.1 != prev.1 {
+                live_in[b_idx] = next
+                changed = true
+            }
+        }
+    }
+    if changed {
+        return std.Vec.filled(nb, all_mask)
+    }
+    live_in
+}
+
+// ---------------------------------------------------------------------------
+// Extended Bytecode -> Verified SSA HIR Builder (Entry & OSR Unified)
+// ---------------------------------------------------------------------------
+
+priv struct ExtIncoming {
     pred_hir_blk: u32
     env: HirEnv
 }
 
-priv struct OsrBuilder {
+priv struct ExtHirBuilder {
     f: HirFunc
     proto: bloodjs.RuntimeProto
     fb: HirFeedbackView
+    wk_length: u32
+    math_clean: bool
+    has_host_all: bool
     opts: HirBuildOptions
     undef_val: u32
     this_val: u32
     closure_val: u32
     bc_to_hir: Vec<u32>
-    incoming: Vec<Vec<OsrIncoming>>
+    incoming: Vec<Vec<ExtIncoming>>
     loop_phis: Vec<Vec<u32>>
+    live_in: Vec<(u64, u64)>
 }
 
-priv fn OsrBuilder.const_i32(mut b: OsrBuilder, blk: u32, v: i32, pc: u32) -> u32 {
+priv fn ExtHirBuilder.const_i32(mut b: ExtHirBuilder, blk: u32, v: i32, pc: u32) -> u32 {
     let n: HirNode = hir_node(.ConstInt, .Int32, .Int32)
     n.imm = v.to_i64(); n.bc_pc = pc
     b.f.emit(blk, n)
 }
 
-priv fn OsrBuilder.const_f64(mut b: OsrBuilder, blk: u32, x: f64, pc: u32) -> u32 {
+priv fn ExtHirBuilder.const_f64(mut b: ExtHirBuilder, blk: u32, x: f64, pc: u32) -> u32 {
     let n: HirNode = hir_node(.ConstFloat, .Float64, .Float64)
     n.imm = std.f64.to_bits(x).to_i64(); n.bc_pc = pc
     b.f.emit(blk, n)
 }
 
-priv fn OsrBuilder.const_tagged(mut b: OsrBuilder, blk: u32, bits: u64, ty: HirType, pc: u32) -> u32 {
+priv fn ExtHirBuilder.const_tagged(mut b: ExtHirBuilder, blk: u32, bits: u64, ty: HirType, pc: u32) -> u32 {
     let n: HirNode = hir_node(.ConstTagged, .Tagged, ty)
     n.imm = bits.to_i64(); n.bc_pc = pc
     b.f.emit(blk, n)
 }
 
-priv fn OsrBuilder.load_const_val(mut b: OsrBuilder, blk: u32, k_idx: u64, pc: u32) -> u32 {
+priv fn ExtHirBuilder.load_const_val(mut b: ExtHirBuilder, blk: u32, k_idx: u64, pc: u32) -> u32 {
     if k_idx >= b.proto.consts.len() { return b.undef_val }
     let kv: u64 = b.proto.consts[k_idx]
     if bloodjs.is_int(kv) { return b.const_i32(blk, bloodjs.as_i32_raw(kv), pc) }
     if bloodjs.is_f64(kv) { return b.const_f64(blk, bloodjs.as_f64_raw(kv), pc) }
-    b.const_tagged(blk, kv, .Any, pc)
+    let ty: HirType = if kv == bloodjs.VAL_UNDEFINED {
+        .Undefined
+    } else if kv == bloodjs.VAL_NULL {
+        .Null
+    } else if kv == bloodjs.VAL_TRUE || kv == bloodjs.VAL_FALSE {
+        .Bool
+    } else if bloodjs.is_str(kv) {
+        .String
+    } else {
+        .Any
+    }
+    b.const_tagged(blk, kv, ty, pc)
 }
 
-priv fn OsrBuilder.ensure_tagged(mut b: OsrBuilder, blk: u32, v: u32, pc: u32) -> u32 {
+priv fn ExtHirBuilder.ensure_tagged(mut b: ExtHirBuilder, blk: u32, v: u32, pc: u32) -> u32 {
     hir_box_to_tagged(mut b.f, blk, v, pc)
 }
 
-priv fn OsrBuilder.ensure_i32(mut b: OsrBuilder, blk: u32, env: HirEnv, v: u32, pc: u32) -> u32 {
+priv fn ExtHirBuilder.ensure_i32(mut b: ExtHirBuilder, blk: u32, env: HirEnv, v: u32, pc: u32) -> u32 {
     let n: HirNode = b.f.nodes[v.to_u64()]
     if n.rep == .Int32 { return v }
     if n.op == .BoxInt32 { return n.a }
+    if n.rep == .Float64 || n.op == .BoxFloat64 {
+        let fv: u32 = if n.rep == .Float64 { v } else { n.a }
+        let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_NOT_SMI)
+        let tr: HirNode = hir_node(.TruncateFloat64ToInt32, .Int32, .Int32)
+        tr.a = fv; tr.aux = 1u32; tr.deopt_id = did; tr.bc_pc = pc
+        return b.f.emit(blk, tr)
+    }
     if n.op == .ConstTagged && bloodjs.is_int(n.imm.to_u64()) {
         return b.const_i32(blk, bloodjs.as_i32_raw(n.imm.to_u64()), pc)
     }
@@ -180,7 +397,7 @@ priv fn OsrBuilder.ensure_i32(mut b: OsrBuilder, blk: u32, env: HirEnv, v: u32, 
     b.f.emit(blk, ub)
 }
 
-priv fn OsrBuilder.ensure_f64(mut b: OsrBuilder, blk: u32, env: HirEnv, v: u32, pc: u32) -> u32 {
+priv fn ExtHirBuilder.ensure_f64(mut b: ExtHirBuilder, blk: u32, env: HirEnv, v: u32, pc: u32) -> u32 {
     let n: HirNode = b.f.nodes[v.to_u64()]
     if n.rep == .Float64 { return v }
     if n.op == .BoxFloat64 { return n.a }
@@ -208,7 +425,7 @@ priv fn OsrBuilder.ensure_f64(mut b: OsrBuilder, blk: u32, env: HirEnv, v: u32, 
     b.f.emit(blk, ub)
 }
 
-priv fn OsrBuilder.ensure_to_i32(mut b: OsrBuilder, blk: u32, env: HirEnv, v: u32, pc: u32) -> u32 {
+priv fn ExtHirBuilder.ensure_to_i32(mut b: ExtHirBuilder, blk: u32, env: HirEnv, v: u32, pc: u32) -> u32 {
     let n: HirNode = b.f.nodes[v.to_u64()]
     if n.rep == .Int32 { return v }
     if n.op == .BoxInt32 { return n.a }
@@ -217,13 +434,16 @@ priv fn OsrBuilder.ensure_to_i32(mut b: OsrBuilder, blk: u32, env: HirEnv, v: u3
         tr.a = v; tr.bc_pc = pc
         return b.f.emit(blk, tr)
     }
+    if n.op == .ConstTagged && bloodjs.is_int(n.imm.to_u64()) {
+        return b.const_i32(blk, bloodjs.as_i32_raw(n.imm.to_u64()), pc)
+    }
     let fv: u32 = b.ensure_f64(blk, env, v, pc)
     let tr: HirNode = hir_node(.TruncateFloat64ToInt32, .Int32, .Int32)
     tr.a = fv; tr.bc_pc = pc
     b.f.emit(blk, tr)
 }
 
-priv fn OsrBuilder.ensure_bool(mut b: OsrBuilder, blk: u32, v: u32, pc: u32) -> u32 {
+priv fn ExtHirBuilder.ensure_bool(mut b: ExtHirBuilder, blk: u32, v: u32, pc: u32) -> u32 {
     let n: HirNode = b.f.nodes[v.to_u64()]
     if n.rep == .Bool { return v }
     if n.op == .BoxBool { return n.a }
@@ -233,18 +453,18 @@ priv fn OsrBuilder.ensure_bool(mut b: OsrBuilder, blk: u32, v: u32, pc: u32) -> 
     b.f.emit(blk, tb)
 }
 
-priv fn OsrBuilder.want_f64(b: OsrBuilder, lv: u32, rv: u32, pc: u32) -> bool {
-    let hint: u8 = b.fb.arith_hint(pc)
-    if hint == ARITH_HINT_F64 { return true }
-    if hint == ARITH_HINT_I32 { return false }
+priv fn ExtHirBuilder.want_f64(b: ExtHirBuilder, lv: u32, rv: u32, pc: u32) -> bool {
     let ln: HirNode = b.f.nodes[lv.to_u64()]
     let rn: HirNode = b.f.nodes[rv.to_u64()]
     if ln.rep == .Float64 || rn.rep == .Float64 || ln.ty == .Float64 || rn.ty == .Float64 { return true }
     if ln.rep == .Uint32 || rn.rep == .Uint32 { return true }
+    let hint: u8 = b.fb.arith_hint(pc)
+    if hint == ARITH_HINT_F64 { return true }
+    if hint == ARITH_HINT_I32 { return false }
     !b.opts.speculate_i32
 }
 
-priv fn OsrBuilder.emit_step(mut b: OsrBuilder, blk: u32, env: HirEnv, weight: i64, pc: u32) {
+priv fn ExtHirBuilder.emit_step(mut b: ExtHirBuilder, blk: u32, env: HirEnv, weight: i64, pc: u32) {
     if !b.opts.emit_step_checks { return }
     let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_STEP_BUDGET)
     let n: HirNode = hir_node(.StepCheck, .None, .Bottom)
@@ -252,7 +472,16 @@ priv fn OsrBuilder.emit_step(mut b: OsrBuilder, blk: u32, env: HirEnv, weight: i
     let _ = b.f.emit(blk, n)
 }
 
-priv fn OsrBuilder.emit_arith(mut b: OsrBuilder, blk: u32, env: HirEnv, kind: u8, lv: u32, rv: u32, pc: u32) -> u32 {
+priv fn ExtHirBuilder.emit_arith(mut b: ExtHirBuilder, blk: u32, env: HirEnv, kind: u8, lv: u32, rv: u32, pc: u32) -> u32 {
+    let hint: u8 = b.fb.arith_hint(pc)
+    if kind == 0u8 && hint == ARITH_HINT_GENERIC {
+        let lt: u32 = b.ensure_tagged(blk, lv, pc)
+        let rt: u32 = b.ensure_tagged(blk, rv, pc)
+        let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+        let n: HirNode = hir_node(.AddGeneric, .Tagged, .Any)
+        n.a = lt; n.b = rt; n.deopt_id = did; n.bc_pc = pc
+        return b.f.emit(blk, n)
+    }
     if b.want_f64(lv, rv, pc) {
         let lf: u32 = b.ensure_f64(blk, env, lv, pc)
         let rf: u32 = b.ensure_f64(blk, env, rv, pc)
@@ -270,7 +499,7 @@ priv fn OsrBuilder.emit_arith(mut b: OsrBuilder, blk: u32, env: HirEnv, kind: u8
     b.f.emit(blk, n)
 }
 
-priv fn OsrBuilder.emit_cmp(mut b: OsrBuilder, blk: u32, env: HirEnv, cmp: HirCmp, lv: u32, rv: u32, pc: u32) -> u32 {
+priv fn ExtHirBuilder.emit_cmp(mut b: ExtHirBuilder, blk: u32, env: HirEnv, cmp: HirCmp, lv: u32, rv: u32, pc: u32) -> u32 {
     if b.want_f64(lv, rv, pc) {
         let lf: u32 = b.ensure_f64(blk, env, lv, pc)
         let rf: u32 = b.ensure_f64(blk, env, rv, pc)
@@ -285,7 +514,7 @@ priv fn OsrBuilder.emit_cmp(mut b: OsrBuilder, blk: u32, env: HirEnv, cmp: HirCm
     b.f.emit(blk, n)
 }
 
-priv fn OsrBuilder.emit_strict_eq(mut b: OsrBuilder, blk: u32, lv: u32, rv: u32, pc: u32) -> u32 {
+priv fn ExtHirBuilder.emit_strict_eq(mut b: ExtHirBuilder, blk: u32, lv: u32, rv: u32, pc: u32) -> u32 {
     let ln: HirNode = b.f.nodes[lv.to_u64()]
     let rn: HirNode = b.f.nodes[rv.to_u64()]
     if ln.rep == .Int32 && rn.rep == .Int32 {
@@ -296,21 +525,95 @@ priv fn OsrBuilder.emit_strict_eq(mut b: OsrBuilder, blk: u32, lv: u32, rv: u32,
     let lt: u32 = b.ensure_tagged(blk, lv, pc)
     let rt: u32 = b.ensure_tagged(blk, rv, pc)
     let n: HirNode = hir_node(.StrictEq, .Bool, .Bool)
-    n.a = lt; n.b = rt; n.bc_pc = pc
+    n.a = lt; n.b = rt; n.aux = HIR_STRICT_EQ_NORMAL; n.bc_pc = pc
     b.f.emit(blk, n)
 }
 
-priv fn OsrBuilder.record_edge(mut b: OsrBuilder, from_hir: u32, to_bc: u32, env: HirEnv) {
-    b.incoming[to_bc.to_u64()].push(OsrIncoming { pred_hir_blk: from_hir, env: env.clone_env() })
+priv fn ExtHirBuilder.is_nullish_const(b: ExtHirBuilder, v: u32) -> bool {
+    let n: HirNode = b.f.nodes[v.to_u64()]
+    if n.op == .ConstTagged {
+        let bits: u64 = n.imm.to_u64()
+        return bits == bloodjs.VAL_NULL || bits == bloodjs.VAL_UNDEFINED
+    }
+    false
 }
 
-priv fn OsrBuilder.merge_env(mut b: OsrBuilder, bc_b: u32, hir_blk: u32, bc_start: u32) -> Option<HirEnv> {
+priv fn ExtHirBuilder.emit_loose_eq(mut b: ExtHirBuilder, blk: u32, env: HirEnv, lv: u32, rv: u32, is_ne: bool, pc: u32) -> u32 {
+    let ln: HirNode = b.f.nodes[lv.to_u64()]
+    let rn: HirNode = b.f.nodes[rv.to_u64()]
+    if ln.rep == .Int32 && rn.rep == .Int32 {
+        let n: HirNode = hir_node(.CmpI32, .Bool, .Bool)
+        n.a = lv; n.b = rv; n.aux = hir_cmp_to_u32(if is_ne { .Ne } else { .Eq }); n.bc_pc = pc
+        return b.f.emit(blk, n)
+    }
+    if !b.has_host_all && (b.is_nullish_const(lv) || b.is_nullish_const(rv)) {
+        let other: u32 = if b.is_nullish_const(lv) { rv } else { lv }
+        let tv: u32 = b.ensure_tagged(blk, other, pc)
+        let n: HirNode = hir_node(.StrictEq, .Bool, .Bool)
+        n.a = tv; n.b = tv; n.aux = HIR_TEST_IS_NULLISH; n.bc_pc = pc
+        let is_n: u32 = b.f.emit(blk, n)
+        if is_ne {
+            let nn: HirNode = hir_node(.LogicalNot, .Bool, .Bool)
+            nn.a = is_n; nn.bc_pc = pc
+            return b.f.emit(blk, nn)
+        }
+        return is_n
+    }
+    let lt: u32 = b.ensure_tagged(blk, lv, pc)
+    let rt: u32 = b.ensure_tagged(blk, rv, pc)
+    let (es, el) = b.f.push_args([lt, rt])
+    let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+    let rc_n: HirNode = hir_node(.RuntimeCall, .Tagged, .Bool)
+    rc_n.aux = if is_ne { HIR_RT_LOOSE_NE } else { HIR_RT_LOOSE_EQ }
+    rc_n.extra_start = es; rc_n.extra_len = el
+    rc_n.deopt_id = did; rc_n.bc_pc = pc
+    b.f.emit(blk, rc_n)
+}
+
+/// Collect up to `HIR_MAX_SHAPE_SET` (4) shapes sharing the same slot (`0..PEA_MAX_FIELDS`) at `pc`.
+priv fn ExtHirBuilder.resolve_prop_shapes(b: ExtHirBuilder, pc: u32) -> (Vec<u32>, i64) {
+    let sids: Vec<u32> = []
+    let slot: i64 = HIR_SLOT_DYNAMIC
+    for ps in b.fb.prop_shapes {
+        if ps.0 != pc { continue }
+        if ps.2.to_u64() >= PEA_MAX_FIELDS { continue }
+        if slot == HIR_SLOT_DYNAMIC {
+            slot = ps.2.to_i64()
+            sids.push(ps.1)
+        } else if ps.2.to_i64() == slot && sids.len() < HIR_MAX_SHAPE_SET {
+            if !sids.contains(ps.1) { sids.push(ps.1) }
+        }
+    }
+    (move sids, slot)
+}
+
+priv fn ExtHirBuilder.emit_load_upval_cached(mut b: ExtHirBuilder, blk: u32, mut env: HirEnv, uv_idx: u32, pc: u32) -> u32 {
+    let cached: u32 = env.lookup_upval(uv_idx)
+    if cached != HIR_NONE { return cached }
+    let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+    let n: HirNode = hir_node(.LoadUpval, .Tagged, .Any)
+    n.imm = uv_idx.to_i64(); n.aux = HIR_UPVAL_CLOSURE; n.deopt_id = did; n.bc_pc = pc
+    let v: u32 = b.f.emit(blk, n)
+    env.cache_upval(uv_idx, v)
+    v
+}
+
+priv fn ExtHirBuilder.record_edge(mut b: ExtHirBuilder, from_hir: u32, to_bc: u32, env: HirEnv) {
+    b.incoming[to_bc.to_u64()].push(ExtIncoming { pred_hir_blk: from_hir, env: env.clone_env() })
+}
+
+priv fn ExtHirBuilder.merge_env(mut b: ExtHirBuilder, bc_b: u32, hir_blk: u32, bc_start: u32) -> Option<HirEnv> {
     let n_in: u64 = b.incoming[bc_b.to_u64()].len()
     if n_in == 0u64 { return .None }
     if n_in == 1u64 { return .Some(b.incoming[bc_b.to_u64()][0].env.clone_env()) }
     let max_regs: u64 = b.proto.max_regs.to_u64()
     let merged: HirEnv = HirEnv.new(b.f.proto_id, b.proto.max_regs.to_u16(), b.this_val, b.closure_val, b.undef_val)
+    let lmask: (u64, u64) = if bc_b.to_u64() < b.live_in.len() { b.live_in[bc_b.to_u64()] } else { (std.u64.MAX, std.u64.MAX) }
     for r in 0u64..max_regs {
+        if !bc_live_has(lmask, r) {
+            merged.set(r, b.undef_val)
+            continue
+        }
         let first_v: u32 = b.incoming[bc_b.to_u64()][0].env.get(r)
         let first_rep: HirRep = b.f.nodes[first_v.to_u64()].rep
         let all_same_val: bool = true
@@ -341,18 +644,839 @@ priv fn OsrBuilder.merge_env(mut b: OsrBuilder, bc_b: u32, hir_blk: u32, bc_star
     .Some(move merged)
 }
 
-priv fn OsrBuilder.enter_loop_header(mut b: OsrBuilder, bc_b: u32, hir_blk: u32, bc_start: u32) -> Option<HirEnv> {
+priv fn ExtHirBuilder.enter_loop_header(mut b: ExtHirBuilder, bc_b: u32, hir_blk: u32, bc_start: u32) -> Option<HirEnv> {
     if b.incoming[bc_b.to_u64()].is_empty() { return .None }
     let max_regs: u64 = b.proto.max_regs.to_u64()
     let env: HirEnv = HirEnv.new(b.f.proto_id, b.proto.max_regs.to_u16(), b.this_val, b.closure_val, b.undef_val)
     let phis: Vec<u32> = Vec.with_capacity(max_regs)
+    let lmask: (u64, u64) = if bc_b.to_u64() < b.live_in.len() { b.live_in[bc_b.to_u64()] } else { (std.u64.MAX, std.u64.MAX) }
     for r in 0u64..max_regs {
+        if !bc_live_has(lmask, r) {
+            phis.push(HIR_NONE)
+            env.set(r, b.undef_val)
+            continue
+        }
         let phi_id: u32 = b.f.emit_phi(hir_blk, .Tagged, .Any, [], bc_start)
         phis.push(phi_id)
         env.set(r, phi_id)
     }
     b.loop_phis[bc_b.to_u64()] = move phis
     .Some(move env)
+}
+
+priv fn ExtHirBuilder.translate_block(
+    mut b: ExtHirBuilder,
+    cfg: HirBcCfg,
+    bc_b: u32,
+    hir_blk: u32,
+    mut env: HirEnv,
+) {
+    let start_pc: u32 = cfg.blocks[bc_b.to_u64()].start_pc
+    let end_pc: u32 = cfg.blocks[bc_b.to_u64()].end_pc
+    let sw_len: u32 = cfg.blocks[bc_b.to_u64()].switch_len
+    let sw_start: u32 = cfg.blocks[bc_b.to_u64()].switch_start_pc
+
+    let terminated: bool = false
+    let limit_pc: u32 = if sw_len > 0u32 { sw_start } else { end_pc }
+    let pc_u: u64 = start_pc.to_u64()
+    while pc_u < limit_pc.to_u64() && !terminated {
+        let pc: u32 = pc_u.to_u32()
+        let ins: u64 = b.proto.code[pc_u]
+        let op: u8 = bloodjs.dec_op(ins)
+        let ra: u64 = bloodjs.dec_a(ins)
+        let rb: u64 = bloodjs.dec_b(ins)
+        let rc: u64 = bloodjs.dec_c(ins)
+        let imm: u32 = bloodjs.dec_imm(ins)
+
+        match op {
+            bloodjs.OP_NOP => b.emit_step(hir_blk, env, 1i64, pc),
+            bloodjs.OP_CALLEE | bloodjs.OP_COUNT => {},
+            bloodjs.OP_MOVE => env.set(ra, env.get(rb)),
+            bloodjs.OP_LOAD_K => env.set(ra, b.load_const_val(hir_blk, imm.to_u64(), pc)),
+            bloodjs.OP_LOAD_INT => env.set(ra, b.const_i32(hir_blk, imm.to_i32(), pc)),
+            bloodjs.OP_LOAD_PRIM => {
+                let bits: u64 = bloodjs.TAG_PRIM | rb
+                let ty: HirType = match rb { 0u64 => .Undefined, 1u64 => .Null, 2u64 | 3u64 => .Bool, _ => .Any }
+                env.set(ra, b.const_tagged(hir_blk, bits, ty, pc))
+            },
+            bloodjs.OP_LOAD_STR => {
+                let sid: u32 = if imm.to_u64() < b.proto.str_ids.len() { b.proto.str_ids[imm.to_u64()] } else { 0u32 }
+                env.set(ra, b.const_tagged(hir_blk, bloodjs.val_str(sid), .String, pc))
+            },
+            bloodjs.OP_LOAD_THIS => env.set(ra, b.this_val),
+            bloodjs.OP_ADD => env.set(ra, b.emit_arith(hir_blk, env, 0u8, env.get(rb), env.get(rc), pc)),
+            bloodjs.OP_SUB => env.set(ra, b.emit_arith(hir_blk, env, 1u8, env.get(rb), env.get(rc), pc)),
+            bloodjs.OP_MUL => env.set(ra, b.emit_arith(hir_blk, env, 2u8, env.get(rb), env.get(rc), pc)),
+            bloodjs.OP_DIV => {
+                let lf: u32 = b.ensure_f64(hir_blk, env, env.get(rb), pc)
+                let rf: u32 = b.ensure_f64(hir_blk, env, env.get(rc), pc)
+                let n: HirNode = hir_node(.DivF64, .Float64, .Float64)
+                n.a = lf; n.b = rf; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_MOD => {
+                let lf: u32 = b.ensure_f64(hir_blk, env, env.get(rb), pc)
+                let rf: u32 = b.ensure_f64(hir_blk, env, env.get(rc), pc)
+                let n: HirNode = hir_node(.ModF64, .Float64, .Float64)
+                n.a = lf; n.b = rf; n.aux = HIR_F64_BIN_MOD; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_POW => {
+                let lf: u32 = b.ensure_f64(hir_blk, env, env.get(rb), pc)
+                let rf: u32 = b.ensure_f64(hir_blk, env, env.get(rc), pc)
+                let n: HirNode = hir_node(.ModF64, .Float64, .Float64)
+                n.a = lf; n.b = rf; n.aux = HIR_F64_BIN_POW; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_ADD_RK => env.set(ra, b.emit_arith(hir_blk, env, 0u8, env.get(rb), b.load_const_val(hir_blk, imm.to_u64(), pc), pc)),
+            bloodjs.OP_SUB_RK => env.set(ra, b.emit_arith(hir_blk, env, 1u8, env.get(rb), b.load_const_val(hir_blk, imm.to_u64(), pc), pc)),
+            bloodjs.OP_SUB_KR => env.set(ra, b.emit_arith(hir_blk, env, 1u8, b.load_const_val(hir_blk, imm.to_u64(), pc), env.get(rb), pc)),
+            bloodjs.OP_MUL_RK => env.set(ra, b.emit_arith(hir_blk, env, 2u8, env.get(rb), b.load_const_val(hir_blk, imm.to_u64(), pc), pc)),
+            bloodjs.OP_DIV_RK => {
+                let lf: u32 = b.ensure_f64(hir_blk, env, env.get(rb), pc)
+                let rf: u32 = b.ensure_f64(hir_blk, env, b.load_const_val(hir_blk, imm.to_u64(), pc), pc)
+                let n: HirNode = hir_node(.DivF64, .Float64, .Float64)
+                n.a = lf; n.b = rf; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_DIV_KR => {
+                let lf: u32 = b.ensure_f64(hir_blk, env, b.load_const_val(hir_blk, imm.to_u64(), pc), pc)
+                let rf: u32 = b.ensure_f64(hir_blk, env, env.get(rb), pc)
+                let n: HirNode = hir_node(.DivF64, .Float64, .Float64)
+                n.a = lf; n.b = rf; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_ADD_I32 => env.set(ra, b.emit_arith(hir_blk, env, 0u8, env.get(rb), b.const_i32(hir_blk, imm.to_i32(), pc), pc)),
+            bloodjs.OP_SUB_I32 => env.set(ra, b.emit_arith(hir_blk, env, 1u8, env.get(rb), b.const_i32(hir_blk, imm.to_i32(), pc), pc)),
+            bloodjs.OP_MUL_I32 => env.set(ra, b.emit_arith(hir_blk, env, 2u8, env.get(rb), b.const_i32(hir_blk, imm.to_i32(), pc), pc)),
+            bloodjs.OP_INC_REG => env.set(ra, b.emit_arith(hir_blk, env, 0u8, env.get(ra), b.const_i32(hir_blk, 1i32, pc), pc)),
+            bloodjs.OP_DEC_REG => env.set(ra, b.emit_arith(hir_blk, env, 1u8, env.get(ra), b.const_i32(hir_blk, 1i32, pc), pc)),
+            bloodjs.OP_NEG => {
+                let src: u32 = env.get(rb)
+                if b.want_f64(src, src, pc) {
+                    let fv: u32 = b.ensure_f64(hir_blk, env, src, pc)
+                    let n: HirNode = hir_node(.NegF64, .Float64, .Float64)
+                    n.a = fv; n.aux = HIR_F64_UN_NEG; n.bc_pc = pc
+                    env.set(ra, b.f.emit(hir_blk, n))
+                } else {
+                    let iv: u32 = b.ensure_i32(hir_blk, env, src, pc)
+                    let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_NEG_ZERO)
+                    let n: HirNode = hir_node(.NegI32Checked, .Int32, .Int32)
+                    n.a = iv; n.deopt_id = did; n.bc_pc = pc
+                    env.set(ra, b.f.emit(hir_blk, n))
+                }
+            },
+            bloodjs.OP_POS => {
+                let src: u32 = env.get(rb)
+                if b.f.nodes[src.to_u64()].rep == .Int32 || b.f.nodes[src.to_u64()].rep == .Float64 {
+                    env.set(ra, src)
+                } else {
+                    env.set(ra, b.ensure_f64(hir_blk, env, src, pc))
+                }
+            },
+            bloodjs.OP_NOT => {
+                let bv: u32 = b.ensure_bool(hir_blk, env.get(rb), pc)
+                let n: HirNode = hir_node(.LogicalNot, .Bool, .Bool)
+                n.a = bv; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_TYPEOF => {
+                let tv: u32 = b.ensure_tagged(hir_blk, env.get(rb), pc)
+                let (es, el) = b.f.push_args([tv])
+                let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+                let n: HirNode = hir_node(.RuntimeCall, .Tagged, .String)
+                n.aux = HIR_RT_TYPEOF; n.extra_start = es; n.extra_len = el
+                n.deopt_id = did; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_MATH_SQRT | bloodjs.OP_MATH_SIN | bloodjs.OP_MATH_COS | bloodjs.OP_MATH_TAN
+            | bloodjs.OP_MATH_ABS | bloodjs.OP_MATH_FLOOR | bloodjs.OP_MATH_CEIL | bloodjs.OP_MATH_ROUND
+            | bloodjs.OP_MATH_SIGN | bloodjs.OP_MATH_EXP | bloodjs.OP_MATH_LOG => {
+                if !b.math_clean {
+                    let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+                    let _ = b.f.emit_deopt(hir_blk, did, DEOPT_REASON_UNSUPPORTED, pc)
+                    b.f.blks[hir_blk.to_u64()].cold = true
+                    terminated = true
+                } else {
+                    let fv: u32 = b.ensure_f64(hir_blk, env, env.get(rb), pc)
+                    let sub_aux: u32 = match op {
+                        bloodjs.OP_MATH_SQRT => HIR_F64_UN_SQRT,
+                        bloodjs.OP_MATH_SIN => HIR_F64_UN_SIN,
+                        bloodjs.OP_MATH_COS => HIR_F64_UN_COS,
+                        bloodjs.OP_MATH_TAN => HIR_F64_UN_TAN,
+                        bloodjs.OP_MATH_ABS => HIR_F64_UN_ABS,
+                        bloodjs.OP_MATH_FLOOR => HIR_F64_UN_FLOOR,
+                        bloodjs.OP_MATH_CEIL => HIR_F64_UN_CEIL,
+                        bloodjs.OP_MATH_ROUND => HIR_F64_UN_ROUND,
+                        bloodjs.OP_MATH_SIGN => HIR_F64_UN_SIGN,
+                        bloodjs.OP_MATH_EXP => HIR_F64_UN_EXP,
+                        _ => HIR_F64_UN_LOG,
+                    }
+                    let un: HirNode = hir_node(.NegF64, .Float64, .Float64)
+                    un.a = fv; un.aux = sub_aux; un.bc_pc = pc
+                    let res: u32 = b.f.emit(hir_blk, un)
+                    if op == bloodjs.OP_MATH_SQRT && rc != 0u64 {
+                        let kv: u32 = b.ensure_f64(hir_blk, env, b.load_const_val(hir_blk, imm.to_u64(), pc), pc)
+                        let dn: HirNode = hir_node(.DivF64, .Float64, .Float64)
+                        dn.a = kv; dn.b = res; dn.bc_pc = pc
+                        res = b.f.emit(hir_blk, dn)
+                    } else if op == bloodjs.OP_MATH_SIN && rc != 0u64 {
+                        let kv: u32 = b.ensure_f64(hir_blk, env, b.load_const_val(hir_blk, imm.to_u64(), pc), pc)
+                        let mn: HirNode = hir_node(.MulF64, .Float64, .Float64)
+                        mn.a = res; mn.b = kv; mn.bc_pc = pc
+                        res = b.f.emit(hir_blk, mn)
+                    }
+                    env.set(ra, res)
+                }
+            },
+            bloodjs.OP_MATH_MIN | bloodjs.OP_MATH_MAX | bloodjs.OP_MATH_POW
+            | bloodjs.OP_MATH_ATAN2 | bloodjs.OP_MATH_HYPOT => {
+                if !b.math_clean {
+                    let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+                    let _ = b.f.emit_deopt(hir_blk, did, DEOPT_REASON_UNSUPPORTED, pc)
+                    b.f.blks[hir_blk.to_u64()].cold = true
+                    terminated = true
+                } else {
+                    let lf: u32 = b.ensure_f64(hir_blk, env, env.get(rb), pc)
+                    let rf: u32 = b.ensure_f64(hir_blk, env, env.get(rc), pc)
+                    let sub_aux: u32 = match op {
+                        bloodjs.OP_MATH_MIN => HIR_F64_BIN_MIN,
+                        bloodjs.OP_MATH_MAX => HIR_F64_BIN_MAX,
+                        bloodjs.OP_MATH_POW => HIR_F64_BIN_POW,
+                        bloodjs.OP_MATH_ATAN2 => HIR_F64_BIN_ATAN2,
+                        _ => HIR_F64_BIN_HYPOT,
+                    }
+                    let bn: HirNode = hir_node(.ModF64, .Float64, .Float64)
+                    bn.a = lf; bn.b = rf; bn.aux = sub_aux; bn.bc_pc = pc
+                    env.set(ra, b.f.emit(hir_blk, bn))
+                }
+            },
+            bloodjs.OP_BIT_NOT => {
+                let iv: u32 = b.ensure_to_i32(hir_blk, env, env.get(rb), pc)
+                let n: HirNode = hir_node(.BitNotI32, .Int32, .Int32)
+                n.a = iv; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_BIT_AND | bloodjs.OP_BIT_OR | bloodjs.OP_BIT_XOR | bloodjs.OP_SHL | bloodjs.OP_SHR => {
+                let li: u32 = b.ensure_to_i32(hir_blk, env, env.get(rb), pc)
+                let ri: u32 = b.ensure_to_i32(hir_blk, env, env.get(rc), pc)
+                let hop: HirOp = match op {
+                    bloodjs.OP_BIT_AND => .BitAndI32,
+                    bloodjs.OP_BIT_OR => .BitOrI32,
+                    bloodjs.OP_BIT_XOR => .BitXorI32,
+                    bloodjs.OP_SHL => .ShlI32,
+                    _ => .ShrI32,
+                }
+                let n: HirNode = hir_node(hop, .Int32, .Int32)
+                n.a = li; n.b = ri; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_BIT_AND_I32 => {
+                let li: u32 = b.ensure_to_i32(hir_blk, env, env.get(rb), pc)
+                let ri: u32 = b.const_i32(hir_blk, imm.to_i32(), pc)
+                let n: HirNode = hir_node(.BitAndI32, .Int32, .Int32)
+                n.a = li; n.b = ri; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_USHR => {
+                let li: u32 = b.ensure_to_i32(hir_blk, env, env.get(rb), pc)
+                let ri: u32 = b.ensure_to_i32(hir_blk, env, env.get(rc), pc)
+                let n: HirNode = hir_node(.UshrI32, .Uint32, .Uint32)
+                n.a = li; n.b = ri; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_USHR_I32 => {
+                let li: u32 = b.ensure_to_i32(hir_blk, env, env.get(rb), pc)
+                let ri: u32 = b.const_i32(hir_blk, (imm & 31u32).to_i32(), pc)
+                let n: HirNode = hir_node(.UshrI32, .Uint32, .Uint32)
+                n.a = li; n.b = ri; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_FMADD | bloodjs.OP_FMADD_L => {
+                let prod: u32 = b.emit_arith(hir_blk, env, 2u8, env.get(rb), env.get(rc), pc)
+                let z: u32 = env.get(imm.to_u64())
+                env.set(ra, if op == bloodjs.OP_FMADD_L { b.emit_arith(hir_blk, env, 0u8, prod, z, pc) } else { b.emit_arith(hir_blk, env, 0u8, z, prod, pc) })
+            },
+            bloodjs.OP_FMADD_K => {
+                let prod: u32 = b.emit_arith(hir_blk, env, 2u8, env.get(rb), env.get(rc), pc)
+                env.set(ra, b.emit_arith(hir_blk, env, 0u8, prod, b.load_const_val(hir_blk, imm.to_u64(), pc), pc))
+            },
+            bloodjs.OP_FMSUB_K => {
+                let prod: u32 = b.emit_arith(hir_blk, env, 2u8, env.get(rb), env.get(rc), pc)
+                env.set(ra, b.emit_arith(hir_blk, env, 1u8, b.load_const_val(hir_blk, imm.to_u64(), pc), prod, pc))
+            },
+            bloodjs.OP_FMA_RKK => {
+                let prod: u32 = b.emit_arith(hir_blk, env, 2u8, env.get(rb), b.load_const_val(hir_blk, rc, pc), pc)
+                env.set(ra, b.emit_arith(hir_blk, env, 0u8, prod, b.load_const_val(hir_blk, imm.to_u64(), pc), pc))
+            },
+            bloodjs.OP_FMADD_RK => {
+                let prod: u32 = b.emit_arith(hir_blk, env, 2u8, env.get(rb), b.load_const_val(hir_blk, imm.to_u64(), pc), pc)
+                env.set(ra, b.emit_arith(hir_blk, env, 0u8, prod, env.get(rc), pc))
+            },
+            bloodjs.OP_LT | bloodjs.OP_LE | bloodjs.OP_GT | bloodjs.OP_GE => {
+                let cmp: HirCmp = match op { bloodjs.OP_LT => .Lt, bloodjs.OP_LE => .Le, bloodjs.OP_GT => .Gt, _ => .Ge }
+                env.set(ra, b.emit_cmp(hir_blk, env, cmp, env.get(rb), env.get(rc), pc))
+            },
+            bloodjs.OP_SEQ | bloodjs.OP_SNE => {
+                let eq: u32 = b.emit_strict_eq(hir_blk, env.get(rb), env.get(rc), pc)
+                if op == bloodjs.OP_SNE {
+                    let nn: HirNode = hir_node(.LogicalNot, .Bool, .Bool)
+                    nn.a = eq; nn.bc_pc = pc
+                    env.set(ra, b.f.emit(hir_blk, nn))
+                } else {
+                    env.set(ra, eq)
+                }
+            },
+            bloodjs.OP_EQ | bloodjs.OP_NE => {
+                env.set(ra, b.emit_loose_eq(hir_blk, env, env.get(rb), env.get(rc), op == bloodjs.OP_NE, pc))
+            },
+            bloodjs.OP_GET_PROP => {
+                let obj: u32 = b.ensure_tagged(hir_blk, env.get(rb), pc)
+                let has_key: bool = imm.to_u64() < b.proto.str_ids.len()
+                let key_id: u32 = if has_key { b.proto.str_ids[imm.to_u64()] } else { bloodjs.NO_PID }
+                let (sids, slot) = b.resolve_prop_shapes(pc)
+                if sids.is_empty() && has_key && key_id == b.wk_length && b.f.nodes[obj.to_u64()].ty != .Object {
+                    let did_l: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS)
+                    let ln: HirNode = hir_node(.LoadArrayLen, .Int32, .Int32)
+                    ln.a = obj; ln.deopt_id = did_l; ln.bc_pc = pc
+                    env.set(ra, b.f.emit(hir_blk, ln))
+                } else {
+                    let recv: u32 = obj
+                    if !sids.is_empty() && slot >= 0i64 {
+                        let did_s: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_SHAPE)
+                        let (es, el) = b.f.push_args(sids.view_of())
+                        let chk: HirNode = hir_node(.CheckShapeSet, .Tagged, .Object)
+                        chk.a = obj; chk.extra_start = es; chk.extra_len = el; chk.deopt_id = did_s; chk.bc_pc = pc
+                        recv = b.f.emit(hir_blk, chk)
+                    }
+                    let did: u32 = env.make_deopt_site(mut b.f, pc, if slot < 0i64 { DEOPT_REASON_UNSUPPORTED } else { DEOPT_REASON_SHAPE })
+                    let ld: HirNode = hir_node(.LoadField, .Tagged, .Any)
+                    ld.a = recv; ld.imm = slot; ld.aux = key_id; ld.deopt_id = did; ld.bc_pc = pc
+                    env.set(ra, b.f.emit(hir_blk, ld))
+                }
+            },
+            bloodjs.OP_SET_PROP => {
+                let obj: u32 = b.ensure_tagged(hir_blk, env.get(ra), pc)
+                let val: u32 = b.ensure_tagged(hir_blk, env.get(rb), pc)
+                let key_id: u32 = if imm.to_u64() < b.proto.str_ids.len() { b.proto.str_ids[imm.to_u64()] } else { 0u32 }
+                let (sids, slot) = b.resolve_prop_shapes(pc)
+                let recv: u32 = obj
+                if !sids.is_empty() && slot >= 0i64 {
+                    let did_s: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_SHAPE)
+                    let (es, el) = b.f.push_args(sids.view_of())
+                    let chk: HirNode = hir_node(.CheckShapeSet, .Tagged, .Object)
+                    chk.a = obj; chk.extra_start = es; chk.extra_len = el; chk.deopt_id = did_s; chk.bc_pc = pc
+                    recv = b.f.emit(hir_blk, chk)
+                }
+                let did: u32 = env.make_deopt_site(mut b.f, pc, if slot < 0i64 { DEOPT_REASON_UNSUPPORTED } else { DEOPT_REASON_SHAPE })
+                let st: HirNode = hir_node(.StoreField, .None, .Bottom)
+                st.a = recv; st.b = val; st.imm = slot; st.aux = key_id; st.deopt_id = did; st.bc_pc = pc
+                let _ = b.f.emit(hir_blk, st)
+            },
+            bloodjs.OP_GET_ELEM | bloodjs.OP_GET_ELEM_OFF | bloodjs.OP_GET_UPVAL_ELEM => {
+                let arr: u32 = if op == bloodjs.OP_GET_UPVAL_ELEM {
+                    b.emit_load_upval_cached(hir_blk, mut env, rb.to_u32(), pc)
+                } else {
+                    b.ensure_tagged(hir_blk, env.get(rb), pc)
+                }
+                let raw_idx: u32 = b.ensure_i32(hir_blk, env, env.get(rc), pc)
+                let idx: u32 = if (op == bloodjs.OP_GET_ELEM_OFF || op == bloodjs.OP_GET_UPVAL_ELEM) && imm != 0u32 {
+                    let did_o: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_OVERFLOW)
+                    let an: HirNode = hir_node(.AddI32Checked, .Int32, .Int32)
+                    an.a = raw_idx; an.b = b.const_i32(hir_blk, imm.to_i32(), pc); an.deopt_id = did_o; an.bc_pc = pc
+                    b.f.emit(hir_blk, an)
+                } else { raw_idx }
+                let len_v: u32 = b.f.emit(hir_blk, HirNode { a: arr, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.LoadArrayLen, .Int32, .Int32) })
+                let cidx: u32 = b.f.emit(hir_blk, HirNode { a: idx, b: len_v, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.CheckBounds, .Int32, .Int32) })
+                let raw_e: u32 = b.f.emit(hir_blk, HirNode { a: arr, b: cidx, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.LoadElem, .Tagged, .Any) })
+                let elem: u32 = b.f.emit(hir_blk, HirNode { a: raw_e, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_HOLE), bc_pc: pc, ..hir_node(.CheckNotHole, .Tagged, .Any) })
+                env.set(ra, elem)
+            },
+            bloodjs.OP_GET_ELEM_ADD_TO => {
+                let arr: u32 = b.ensure_tagged(hir_blk, env.get(rb), pc)
+                let raw_idx: u32 = b.ensure_i32(hir_blk, env, env.get(rc), pc)
+                let idx: u32 = if imm != 0u32 {
+                    let did_o: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_OVERFLOW)
+                    let an: HirNode = hir_node(.AddI32Checked, .Int32, .Int32)
+                    an.a = raw_idx; an.b = b.const_i32(hir_blk, imm.to_i32(), pc); an.deopt_id = did_o; an.bc_pc = pc
+                    b.f.emit(hir_blk, an)
+                } else { raw_idx }
+                let len_v: u32 = b.f.emit(hir_blk, HirNode { a: arr, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.LoadArrayLen, .Int32, .Int32) })
+                let cidx: u32 = b.f.emit(hir_blk, HirNode { a: idx, b: len_v, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.CheckBounds, .Int32, .Int32) })
+                let raw_e: u32 = b.f.emit(hir_blk, HirNode { a: arr, b: cidx, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.LoadElem, .Tagged, .Any) })
+                let elem: u32 = b.f.emit(hir_blk, HirNode { a: raw_e, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_HOLE), bc_pc: pc, ..hir_node(.CheckNotHole, .Tagged, .Any) })
+                env.set(ra, b.emit_arith(hir_blk, env, 0u8, env.get(ra), elem, pc))
+            },
+            bloodjs.OP_ADD_ELEM_OFF => {
+                let arr: u32 = b.ensure_tagged(hir_blk, env.get(ra), pc)
+                let raw_idx: u32 = b.ensure_i32(hir_blk, env, env.get(rb), pc)
+                let idx: u32 = if imm != 0u32 {
+                    let did_o: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_OVERFLOW)
+                    let an: HirNode = hir_node(.AddI32Checked, .Int32, .Int32)
+                    an.a = raw_idx; an.b = b.const_i32(hir_blk, imm.to_i32(), pc); an.deopt_id = did_o; an.bc_pc = pc
+                    b.f.emit(hir_blk, an)
+                } else { raw_idx }
+                let len_v: u32 = b.f.emit(hir_blk, HirNode { a: arr, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.LoadArrayLen, .Int32, .Int32) })
+                let cidx: u32 = b.f.emit(hir_blk, HirNode { a: idx, b: len_v, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.CheckBounds, .Int32, .Int32) })
+                let raw_e: u32 = b.f.emit(hir_blk, HirNode { a: arr, b: cidx, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.LoadElem, .Tagged, .Any) })
+                let elem: u32 = b.f.emit(hir_blk, HirNode { a: raw_e, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_HOLE), bc_pc: pc, ..hir_node(.CheckNotHole, .Tagged, .Any) })
+                let sum: u32 = b.emit_arith(hir_blk, env, 0u8, elem, env.get(rc), pc)
+                let boxed: u32 = b.ensure_tagged(hir_blk, sum, pc)
+                let _ = b.f.emit(hir_blk, HirNode { a: arr, b: cidx, c: boxed, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.StoreElem, .None, .Bottom) })
+            },
+            bloodjs.OP_SET_ELEM | bloodjs.OP_SET_ELEM_OFF | bloodjs.OP_SET_UPVAL_ELEM => {
+                let arr: u32 = if op == bloodjs.OP_SET_UPVAL_ELEM {
+                    b.emit_load_upval_cached(hir_blk, mut env, ra.to_u32(), pc)
+                } else {
+                    b.ensure_tagged(hir_blk, env.get(ra), pc)
+                }
+                let raw_idx: u32 = b.ensure_i32(hir_blk, env, env.get(rb), pc)
+                let val: u32 = b.ensure_tagged(hir_blk, env.get(rc), pc)
+                let idx: u32 = if (op == bloodjs.OP_SET_ELEM_OFF || op == bloodjs.OP_SET_UPVAL_ELEM) && imm != 0u32 {
+                    let did_o: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_OVERFLOW)
+                    let an: HirNode = hir_node(.AddI32Checked, .Int32, .Int32)
+                    an.a = raw_idx; an.b = b.const_i32(hir_blk, imm.to_i32(), pc); an.deopt_id = did_o; an.bc_pc = pc
+                    b.f.emit(hir_blk, an)
+                } else { raw_idx }
+                let len_v: u32 = b.f.emit(hir_blk, HirNode { a: arr, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.LoadArrayLen, .Int32, .Int32) })
+                let cidx: u32 = b.f.emit(hir_blk, HirNode { a: idx, b: len_v, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.CheckBounds, .Int32, .Int32) })
+                let _ = b.f.emit(hir_blk, HirNode { a: arr, b: cidx, c: val, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.StoreElem, .None, .Bottom) })
+            },
+            bloodjs.OP_LOAD_GLOBAL => {
+                let name_id: u32 = if imm.to_u64() < b.proto.str_ids.len() { b.proto.str_ids[imm.to_u64()] } else { 0u32 }
+                let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+                let n: HirNode = hir_node(.LoadGlobal, .Tagged, .Any)
+                n.imm = name_id.to_i64(); n.aux = rb.to_u32(); n.deopt_id = did; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_STORE_GLOBAL => {
+                let val: u32 = b.ensure_tagged(hir_blk, env.get(ra), pc)
+                let name_id: u32 = if imm.to_u64() < b.proto.str_ids.len() { b.proto.str_ids[imm.to_u64()] } else { 0u32 }
+                let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+                let n: HirNode = hir_node(.StoreGlobal, .None, .Bottom)
+                n.a = val; n.imm = name_id.to_i64(); n.aux = rb.to_u32(); n.deopt_id = did; n.bc_pc = pc
+                let _ = b.f.emit(hir_blk, n)
+            },
+            bloodjs.OP_GET_UPVAL => {
+                let v: u32 = b.emit_load_upval_cached(hir_blk, mut env, rb.to_u32(), pc)
+                env.set(ra, v)
+            },
+            bloodjs.OP_SET_UPVAL => {
+                let val: u32 = b.ensure_tagged(hir_blk, env.get(rb), pc)
+                let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+                let n: HirNode = hir_node(.StoreUpval, .None, .Bottom)
+                n.a = val; n.imm = ra.to_i64(); n.aux = HIR_UPVAL_CLOSURE; n.deopt_id = did; n.bc_pc = pc
+                let _ = b.f.emit(hir_blk, n)
+                env.cache_upval(ra.to_u32(), val)
+            },
+            bloodjs.OP_GET_CELL => {
+                let cell_v: u32 = b.ensure_tagged(hir_blk, env.get(rb), pc)
+                let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+                let n: HirNode = hir_node(.LoadUpval, .Tagged, .Any)
+                n.a = cell_v; n.aux = HIR_UPVAL_CELL; n.deopt_id = did; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_SET_CELL => {
+                let cell_v: u32 = b.ensure_tagged(hir_blk, env.get(ra), pc)
+                let val: u32 = b.ensure_tagged(hir_blk, env.get(rb), pc)
+                let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+                let n: HirNode = hir_node(.StoreUpval, .None, .Bottom)
+                n.a = val; n.b = cell_v; n.aux = HIR_UPVAL_CELL; n.deopt_id = did; n.bc_pc = pc
+                let _ = b.f.emit(hir_blk, n)
+                env.invalidate_upvals()
+            },
+            bloodjs.OP_NEW_OBJ => {
+                let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_ALLOC)
+                let n: HirNode = hir_node(.AllocateObject, .Tagged, .Object)
+                n.imm = 0i64; n.aux = 0u32; n.deopt_id = did; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_NEW_OBJ_LIT => {
+                let shape_id: u32 = if imm.to_u64() < b.proto.tpl_shapes.len() { b.proto.tpl_shapes[imm.to_u64()] } else { 0u32 }
+                let vals: Vec<u32> = Vec.with_capacity(rc)
+                for i in 0u64..rc { vals.push(b.ensure_tagged(hir_blk, env.get(rb + i), pc)) }
+                let (es, el) = b.f.push_args(vals.view_of())
+                let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_ALLOC)
+                let n: HirNode = hir_node(.AllocateObject, .Tagged, .Object)
+                n.imm = shape_id.to_i64(); n.aux = rc.to_u32()
+                n.extra_start = es; n.extra_len = el; n.deopt_id = did; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_NEW_ARR => {
+                let vals: Vec<u32> = Vec.with_capacity(rc)
+                for i in 0u64..rc { vals.push(b.ensure_tagged(hir_blk, env.get(rb + i), pc)) }
+                let (es, el) = b.f.push_args(vals.view_of())
+                let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_ALLOC)
+                let n: HirNode = hir_node(.AllocateArray, .Tagged, .Array)
+                n.imm = rc.to_i64(); n.aux = 0u32
+                n.extra_start = es; n.extra_len = el; n.deopt_id = did; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_NEW_CONST_ARR => {
+                let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_ALLOC)
+                let n: HirNode = hir_node(.AllocateArray, .Tagged, .Array)
+                n.imm = imm.to_i64(); n.aux = 1u32; n.deopt_id = did; n.bc_pc = pc
+                env.set(ra, b.f.emit(hir_blk, n))
+            },
+            bloodjs.OP_CALL_UV1 => {
+                let did_u: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+                let lu: HirNode = hir_node(.LoadUpval, .Tagged, .Any)
+                lu.imm = rb.to_i64(); lu.aux = HIR_UPVAL_CLOSURE; lu.deopt_id = did_u; lu.bc_pc = pc
+                let callee: u32 = b.f.emit(hir_blk, lu)
+                let arg0_raw: u32 = if imm != 0u32 {
+                    b.emit_arith(hir_blk, env, 0u8, env.get(rc), b.const_i32(hir_blk, imm.to_i32(), pc), pc)
+                } else { env.get(rc) }
+                let arg0: u32 = b.ensure_tagged(hir_blk, arg0_raw, pc)
+                let (es, el) = b.f.push_args([arg0])
+                let targets: Vec<u32> = b.fb.call_targets(pc)
+                env.invalidate_upvals()
+                if targets.len() == 1u64 {
+                    let did_c: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_CALLEE)
+                    let chk: HirNode = hir_node(.CheckCallee, .Tagged, .Function)
+                    chk.a = callee; chk.imm = targets[0].to_i64(); chk.deopt_id = did_c; chk.bc_pc = pc
+                    let checked_fn: u32 = b.f.emit(hir_blk, chk)
+                    let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+                    let cn: HirNode = hir_node(.CallKnown, .Tagged, .Any)
+                    cn.a = checked_fn; cn.b = b.undef_val; cn.imm = targets[0].to_i64()
+                    cn.extra_start = es; cn.extra_len = el; cn.deopt_id = did; cn.bc_pc = pc
+                    env.set(ra, b.f.emit(hir_blk, cn))
+                } else {
+                    let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+                    let cn: HirNode = hir_node(.CallIC, .Tagged, .Any)
+                    cn.a = callee; cn.b = b.undef_val; cn.imm = imm.to_i64(); cn.aux = op.to_u32()
+                    cn.extra_start = es; cn.extra_len = el; cn.deopt_id = did; cn.bc_pc = pc
+                    env.set(ra, b.f.emit(hir_blk, cn))
+                }
+            },
+            bloodjs.OP_CALL | bloodjs.OP_CALL_METHOD | bloodjs.OP_NEW_CALL => {
+                let callee: u32 = b.ensure_tagged(hir_blk, env.get(rb), pc)
+                let arg_base: u64 = if op == bloodjs.OP_CALL_METHOD { rb + 1u64 } else { imm.to_u64() }
+                let args: Vec<u32> = Vec.with_capacity(rc)
+                for i in 0u64..rc { args.push(b.ensure_tagged(hir_blk, env.get(arg_base + i), pc)) }
+                let (es, el) = b.f.push_args(args.view_of())
+                let targets: Vec<u32> = b.fb.call_targets(pc)
+                env.invalidate_upvals()
+                if op == bloodjs.OP_NEW_CALL && targets.len() == 1u64 {
+                    let did_c: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_CALLEE)
+                    let chk: HirNode = hir_node(.CheckCallee, .Tagged, .Function)
+                    chk.a = callee; chk.imm = targets[0].to_i64(); chk.deopt_id = did_c; chk.bc_pc = pc
+                    let checked_fn: u32 = b.f.emit(hir_blk, chk)
+                    let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+                    let cn: HirNode = hir_node(.ConstructKnown, .Tagged, .Object)
+                    cn.a = checked_fn; cn.imm = targets[0].to_i64()
+                    cn.extra_start = es; cn.extra_len = el; cn.deopt_id = did; cn.bc_pc = pc
+                    env.set(ra, b.f.emit(hir_blk, cn))
+                } else if op == bloodjs.OP_CALL && targets.len() == 1u64 {
+                    let did_c: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_CALLEE)
+                    let chk: HirNode = hir_node(.CheckCallee, .Tagged, .Function)
+                    chk.a = callee; chk.imm = targets[0].to_i64(); chk.deopt_id = did_c; chk.bc_pc = pc
+                    let checked_fn: u32 = b.f.emit(hir_blk, chk)
+                    let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+                    let cn: HirNode = hir_node(.CallKnown, .Tagged, .Any)
+                    cn.a = checked_fn; cn.b = b.undef_val; cn.imm = targets[0].to_i64()
+                    cn.extra_start = es; cn.extra_len = el; cn.deopt_id = did; cn.bc_pc = pc
+                    env.set(ra, b.f.emit(hir_blk, cn))
+                } else {
+                    let recv: u32 = if op == bloodjs.OP_CALL_METHOD { callee } else { b.undef_val }
+                    let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_UNSUPPORTED)
+                    let cn: HirNode = hir_node(.CallIC, .Tagged, .Any)
+                    cn.a = callee; cn.b = recv; cn.imm = imm.to_i64(); cn.aux = op.to_u32()
+                    cn.extra_start = es; cn.extra_len = el; cn.deopt_id = did; cn.bc_pc = pc
+                    env.set(ra, b.f.emit(hir_blk, cn))
+                }
+            },
+            bloodjs.OP_JMP => {
+                let tgt_bc: u32 = cfg.pc_to_blk[imm.to_u64()]
+                let tgt_hir: u32 = b.bc_to_hir[tgt_bc.to_u64()]
+                if imm.to_u64() <= pc_u { b.emit_step(hir_blk, env, 1i64, pc) }
+                let _ = b.f.emit_jump(hir_blk, tgt_hir, pc)
+                b.record_edge(hir_blk, tgt_bc, env)
+                terminated = true
+            },
+            bloodjs.OP_JMP_FALSE | bloodjs.OP_JMP_TRUE => {
+                if imm.to_u64() <= pc_u { b.emit_step(hir_blk, env, 1i64, pc) }
+                let cond: u32 = b.ensure_bool(hir_blk, env.get(ra), pc)
+                let tgt_bc: u32 = cfg.pc_to_blk[imm.to_u64()]
+                let fall_bc: u32 = cfg.pc_to_blk[pc_u + 1u64]
+                let tgt_hir: u32 = b.bc_to_hir[tgt_bc.to_u64()]
+                let fall_hir: u32 = b.bc_to_hir[fall_bc.to_u64()]
+                if op == bloodjs.OP_JMP_TRUE {
+                    let _ = b.f.emit_branch(hir_blk, cond, tgt_hir, fall_hir, pc)
+                    b.record_edge(hir_blk, tgt_bc, env)
+                    b.record_edge(hir_blk, fall_bc, env)
+                } else {
+                    let _ = b.f.emit_branch(hir_blk, cond, fall_hir, tgt_hir, pc)
+                    b.record_edge(hir_blk, fall_bc, env)
+                    b.record_edge(hir_blk, tgt_bc, env)
+                }
+                terminated = true
+            },
+            bloodjs.OP_JMP_NULLISH => {
+                if imm.to_u64() <= pc_u { b.emit_step(hir_blk, env, 1i64, pc) }
+                let tv: u32 = b.ensure_tagged(hir_blk, env.get(ra), pc)
+                let tn: HirNode = hir_node(.StrictEq, .Bool, .Bool)
+                tn.a = tv; tn.b = tv; tn.aux = HIR_TEST_IS_NULLISH; tn.bc_pc = pc
+                let is_nullish: u32 = b.f.emit(hir_blk, tn)
+                let tgt_bc: u32 = cfg.pc_to_blk[imm.to_u64()]
+                let fall_bc: u32 = cfg.pc_to_blk[pc_u + 1u64]
+                let tgt_hir: u32 = b.bc_to_hir[tgt_bc.to_u64()]
+                let fall_hir: u32 = b.bc_to_hir[fall_bc.to_u64()]
+                let _ = b.f.emit_branch(hir_blk, is_nullish, tgt_hir, fall_hir, pc)
+                b.record_edge(hir_blk, tgt_bc, env)
+                b.record_edge(hir_blk, fall_bc, env)
+                terminated = true
+            },
+            bloodjs.OP_JMP_LT | bloodjs.OP_JMP_GE | bloodjs.OP_JMP_LE | bloodjs.OP_JMP_GT
+            | bloodjs.OP_JMP_LT_K | bloodjs.OP_JMP_GE_K | bloodjs.OP_JMP_LE_K | bloodjs.OP_JMP_GT_K
+            | bloodjs.OP_JMP_NLE_K | bloodjs.OP_JMP_NGE_K => {
+                if imm.to_u64() <= pc_u { b.emit_step(hir_blk, env, 1i64, pc) }
+                let is_k: bool = op == bloodjs.OP_JMP_LT_K || op == bloodjs.OP_JMP_GE_K
+                    || op == bloodjs.OP_JMP_LE_K || op == bloodjs.OP_JMP_GT_K
+                    || op == bloodjs.OP_JMP_NLE_K || op == bloodjs.OP_JMP_NGE_K
+                let lv: u32 = env.get(ra)
+                let rv: u32 = if is_k { b.load_const_val(hir_blk, rb, pc) } else { env.get(rb) }
+                let (cmp, invert): (HirCmp, bool) = match op {
+                    bloodjs.OP_JMP_LT | bloodjs.OP_JMP_LT_K => (.Lt, false),
+                    bloodjs.OP_JMP_GE | bloodjs.OP_JMP_GE_K => (.Lt, true),
+                    bloodjs.OP_JMP_GT | bloodjs.OP_JMP_GT_K => (.Gt, false),
+                    bloodjs.OP_JMP_LE | bloodjs.OP_JMP_LE_K => (.Gt, true),
+                    bloodjs.OP_JMP_NLE_K => (.Le, true),
+                    _ => (.Ge, true),
+                }
+                let cond: u32 = b.emit_cmp(hir_blk, env, cmp, lv, rv, pc)
+                let tgt_bc: u32 = cfg.pc_to_blk[imm.to_u64()]
+                let fall_bc: u32 = cfg.pc_to_blk[pc_u + 1u64]
+                let tgt_hir: u32 = b.bc_to_hir[tgt_bc.to_u64()]
+                let fall_hir: u32 = b.bc_to_hir[fall_bc.to_u64()]
+                if !invert {
+                    let _ = b.f.emit_branch(hir_blk, cond, tgt_hir, fall_hir, pc)
+                    b.record_edge(hir_blk, tgt_bc, env)
+                    b.record_edge(hir_blk, fall_bc, env)
+                } else {
+                    let _ = b.f.emit_branch(hir_blk, cond, fall_hir, tgt_hir, pc)
+                    b.record_edge(hir_blk, fall_bc, env)
+                    b.record_edge(hir_blk, tgt_bc, env)
+                }
+                terminated = true
+            },
+            bloodjs.OP_JMP_SEQ | bloodjs.OP_JMP_SNE | bloodjs.OP_JMP_SEQ_K | bloodjs.OP_JMP_SNE_K => {
+                if imm.to_u64() <= pc_u { b.emit_step(hir_blk, env, 1i64, pc) }
+                let is_k: bool = op == bloodjs.OP_JMP_SEQ_K || op == bloodjs.OP_JMP_SNE_K
+                let is_ne: bool = op == bloodjs.OP_JMP_SNE || op == bloodjs.OP_JMP_SNE_K
+                let lv: u32 = env.get(ra)
+                let rv: u32 = if is_k { b.load_const_val(hir_blk, rb, pc) } else { env.get(rb) }
+                let cond: u32 = b.emit_strict_eq(hir_blk, lv, rv, pc)
+                let tgt_bc: u32 = cfg.pc_to_blk[imm.to_u64()]
+                let fall_bc: u32 = cfg.pc_to_blk[pc_u + 1u64]
+                let tgt_hir: u32 = b.bc_to_hir[tgt_bc.to_u64()]
+                let fall_hir: u32 = b.bc_to_hir[fall_bc.to_u64()]
+                if !is_ne {
+                    let _ = b.f.emit_branch(hir_blk, cond, tgt_hir, fall_hir, pc)
+                    b.record_edge(hir_blk, tgt_bc, env)
+                    b.record_edge(hir_blk, fall_bc, env)
+                } else {
+                    let _ = b.f.emit_branch(hir_blk, cond, fall_hir, tgt_hir, pc)
+                    b.record_edge(hir_blk, fall_bc, env)
+                    b.record_edge(hir_blk, tgt_bc, env)
+                }
+                terminated = true
+            },
+            bloodjs.OP_FOR_LT_INC | bloodjs.OP_FOR_LE_INC | bloodjs.OP_FOR_LT_INC_K | bloodjs.OP_FOR_LE_INC_K => {
+                b.emit_step(hir_blk, env, 1i64, pc)
+                let one: u32 = b.const_i32(hir_blk, 1i32, pc)
+                let next_i: u32 = b.emit_arith(hir_blk, env, 0u8, env.get(ra), one, pc)
+                let is_k: bool = op == bloodjs.OP_FOR_LT_INC_K || op == bloodjs.OP_FOR_LE_INC_K
+                let bound: u32 = if is_k { b.load_const_val(hir_blk, rb, pc) } else { env.get(rb) }
+                let cmp: HirCmp = if op == bloodjs.OP_FOR_LT_INC || op == bloodjs.OP_FOR_LT_INC_K { .Lt } else { .Le }
+                let cond: u32 = b.emit_cmp(hir_blk, env, cmp, next_i, bound, pc)
+                env.set(ra, next_i)
+                let tgt_bc: u32 = cfg.pc_to_blk[imm.to_u64()]
+                let fall_bc: u32 = cfg.pc_to_blk[pc_u + 1u64]
+                let tgt_hir: u32 = b.bc_to_hir[tgt_bc.to_u64()]
+                let fall_hir: u32 = b.bc_to_hir[fall_bc.to_u64()]
+                let _ = b.f.emit_branch(hir_blk, cond, tgt_hir, fall_hir, pc)
+                b.record_edge(hir_blk, tgt_bc, env)
+                b.record_edge(hir_blk, fall_bc, env)
+                terminated = true
+            },
+            bloodjs.OP_RET => {
+                let rv: u32 = b.ensure_tagged(hir_blk, env.get(ra), pc)
+                let _ = b.f.emit_return(hir_blk, rv, pc)
+                terminated = true
+            },
+            bloodjs.OP_RET_UNDEF => {
+                let _ = b.f.emit_return(hir_blk, b.undef_val, pc)
+                terminated = true
+            },
+            _ => {
+                let reason: u8 = if op == bloodjs.OP_THROW || op == bloodjs.OP_THROW_ERR { DEOPT_REASON_EXCEPTION } else { DEOPT_REASON_UNSUPPORTED }
+                let did: u32 = env.make_deopt_site(mut b.f, pc, reason)
+                let _ = b.f.emit_deopt(hir_blk, did, reason, pc)
+                b.f.blks[hir_blk.to_u64()].cold = true
+                terminated = true
+            },
+        }
+        pc_u += 1u64
+    }
+
+    if !terminated && sw_len > 0u32 {
+        let sw_reg: u8 = cfg.blocks[bc_b.to_u64()].switch_reg
+        let sw_min: i32 = cfg.blocks[bc_b.to_u64()].switch_min
+        let sw_def_pc: u32 = cfg.blocks[bc_b.to_u64()].switch_default_pc
+        let sw_case_pcs: Vec<u32> = cfg.blocks[bc_b.to_u64()].switch_case_pcs.clone()
+        let scrut: u32 = b.ensure_i32(hir_blk, env, env.get(sw_reg.to_u64()), sw_start)
+        let def_bc: u32 = cfg.pc_to_blk[sw_def_pc.to_u64()]
+        let def_hir: u32 = b.bc_to_hir[def_bc.to_u64()]
+        let case_hirs: Vec<u32> = Vec.with_capacity(sw_case_pcs.len())
+        b.record_edge(hir_blk, def_bc, env)
+        for cpc in sw_case_pcs {
+            let cbc: u32 = cfg.pc_to_blk[cpc.to_u64()]
+            case_hirs.push(b.bc_to_hir[cbc.to_u64()])
+            b.record_edge(hir_blk, cbc, env)
+        }
+        let _ = b.f.emit_switch_table(hir_blk, scrut, sw_min, def_hir, case_hirs.view_of(), sw_start)
+        terminated = true
+    }
+
+    if !terminated {
+        if end_pc.to_u64() < b.proto.code.len() {
+            let next_bc: u32 = cfg.pc_to_blk[end_pc.to_u64()]
+            let next_hir: u32 = b.bc_to_hir[next_bc.to_u64()]
+            let _ = b.f.emit_jump(hir_blk, next_hir, end_pc)
+            b.record_edge(hir_blk, next_bc, env)
+        } else {
+            let _ = b.f.emit_return(hir_blk, b.undef_val, end_pc)
+        }
+    }
+}
+
+/// VM-level invariant flags forwarded into extended/OSR/snapshot HIR builders.
+@derive(Copy, Eq)
+pub struct HirVmBuildCtx {
+    pub wk_length: u32 = 0u32
+    pub math_clean: bool = false
+    pub has_host_all: bool = false
+}
+
+pub fn HirVmBuildCtx.from_vm(vm: bloodjs.Vm) -> HirVmBuildCtx {
+    HirVmBuildCtx {
+        wk_length: vm.wk.length,
+        math_clean: vm.jit_math_clean(),
+        has_host_all: vm.has_host_all,
+    }
+}
+
+/// Build an extended verified `HirFunc` from function entry (`pc = 0`) covering real-world
+/// JS benchmark opcodes (`Math.*`, `typeof`, `OP_EQ`/`NE`, `OP_JMP_NULLISH`, `OP_GET/SET_CELL`,
+/// `OP_GET/SET_UPVAL*`, `array.length`, 1–4-way poly shapes, `OP_NEW_CALL`, `OP_CALL_METHOD`).
+pub fn build_hir_extended(
+    proto: bloodjs.RuntimeProto,
+    proto_id: u32,
+    fb: HirFeedbackView,
+    vctx: HirVmBuildCtx = HirVmBuildCtx {},
+    opts: HirBuildOptions = HirBuildOptions {},
+) -> HirFunc fails { bloodjs.JsError } {
+    let wk_length: u32 = vctx.wk_length
+    let math_clean: bool = vctx.math_clean
+    let has_host_all: bool = vctx.has_host_all
+    if proto.code.is_empty() {
+        fail bloodjs.js_compile_err("HIR build_extended: empty bytecode")
+    }
+    let cfg: HirBcCfg = analyze_bytecode_cfg(proto, opts.detect_switches)
+    let nb_bc: u64 = cfg.blocks.len()
+
+    let f: HirFunc = HirFunc.new(proto_id, proto.name, proto.param_count, proto.max_regs)
+    let entry_blk: u32 = f.new_blk(0u32, false, 0u16)
+    let undef_n: HirNode = hir_node(.ConstTagged, .Tagged, .Undefined)
+    undef_n.imm = bloodjs.VAL_UNDEFINED.to_i64()
+    let undef_val: u32 = f.emit(entry_blk, undef_n)
+    let this_val: u32 = f.emit(entry_blk, hir_node(.This, .Tagged, .Any))
+    let closure_val: u32 = f.emit(entry_blk, hir_node(.Closure, .Tagged, .Function))
+
+    let entry_env: HirEnv = HirEnv.new(proto_id, proto.max_regs.to_u16(), this_val, closure_val, undef_val)
+    for pi in 0u64..proto.param_count.to_u64() {
+        let pn: HirNode = hir_node(.Param, .Tagged, .Any)
+        pn.imm = pi.to_i64()
+        entry_env.set(pi, f.emit(entry_blk, pn))
+    }
+
+    let bc_to_hir: Vec<u32> = std.Vec.filled(nb_bc, HIR_NONE)
+    for bc_b in cfg.rpo {
+        let bb: view HirBcBlock = cfg.blocks[bc_b.to_u64()]
+        bc_to_hir[bc_b.to_u64()] = f.new_blk(bb.start_pc, bb.is_loop_header, bb.loop_depth)
+    }
+
+    let incoming: Vec<Vec<ExtIncoming>> = Vec.with_capacity(nb_bc)
+    let loop_phis: Vec<Vec<u32>> = Vec.with_capacity(nb_bc)
+    for _ in 0u64..nb_bc {
+        incoming.push([])
+        loop_phis.push([])
+    }
+
+    let live_in: Vec<(u64, u64)> = compute_bc_live_in(proto.code.view_of(), cfg, proto.max_regs.to_u64())
+    let b: ExtHirBuilder = ExtHirBuilder {
+        f: move f,
+        proto: proto.clone(),
+        fb: fb.clone(),
+        wk_length,
+        math_clean,
+        has_host_all,
+        opts,
+        undef_val,
+        this_val,
+        closure_val,
+        bc_to_hir: move bc_to_hir,
+        incoming: move incoming,
+        loop_phis: move loop_phis,
+        live_in: move live_in,
+    }
+
+    let _ = b.f.emit_jump(entry_blk, b.bc_to_hir[0], 0u32)
+    b.record_edge(entry_blk, 0u32, entry_env)
+
+    for bc_b in cfg.rpo {
+        let hir_blk: u32 = b.bc_to_hir[bc_b.to_u64()]
+        let start_pc: u32 = cfg.blocks[bc_b.to_u64()].start_pc
+        let env_opt: Option<HirEnv> = if cfg.blocks[bc_b.to_u64()].is_loop_header {
+            b.enter_loop_header(bc_b, hir_blk, start_pc)
+        } else {
+            b.merge_env(bc_b, hir_blk, start_pc)
+        }
+        let .Some(env) = env_opt else {
+            let did: u32 = entry_env.make_deopt_site(mut b.f, start_pc, DEOPT_REASON_UNSUPPORTED)
+            let _ = b.f.emit_deopt(hir_blk, did, DEOPT_REASON_UNSUPPORTED, start_pc)
+            b.f.blks[hir_blk.to_u64()].cold = true
+            continue
+        }
+        b.translate_block(cfg, bc_b, hir_blk, mut env)
+    }
+
+    for bc_b in cfg.rpo {
+        if !cfg.blocks[bc_b.to_u64()].is_loop_header { continue }
+        let phis: Vec<u32> = b.loop_phis[bc_b.to_u64()].clone()
+        if phis.is_empty() { continue }
+        let bc_start: u32 = cfg.blocks[bc_b.to_u64()].start_pc
+        let n_in: u64 = b.incoming[bc_b.to_u64()].len()
+        for r in 0u64..phis.len() {
+            let phi_id: u32 = phis[r]
+            if phi_id == HIR_NONE { continue }
+            let inputs: Vec<u32> = Vec.with_capacity(n_in)
+            for k in 0u64..n_in {
+                let pblk: u32 = b.incoming[bc_b.to_u64()][k].pred_hir_blk
+                let raw_v: u32 = b.incoming[bc_b.to_u64()][k].env.get(r)
+                inputs.push(hir_box_to_tagged(mut b.f, pblk, raw_v, bc_start))
+            }
+            let (es, el) = b.f.push_args(inputs.view_of())
+            b.f.nodes[phi_id.to_u64()].extra_start = es
+            b.f.nodes[phi_id.to_u64()].extra_len = el
+        }
+    }
+
+    let _ = prune_trivial_phis(mut b.f)
+    if b.opts.verify_after_build {
+        b.f.verify()?
+    }
+    move b.f
 }
 
 /// Build a verified `HirFunc` for On-Stack Replacement (OSR) entering at loop header `osr_pc`.
@@ -364,7 +1488,11 @@ pub fn build_hir_osr(
     fb: HirFeedbackView,
     osr_pc: u64,
     opts: HirBuildOptions = HirBuildOptions {},
+    vctx: HirVmBuildCtx = HirVmBuildCtx {},
 ) -> HirFunc fails { bloodjs.JsError } {
+    let wk_length: u32 = vctx.wk_length
+    let math_clean: bool = vctx.math_clean
+    let has_host_all: bool = vctx.has_host_all
     if proto.code.is_empty() || osr_pc >= proto.code.len() {
         fail bloodjs.js_compile_err("HIR OSR: osr_pc $osr_pc out of bounds")
     }
@@ -375,7 +1503,6 @@ pub fn build_hir_osr(
     }
     let nb_bc: u64 = cfg.blocks.len()
 
-    // Compute RPO of the subgraph reachable from `osr_bc`.
     let vis: Vec<bool> = std.Vec.filled(nb_bc, false)
     let post: Vec<u32> = Vec.with_capacity(nb_bc)
     let st_b: Vec<u32> = [osr_bc]
@@ -409,7 +1536,6 @@ pub fn build_hir_osr(
         osr_rpo.push(b)
     }
 
-    // Mark loop headers within the OSR subgraph.
     let is_osr_hdr: Vec<bool> = std.Vec.filled(nb_bc, false)
     for b in osr_rpo {
         let br: u32 = osr_blk_rpo[b.to_u64()]
@@ -427,7 +1553,6 @@ pub fn build_hir_osr(
     let this_val: u32 = f.emit(entry_blk, hir_node(.This, .Tagged, .Any))
     let closure_val: u32 = f.emit(entry_blk, hir_node(.Closure, .Tagged, .Function))
 
-    // OSR entry preheader loads ALL live-in JS registers `0..max_regs` from `vm.regs[base + r]`.
     let entry_env: HirEnv = HirEnv.new(proto_id, proto.max_regs.to_u16(), this_val, closure_val, undef_val)
     for r in 0u64..proto.max_regs.to_u64() {
         let pn: HirNode = hir_node(.Param, .Tagged, .Any)
@@ -442,17 +1567,21 @@ pub fn build_hir_osr(
         bc_to_hir[bc_b.to_u64()] = f.new_blk(bb.start_pc, is_osr_hdr[bc_b.to_u64()], bb.loop_depth)
     }
 
-    let incoming: Vec<Vec<OsrIncoming>> = Vec.with_capacity(nb_bc)
+    let incoming: Vec<Vec<ExtIncoming>> = Vec.with_capacity(nb_bc)
     let loop_phis: Vec<Vec<u32>> = Vec.with_capacity(nb_bc)
     for _ in 0u64..nb_bc {
         incoming.push([])
         loop_phis.push([])
     }
 
-    let b: OsrBuilder = OsrBuilder {
+    let live_in: Vec<(u64, u64)> = compute_bc_live_in(proto.code.view_of(), cfg, proto.max_regs.to_u64())
+    let b: ExtHirBuilder = ExtHirBuilder {
         f: move f,
         proto: proto.clone(),
         fb: fb.clone(),
+        wk_length,
+        math_clean,
+        has_host_all,
         opts,
         undef_val,
         this_val,
@@ -460,19 +1589,15 @@ pub fn build_hir_osr(
         bc_to_hir: move bc_to_hir,
         incoming: move incoming,
         loop_phis: move loop_phis,
+        live_in: move live_in,
     }
 
-    // Jump directly from OSR preheader block 0 -> OSR target loop header!
     let _ = b.f.emit_jump(entry_blk, b.bc_to_hir[osr_bc.to_u64()], osr_pc.to_u32())
     b.record_edge(entry_blk, osr_bc, entry_env)
 
     for bc_b in osr_rpo {
         let hir_blk: u32 = b.bc_to_hir[bc_b.to_u64()]
         let start_pc: u32 = cfg.blocks[bc_b.to_u64()].start_pc
-        let end_pc: u32 = cfg.blocks[bc_b.to_u64()].end_pc
-        let sw_len: u32 = cfg.blocks[bc_b.to_u64()].switch_len
-        let sw_start: u32 = cfg.blocks[bc_b.to_u64()].switch_start_pc
-
         let env_opt: Option<HirEnv> = if is_osr_hdr[bc_b.to_u64()] {
             b.enter_loop_header(bc_b, hir_blk, start_pc)
         } else {
@@ -484,322 +1609,9 @@ pub fn build_hir_osr(
             b.f.blks[hir_blk.to_u64()].cold = true
             continue
         }
-
-        let terminated: bool = false
-        let limit_pc: u32 = if sw_len > 0u32 { sw_start } else { end_pc }
-        let pc_u: u64 = start_pc.to_u64()
-        while pc_u < limit_pc.to_u64() && !terminated {
-            let pc: u32 = pc_u.to_u32()
-            let ins: u64 = b.proto.code[pc_u]
-            let op: u8 = bloodjs.dec_op(ins)
-            let ra: u64 = bloodjs.dec_a(ins)
-            let rb: u64 = bloodjs.dec_b(ins)
-            let rc: u64 = bloodjs.dec_c(ins)
-            let imm: u32 = bloodjs.dec_imm(ins)
-
-            match op {
-                bloodjs.OP_NOP => b.emit_step(hir_blk, env, 1i64, pc),
-                bloodjs.OP_CALLEE | bloodjs.OP_COUNT => {},
-                bloodjs.OP_MOVE => env.set(ra, env.get(rb)),
-                bloodjs.OP_LOAD_K => env.set(ra, b.load_const_val(hir_blk, imm.to_u64(), pc)),
-                bloodjs.OP_LOAD_INT => env.set(ra, b.const_i32(hir_blk, imm.to_i32(), pc)),
-                bloodjs.OP_LOAD_PRIM => {
-                    let bits: u64 = bloodjs.TAG_PRIM | rb
-                    let ty: HirType = match rb { 0u64 => .Undefined, 1u64 => .Null, 2u64 | 3u64 => .Bool, _ => .Any }
-                    env.set(ra, b.const_tagged(hir_blk, bits, ty, pc))
-                },
-                bloodjs.OP_LOAD_STR => {
-                    let sid: u32 = if imm.to_u64() < b.proto.str_ids.len() { b.proto.str_ids[imm.to_u64()] } else { 0u32 }
-                    env.set(ra, b.const_tagged(hir_blk, bloodjs.val_str(sid), .String, pc))
-                },
-                bloodjs.OP_LOAD_THIS => env.set(ra, b.this_val),
-                bloodjs.OP_ADD => env.set(ra, b.emit_arith(hir_blk, env, 0u8, env.get(rb), env.get(rc), pc)),
-                bloodjs.OP_SUB => env.set(ra, b.emit_arith(hir_blk, env, 1u8, env.get(rb), env.get(rc), pc)),
-                bloodjs.OP_MUL => env.set(ra, b.emit_arith(hir_blk, env, 2u8, env.get(rb), env.get(rc), pc)),
-                bloodjs.OP_DIV => {
-                    let lf: u32 = b.ensure_f64(hir_blk, env, env.get(rb), pc)
-                    let rf: u32 = b.ensure_f64(hir_blk, env, env.get(rc), pc)
-                    let n: HirNode = hir_node(.DivF64, .Float64, .Float64)
-                    n.a = lf; n.b = rf; n.bc_pc = pc
-                    env.set(ra, b.f.emit(hir_blk, n))
-                },
-                bloodjs.OP_MOD => {
-                    let lf: u32 = b.ensure_f64(hir_blk, env, env.get(rb), pc)
-                    let rf: u32 = b.ensure_f64(hir_blk, env, env.get(rc), pc)
-                    let n: HirNode = hir_node(.ModF64, .Float64, .Float64)
-                    n.a = lf; n.b = rf; n.bc_pc = pc
-                    env.set(ra, b.f.emit(hir_blk, n))
-                },
-                bloodjs.OP_ADD_RK => env.set(ra, b.emit_arith(hir_blk, env, 0u8, env.get(rb), b.load_const_val(hir_blk, imm.to_u64(), pc), pc)),
-                bloodjs.OP_SUB_RK => env.set(ra, b.emit_arith(hir_blk, env, 1u8, env.get(rb), b.load_const_val(hir_blk, imm.to_u64(), pc), pc)),
-                bloodjs.OP_SUB_KR => env.set(ra, b.emit_arith(hir_blk, env, 1u8, b.load_const_val(hir_blk, imm.to_u64(), pc), env.get(rb), pc)),
-                bloodjs.OP_MUL_RK => env.set(ra, b.emit_arith(hir_blk, env, 2u8, env.get(rb), b.load_const_val(hir_blk, imm.to_u64(), pc), pc)),
-                bloodjs.OP_ADD_I32 => env.set(ra, b.emit_arith(hir_blk, env, 0u8, env.get(rb), b.const_i32(hir_blk, imm.to_i32(), pc), pc)),
-                bloodjs.OP_SUB_I32 => env.set(ra, b.emit_arith(hir_blk, env, 1u8, env.get(rb), b.const_i32(hir_blk, imm.to_i32(), pc), pc)),
-                bloodjs.OP_MUL_I32 => env.set(ra, b.emit_arith(hir_blk, env, 2u8, env.get(rb), b.const_i32(hir_blk, imm.to_i32(), pc), pc)),
-                bloodjs.OP_INC_REG => env.set(ra, b.emit_arith(hir_blk, env, 0u8, env.get(ra), b.const_i32(hir_blk, 1i32, pc), pc)),
-                bloodjs.OP_DEC_REG => env.set(ra, b.emit_arith(hir_blk, env, 1u8, env.get(ra), b.const_i32(hir_blk, 1i32, pc), pc)),
-                bloodjs.OP_NEG => {
-                    let src: u32 = env.get(rb)
-                    if b.want_f64(src, src, pc) {
-                        let fv: u32 = b.ensure_f64(hir_blk, env, src, pc)
-                        let n: HirNode = hir_node(.NegF64, .Float64, .Float64)
-                        n.a = fv; n.bc_pc = pc
-                        env.set(ra, b.f.emit(hir_blk, n))
-                    } else {
-                        let iv: u32 = b.ensure_i32(hir_blk, env, src, pc)
-                        let did: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_NEG_ZERO)
-                        let n: HirNode = hir_node(.NegI32Checked, .Int32, .Int32)
-                        n.a = iv; n.deopt_id = did; n.bc_pc = pc
-                        env.set(ra, b.f.emit(hir_blk, n))
-                    }
-                },
-                bloodjs.OP_NOT => {
-                    let bv: u32 = b.ensure_bool(hir_blk, env.get(rb), pc)
-                    let n: HirNode = hir_node(.LogicalNot, .Bool, .Bool)
-                    n.a = bv; n.bc_pc = pc
-                    env.set(ra, b.f.emit(hir_blk, n))
-                },
-                bloodjs.OP_BIT_NOT => {
-                    let iv: u32 = b.ensure_to_i32(hir_blk, env, env.get(rb), pc)
-                    let n: HirNode = hir_node(.BitNotI32, .Int32, .Int32)
-                    n.a = iv; n.bc_pc = pc
-                    env.set(ra, b.f.emit(hir_blk, n))
-                },
-                bloodjs.OP_BIT_AND | bloodjs.OP_BIT_OR | bloodjs.OP_BIT_XOR | bloodjs.OP_SHL | bloodjs.OP_SHR => {
-                    let li: u32 = b.ensure_to_i32(hir_blk, env, env.get(rb), pc)
-                    let ri: u32 = b.ensure_to_i32(hir_blk, env, env.get(rc), pc)
-                    let hop: HirOp = match op {
-                        bloodjs.OP_BIT_AND => .BitAndI32,
-                        bloodjs.OP_BIT_OR => .BitOrI32,
-                        bloodjs.OP_BIT_XOR => .BitXorI32,
-                        bloodjs.OP_SHL => .ShlI32,
-                        _ => .ShrI32,
-                    }
-                    let n: HirNode = hir_node(hop, .Int32, .Int32)
-                    n.a = li; n.b = ri; n.bc_pc = pc
-                    env.set(ra, b.f.emit(hir_blk, n))
-                },
-                bloodjs.OP_BIT_AND_I32 => {
-                    let li: u32 = b.ensure_to_i32(hir_blk, env, env.get(rb), pc)
-                    let ri: u32 = b.const_i32(hir_blk, imm.to_i32(), pc)
-                    let n: HirNode = hir_node(.BitAndI32, .Int32, .Int32)
-                    n.a = li; n.b = ri; n.bc_pc = pc
-                    env.set(ra, b.f.emit(hir_blk, n))
-                },
-                bloodjs.OP_FMADD | bloodjs.OP_FMADD_L => {
-                    let prod: u32 = b.emit_arith(hir_blk, env, 2u8, env.get(rb), env.get(rc), pc)
-                    let z: u32 = env.get(imm.to_u64())
-                    env.set(ra, if op == bloodjs.OP_FMADD_L { b.emit_arith(hir_blk, env, 0u8, prod, z, pc) } else { b.emit_arith(hir_blk, env, 0u8, z, prod, pc) })
-                },
-                bloodjs.OP_FMADD_K => {
-                    let prod: u32 = b.emit_arith(hir_blk, env, 2u8, env.get(rb), env.get(rc), pc)
-                    env.set(ra, b.emit_arith(hir_blk, env, 0u8, prod, b.load_const_val(hir_blk, imm.to_u64(), pc), pc))
-                },
-                bloodjs.OP_FMSUB_K => {
-                    let prod: u32 = b.emit_arith(hir_blk, env, 2u8, env.get(rb), env.get(rc), pc)
-                    env.set(ra, b.emit_arith(hir_blk, env, 1u8, b.load_const_val(hir_blk, imm.to_u64(), pc), prod, pc))
-                },
-                bloodjs.OP_FMA_RKK => {
-                    let prod: u32 = b.emit_arith(hir_blk, env, 2u8, env.get(rb), b.load_const_val(hir_blk, rc, pc), pc)
-                    env.set(ra, b.emit_arith(hir_blk, env, 0u8, prod, b.load_const_val(hir_blk, imm.to_u64(), pc), pc))
-                },
-                bloodjs.OP_FMADD_RK => {
-                    let prod: u32 = b.emit_arith(hir_blk, env, 2u8, env.get(rb), b.load_const_val(hir_blk, imm.to_u64(), pc), pc)
-                    env.set(ra, b.emit_arith(hir_blk, env, 0u8, prod, env.get(rc), pc))
-                },
-                bloodjs.OP_LT | bloodjs.OP_LE | bloodjs.OP_GT | bloodjs.OP_GE => {
-                    let cmp: HirCmp = match op { bloodjs.OP_LT => .Lt, bloodjs.OP_LE => .Le, bloodjs.OP_GT => .Gt, _ => .Ge }
-                    env.set(ra, b.emit_cmp(hir_blk, env, cmp, env.get(rb), env.get(rc), pc))
-                },
-                bloodjs.OP_SEQ | bloodjs.OP_SNE => {
-                    let eq: u32 = b.emit_strict_eq(hir_blk, env.get(rb), env.get(rc), pc)
-                    if op == bloodjs.OP_SNE {
-                        let nn: HirNode = hir_node(.LogicalNot, .Bool, .Bool)
-                        nn.a = eq; nn.bc_pc = pc
-                        env.set(ra, b.f.emit(hir_blk, nn))
-                    } else {
-                        env.set(ra, eq)
-                    }
-                },
-                bloodjs.OP_GET_ELEM | bloodjs.OP_GET_ELEM_OFF => {
-                    let arr: u32 = b.ensure_tagged(hir_blk, env.get(rb), pc)
-                    let raw_idx: u32 = b.ensure_i32(hir_blk, env, env.get(rc), pc)
-                    let idx: u32 = if op == bloodjs.OP_GET_ELEM_OFF && imm != 0u32 {
-                        let did_o: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_OVERFLOW)
-                        let an: HirNode = hir_node(.AddI32Checked, .Int32, .Int32)
-                        an.a = raw_idx; an.b = b.const_i32(hir_blk, imm.to_i32(), pc); an.deopt_id = did_o; an.bc_pc = pc
-                        b.f.emit(hir_blk, an)
-                    } else { raw_idx }
-                    let len_v: u32 = b.f.emit(hir_blk, HirNode { a: arr, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.LoadArrayLen, .Int32, .Int32) })
-                    let cidx: u32 = b.f.emit(hir_blk, HirNode { a: idx, b: len_v, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.CheckBounds, .Int32, .Int32) })
-                    let raw_e: u32 = b.f.emit(hir_blk, HirNode { a: arr, b: cidx, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.LoadElem, .Tagged, .Any) })
-                    let elem: u32 = b.f.emit(hir_blk, HirNode { a: raw_e, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_HOLE), bc_pc: pc, ..hir_node(.CheckNotHole, .Tagged, .Any) })
-                    env.set(ra, elem)
-                },
-                bloodjs.OP_GET_ELEM_ADD_TO => {
-                    let arr: u32 = b.ensure_tagged(hir_blk, env.get(rb), pc)
-                    let raw_idx: u32 = b.ensure_i32(hir_blk, env, env.get(rc), pc)
-                    let idx: u32 = if imm != 0u32 {
-                        let did_o: u32 = env.make_deopt_site(mut b.f, pc, DEOPT_REASON_OVERFLOW)
-                        let an: HirNode = hir_node(.AddI32Checked, .Int32, .Int32)
-                        an.a = raw_idx; an.b = b.const_i32(hir_blk, imm.to_i32(), pc); an.deopt_id = did_o; an.bc_pc = pc
-                        b.f.emit(hir_blk, an)
-                    } else { raw_idx }
-                    let len_v: u32 = b.f.emit(hir_blk, HirNode { a: arr, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.LoadArrayLen, .Int32, .Int32) })
-                    let cidx: u32 = b.f.emit(hir_blk, HirNode { a: idx, b: len_v, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.CheckBounds, .Int32, .Int32) })
-                    let raw_e: u32 = b.f.emit(hir_blk, HirNode { a: arr, b: cidx, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_BOUNDS), bc_pc: pc, ..hir_node(.LoadElem, .Tagged, .Any) })
-                    let elem: u32 = b.f.emit(hir_blk, HirNode { a: raw_e, deopt_id: env.make_deopt_site(mut b.f, pc, DEOPT_REASON_HOLE), bc_pc: pc, ..hir_node(.CheckNotHole, .Tagged, .Any) })
-                    env.set(ra, b.emit_arith(hir_blk, env, 0u8, env.get(ra), elem, pc))
-                },
-                bloodjs.OP_JMP => {
-                    let tgt_bc: u32 = cfg.pc_to_blk[imm.to_u64()]
-                    let tgt_hir: u32 = b.bc_to_hir[tgt_bc.to_u64()]
-                    if imm.to_u64() <= pc_u { b.emit_step(hir_blk, env, 1i64, pc) }
-                    let _ = b.f.emit_jump(hir_blk, tgt_hir, pc)
-                    b.record_edge(hir_blk, tgt_bc, env)
-                    terminated = true
-                },
-                bloodjs.OP_JMP_FALSE | bloodjs.OP_JMP_TRUE => {
-                    let cond: u32 = b.ensure_bool(hir_blk, env.get(ra), pc)
-                    let tgt_bc: u32 = cfg.pc_to_blk[imm.to_u64()]
-                    let fall_bc: u32 = cfg.pc_to_blk[pc_u + 1u64]
-                    let tgt_hir: u32 = b.bc_to_hir[tgt_bc.to_u64()]
-                    let fall_hir: u32 = b.bc_to_hir[fall_bc.to_u64()]
-                    if op == bloodjs.OP_JMP_TRUE {
-                        let _ = b.f.emit_branch(hir_blk, cond, tgt_hir, fall_hir, pc)
-                        b.record_edge(hir_blk, tgt_bc, env)
-                        b.record_edge(hir_blk, fall_bc, env)
-                    } else {
-                        let _ = b.f.emit_branch(hir_blk, cond, fall_hir, tgt_hir, pc)
-                        b.record_edge(hir_blk, fall_bc, env)
-                        b.record_edge(hir_blk, tgt_bc, env)
-                    }
-                    terminated = true
-                },
-                bloodjs.OP_JMP_LT | bloodjs.OP_JMP_GE | bloodjs.OP_JMP_LE | bloodjs.OP_JMP_GT
-                | bloodjs.OP_JMP_LT_K | bloodjs.OP_JMP_GE_K | bloodjs.OP_JMP_LE_K | bloodjs.OP_JMP_GT_K
-                | bloodjs.OP_JMP_NLE_K | bloodjs.OP_JMP_NGE_K => {
-                    let is_k: bool = op == bloodjs.OP_JMP_LT_K || op == bloodjs.OP_JMP_GE_K
-                        || op == bloodjs.OP_JMP_LE_K || op == bloodjs.OP_JMP_GT_K
-                        || op == bloodjs.OP_JMP_NLE_K || op == bloodjs.OP_JMP_NGE_K
-                    let lv: u32 = env.get(ra)
-                    let rv: u32 = if is_k { b.load_const_val(hir_blk, rb, pc) } else { env.get(rb) }
-                    let (cmp, invert): (HirCmp, bool) = match op {
-                        bloodjs.OP_JMP_LT | bloodjs.OP_JMP_LT_K => (.Lt, false),
-                        bloodjs.OP_JMP_GE | bloodjs.OP_JMP_GE_K => (.Lt, true),
-                        bloodjs.OP_JMP_GT | bloodjs.OP_JMP_GT_K => (.Gt, false),
-                        bloodjs.OP_JMP_LE | bloodjs.OP_JMP_LE_K => (.Gt, true),
-                        bloodjs.OP_JMP_NLE_K => (.Le, true),
-                        _ => (.Ge, true),
-                    }
-                    let cond: u32 = b.emit_cmp(hir_blk, env, cmp, lv, rv, pc)
-                    let tgt_bc: u32 = cfg.pc_to_blk[imm.to_u64()]
-                    let fall_bc: u32 = cfg.pc_to_blk[pc_u + 1u64]
-                    let tgt_hir: u32 = b.bc_to_hir[tgt_bc.to_u64()]
-                    let fall_hir: u32 = b.bc_to_hir[fall_bc.to_u64()]
-                    if !invert {
-                        let _ = b.f.emit_branch(hir_blk, cond, tgt_hir, fall_hir, pc)
-                        b.record_edge(hir_blk, tgt_bc, env)
-                        b.record_edge(hir_blk, fall_bc, env)
-                    } else {
-                        let _ = b.f.emit_branch(hir_blk, cond, fall_hir, tgt_hir, pc)
-                        b.record_edge(hir_blk, fall_bc, env)
-                        b.record_edge(hir_blk, tgt_bc, env)
-                    }
-                    terminated = true
-                },
-                bloodjs.OP_JMP_SEQ | bloodjs.OP_JMP_SNE | bloodjs.OP_JMP_SEQ_K | bloodjs.OP_JMP_SNE_K => {
-                    let is_k: bool = op == bloodjs.OP_JMP_SEQ_K || op == bloodjs.OP_JMP_SNE_K
-                    let is_ne: bool = op == bloodjs.OP_JMP_SNE || op == bloodjs.OP_JMP_SNE_K
-                    let lv: u32 = env.get(ra)
-                    let rv: u32 = if is_k { b.load_const_val(hir_blk, rb, pc) } else { env.get(rb) }
-                    let cond: u32 = b.emit_strict_eq(hir_blk, lv, rv, pc)
-                    let tgt_bc: u32 = cfg.pc_to_blk[imm.to_u64()]
-                    let fall_bc: u32 = cfg.pc_to_blk[pc_u + 1u64]
-                    let tgt_hir: u32 = b.bc_to_hir[tgt_bc.to_u64()]
-                    let fall_hir: u32 = b.bc_to_hir[fall_bc.to_u64()]
-                    if !is_ne {
-                        let _ = b.f.emit_branch(hir_blk, cond, tgt_hir, fall_hir, pc)
-                        b.record_edge(hir_blk, tgt_bc, env)
-                        b.record_edge(hir_blk, fall_bc, env)
-                    } else {
-                        let _ = b.f.emit_branch(hir_blk, cond, fall_hir, tgt_hir, pc)
-                        b.record_edge(hir_blk, fall_bc, env)
-                        b.record_edge(hir_blk, tgt_bc, env)
-                    }
-                    terminated = true
-                },
-                bloodjs.OP_FOR_LT_INC | bloodjs.OP_FOR_LE_INC | bloodjs.OP_FOR_LT_INC_K | bloodjs.OP_FOR_LE_INC_K => {
-                    b.emit_step(hir_blk, env, 1i64, pc)
-                    let one: u32 = b.const_i32(hir_blk, 1i32, pc)
-                    let next_i: u32 = b.emit_arith(hir_blk, env, 0u8, env.get(ra), one, pc)
-                    let is_k: bool = op == bloodjs.OP_FOR_LT_INC_K || op == bloodjs.OP_FOR_LE_INC_K
-                    let bound: u32 = if is_k { b.load_const_val(hir_blk, rb, pc) } else { env.get(rb) }
-                    let cmp: HirCmp = if op == bloodjs.OP_FOR_LT_INC || op == bloodjs.OP_FOR_LT_INC_K { .Lt } else { .Le }
-                    let cond: u32 = b.emit_cmp(hir_blk, env, cmp, next_i, bound, pc)
-                    env.set(ra, next_i)
-                    let tgt_bc: u32 = cfg.pc_to_blk[imm.to_u64()]
-                    let fall_bc: u32 = cfg.pc_to_blk[pc_u + 1u64]
-                    let tgt_hir: u32 = b.bc_to_hir[tgt_bc.to_u64()]
-                    let fall_hir: u32 = b.bc_to_hir[fall_bc.to_u64()]
-                    let _ = b.f.emit_branch(hir_blk, cond, tgt_hir, fall_hir, pc)
-                    b.record_edge(hir_blk, tgt_bc, env)
-                    b.record_edge(hir_blk, fall_bc, env)
-                    terminated = true
-                },
-                bloodjs.OP_RET => {
-                    let rv: u32 = b.ensure_tagged(hir_blk, env.get(ra), pc)
-                    let _ = b.f.emit_return(hir_blk, rv, pc)
-                    terminated = true
-                },
-                bloodjs.OP_RET_UNDEF => {
-                    let _ = b.f.emit_return(hir_blk, b.undef_val, pc)
-                    terminated = true
-                },
-                _ => {
-                    let reason: u8 = if op == bloodjs.OP_THROW || op == bloodjs.OP_THROW_ERR { DEOPT_REASON_EXCEPTION } else { DEOPT_REASON_UNSUPPORTED }
-                    let did: u32 = env.make_deopt_site(mut b.f, pc, reason)
-                    let _ = b.f.emit_deopt(hir_blk, did, reason, pc)
-                    b.f.blks[hir_blk.to_u64()].cold = true
-                    terminated = true
-                },
-            }
-            pc_u += 1u64
-        }
-
-        if !terminated && sw_len > 0u32 {
-            let sw_reg: u8 = cfg.blocks[bc_b.to_u64()].switch_reg
-            let sw_min: i32 = cfg.blocks[bc_b.to_u64()].switch_min
-            let sw_def_pc: u32 = cfg.blocks[bc_b.to_u64()].switch_default_pc
-            let sw_case_pcs: Vec<u32> = cfg.blocks[bc_b.to_u64()].switch_case_pcs.clone()
-            let scrut: u32 = b.ensure_i32(hir_blk, env, env.get(sw_reg.to_u64()), sw_start)
-            let def_bc: u32 = cfg.pc_to_blk[sw_def_pc.to_u64()]
-            let def_hir: u32 = b.bc_to_hir[def_bc.to_u64()]
-            let case_hirs: Vec<u32> = Vec.with_capacity(sw_case_pcs.len())
-            b.record_edge(hir_blk, def_bc, env)
-            for cpc in sw_case_pcs {
-                let cbc: u32 = cfg.pc_to_blk[cpc.to_u64()]
-                case_hirs.push(b.bc_to_hir[cbc.to_u64()])
-                b.record_edge(hir_blk, cbc, env)
-            }
-            let _ = b.f.emit_switch_table(hir_blk, scrut, sw_min, def_hir, case_hirs.view_of(), sw_start)
-            terminated = true
-        }
-
-        if !terminated {
-            if end_pc.to_u64() < b.proto.code.len() {
-                let next_bc: u32 = cfg.pc_to_blk[end_pc.to_u64()]
-                let next_hir: u32 = b.bc_to_hir[next_bc.to_u64()]
-                let _ = b.f.emit_jump(hir_blk, next_hir, end_pc)
-                b.record_edge(hir_blk, next_bc, env)
-            } else {
-                let _ = b.f.emit_return(hir_blk, b.undef_val, end_pc)
-            }
-        }
+        b.translate_block(cfg, bc_b, hir_blk, mut env)
     }
 
-    // Seal OSR loop-header phis.
     for bc_b in osr_rpo {
         if !is_osr_hdr[bc_b.to_u64()] { continue }
         let phis: Vec<u32> = b.loop_phis[bc_b.to_u64()].clone()
@@ -808,6 +1620,7 @@ pub fn build_hir_osr(
         let n_in: u64 = b.incoming[bc_b.to_u64()].len()
         for r in 0u64..phis.len() {
             let phi_id: u32 = phis[r]
+            if phi_id == HIR_NONE { continue }
             let inputs: Vec<u32> = Vec.with_capacity(n_in)
             for k in 0u64..n_in {
                 let pblk: u32 = b.incoming[bc_b.to_u64()][k].pred_hir_blk
@@ -828,893 +1641,13 @@ pub fn build_hir_osr(
 }
 
 // ---------------------------------------------------------------------------
-// Extended Lowerer for `CheckCallee` / `LoadUpval` / `LoadGlobal` (Inlining Path)
-// ---------------------------------------------------------------------------
-
-priv fn hir_needs_extended_lower(hir: HirFunc) -> bool {
-    for n in hir.nodes {
-        if n.blk != HIR_NONE && (n.op == .CheckCallee || n.op == .LoadUpval || n.op == .LoadGlobal) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn find_global_read_slot_ro(vm: bloodjs.Vm, sid: u32) -> u32 {
-    let keys: [u32] = vm.globals.keys_view()
-    for i in 0u64..keys.len() {
-        if keys[i] == sid {
-            if vm.jit_global_matches(sid, i.to_u32(), false) { return i.to_u32() }
-            return bloodjs.NO_PID
-        }
-    }
-    bloodjs.NO_PID
-}
-
-priv struct FastExtLower {
-    lay: Lay
-    opts: HirLowerOptions
-    ir: Ir
-    deopt: DeoptTable
-    st: u32
-    regs_ptr: u32
-    objs_ptr: u32
-    arrays_ptr: u32
-    closures_ptr: u32
-    cells_ptr: u32
-    globals_ptr: u32
-    const_i_keys: Vec<i64>
-    const_i_vals: Vec<u32>
-    const_f_keys: Vec<i64>
-    const_f_vals: Vec<u32>
-    val_map: Vec<u32>
-    blk_entry: Vec<u32>
-    blk_edges: Vec<Vec<(u32, u64)>>
-    deopt_tramp: u32
-    deopt_tramp_preds: Vec<u32>
-    deopt_tramp_ids: Vec<u32>
-    guard_count: u32
-    stub_count: u32
-}
-
-priv fn FastExtLower.k_i(mut c: FastExtLower, v: i64) -> u32 fails { bloodjs.JsError } {
-    for i in 0u64..c.const_i_keys.len() {
-        if c.const_i_keys[i] == v { return c.const_i_vals[i] }
-    }
-    let id: u32 = c.ir.append(0u32, Ins { imm: v, ..ins(.ConstI, .I) })?
-    c.const_i_keys.push(v)
-    c.const_i_vals.push(id)
-    id
-}
-
-priv fn FastExtLower.k_f_bits(mut c: FastExtLower, bits: i64) -> u32 fails { bloodjs.JsError } {
-    for i in 0u64..c.const_f_keys.len() {
-        if c.const_f_keys[i] == bits { return c.const_f_vals[i] }
-    }
-    let id: u32 = c.ir.append(0u32, Ins { imm: bits, ..ins(.ConstF, .F) })?
-    c.const_f_keys.push(bits)
-    c.const_f_vals.push(id)
-    id
-}
-
-priv fn FastExtLower.ensure_regs_ptr(mut c: FastExtLower) -> u32 fails { bloodjs.JsError } {
-    if c.regs_ptr == NONE {
-        c.regs_ptr = c.ir.append(0u32, Ins { a: c.st, cc: MK_I64, imm: ST_REGS, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
-    }
-    c.regs_ptr
-}
-
-priv fn FastExtLower.ensure_objs_ptr(mut c: FastExtLower) -> u32 fails { bloodjs.JsError } {
-    if c.objs_ptr == NONE {
-        c.objs_ptr = c.ir.append(0u32, Ins { a: c.st, cc: MK_I64, imm: ST_OBJS, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
-    }
-    c.objs_ptr
-}
-
-priv fn FastExtLower.ensure_arrays_ptr(mut c: FastExtLower) -> u32 fails { bloodjs.JsError } {
-    if c.arrays_ptr == NONE {
-        c.arrays_ptr = c.ir.append(0u32, Ins { a: c.st, cc: MK_I64, imm: ST_ARRAYS, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
-    }
-    c.arrays_ptr
-}
-
-priv fn FastExtLower.ensure_closures_ptr(mut c: FastExtLower) -> u32 fails { bloodjs.JsError } {
-    if c.closures_ptr == NONE {
-        c.closures_ptr = c.ir.append(0u32, Ins { a: c.st, cc: MK_I64, imm: ST_CLOSURES, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
-    }
-    c.closures_ptr
-}
-
-priv fn FastExtLower.ensure_cells_ptr(mut c: FastExtLower) -> u32 fails { bloodjs.JsError } {
-    if c.cells_ptr == NONE {
-        c.cells_ptr = c.ir.append(0u32, Ins { a: c.st, cc: MK_I64, imm: ST_CELLS, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
-    }
-    c.cells_ptr
-}
-
-priv fn FastExtLower.ensure_globals_ptr(mut c: FastExtLower) -> u32 fails { bloodjs.JsError } {
-    if c.globals_ptr == NONE {
-        c.globals_ptr = c.ir.append(0u32, Ins { a: c.st, cc: MK_I64, imm: ST_GLOBALS_OFF, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
-    }
-    c.globals_ptr
-}
-
-priv fn FastExtLower.new_ir_blk(mut c: FastExtLower, depth: u32, cold: bool) -> u32 {
-    let b: u32 = c.ir.new_blk()
-    c.ir.blks[b.to_u64()].depth = depth
-    c.ir.blks[b.to_u64()].cold = cold
-    b
-}
-
-priv fn FastExtLower.ensure_tramp(mut c: FastExtLower) -> u32 {
-    if c.deopt_tramp == NONE { c.deopt_tramp = c.new_ir_blk(0u32, true) }
-    c.deopt_tramp
-}
-
-priv fn FastExtLower.lower_loc(
-    mut c: FastExtLower,
-    hir: HirFunc,
-    stub_blk: u32,
-    loc: DeoptLoc,
-    mut spilled: Vec<(u32, u8, u32)>,
-) -> DeoptLoc fails { bloodjs.JsError } {
-    match loc {
-        .HirVal { val, rep } => {
-            let hn: HirNode = hir.nodes[val.to_u64()]
-            match hn.op {
-                .ConstInt => return .ConstI32 { val: hn.imm.to_i32() },
-                .ConstFloat => return .ConstF64 { bits: hn.imm.to_u64() },
-                .ConstTagged => return if hn.imm.to_u64() == bloodjs.VAL_UNDEFINED { .Undefined } else { .ConstU64 { bits: hn.imm.to_u64() } },
-                _ => {},
-            }
-            for s in spilled {
-                if s.0 == val && s.1 == rep { return .SpillSlot { slot: s.2, rep } }
-            }
-            let slot: u32 = spilled.len().to_u32()
-            let ir_v: u32 = c.val_map[val.to_u64()]
-            if ir_v == NONE { return .Undefined }
-            let off: i64 = (ST_OUT + slot.to_u64()).to_i64() * 8i64
-            let mk: u32 = if c.ir.at(ir_v).ty == .F { MK_F64 } else { MK_I64 }
-            let _ = c.ir.append(stub_blk, Ins { a: c.st, b: ir_v, cc: mk, imm: off, alias_set: MEM_STATE, ..ins(.Store, .No) })?
-            spilled.push((val, rep, slot))
-            .SpillSlot { slot, rep }
-        },
-        .VirtualObj { vo_id } => {
-            let vi: u64 = vo_id.to_u64()
-            if vi < c.deopt.virtual_objs.len() {
-                let desc: VirtualObjDesc = c.deopt.virtual_objs[vi]
-                let start: u64 = desc.fields_start.to_u64()
-                let end: u64 = start + desc.fields_len.to_u64()
-                for k in start..end {
-                    let cur: DeoptLoc = c.deopt.vo_fields[k]
-                    if cur is .HirVal { .. } {
-                        c.deopt.vo_fields[k] = c.lower_loc(hir, stub_blk, cur, mut spilled)?
-                    }
-                }
-            }
-            .VirtualObj { vo_id }
-        },
-        _ => loc,
-    }
-}
-
-priv fn FastExtLower.make_stub(mut c: FastExtLower, hir: HirFunc, orig_deopt_id: u32, reason_override: u8 = 0u8) -> u32 fails { bloodjs.JsError } {
-    let tramp: u32 = c.ensure_tramp()
-    let stub: u32 = c.new_ir_blk(0u32, true)
-    let .Some(orig_site) = hir.deopt.lookup(orig_deopt_id) else {
-        fail bloodjs.js_compile_err("HIR fast lower: invalid deopt_id $orig_deopt_id")
-    }
-    let chain: Vec<u32> = hir.deopt.frame_chain(orig_site.frame_state)?
-    let spilled: Vec<(u32, u8, u32)> = []
-    let parent_new: u32 = FRAME_STATE_NONE
-    for fsid in chain {
-        let fs: FrameState = hir.deopt.frame_states[fsid.to_u64()]
-        let this_l: DeoptLoc = c.lower_loc(hir, stub, fs.this_loc, mut spilled)?
-        let clo_l: DeoptLoc = c.lower_loc(hir, stub, fs.closure_loc, mut spilled)?
-        let slots: Vec<FrameSlot> = Vec.with_capacity(fs.values_len.to_u64())
-        let end: u64 = fs.values_start.to_u64() + fs.values_len.to_u64()
-        for k in fs.values_start.to_u64()..end {
-            let sl: FrameSlot = hir.deopt.fs_values[k]
-            slots.push(FrameSlot { reg: sl.reg, loc: c.lower_loc(hir, stub, sl.loc, mut spilled)? })
-        }
-        parent_new = c.deopt.add_frame_state(
-            parent_new, fs.proto_id, fs.pc, fs.ret_reg, fs.is_ctor, fs.flags,
-            fs.num_regs, this_l, clo_l, slots.view_of(),
-        )
-    }
-    let reason: u8 = if reason_override != 0u8 { reason_override } else { orig_site.reason }
-    let new_id: u32 = c.deopt.add_site(parent_new, reason, orig_site.bytecode_pc, orig_site.safepoint_id)
-    c.deopt.sites[new_id.to_u64()].spill_base = 0u32
-    c.deopt.sites[new_id.to_u64()].spill_count = spilled.len().to_u16()
-    let id_val: u32 = c.k_i(new_id.to_i64() + 1i64)?
-    c.ir.blks[stub.to_u64()].t = .Jump
-    c.ir.blks[stub.to_u64()].s1 = tramp
-    c.deopt_tramp_preds.push(stub)
-    c.deopt_tramp_ids.push(id_val)
-    c.stub_count += 1u32
-    stub
-}
-
-priv fn FastExtLower.maybe_fail(mut c: FastExtLower, cur: u32, depth: u32, stub: u32) -> u32 fails { bloodjs.JsError } {
-    c.guard_count += 1u32
-    if !c.opts.enable_fail_guard { return cur }
-    let fg: u32 = c.ir.append(cur, Ins { a: c.st, cc: MK_I64, imm: ST_FAIL, alias_set: MEM_STATE, ..ins(.Load, .I) })?
-    let zero: u32 = c.k_i(0i64)?
-    let one: u32 = c.k_i(1i64)?
-    let dec_blk: u32 = c.new_ir_blk(depth, true)
-    let cont_blk: u32 = c.new_ir_blk(depth, false)
-    c.ir.blks[cur.to_u64()].t = .BrI; c.ir.blks[cur.to_u64()].cc = CC_EQ
-    c.ir.blks[cur.to_u64()].a = fg; c.ir.blks[cur.to_u64()].b = zero
-    c.ir.blks[cur.to_u64()].s1 = cont_blk; c.ir.blks[cur.to_u64()].s2 = dec_blk
-    c.ir.blks[cont_blk.to_u64()].preds.push(cur)
-    c.ir.blks[dec_blk.to_u64()].preds.push(cur)
-
-    let next_fg: u32 = c.ir.append(dec_blk, Ins { a: fg, b: one, ..ins(.Sub, .I) })?
-    let _ = c.ir.append(dec_blk, Ins { a: c.st, b: next_fg, cc: MK_I64, imm: ST_FAIL, alias_set: MEM_STATE, ..ins(.Store, .No) })?
-    c.ir.blks[dec_blk.to_u64()].t = .BrI; c.ir.blks[dec_blk.to_u64()].cc = CC_EQ
-    c.ir.blks[dec_blk.to_u64()].a = next_fg; c.ir.blks[dec_blk.to_u64()].b = zero
-    c.ir.blks[dec_blk.to_u64()].s1 = stub; c.ir.blks[dec_blk.to_u64()].s2 = cont_blk
-    c.ir.blks[stub.to_u64()].preds.push(dec_blk)
-    c.ir.blks[cont_blk.to_u64()].preds.push(dec_blk)
-    cont_blk
-}
-
-priv fn FastExtLower.guard_cc(mut c: FastExtLower, cur: u32, depth: u32, cc: u32, a: u32, b: u32, stub: u32) -> u32 {
-    let ok: u32 = c.new_ir_blk(depth, false)
-    c.ir.blks[cur.to_u64()].t = .BrI; c.ir.blks[cur.to_u64()].cc = cc
-    c.ir.blks[cur.to_u64()].a = a; c.ir.blks[cur.to_u64()].b = b
-    c.ir.blks[cur.to_u64()].s1 = ok; c.ir.blks[cur.to_u64()].s2 = stub
-    c.ir.blks[ok.to_u64()].preds.push(cur)
-    c.ir.blks[stub.to_u64()].preds.push(cur)
-    ok
-}
-
-priv fn FastExtLower.emit_obj_ptr(mut c: FastExtLower, blk: u32, oid: u32) -> u32 fails { bloodjs.JsError } {
-    let base: u32 = c.ensure_objs_ptr()?
-    if c.lay.obj_size == 64u64 {
-        c.ir.append(blk, Ins { a: base, b: oid, imm: 6i64, ..ins(.AddSh, .I) })?
-    } else {
-        let off: u32 = c.ir.append(blk, Ins { a: oid, b: c.k_i(c.lay.obj_size.to_i64())?, ..ins(.Mul, .I) })?
-        c.ir.append(blk, Ins { a: base, b: off, ..ins(.Add, .I) })?
-    }
-}
-
-priv fn FastExtLower.emit_arr_ptr(mut c: FastExtLower, blk: u32, aid: u32) -> u32 fails { bloodjs.JsError } {
-    let base: u32 = c.ensure_arrays_ptr()?
-    let off: u32 = c.ir.append(blk, Ins { a: aid, b: c.k_i(c.lay.arr_size.to_i64())?, ..ins(.Mul, .I) })?
-    c.ir.append(blk, Ins { a: base, b: off, ..ins(.Add, .I) })?
-}
-
-priv fn FastExtLower.lower_switch(
-    mut c: FastExtLower,
-    hir: HirFunc,
-    cur: u32,
-    depth: u32,
-    idx: u32,
-    lo: u64,
-    hi: u64,
-    case_hirs: [u32],
-    hir_blk_src: u32,
-) fails { bloodjs.JsError } {
-    let first_t: u32 = case_hirs[lo]
-    let all_same: bool = for k in (lo + 1u64)..hi { if case_hirs[k] != first_t { break false } } else { true }
-    if all_same || lo + 1u64 == hi {
-        let target_ir: u32 = c.blk_entry[first_t.to_u64()]
-        let pred_idx: u64 = 0u64
-        for pi in 0u64..hir.blks[first_t.to_u64()].preds.len() {
-            if hir.blks[first_t.to_u64()].preds[pi] == hir_blk_src { pred_idx = pi; break }
-        }
-        c.ir.blks[cur.to_u64()].t = .Jump
-        c.ir.blks[cur.to_u64()].s1 = target_ir
-        c.blk_edges[first_t.to_u64()].push((cur, pred_idx))
-        return
-    }
-    let mid: u64 = lo + (hi - lo) / 2u64
-    let mid_k: u32 = c.k_i(mid.to_i64())?
-    let lb: u32 = c.new_ir_blk(depth, false)
-    let rb: u32 = c.new_ir_blk(depth, false)
-    c.ir.blks[cur.to_u64()].t = .BrI; c.ir.blks[cur.to_u64()].cc = CC_LO
-    c.ir.blks[cur.to_u64()].a = idx; c.ir.blks[cur.to_u64()].b = mid_k
-    c.ir.blks[cur.to_u64()].s1 = lb; c.ir.blks[cur.to_u64()].s2 = rb
-    c.ir.blks[lb.to_u64()].preds.push(cur)
-    c.ir.blks[rb.to_u64()].preds.push(cur)
-    c.lower_switch(hir, lb, depth, idx, lo, mid, case_hirs, hir_blk_src)?
-    c.lower_switch(hir, rb, depth, idx, mid, hi, case_hirs, hir_blk_src)?
-}
-
-/// Extended HIR -> `Ir` lowering supporting `CheckCallee`, `LoadUpval`, and `LoadGlobal`
-/// natively (needed when `inline_hir_fast` inlines monomorphic callees loaded via globals/upvals/params).
-priv fn lower_hir_fast_extended(
-    hir: HirFunc,
-    vm: bloodjs.Vm,
-    lay: Lay,
-    opts: HirLowerOptions,
-) -> LoweredHir fails { bloodjs.JsError } {
-    if opts.verify_hir { hir.verify()? }
-    let ir: Ir = Ir.new()
-    ir.x64 = opts.x64
-    ir.has_jscvt = !opts.x64 && opts.has_jscvt
-    let st: u32 = ir.append(0u32, Ins { imm: 0i64, ..ins(.ParI, .I) })?
-
-    let (rpo, _) = hir.compute_rpo()
-    let nb: u64 = hir.blks.len()
-    let blk_entry: Vec<u32> = std.Vec.filled(nb, NONE)
-    let blk_edges: Vec<Vec<(u32, u64)>> = Vec.with_capacity(nb)
-    for _ in 0u64..nb { blk_edges.push([]) }
-
-    for hb in rpo {
-        if hb == 0u32 {
-            blk_entry[0] = 0u32
-        } else {
-            let ib: u32 = ir.new_blk()
-            ir.blks[ib.to_u64()].depth = hir.blks[hb.to_u64()].loop_depth.to_u32()
-            ir.blks[ib.to_u64()].cold = hir.blks[hb.to_u64()].cold
-            blk_entry[hb.to_u64()] = ib
-        }
-    }
-
-    let lowered_deopt: DeoptTable = DeoptTable.new()
-    for vo in hir.deopt.virtual_objs {
-        let f_start: u64 = vo.fields_start.to_u64()
-        let f_end: u64 = f_start + vo.fields_len.to_u64()
-        let fields: Vec<DeoptLoc> = Vec.with_capacity(vo.fields_len.to_u64())
-        for k in f_start..f_end { fields.push(hir.deopt.vo_fields[k]) }
-        let _ = lowered_deopt.add_virtual_obj(vo.kind, vo.shape_id, vo.proto_oid, fields.view_of())
-    }
-
-    let c: FastExtLower = FastExtLower {
-        lay, opts, ir: move ir, deopt: move lowered_deopt, st,
-        regs_ptr: NONE, objs_ptr: NONE, arrays_ptr: NONE, closures_ptr: NONE, cells_ptr: NONE, globals_ptr: NONE,
-        const_i_keys: [], const_i_vals: [], const_f_keys: [], const_f_vals: [],
-        val_map: std.Vec.filled(hir.nodes.len(), NONE),
-        blk_entry: move blk_entry, blk_edges: move blk_edges,
-        deopt_tramp: NONE, deopt_tramp_preds: [], deopt_tramp_ids: [],
-        guard_count: 0u32, stub_count: 0u32,
-    }
-
-    for hb in rpo {
-        let entry_ib: u32 = c.blk_entry[hb.to_u64()]
-        for pid in hir.blks[hb.to_u64()].phis {
-            let ty: Ty = match hir.nodes[pid.to_u64()].rep { .None => .No, .Float64 => .F, _ => .I }
-            c.val_map[pid.to_u64()] = c.ir.phi(entry_ib, ty, [])?
-        }
-    }
-
-    for hb in rpo {
-        let cur: u32 = c.blk_entry[hb.to_u64()]
-        let depth: u32 = hir.blks[hb.to_u64()].loop_depth.to_u32()
-        let dead_after_deopt: bool = false
-        let ins_list: Vec<u32> = hir.blks[hb.to_u64()].ins.clone()
-        for nid in ins_list {
-            if dead_after_deopt { break }
-            let n: HirNode = hir.nodes[nid.to_u64()]
-            match n.op {
-                .Nop => {},
-                .ConstInt | .ConstTagged => c.val_map[nid.to_u64()] = c.k_i(n.imm)?,
-                .ConstFloat => c.val_map[nid.to_u64()] = c.k_f_bits(n.imm)?,
-                .Param => {
-                    let rptr: u32 = c.ensure_regs_ptr()?
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: rptr, cc: MK_I64, imm: n.imm * 8i64, alias_set: MEM_VALUE, ..ins(.Load, .I) })?
-                },
-                .This => c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: c.st, cc: MK_I64, imm: ST_THIS_OFF, alias_set: MEM_HEADER, ..ins(.Load, .I) })?,
-                .Closure => c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: c.st, cc: MK_I64, imm: ST_CUR_CID, alias_set: MEM_HEADER, ..ins(.Load, .I) })?,
-                .CheckSmi => {
-                    let a: u32 = c.val_map[n.a.to_u64()]
-                    let stub: u32 = c.make_stub(hir, n.deopt_id, DEOPT_REASON_NOT_SMI)?
-                    cur = c.maybe_fail(cur, depth, stub)?
-                    let hi: u32 = c.ir.append(cur, Ins { a, b: c.k_i(32i64)?, ..ins(.Lsr, .I) })?
-                    cur = c.guard_cc(cur, depth, CC_EQ, hi, c.k_i(0xFFFA_0000i64)?, stub)
-                    c.val_map[nid.to_u64()] = a
-                },
-                .CheckNumber => {
-                    let a: u32 = c.val_map[n.a.to_u64()]
-                    let stub: u32 = c.make_stub(hir, n.deopt_id, DEOPT_REASON_NOT_NUMBER)?
-                    cur = c.maybe_fail(cur, depth, stub)?
-                    let tb: u32 = c.k_i(bloodjs.TAG_BASE.to_i64())?
-                    let smi_chk: u32 = c.new_ir_blk(depth, false)
-                    let ok_blk: u32 = c.new_ir_blk(depth, false)
-                    c.ir.blks[cur.to_u64()].t = .BrI; c.ir.blks[cur.to_u64()].cc = CC_LO
-                    c.ir.blks[cur.to_u64()].a = a; c.ir.blks[cur.to_u64()].b = tb
-                    c.ir.blks[cur.to_u64()].s1 = ok_blk; c.ir.blks[cur.to_u64()].s2 = smi_chk
-                    c.ir.blks[ok_blk.to_u64()].preds.push(cur)
-                    c.ir.blks[smi_chk.to_u64()].preds.push(cur)
-                    let hi: u32 = c.ir.append(smi_chk, Ins { a, b: c.k_i(32i64)?, ..ins(.Lsr, .I) })?
-                    c.ir.blks[smi_chk.to_u64()].t = .BrI; c.ir.blks[smi_chk.to_u64()].cc = CC_EQ
-                    c.ir.blks[smi_chk.to_u64()].a = hi; c.ir.blks[smi_chk.to_u64()].b = c.k_i(0xFFFA_0000i64)?
-                    c.ir.blks[smi_chk.to_u64()].s1 = ok_blk; c.ir.blks[smi_chk.to_u64()].s2 = stub
-                    c.ir.blks[ok_blk.to_u64()].preds.push(smi_chk)
-                    c.ir.blks[stub.to_u64()].preds.push(smi_chk)
-                    cur = ok_blk
-                    c.val_map[nid.to_u64()] = a
-                },
-                .CheckNotHole => {
-                    let a: u32 = c.val_map[n.a.to_u64()]
-                    let stub: u32 = c.make_stub(hir, n.deopt_id, DEOPT_REASON_HOLE)?
-                    cur = c.maybe_fail(cur, depth, stub)?
-                    cur = c.guard_cc(cur, depth, CC_NE, a, c.k_i(bloodjs.VAL_TDZ.to_i64())?, stub)
-                    c.val_map[nid.to_u64()] = a
-                },
-                .CheckBounds => {
-                    let idx: u32 = c.val_map[n.a.to_u64()]
-                    let len_v: u32 = c.val_map[n.b.to_u64()]
-                    let stub: u32 = c.make_stub(hir, n.deopt_id, DEOPT_REASON_BOUNDS)?
-                    cur = c.maybe_fail(cur, depth, stub)?
-                    cur = c.guard_cc(cur, depth, CC_LO, idx, len_v, stub)
-                    c.val_map[nid.to_u64()] = idx
-                },
-                .CheckShapeSet => {
-                    let obj: u32 = c.val_map[n.a.to_u64()]
-                    let stub: u32 = c.make_stub(hir, n.deopt_id, DEOPT_REASON_SHAPE)?
-                    cur = c.maybe_fail(cur, depth, stub)?
-                    let hi: u32 = c.ir.append(cur, Ins { a: obj, b: c.k_i(32i64)?, ..ins(.Lsr, .I) })?
-                    cur = c.guard_cc(cur, depth, CC_EQ, hi, c.k_i(0xFFFC_0000i64)?, stub)
-                    let oid: u32 = c.ir.append(cur, Ins { a: obj, ..ins(.Uxtw, .I) })?
-                    let optr: u32 = c.emit_obj_ptr(cur, oid)?
-                    let sh: u32 = c.ir.append(cur, Ins { a: optr, cc: MK_U32, imm: c.lay.o_shape, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
-                    let ok_blk: u32 = c.new_ir_blk(depth, false)
-                    let chk_cur: u32 = cur
-                    let count: u64 = n.extra_len.to_u64()
-                    for k in 0u64..count {
-                        let sid: u32 = hir.args[n.extra_start.to_u64() + k]
-                        let miss: u32 = if k + 1u64 < count { c.new_ir_blk(depth, false) } else { stub }
-                        c.ir.blks[chk_cur.to_u64()].t = .BrI; c.ir.blks[chk_cur.to_u64()].cc = CC_EQ
-                        c.ir.blks[chk_cur.to_u64()].a = sh; c.ir.blks[chk_cur.to_u64()].b = c.k_i(sid.to_i64())?
-                        c.ir.blks[chk_cur.to_u64()].s1 = ok_blk; c.ir.blks[chk_cur.to_u64()].s2 = miss
-                        c.ir.blks[ok_blk.to_u64()].preds.push(chk_cur)
-                        c.ir.blks[miss.to_u64()].preds.push(chk_cur)
-                        chk_cur = miss
-                    }
-                    cur = ok_blk
-                    c.val_map[nid.to_u64()] = obj
-                },
-                .CheckCallee => {
-                    let callee: u32 = c.val_map[n.a.to_u64()]
-                    let stub: u32 = c.make_stub(hir, n.deopt_id, DEOPT_REASON_CALLEE)?
-                    cur = c.maybe_fail(cur, depth, stub)?
-                    let hi: u32 = c.ir.append(cur, Ins { a: callee, b: c.k_i(32i64)?, ..ins(.Lsr, .I) })?
-                    cur = c.guard_cc(cur, depth, CC_EQ, hi, c.k_i((bloodjs.TAG_FN >> 32u64).to_i64())?, stub)
-                    let cid: u32 = c.ir.append(cur, Ins { a: callee, ..ins(.Uxtw, .I) })?
-                    let clo_n: u32 = c.ir.append(cur, Ins { a: c.st, cc: MK_I64, imm: (ST_CLOSURES_N * 8u64).to_i64(), alias_set: MEM_HEADER, ..ins(.Load, .I) })?
-                    cur = c.guard_cc(cur, depth, CC_LO, cid, clo_n, stub)
-                    let clo_base: u32 = c.ensure_closures_ptr()?
-                    cur = c.guard_cc(cur, depth, CC_NE, clo_base, c.k_i(0i64)?, stub)
-                    let off: u32 = c.ir.append(cur, Ins { a: cid, b: c.k_i(c.lay.clo_size.to_i64())?, ..ins(.Mul, .I) })?
-                    let cptr: u32 = c.ir.append(cur, Ins { a: clo_base, b: off, ..ins(.Add, .I) })?
-                    let got_pid: u32 = c.ir.append(cur, Ins { a: cptr, cc: MK_U32, imm: c.lay.c_proto, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
-                    cur = c.guard_cc(cur, depth, CC_EQ, got_pid, c.k_i(n.imm)?, stub)
-                    let got_ctx: u32 = c.ir.append(cur, Ins { a: cptr, cc: MK_U32, imm: c.lay.c_ctx, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
-                    cur = c.guard_cc(cur, depth, CC_EQ, got_ctx, c.k_i(bloodjs.NO_PID.to_i64())?, stub)
-                    c.val_map[nid.to_u64()] = callee
-                },
-                .LoadUpval => {
-                    let stub: u32 = c.make_stub(hir, n.deopt_id, DEOPT_REASON_UNSUPPORTED)?
-                    cur = c.maybe_fail(cur, depth, stub)?
-                    let cur_clo: u32 = if n.a != HIR_NONE {
-                        c.val_map[n.a.to_u64()]
-                    } else {
-                        c.ir.append(cur, Ins { a: c.st, cc: MK_I64, imm: ST_CUR_CID, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
-                    }
-                    let cid: u32 = c.ir.append(cur, Ins { a: cur_clo, ..ins(.Uxtw, .I) })?
-                    let clo_base: u32 = c.ensure_closures_ptr()?
-                    cur = c.guard_cc(cur, depth, CC_NE, clo_base, c.k_i(0i64)?, stub)
-                    let off: u32 = c.ir.append(cur, Ins { a: cid, b: c.k_i(c.lay.clo_size.to_i64())?, ..ins(.Mul, .I) })?
-                    let cptr: u32 = c.ir.append(cur, Ins { a: clo_base, b: off, ..ins(.Add, .I) })?
-                    let upv_ptr: u32 = c.ir.append(cur, Ins { a: cptr, cc: MK_I64, imm: c.lay.c_upvals, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
-                    cur = c.guard_cc(cur, depth, CC_NE, upv_ptr, c.k_i(0i64)?, stub)
-                    let cell_id: u32 = c.ir.append(cur, Ins { a: upv_ptr, cc: MK_U32, imm: n.imm * 4i64, alias_set: MEM_IMMUT, ..ins(.Load, .I) })?
-                    let cells_base: u32 = c.ensure_cells_ptr()?
-                    cur = c.guard_cc(cur, depth, CC_NE, cells_base, c.k_i(0i64)?, stub)
-                    let val: u32 = c.ir.append(cur, Ins { a: cells_base, c: cell_id, cc: MK_I64, imm: 0i64, alias_set: MEM_CELL, ..ins(.Load, .I) })?
-                    cur = c.guard_cc(cur, depth, CC_NE, val, c.k_i(bloodjs.VAL_TDZ.to_i64())?, stub)
-                    c.val_map[nid.to_u64()] = val
-                },
-                .LoadGlobal => {
-                    let sid: u32 = n.imm.to_u32()
-                    let fix_v: u64 = vm.jit_fixed_lexical(sid)
-                    if fix_v != bloodjs.VAL_TDZ {
-                        c.val_map[nid.to_u64()] = c.k_i(fix_v.to_i64())?
-                    } else {
-                        let gslot: u32 = find_global_read_slot_ro(vm, sid)
-                        if gslot != bloodjs.NO_PID {
-                            let stub: u32 = c.make_stub(hir, n.deopt_id, DEOPT_REASON_UNSUPPORTED)?
-                            cur = c.maybe_fail(cur, depth, stub)?
-                            let gbase: u32 = c.ensure_globals_ptr()?
-                            cur = c.guard_cc(cur, depth, CC_NE, gbase, c.k_i(0i64)?, stub)
-                            let goff: i64 = gslot.to_i64() * 8i64
-                            let val: u32 = if fits_i32(goff) {
-                                c.ir.append(cur, Ins { a: gbase, cc: MK_I64, imm: goff, alias_set: MEM_CELL, ..ins(.Load, .I) })?
-                            } else {
-                                let ptr: u32 = c.ir.append(cur, Ins { a: gbase, b: c.k_i(gslot.to_i64())?, imm: 3i64, ..ins(.AddSh, .I) })?
-                                c.ir.append(cur, Ins { a: ptr, cc: MK_I64, imm: 0i64, alias_set: MEM_CELL, ..ins(.Load, .I) })?
-                            }
-                            cur = c.guard_cc(cur, depth, CC_NE, val, c.k_i(bloodjs.VAL_TDZ.to_i64())?, stub)
-                            c.val_map[nid.to_u64()] = val
-                        } else {
-                            let stub: u32 = c.make_stub(hir, n.deopt_id)?
-                            c.ir.blks[cur.to_u64()].t = .Jump
-                            c.ir.blks[cur.to_u64()].s1 = stub
-                            c.ir.blks[stub.to_u64()].preds.push(cur)
-                            dead_after_deopt = true
-                        }
-                    }
-                },
-                .BoxInt32 => {
-                    let u: u32 = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.Uxtw, .I) })?
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: u, b: c.k_i(bloodjs.TAG_INT.to_i64())?, ..ins(.Or, .I) })?
-                },
-                .UnboxInt32 => c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.Sxtw, .I) })?,
-                .BoxUint32 => {
-                    let u: u32 = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.Uxtw, .I) })?
-                    let as_smi: u32 = c.ir.append(cur, Ins { a: u, b: c.k_i(bloodjs.TAG_INT.to_i64())?, ..ins(.Or, .I) })?
-                    let as_f: u32 = c.ir.append(cur, Ins { a: u, ..ins(.I2F, .F) })?
-                    let as_fb: u32 = c.ir.append(cur, Ins { a: as_f, ..ins(.Bitcast, .I) })?
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { cc: CC_LE, a: u, b: c.k_i(0x7FFF_FFFFi64)?, c: as_smi, d: as_fb, ..ins(.SelI, .I) })?
-                },
-                .BoxFloat64 => {
-                    let a: u32 = c.val_map[n.a.to_u64()]
-                    let raw: u32 = c.ir.append(cur, Ins { a, ..ins(.Bitcast, .I) })?
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { cc: CC_EQ, a, b: a, c: raw, d: c.k_i(bloodjs.CANON_NAN.to_i64())?, ..ins(.SelF, .I) })?
-                },
-                .UnboxFloat64 => {
-                    let a: u32 = c.val_map[n.a.to_u64()]
-                    let as_f: u32 = c.ir.append(cur, Ins { a, ..ins(.Bitcast, .F) })?
-                    let as_i: u32 = c.ir.append(cur, Ins { a, ..ins(.Sxtw, .I) })?
-                    let as_i2f: u32 = c.ir.append(cur, Ins { a: as_i, ..ins(.I2F, .F) })?
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { cc: CC_LO, a, b: c.k_i(bloodjs.TAG_BASE.to_i64())?, c: as_f, d: as_i2f, ..ins(.SelI, .F) })?
-                },
-                .Int32ToFloat64 => c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.I2F, .F) })?,
-                .TruncateFloat64ToInt32 => c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.ToI32, .I) })?,
-                .BoxBool => {
-                    let a: u32 = c.val_map[n.a.to_u64()]
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { cc: CC_NE, a, b: c.k_i(0i64)?, c: c.k_i(bloodjs.VAL_TRUE.to_i64())?, d: c.k_i(bloodjs.VAL_FALSE.to_i64())?, ..ins(.SelI, .I) })?
-                },
-                .ToBool => {
-                    let a: u32 = c.val_map[n.a.to_u64()]
-                    let f_blk: u32 = c.new_ir_blk(depth, false)
-                    let t_blk: u32 = c.new_ir_blk(depth, false)
-                    let m_blk: u32 = c.new_ir_blk(depth, false)
-                    c.ir.blks[cur.to_u64()].t = .BrI; c.ir.blks[cur.to_u64()].cc = CC_LO
-                    c.ir.blks[cur.to_u64()].a = a; c.ir.blks[cur.to_u64()].b = c.k_i(bloodjs.TAG_BASE.to_i64())?
-                    c.ir.blks[cur.to_u64()].s1 = f_blk; c.ir.blks[cur.to_u64()].s2 = t_blk
-                    c.ir.blks[f_blk.to_u64()].preds.push(cur); c.ir.blks[t_blk.to_u64()].preds.push(cur)
-
-                    let fv: u32 = c.ir.append(f_blk, Ins { a, ..ins(.Bitcast, .F) })?
-                    let not_nan: u32 = c.ir.append(f_blk, Ins { cc: CC_EQ, a: fv, b: fv, ..ins(.SetF, .I) })?
-                    let not_z: u32 = c.ir.append(f_blk, Ins { cc: CC_NE, a: fv, b: c.k_f_bits(0i64)?, ..ins(.SetF, .I) })?
-                    let f_res: u32 = c.ir.append(f_blk, Ins { a: not_nan, b: not_z, ..ins(.And, .I) })?
-                    c.ir.blks[f_blk.to_u64()].t = .Jump; c.ir.blks[f_blk.to_u64()].s1 = m_blk
-                    c.ir.blks[m_blk.to_u64()].preds.push(f_blk)
-
-                    let hi: u32 = c.ir.append(t_blk, Ins { a, b: c.k_i(32i64)?, ..ins(.Lsr, .I) })?
-                    let low32: u32 = c.ir.append(t_blk, Ins { a, ..ins(.Uxtw, .I) })?
-                    let int_nz: u32 = c.ir.append(t_blk, Ins { cc: CC_NE, a: low32, b: c.k_i(0i64)?, ..ins(.SetI, .I) })?
-                    let ge_t: u32 = c.ir.append(t_blk, Ins { cc: CC_HS, a, b: c.k_i(bloodjs.VAL_TRUE.to_i64())?, ..ins(.SetI, .I) })?
-                    let t_res: u32 = c.ir.append(t_blk, Ins { cc: CC_EQ, a: hi, b: c.k_i(0xFFFA_0000i64)?, c: int_nz, d: ge_t, ..ins(.SelI, .I) })?
-                    c.ir.blks[t_blk.to_u64()].t = .Jump; c.ir.blks[t_blk.to_u64()].s1 = m_blk
-                    c.ir.blks[m_blk.to_u64()].preds.push(t_blk)
-
-                    cur = m_blk
-                    c.val_map[nid.to_u64()] = c.ir.phi(m_blk, .I, [f_res, t_res])?
-                },
-                .AddI32Checked | .SubI32Checked | .MulI32Checked => {
-                    let a: u32 = c.val_map[n.a.to_u64()]
-                    let b: u32 = c.val_map[n.b.to_u64()]
-                    let stub: u32 = c.make_stub(hir, n.deopt_id, DEOPT_REASON_OVERFLOW)?
-                    cur = c.maybe_fail(cur, depth, stub)?
-                    let jop: JOp = if n.op == .AddI32Checked { .Add } else if n.op == .SubI32Checked { .Sub } else { .Mul }
-                    let wide: u32 = c.ir.append(cur, Ins { a, b, ..ins(jop, .I) })?
-                    let trunc: u32 = c.ir.append(cur, Ins { a: wide, ..ins(.Sxtw, .I) })?
-                    cur = c.guard_cc(cur, depth, CC_EQ, wide, trunc, stub)
-                    if n.op == .MulI32Checked {
-                        let nz_stub: u32 = c.make_stub(hir, n.deopt_id, DEOPT_REASON_NEG_ZERO)?
-                        let zero: u32 = c.k_i(0i64)?
-                        let chk_neg: u32 = c.new_ir_blk(depth, true)
-                        let done_blk: u32 = c.new_ir_blk(depth, false)
-                        c.ir.blks[cur.to_u64()].t = .BrI; c.ir.blks[cur.to_u64()].cc = CC_EQ
-                        c.ir.blks[cur.to_u64()].a = trunc; c.ir.blks[cur.to_u64()].b = zero
-                        c.ir.blks[cur.to_u64()].s1 = chk_neg; c.ir.blks[cur.to_u64()].s2 = done_blk
-                        c.ir.blks[chk_neg.to_u64()].preds.push(cur); c.ir.blks[done_blk.to_u64()].preds.push(cur)
-                        let any_neg: u32 = c.ir.append(chk_neg, Ins { a, b, ..ins(.Or, .I) })?
-                        c.ir.blks[chk_neg.to_u64()].t = .BrI; c.ir.blks[chk_neg.to_u64()].cc = CC_LT
-                        c.ir.blks[chk_neg.to_u64()].a = any_neg; c.ir.blks[chk_neg.to_u64()].b = zero
-                        c.ir.blks[chk_neg.to_u64()].s1 = nz_stub; c.ir.blks[chk_neg.to_u64()].s2 = done_blk
-                        c.ir.blks[nz_stub.to_u64()].preds.push(chk_neg); c.ir.blks[done_blk.to_u64()].preds.push(chk_neg)
-                        cur = done_blk
-                    }
-                    c.val_map[nid.to_u64()] = trunc
-                },
-                .NegI32Checked => {
-                    let a: u32 = c.val_map[n.a.to_u64()]
-                    let stub: u32 = c.make_stub(hir, n.deopt_id, DEOPT_REASON_NEG_ZERO)?
-                    cur = c.maybe_fail(cur, depth, stub)?
-                    cur = c.guard_cc(cur, depth, CC_NE, a, c.k_i(0i64)?, stub)
-                    cur = c.guard_cc(cur, depth, CC_NE, a, c.k_i(-2147483648i64)?, stub)
-                    let neg: u32 = c.ir.append(cur, Ins { a, ..ins(.Neg, .I) })?
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: neg, ..ins(.Sxtw, .I) })?
-                },
-                .AddF64 | .SubF64 | .MulF64 | .DivF64 => {
-                    let jop: JOp = match n.op { .AddF64 => .FAdd, .SubF64 => .FSub, .MulF64 => .FMul, _ => .FDiv }
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], b: c.val_map[n.b.to_u64()], ..ins(jop, .F) })?
-                },
-                .ModF64 => {
-                    let a: u32 = c.val_map[n.a.to_u64()]
-                    let b: u32 = c.val_map[n.b.to_u64()]
-                    let arg_idx: u32 = c.ir.args.len().to_u32()
-                    c.ir.args.push([a, b])
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a, b, c: arg_idx, imm: H_FMOD.to_i64(), ..ins(.Call, .F) })?
-                },
-                .NegF64 => c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.FNeg, .F) })?,
-                .BitAndI32 | .BitOrI32 | .BitXorI32 => {
-                    let jop: JOp = if n.op == .BitAndI32 { .And } else if n.op == .BitOrI32 { .Or } else { .Xor }
-                    let r: u32 = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], b: c.val_map[n.b.to_u64()], ..ins(jop, .I) })?
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: r, ..ins(.Sxtw, .I) })?
-                },
-                .BitNotI32 => {
-                    let r: u32 = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.Not, .I) })?
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: r, ..ins(.Sxtw, .I) })?
-                },
-                .ShlI32 | .ShrI32 => {
-                    let cnt: u32 = c.ir.append(cur, Ins { a: c.val_map[n.b.to_u64()], b: c.k_i(31i64)?, ..ins(.And, .I) })?
-                    let a32: u32 = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.Sxtw, .I) })?
-                    let r: u32 = c.ir.append(cur, Ins { a: a32, b: cnt, ..ins(if n.op == .ShlI32 { .Lsl } else { .Asr }, .I) })?
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: r, ..ins(.Sxtw, .I) })?
-                },
-                .UshrI32 => {
-                    let cnt: u32 = c.ir.append(cur, Ins { a: c.val_map[n.b.to_u64()], b: c.k_i(31i64)?, ..ins(.And, .I) })?
-                    let u32_a: u32 = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.Uxtw, .I) })?
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: u32_a, b: cnt, ..ins(.Lsr, .I) })?
-                },
-                .CmpI32 => {
-                    let cc: u32 = match hir_cmp_from_u32(n.aux) { .Eq => CC_EQ, .Ne => CC_NE, .Lt => CC_LT, .Le => CC_LE, .Gt => CC_GT, .Ge => CC_GE }
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { cc, a: c.val_map[n.a.to_u64()], b: c.val_map[n.b.to_u64()], ..ins(.SetI, .I) })?
-                },
-                .CmpF64 => {
-                    let cc: u32 = match hir_cmp_from_u32(n.aux) { .Eq => CC_EQ, .Ne => CC_NE, .Lt => CC_MI, .Le => CC_LS, .Gt => CC_GT, .Ge => CC_GE }
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { cc, a: c.val_map[n.a.to_u64()], b: c.val_map[n.b.to_u64()], ..ins(.SetF, .I) })?
-                },
-                .StrictEq => {
-                    let a: u32 = c.val_map[n.a.to_u64()]
-                    let b: u32 = c.val_map[n.b.to_u64()]
-                    let tb: u32 = c.k_i(bloodjs.TAG_BASE.to_i64())?
-                    let s32: u32 = c.k_i(32i64)?
-                    let tag_i: u32 = c.k_i(0xFFFA_0000i64)?
-                    let a_num: u32 = c.ir.append(cur, Ins {
-                        a: c.ir.append(cur, Ins { cc: CC_LO, a, b: tb, ..ins(.SetI, .I) })?,
-                        b: c.ir.append(cur, Ins { cc: CC_EQ, a: c.ir.append(cur, Ins { a, b: s32, ..ins(.Lsr, .I) })?, b: tag_i, ..ins(.SetI, .I) })?,
-                        ..ins(.Or, .I)
-                    })?
-                    let b_num: u32 = c.ir.append(cur, Ins {
-                        a: c.ir.append(cur, Ins { cc: CC_LO, a: b, b: tb, ..ins(.SetI, .I) })?,
-                        b: c.ir.append(cur, Ins { cc: CC_EQ, a: c.ir.append(cur, Ins { a: b, b: s32, ..ins(.Lsr, .I) })?, b: tag_i, ..ins(.SetI, .I) })?,
-                        ..ins(.Or, .I)
-                    })?
-                    let both_num: u32 = c.ir.append(cur, Ins { a: a_num, b: b_num, ..ins(.And, .I) })?
-                    let num_blk: u32 = c.new_ir_blk(depth, false)
-                    let raw_blk: u32 = c.new_ir_blk(depth, false)
-                    let m_blk: u32 = c.new_ir_blk(depth, false)
-                    c.ir.blks[cur.to_u64()].t = .BrI; c.ir.blks[cur.to_u64()].cc = CC_NE
-                    c.ir.blks[cur.to_u64()].a = both_num; c.ir.blks[cur.to_u64()].b = c.k_i(0i64)?
-                    c.ir.blks[cur.to_u64()].s1 = num_blk; c.ir.blks[cur.to_u64()].s2 = raw_blk
-                    c.ir.blks[num_blk.to_u64()].preds.push(cur); c.ir.blks[raw_blk.to_u64()].preds.push(cur)
-
-                    let fa: u32 = c.ir.append(num_blk, Ins { cc: CC_LO, a, b: tb, c: c.ir.append(num_blk, Ins { a, ..ins(.Bitcast, .F) })?, d: c.ir.append(num_blk, Ins { a: c.ir.append(num_blk, Ins { a, ..ins(.Sxtw, .I) })?, ..ins(.I2F, .F) })?, ..ins(.SelI, .F) })?
-                    let fb: u32 = c.ir.append(num_blk, Ins { cc: CC_LO, a: b, b: tb, c: c.ir.append(num_blk, Ins { a: b, ..ins(.Bitcast, .F) })?, d: c.ir.append(num_blk, Ins { a: c.ir.append(num_blk, Ins { a: b, ..ins(.Sxtw, .I) })?, ..ins(.I2F, .F) })?, ..ins(.SelI, .F) })?
-                    let eq_num: u32 = c.ir.append(num_blk, Ins { cc: CC_EQ, a: fa, b: fb, ..ins(.SetF, .I) })?
-                    c.ir.blks[num_blk.to_u64()].t = .Jump; c.ir.blks[num_blk.to_u64()].s1 = m_blk
-                    c.ir.blks[m_blk.to_u64()].preds.push(num_blk)
-
-                    let eq_raw: u32 = c.ir.append(raw_blk, Ins { cc: CC_EQ, a, b, ..ins(.SetI, .I) })?
-                    c.ir.blks[raw_blk.to_u64()].t = .Jump; c.ir.blks[raw_blk.to_u64()].s1 = m_blk
-                    c.ir.blks[m_blk.to_u64()].preds.push(raw_blk)
-
-                    cur = m_blk
-                    c.val_map[nid.to_u64()] = c.ir.phi(m_blk, .I, [eq_num, eq_raw])?
-                },
-                .LogicalNot => c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { cc: CC_EQ, a: c.val_map[n.a.to_u64()], b: c.k_i(0i64)?, ..ins(.SetI, .I) })?,
-                .LoadField => {
-                    if n.imm >= 0i64 && n.imm < 6i64 {
-                        let oid: u32 = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.Uxtw, .I) })?
-                        let optr: u32 = c.emit_obj_ptr(cur, oid)?
-                        let alias: u16 = 16u16 << (n.imm % 4i64).to_u16()
-                        c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: optr, cc: MK_I64, imm: n.imm * 8i64, alias_set: alias, ..ins(.Load, .I) })?
-                    } else {
-                        let stub: u32 = c.make_stub(hir, n.deopt_id, DEOPT_REASON_SHAPE)?
-                        c.ir.blks[cur.to_u64()].t = .Jump; c.ir.blks[cur.to_u64()].s1 = stub
-                        c.ir.blks[stub.to_u64()].preds.push(cur)
-                        dead_after_deopt = true
-                    }
-                },
-                .StoreField => {
-                    if n.imm >= 0i64 && n.imm < 6i64 {
-                        let oid: u32 = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.Uxtw, .I) })?
-                        let optr: u32 = c.emit_obj_ptr(cur, oid)?
-                        let alias: u16 = 16u16 << (n.imm % 4i64).to_u16()
-                        let _ = c.ir.append(cur, Ins { a: optr, b: c.val_map[n.b.to_u64()], cc: MK_I64, imm: n.imm * 8i64, alias_set: alias, ..ins(.Store, .No) })?
-                    } else {
-                        let stub: u32 = c.make_stub(hir, n.deopt_id, DEOPT_REASON_SHAPE)?
-                        c.ir.blks[cur.to_u64()].t = .Jump; c.ir.blks[cur.to_u64()].s1 = stub
-                        c.ir.blks[stub.to_u64()].preds.push(cur)
-                        dead_after_deopt = true
-                    }
-                },
-                .LoadArrayLen => {
-                    let arr: u32 = c.val_map[n.a.to_u64()]
-                    let stub: u32 = c.make_stub(hir, n.deopt_id, DEOPT_REASON_BOUNDS)?
-                    cur = c.maybe_fail(cur, depth, stub)?
-                    let hi: u32 = c.ir.append(cur, Ins { a: arr, b: c.k_i(32i64)?, ..ins(.Lsr, .I) })?
-                    cur = c.guard_cc(cur, depth, CC_EQ, hi, c.k_i(0xFFFD_0000i64)?, stub)
-                    let aid: u32 = c.ir.append(cur, Ins { a: arr, ..ins(.Uxtw, .I) })?
-                    let aptr: u32 = c.emit_arr_ptr(cur, aid)?
-                    let raw_len: u32 = c.ir.append(cur, Ins { a: aptr, cc: MK_I64, imm: c.lay.a_len, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
-                    cur = c.guard_cc(cur, depth, CC_LS, raw_len, c.k_i(0x7FFF_FFFFi64)?, stub)
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: raw_len, ..ins(.Sxtw, .I) })?
-                },
-                .LoadElem => {
-                    let aid: u32 = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.Uxtw, .I) })?
-                    let aptr: u32 = c.emit_arr_ptr(cur, aid)?
-                    let elems: u32 = c.ir.append(cur, Ins { a: aptr, cc: MK_I64, imm: c.lay.a_elems, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
-                    let uidx: u32 = c.ir.append(cur, Ins { a: c.val_map[n.b.to_u64()], ..ins(.Uxtw, .I) })?
-                    c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: elems, c: uidx, cc: MK_I64, imm: 0i64, alias_set: MEM_VALUE, ..ins(.Load, .I) })?
-                },
-                .StoreElem => {
-                    let aid: u32 = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.Uxtw, .I) })?
-                    let aptr: u32 = c.emit_arr_ptr(cur, aid)?
-                    let elems: u32 = c.ir.append(cur, Ins { a: aptr, cc: MK_I64, imm: c.lay.a_elems, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
-                    let uidx: u32 = c.ir.append(cur, Ins { a: c.val_map[n.b.to_u64()], ..ins(.Uxtw, .I) })?
-                    let _ = c.ir.append(cur, Ins { a: elems, b: c.val_map[n.c.to_u64()], c: uidx, cc: MK_I64, imm: 0i64, alias_set: MEM_VALUE, ..ins(.Store, .No) })?
-                },
-                .StepCheck => {
-                    let stub: u32 = c.make_stub(hir, n.deopt_id, DEOPT_REASON_STEP_BUDGET)?
-                    cur = c.maybe_fail(cur, depth, stub)?
-                    let budget: u32 = c.ir.append(cur, Ins { a: c.st, cc: MK_I64, imm: ST_BUDGET, alias_set: MEM_STATE, ..ins(.Load, .I) })?
-                    let chk_blk: u32 = c.new_ir_blk(depth, false)
-                    let ok_blk: u32 = c.new_ir_blk(depth, false)
-                    c.ir.blks[cur.to_u64()].t = .BrI; c.ir.blks[cur.to_u64()].cc = CC_EQ
-                    c.ir.blks[cur.to_u64()].a = budget; c.ir.blks[cur.to_u64()].b = c.k_i(0i64)?
-                    c.ir.blks[cur.to_u64()].s1 = ok_blk; c.ir.blks[cur.to_u64()].s2 = chk_blk
-                    c.ir.blks[ok_blk.to_u64()].preds.push(cur); c.ir.blks[chk_blk.to_u64()].preds.push(cur)
-
-                    let steps: u32 = c.ir.append(chk_blk, Ins { a: c.st, cc: MK_I64, imm: ST_STEPS, alias_set: MEM_STATE, ..ins(.Load, .I) })?
-                    let next_s: u32 = c.ir.append(chk_blk, Ins { a: steps, b: c.k_i(if n.imm > 0i64 { n.imm } else { 1i64 })?, ..ins(.Add, .I) })?
-                    let _ = c.ir.append(chk_blk, Ins { a: c.st, b: next_s, cc: MK_I64, imm: ST_STEPS, alias_set: MEM_STATE, ..ins(.Store, .No) })?
-                    c.ir.blks[chk_blk.to_u64()].t = .BrI; c.ir.blks[chk_blk.to_u64()].cc = CC_LS
-                    c.ir.blks[chk_blk.to_u64()].a = next_s; c.ir.blks[chk_blk.to_u64()].b = budget
-                    c.ir.blks[chk_blk.to_u64()].s1 = ok_blk; c.ir.blks[chk_blk.to_u64()].s2 = stub
-                    c.ir.blks[ok_blk.to_u64()].preds.push(chk_blk); c.ir.blks[stub.to_u64()].preds.push(chk_blk)
-                    cur = ok_blk
-                },
-                .VirtualObject => c.val_map[nid.to_u64()] = c.k_i(bloodjs.VAL_UNDEFINED.to_i64())?,
-                _ => {
-                    let stub: u32 = c.make_stub(hir, n.deopt_id)?
-                    c.ir.blks[cur.to_u64()].t = .Jump; c.ir.blks[cur.to_u64()].s1 = stub
-                    c.ir.blks[stub.to_u64()].preds.push(cur)
-                    dead_after_deopt = true
-                },
-            }
-        }
-        if dead_after_deopt { continue }
-        let tn: HirNode = hir.nodes[hir.blks[hb.to_u64()].term.to_u64()]
-        match tn.op {
-            .Jump => {
-                let s_hir: u32 = hir.blks[hb.to_u64()].succs[0]
-                let pred_idx: u64 = 0u64
-                for pi in 0u64..hir.blks[s_hir.to_u64()].preds.len() {
-                    if hir.blks[s_hir.to_u64()].preds[pi] == hb { pred_idx = pi; break }
-                }
-                c.ir.blks[cur.to_u64()].t = .Jump
-                c.ir.blks[cur.to_u64()].s1 = c.blk_entry[s_hir.to_u64()]
-                c.blk_edges[s_hir.to_u64()].push((cur, pred_idx))
-            },
-            .Branch => {
-                let t_hir: u32 = hir.blks[hb.to_u64()].succs[0]
-                let f_hir: u32 = hir.blks[hb.to_u64()].succs[1]
-                let t_pidx: u64 = 0u64
-                for pi in 0u64..hir.blks[t_hir.to_u64()].preds.len() {
-                    if hir.blks[t_hir.to_u64()].preds[pi] == hb { t_pidx = pi; break }
-                }
-                let f_pidx: u64 = 0u64
-                let f_skip: u64 = if t_hir == f_hir { 1u64 } else { 0u64 }
-                for pi in 0u64..hir.blks[f_hir.to_u64()].preds.len() {
-                    if hir.blks[f_hir.to_u64()].preds[pi] == hb {
-                        if f_skip == 0u64 { f_pidx = pi; break }
-                        f_skip -= 1u64
-                    }
-                }
-                c.ir.blks[cur.to_u64()].t = .BrI; c.ir.blks[cur.to_u64()].cc = CC_NE
-                c.ir.blks[cur.to_u64()].a = c.val_map[tn.a.to_u64()]; c.ir.blks[cur.to_u64()].b = c.k_i(0i64)?
-                c.ir.blks[cur.to_u64()].s1 = c.blk_entry[t_hir.to_u64()]
-                c.ir.blks[cur.to_u64()].s2 = c.blk_entry[f_hir.to_u64()]
-                c.blk_edges[t_hir.to_u64()].push((cur, t_pidx))
-                c.blk_edges[f_hir.to_u64()].push((cur, f_pidx))
-            },
-            .SwitchTable => {
-                let idx: u32 = c.ir.append(cur, Ins { a: c.val_map[tn.a.to_u64()], b: c.k_i(tn.imm)?, ..ins(.Sub, .I) })?
-                let def_hir: u32 = hir.blks[hb.to_u64()].succs[0]
-                let def_pidx: u64 = 0u64
-                for pi in 0u64..hir.blks[def_hir.to_u64()].preds.len() {
-                    if hir.blks[def_hir.to_u64()].preds[pi] == hb { def_pidx = pi; break }
-                }
-                let n_cases: u64 = tn.aux.to_u64()
-                if n_cases == 0u64 {
-                    c.ir.blks[cur.to_u64()].t = .Jump
-                    c.ir.blks[cur.to_u64()].s1 = c.blk_entry[def_hir.to_u64()]
-                    c.blk_edges[def_hir.to_u64()].push((cur, def_pidx))
-                } else {
-                    let disp: u32 = c.new_ir_blk(depth, false)
-                    c.ir.blks[cur.to_u64()].t = .BrI; c.ir.blks[cur.to_u64()].cc = CC_LO
-                    c.ir.blks[cur.to_u64()].a = idx; c.ir.blks[cur.to_u64()].b = c.k_i(tn.aux.to_i64())?
-                    c.ir.blks[cur.to_u64()].s1 = disp; c.ir.blks[cur.to_u64()].s2 = c.blk_entry[def_hir.to_u64()]
-                    c.ir.blks[disp.to_u64()].preds.push(cur)
-                    c.blk_edges[def_hir.to_u64()].push((cur, def_pidx))
-                    let case_hirs: Vec<u32> = Vec.with_capacity(n_cases)
-                    for k in 0u64..n_cases { case_hirs.push(hir.blks[hb.to_u64()].succs[1u64 + k]) }
-                    c.lower_switch(hir, disp, depth, idx, 0u64, n_cases, case_hirs.view_of(), hb)?
-                }
-            },
-            .Return => {
-                let rv: u32 = if tn.a != HIR_NONE { c.val_map[tn.a.to_u64()] } else { c.k_i(bloodjs.VAL_UNDEFINED.to_i64())? }
-                let _ = c.ir.append(cur, Ins { a: c.st, b: c.k_i(0i64)?, cc: MK_I64, imm: ST_EXIT, alias_set: MEM_STATE, ..ins(.Store, .No) })?
-                let _ = c.ir.append(cur, Ins { a: c.st, b: rv, cc: MK_I64, imm: ST_RET, alias_set: MEM_STATE, ..ins(.Store, .No) })?
-                c.ir.blks[cur.to_u64()].t = .Ret
-            },
-            .Deopt => {
-                let stub: u32 = c.make_stub(hir, tn.deopt_id, tn.imm.to_u8())?
-                c.ir.blks[cur.to_u64()].t = .Jump; c.ir.blks[cur.to_u64()].s1 = stub
-                c.ir.blks[stub.to_u64()].preds.push(cur)
-            },
-            _ => fail bloodjs.js_compile_err("HIR fast lower: unexpected terminator"),
-        }
-    }
-
-    for hb in rpo {
-        if hb == 0u32 { continue }
-        let entry_ib: u32 = c.blk_entry[hb.to_u64()]
-        let edges: view Vec<(u32, u64)> = c.blk_edges[hb.to_u64()]
-        if edges.is_empty() {
-            c.ir.blks[entry_ib.to_u64()].phis.clear()
-            c.ir.blks[entry_ib.to_u64()].ins.clear()
-            c.ir.blks[entry_ib.to_u64()].t = .Halt
-            continue
-        }
-        for e in edges { c.ir.blks[entry_ib.to_u64()].preds.push(e.0) }
-        for pid in hir.blks[hb.to_u64()].phis {
-            let pn: HirNode = hir.nodes[pid.to_u64()]
-            let args_slot: u64 = c.ir.ins[c.val_map[pid.to_u64()].to_u64()].c.to_u64()
-            let vals: Vec<u32> = Vec.with_capacity(edges.len())
-            for e in edges {
-                let hir_in: u32 = hir.args[pn.extra_start.to_u64() + e.1]
-                let iv: u32 = c.val_map[hir_in.to_u64()]
-                if iv == NONE { fail bloodjs.js_compile_err("HIR fast lower: unmapped phi operand") }
-                vals.push(iv)
-            }
-            c.ir.args[args_slot] = move vals
-        }
-    }
-
-    if c.deopt_tramp != NONE {
-        let tr: u32 = c.deopt_tramp
-        c.ir.blks[tr.to_u64()].preds = std.mem.take(mut c.deopt_tramp_preds)
-        let id_phi: u32 = if c.deopt_tramp_ids.len() == 1u64 {
-            c.deopt_tramp_ids[0]
-        } else {
-            c.ir.phi(tr, .I, std.mem.take(mut c.deopt_tramp_ids))?
-        }
-        let _ = c.ir.append(tr, Ins { a: c.st, b: id_phi, cc: MK_I64, imm: ST_EXIT, alias_set: MEM_STATE, ..ins(.Store, .No) })?
-        c.ir.blks[tr.to_u64()].t = .Ret
-    }
-
-    if opts.verify_hir { c.deopt.verify()? }
-    LoweredHir { ir: move c.ir, deopt: move c.deopt, guard_count: c.guard_count, stub_count: c.stub_count }
-}
-
-// ---------------------------------------------------------------------------
 // Main Tier-1.5 Maglev Entry Point: `compile_hir_fast`
 // ---------------------------------------------------------------------------
 
 /// Compile `vm.protos[pid]` through the fast Tier-1.5 Maglev pipeline with zero restarts:
-///   `build_hir` / `build_hir_osr` -> optional `inline_hir_fast` -> optional `optimize_hir_fast`
-///   -> `lower_hir_to_ir` (or extended lowerer for inlined callee/upval/global ops)
-///   -> `allocate_fast` -> `emit_code` (ARM64) or `emit_x64` (x86-64) -> optional `JitCode.publish`.
+///   `build_hir_extended` / `build_hir_osr` -> optional `inline_hir_fast` -> optional `optimize_hir_fast`
+///   -> `lower_hir_with_env` -> `allocate_fast` -> `emit_code` (ARM64) or `emit_x64` (x86-64)
+///   -> optional `JitCode.publish`.
 pub fn compile_hir_fast(
     vm: bloodjs.Vm,
     pid: u64,
@@ -1748,10 +1681,11 @@ pub fn compile_hir_fast(
         detect_switches: true,
         verify_after_build: cfg.verify_hir,
     }
+    let vctx: HirVmBuildCtx = HirVmBuildCtx.from_vm(vm)
     let hir: HirFunc = if cfg.osr_pc > 0u64 {
-        build_hir_osr(vm.protos[pid], pid.to_u32(), fb, cfg.osr_pc, bopts)?
+        build_hir_osr(vm.protos[pid], pid.to_u32(), fb, cfg.osr_pc, bopts, vctx)?
     } else {
-        build_hir(vm.protos[pid], pid.to_u32(), fb, bopts)?
+        build_hir_extended(vm.protos[pid], pid.to_u32(), fb, vctx, bopts)?
     }
     let t1: u64 = std.perf.now_ns()
     stats.hir_build_ns = t1 - t0
@@ -1780,7 +1714,7 @@ pub fn compile_hir_fast(
         hir.verify()?
     }
 
-    // 4. Lower HIR -> `jit/ir.blood` (`Ir`) + lowered `DeoptTable`.
+    // 4. Lower HIR -> `jit/ir.blood` (`Ir`) + lowered `DeoptTable` via unified `lower_hir_with_env`.
     let tl0: u64 = std.perf.now_ns()
     let lopts: HirLowerOptions = HirLowerOptions {
         x64: target_x64,
@@ -1788,11 +1722,8 @@ pub fn compile_hir_fast(
         enable_fail_guard: cfg.fail_at > 0u32,
         verify_hir: cfg.verify_hir,
     }
-    let lowered: LoweredHir = if hir_needs_extended_lower(hir) {
-        lower_hir_fast_extended(hir, vm, lay, lopts)?
-    } else {
-        lower_hir_to_ir(hir, lay, lopts)?
-    }
+    let lenv: HirLowerEnv = HirLowerEnv.from_vm(vm, hir)
+    let lowered: LoweredHir = lower_hir_with_env(hir, lay, lenv, lopts)?
     stats.hir_lower_ns = std.perf.now_ns() - tl0
     stats.guard_count = lowered.guard_count
     stats.deopt_sites = lowered.deopt.sites.len().to_u32()
@@ -1843,6 +1774,7 @@ pub fn compile_hir_fast(
         proto_id: pid.to_u32(),
         osr_pc: cfg.osr_pc,
         x64: target_x64,
+        has_asks: lowered.has_asks,
         code: code_opt,
         words: move words,
         bytes: move bytes,
@@ -1862,10 +1794,38 @@ pub struct FastRunResult {
     pub reconstructed: Option<ReconstructedDeopt>
 }
 
+/// Populate `state` card-bitmap pointers, spill-table pointers, and `ST_OBJS_N` for GC-safe HIR execution.
+pub fn hir_sync_vm_state_ptrs(mut vm: bloodjs.Vm, mut state: Vec<u64>) needs { JitMem } {
+    vm.sync_card_bitmaps()
+    state[ST_OBJS_N] = vm.objects.len()
+    state[ST_OBJ_CARDS] = if vm.obj_card_dirty.is_empty() {
+        0u64
+    } else {
+        JitMem.addr_of(mut vm.obj_card_dirty.items.slice_mut(0u64, 1u64))
+    }
+    state[ST_OBJ_CARDS_W] = vm.obj_card_dirty.len()
+    state[ST_ARR_CARDS] = if vm.arr_card_dirty.is_empty() {
+        0u64
+    } else {
+        JitMem.addr_of(mut vm.arr_card_dirty.items.slice_mut(0u64, 1u64))
+    }
+    state[ST_ARR_CARDS_W] = vm.arr_card_dirty.len()
+    state[ST_CELL_CARDS] = if vm.cell_card_dirty.is_empty() {
+        0u64
+    } else {
+        JitMem.addr_of(mut vm.cell_card_dirty.items.slice_mut(0u64, 1u64))
+    }
+    state[ST_CELL_CARDS_W] = vm.cell_card_dirty.len()
+    state[ST_CARDS_DIRTY] = 0u64
+    state[ST_SPILLS.to_u64() / 8u64] = spills_at(mut vm.spills, 0u64)
+    state[ST_SPILL_VALUES.to_u64() / 8u64] = spill_values_at(mut vm.spill_values)
+}
+
 priv fn execute_fast_code_with_regs(
     mut vm: bloodjs.Vm,
     jc: JitCode,
     deopt_tab: DeoptTable,
+    has_asks: bool,
     fn_val: u64,
     this_val: u64,
     mut regs: Vec<u64>,
@@ -1891,11 +1851,25 @@ priv fn execute_fast_code_with_regs(
     } else {
         JitMem.addr_const_u64(vm.globals.values_view())
     }
+    hir_sync_vm_state_ptrs(mut vm, mut state)
     state[(ST_STEPS / 8i64).to_u64()] = 0u64
     state[(ST_BUDGET / 8i64).to_u64()] = step_budget
     state[(ST_FAIL / 8i64).to_u64()] = fail_at
 
-    JitMem.run_words(jc.addr, mut state)
+    if has_asks {
+        let more: u64 = JitMem.go(jc.addr, mut state, PEA_ASK_AREA, 0u64)
+        while more != 0u64 {
+            let _ = handle_pea_ask(mut vm, mut state)
+            more = JitMem.more(mut state, PEA_ASK_AREA)
+        }
+        JitMem.ask_free(JitMem.addr_of(mut state) + PEA_ASK_AREA * 8u64)
+    } else {
+        JitMem.run_words(jc.addr, mut state)
+    }
+    if state[ST_CARDS_DIRTY] != 0u64 {
+        state[ST_CARDS_DIRTY] = 0u64
+        vm.jit_note_cards_dirty()
+    }
     let _ = std.u64.black_box(regs[0])
     let exit_code: u64 = state[0]
     if exit_code == 0u64 {
@@ -1935,7 +1909,7 @@ pub fn run_hir_fast_unit(
     let max_regs: u64 = std.num.max(vm.protos[pid].max_regs.to_u64(), args.len())
     let regs: Vec<u64> = std.Vec.filled(std.num.max(max_regs, 1u64), bloodjs.VAL_UNDEFINED)
     for i in 0u64..args.len() { regs[i] = args[i] }
-    execute_fast_code_with_regs(mut vm, jc, unit.deopt, fn_val, this_val, mut regs, fail_at, step_budget)?
+    execute_fast_code_with_regs(mut vm, jc, unit.deopt, unit.has_asks, fn_val, this_val, mut regs, fail_at, step_budget)?
 }
 
 /// Run an OSR-compiled Tier-1.5 `FastCompiledUnit` (`osr_pc > 0`) starting with live interpreter frame registers.
@@ -1951,7 +1925,7 @@ pub fn run_hir_fast_osr(
     let .Some(jc) = unit.code else {
         fail bloodjs.js_compile_err("HIR fast OSR run: unit has no published executable code")
     }
-    execute_fast_code_with_regs(mut vm, jc, unit.deopt, fn_val, this_val, mut frame_regs, fail_at, step_budget)?
+    execute_fast_code_with_regs(mut vm, jc, unit.deopt, unit.has_asks, fn_val, this_val, mut frame_regs, fail_at, step_budget)?
 }
 
 /// Reconstruct 1 or more nested frames (caller + inlined callees) from `rec` onto `vm`'s
@@ -2001,7 +1975,6 @@ pub fn resume_deopt_frames(
         let child_cid: u32 = if bloodjs.is_fn(rf.closure_val) {
             bloodjs.as_id(rf.closure_val)
         } else {
-            // Fallback lookup if closure wasn't materialized: find closure matching `proto_id`.
             let found_c: u32 = 0u32
             for ci in 0u64..vm.closures.len() {
                 if vm.closures[ci].alive && vm.closures[ci].proto_id == rf.proto_id {
