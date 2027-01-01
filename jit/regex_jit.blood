@@ -238,6 +238,58 @@ priv fn bitmap_single_range(lo: u64, hi: u64) -> Option<(u8, u8)> {
     if last - first + 1u64 == pop { .Some((first.to_u8(), last.to_u8())) } else { .None }
 }
 
+/// If every match of `nid` must consume a first character matching `(lo, hi)` [or non-ASCII if `allow_wide`]
+/// AND the filter is selective (does not accept every byte), return `.Some((lo, hi, allow_wide))`.
+/// Used by both x86-64 and ARM64 Mini-Irregexp compilers for peek-before-push on `.Alt` branches.
+priv fn jit_branch_lead_ascii(nodes: [bloodjs.ReJitNode], nid: u32, utf8: bool, depth: u32) -> Option<(u64, u64, bool)> {
+    if depth > 16u32 { return .None }
+    let res: Option<(u64, u64, bool)> = match nodes[nid.to_u64()] {
+        .Lit { bytes, mask } if !bytes.is_empty() => {
+            let b: u8 = bytes[0]
+            let lo: u64 = if b < 64u8 { 1u64 << b.to_u64() } else { 0u64 }
+            let hi: u64 = if b >= 64u8 && b < 128u8 { 1u64 << (b - 64u8).to_u64() } else { 0u64 }
+            if mask[0] != 0u8 {
+                let b2: u8 = b ^ 0x20u8
+                if b2 < 64u8 { lo = lo | (1u64 << b2.to_u64()) }
+                else if b2 < 128u8 { hi = hi | (1u64 << (b2 - 64u8).to_u64()) }
+            }
+            .Some((lo, hi, false))
+        },
+        .Utf8Lit { bytes } if !bytes.is_empty() => {
+            let b: u8 = bytes[0]
+            if b < 0x80u8 {
+                let lo: u64 = if b < 64u8 { 1u64 << b.to_u64() } else { 0u64 }
+                let hi: u64 = if b >= 64u8 { 1u64 << (b - 64u8).to_u64() } else { 0u64 }
+                .Some((lo, hi, false))
+            } else {
+                .Some((0u64, 0u64, true))
+            }
+        },
+        .Class { lo, hi, u_ranges } => .Some((lo, hi, utf8 && !u_ranges.is_empty())),
+        .Group { inner, .. } => jit_branch_lead_ascii(nodes, inner, utf8, depth + 1u32),
+        .Look { inner, neg: false } => jit_branch_lead_ascii(nodes, inner, utf8, depth + 1u32),
+        .Quant { inner, min, .. } if min >= 1u32 => jit_branch_lead_ascii(nodes, inner, utf8, depth + 1u32),
+        .Seq { items } if !items.is_empty() => jit_branch_lead_ascii(nodes, items[0], utf8, depth + 1u32),
+        .Alt { branches } if !branches.is_empty() && branches.len() <= 8u64 => {
+            let lo: u64 = 0u64
+            let hi: u64 = 0u64
+            let w: bool = false
+            for br in branches {
+                let .Some((blo, bhi, bw)) = jit_branch_lead_ascii(nodes, br, utf8, depth + 1u32) else { return .None }
+                lo = lo | blo
+                hi = hi | bhi
+                if bw { w = true }
+            }
+            .Some((lo, hi, w))
+        },
+        _ => .None,
+    }
+    let .Some((lo, hi, w)) = res else { return .None }
+    // Only return when selective (skip full wildcard sets that would just add overhead).
+    if lo == 0xFFFF_FFFF_FFFF_FFFFu64 && hi == 0xFFFF_FFFF_FFFF_FFFFu64 && (!utf8 || w) { return .None }
+    .Some((lo, hi, w))
+}
+
 /// If `(lo, hi)` consists solely of symmetric ASCII letter pairs (`'A'` iff `'a'`),
 /// return `.Some((0, lower_hi))` holding only the lowercase bits (`'a'..'z'`).
 /// Testing `(byte | 0x20)` against `lower_hi` is exact across all 256 byte values.
@@ -592,8 +644,8 @@ priv fn ReCompiler.emit_step_back_utf8_valid(mut c: ReCompiler, reg: u32) {
     c.a.jcc(X_E, back_loop)
 }
 
-/// Emit single-char atom quantifier (`*`, `+`, `?`, `{m,n}`, greedy or lazy).
-priv fn ReCompiler.emit_single_quant(mut c: ReCompiler, inner: u32, min: u32, max: u32, lazy: bool) {
+/// Emit single-char atom quantifier (`*`, `+`, `?`, `{m,n}`, greedy or lazy, or auto-possessified).
+priv fn ReCompiler.emit_single_quant(mut c: ReCompiler, inner: u32, min: u32, max: u32, lazy: bool, possessive: bool) {
     let utf8: bool = c.prog.utf8_safe
     // 1. Match `min` mandatory copies
     if min > 0u32 {
@@ -660,6 +712,7 @@ priv fn ReCompiler.emit_single_quant(mut c: ReCompiler, inner: u32, min: u32, ma
             c.a.jmp(scan_loop)
         }
         c.a.bind(scan_done)
+        if possessive { return }
 
         c.a.op(O_CMP64, RSI, rm_reg(R8))
         c.a.jcc(X_E, after_lbl)
@@ -1049,7 +1102,28 @@ priv fn ReCompiler.emit_node(mut c: ReCompiler, nid: u32) {
             for i in 0u64..nb {
                 let is_last: bool = i + 1u64 == nb
                 let next_lbl: u64 = if is_last { 0u64 } else { c.a.new_label() }
+                let next_nopop: u64 = if is_last { 0u64 } else { c.a.new_label() }
                 if !is_last {
+                    if jit_branch_lead_ascii(c.prog.nodes.view_of(), branches[i], utf8, 0u32) is .Some((plo, phi, pwide)) {
+                        c.a.op(O_CMP64, RSI, rm_reg(RE_R13))
+                        c.a.jcc(X_AE, next_nopop)
+                        c.a.op(O_MOVZX8, RAX, rm_mem(RSI, 0i64))
+                        if utf8 {
+                            if pwide {
+                                let try_br: u64 = c.a.new_label()
+                                c.a.re_cmp32_imm(RAX, 0x80i64)
+                                c.a.jcc(X_AE, try_br)
+                                c.emit_bitmap_test(plo, phi, next_nopop)
+                                c.a.bind(try_br)
+                            } else {
+                                c.a.re_cmp32_imm(RAX, 0x80i64)
+                                c.a.jcc(X_AE, next_nopop)
+                                c.emit_bitmap_test(plo, phi, next_nopop)
+                            }
+                        } else {
+                            c.emit_bitmap_test(plo, phi, next_nopop)
+                        }
+                    }
                     c.a.op(O_CMP64, RE_RBP, rm_reg(RE_RBX))
                     c.a.jcc(X_AE, c.bail_lbl)
                     c.a.op(O_PUT, RSI, rm_mem(RE_RBP, 0i64))
@@ -1063,6 +1137,7 @@ priv fn ReCompiler.emit_node(mut c: ReCompiler, nid: u32) {
                     c.a.bind(next_lbl)
                     c.a.re_sub_imm(RE_RBP, 8i64)
                     c.a.op(O_MOV, RSI, rm_mem(RE_RBP, 0i64))
+                    c.a.bind(next_nopop)
                 }
             }
             c.a.bind(done_lbl)
@@ -1079,9 +1154,9 @@ priv fn ReCompiler.emit_node(mut c: ReCompiler, nid: u32) {
             c.a.op(O_SUB64, RAX, rm_reg(RE_R12))
             c.a.op(O_PUT, RAX, rm_mem(RE_R14, g_off + 8i64))
         },
-        .Quant { inner, min, max, lazy, g_lo, g_hi } => {
+        .Quant { inner, min, max, lazy, g_lo, g_hi, possessive } => {
             if is_single_byte_node(c.prog.nodes.view_of(), inner) {
-                c.emit_single_quant(inner, min, max, lazy)
+                c.emit_single_quant(inner, min, max, lazy, possessive)
             } else {
                 c.emit_general_quant(inner, min, max, lazy, g_lo, g_hi)
             }
@@ -1674,6 +1749,17 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
         }
     } else { (0u64, 0u64, false) }
     let simd_bytes: Vec<u8> = if use_lead { bitmap_small_bytes(simd_lo, simd_hi) } else { [] }
+    let (simd2_lo, simd2_hi, simd2_fold): (u64, u64, bool) = if use_lead && !lead_wide && c.prog.has_lead2 && c.prog.lead2_off > 0u32 && c.prog.lead2_off <= 16u32 {
+        if bitmap_folded_letters(c.prog.lead2_lo, c.prog.lead2_hi) is .Some((flo, fhi)) {
+            (flo, fhi, true)
+        } else {
+            (c.prog.lead2_lo, c.prog.lead2_hi, false)
+        }
+    } else { (0u64, 0u64, false) }
+    let simd2_bytes: Vec<u8> = if use_lead && !lead_wide && c.prog.has_lead2 && c.prog.lead2_off > 0u32 && c.prog.lead2_off <= 16u32 {
+        bitmap_small_bytes(simd2_lo, simd2_hi)
+    } else { [] }
+    let use_simd2: bool = !simd_bytes.is_empty() && simd_bytes.len() <= 2u64 && !simd2_bytes.is_empty() && simd2_bytes.len() <= 2u64
     let simd_range: Option<(u8, u8)> = if use_lead && simd_bytes.is_empty() {
         if bitmap_single_range(simd_lo, simd_hi) is .Some((f, l)) {
             if f == 0u8 && l == 127u8 && !lead_wide { .None } else { .Some((f, l)) }
@@ -1682,11 +1768,18 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
     let simd_only_wide: bool = use_lead && lead_wide && c.prog.lead_lo == 0u64 && c.prog.lead_hi == 0u64
     let use_simd: bool = !simd_bytes.is_empty() || simd_range.is_some() || simd_only_wide
     let use_fold: bool = simd_fold && (!simd_bytes.is_empty() || simd_range.is_some())
+    let use_fold2: bool = use_simd2 && simd2_fold
 
     if !simd_bytes.is_empty() {
         for i in 0u64..simd_bytes.len() {
             let s: u64 = splat_byte_u64(simd_bytes[i])
             c.a.vex(V_MOVUPS, i.to_u32(), 0u32, c.a.lit(s, s))
+        }
+        if use_simd2 {
+            for i in 0u64..simd2_bytes.len() {
+                let s: u64 = splat_byte_u64(simd2_bytes[i])
+                c.a.vex(V_MOVUPS, (2u64 + i).to_u32(), 0u32, c.a.lit(s, s))
+            }
         }
     } else if simd_range is .Some((first, last)) {
         let s_lo: u64 = if first > 0u8 { splat_byte_u64(first - 1u8) } else { splat_byte_u64(0xFFu8) }
@@ -1698,7 +1791,7 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
             c.a.vex(V_MOVUPS, 1u32, 0u32, c.a.lit(s_hi, s_hi))
         }
     }
-    if use_fold {
+    if use_fold || use_fold2 {
         let s_20: u64 = splat_byte_u64(0x20u8)
         c.a.vex(V_MOVUPS, 10u32, 0u32, c.a.lit(s_20, s_20))
     }
@@ -1717,8 +1810,9 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
         if use_simd {
             let simd_loop: u64 = c.a.new_label()
             let simd_hit: u64 = c.a.new_label()
+            let span_need: i64 = if use_simd2 { 16i64 + c.prog.lead2_off.to_i64() } else { 16i64 }
             c.a.bind(simd_loop)
-            c.a.op(O_LEA, RAX, rm_mem(RDI, 16i64))
+            c.a.op(O_LEA, RAX, rm_mem(RDI, span_need))
             c.a.op(O_CMP64, RAX, rm_reg(RE_R13))
             c.a.jcc(X_A, scan_lbl)
             c.a.op(O_CMP64, RDI, rm_reg(R10))
@@ -1733,6 +1827,19 @@ pub fn compile_regex_x64(move prog: bloodjs.ReJitProg) -> Vec<u8> fails { bloodj
                 for i in 1u64..simd_bytes.len() {
                     c.a.vex(V_PCMPEQB, 6u32, cmp_reg, rm_reg(i.to_u32()))
                     c.a.vex(V_POR, 5u32, 5u32, rm_reg(6u32))
+                }
+                if use_simd2 {
+                    c.a.vex(V_MOVUPS, 12u32, 0u32, rm_mem(RDI, c.prog.lead2_off.to_i64()))
+                    let cmp2_reg: u32 = if use_fold2 {
+                        c.a.vex(V_POR, 14u32, 12u32, rm_reg(10u32))
+                        14u32
+                    } else { 12u32 }
+                    c.a.vex(V_PCMPEQB, 13u32, cmp2_reg, rm_reg(2u32))
+                    if simd2_bytes.len() > 1u64 {
+                        c.a.vex(V_PCMPEQB, 15u32, cmp2_reg, rm_reg(3u32))
+                        c.a.vex(V_POR, 13u32, 13u32, rm_reg(15u32))
+                    }
+                    c.a.vex(V_PAND, 5u32, 5u32, rm_reg(13u32))
                 }
             } else if simd_range is .Some((first, last)) {
                 let need_lo: bool = first > 0u8 || utf8
