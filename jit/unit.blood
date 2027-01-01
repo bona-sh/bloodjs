@@ -236,7 +236,7 @@ pub struct UnitPolicy {
     /// This bounds unit generation, not bytes or the separate loop backend.
     pub max_units: u64 = std.u64.MAX
     /// Enable always-first Tier-1 Baseline before Tier-2 optimizing compilation.
-    pub baseline_first: bool = false
+    pub baseline_first: bool = true
     /// Function-entry threshold for first Tier-1 Baseline compilation.
     pub baseline_entries: u32 = 8u32
     /// Taken-backedge threshold for first Tier-1 Baseline OSR compilation.
@@ -249,6 +249,12 @@ pub struct UnitPolicy {
     pub optimize_tiny_entries: u32 = 2048u32
     /// Under a step budget, use the exact-counting baseline or the interpreter.
     pub step_budget_baseline_only: bool = false
+    /// Optional fast HIR tier between the baseline and optimizing compilers.
+    pub hir_fast: bool = false
+    /// Compile from snapshots and use background code generation when threaded.
+    pub hir_bg: bool = false
+    pub hir_fast_entries: u32 = 48u32
+    pub hir_fast_backedges: u32 = 128u32
 }
 
 pub struct Driver {
@@ -442,6 +448,14 @@ pub struct Driver {
     pub bl_svc_adds: u64 = 0u64
     pub bl_svc_prop_gets: u64 = 0u64
     pub bl_svc_prop_sets: u64 = 0u64
+    pub hir_fast_units: Map<u64, InstalledHirUnit> = Map.new()
+    pub hir_fast_off: std.Set<u64> = std.Set.new()
+    pub hir_bg_queue: HirBgQueue = HirBgQueue { max_inflight: HIR_BG_DEFAULT_MAX_INFLIGHT, jobs: [], stats: HirBgStats {} }
+    pub hir_fast_compiles: u64 = 0u64
+    pub hir_fast_compile_ns: u64 = 0u64
+    pub hir_fast_enters: u64 = 0u64
+    pub hir_fast_deopts: u64 = 0u64
+    pub hir_fast_deopts_to_t1: u64 = 0u64
     pub run_ns: u64
     fiber_charged: u64 = 0u64
     fiber_limit: u64 = 0u64
@@ -548,6 +562,7 @@ pub fn Driver.release(mut d: Driver, mut vm: bloodjs.Vm) needs { JitMem } {
     let bkeys: Vec<u64> = []
     for k in d.baseline_units.keys_view() { bkeys.push(k) }
     for k in bkeys { if d.baseline_units.remove(k) is .Some(b) { b.release() } }
+    d.release_hir_fast()
     d.regex_jit.release()
     d.code.release()
     vm.jit_forget()
@@ -2003,10 +2018,12 @@ fn Driver.sync_cons_pool(mut d: Driver, mut vm: bloodjs.Vm, min_have: u64, may_g
             d.cons_have = cur
         }
     }
-    if d.cons_have < min_have {
-        let target: u64 = 128u64
+    let headroom = if vm.gc_next > vm.allocs_since_gc { vm.gc_next - vm.allocs_since_gc } else { 0u64 }
+    // Keep room for VM requests in the same activation.
+    if d.cons_have < min_have && d.cons_have < 128u64 && headroom > 64u64 {
+        let want = std.num.min(128u64 - d.cons_have, headroom / 2u64)
         let prev_cap: u64 = vm.strings.cap()
-        d.cons_have = vm.jit_spare_strs(target - d.cons_have, mut d.cons_pool, d.cons_have, may_grow)
+        d.cons_have = vm.jit_spare_strs(want, mut d.cons_pool, d.cons_have, may_grow)
         if !d.cons_pool.is_empty() {
             d.cons_list = JitMem.addr_u32(mut d.cons_pool.items.slice_mut(0u64, 1u64))
         }
@@ -3503,7 +3520,7 @@ priv fn Driver.note_left(mut d: Driver, ui: u64, why: u8) { d.units[ui].left = w
 
 priv fn Driver.count_exit(mut d: Driver, ui: u64, i: u64, n: u32) { d.units[ui].hot.exits[i].hits = n }
 
-priv fn Driver.ensure_code_tab(mut d: Driver, mut vm: bloodjs.Vm, pid: u64) -> bool needs { JitMem } {
+fn Driver.ensure_code_tab(mut d: Driver, mut vm: bloodjs.Vm, pid: u64) -> bool needs { JitMem } {
     if d.trampoline_misfit == 0u64 {
         // Unpublished targets return X_MISFIT without consuming the call.
         // BLR sets the ARM64 return address for both calling conventions.
@@ -3596,6 +3613,7 @@ priv fn Driver.include_baseline_direct(mut d: Driver, pid: u64) {
 /// (including its fractional step charge). It also skips a driver-only
 /// recursive entry, resuming that unit in the middle of a baseline call.
 priv fn Driver.baseline_direct_allowed(d: Driver, vm: bloodjs.Vm, pid: u64) -> bool {
+    if d.baseline_off.contains(pid << 24u64) { return false }
     if vm.jit_has_step_budget() && (vm.protos[pid].call_tree || (vm.protos[pid].opt_flags & bloodjs.PFLAG_ARR_TREE) != 0u8) { return false }
     if d.self_pids.contains(pid) && d.sites.lookup(pid << 24u64) is .Some(si) && !d.list[si].off {
         let ui = d.list[si].unit
@@ -3621,6 +3639,10 @@ fn Driver.publish_baseline_direct(mut d: Driver, mut vm: bloodjs.Vm, pid: u64) -
     if !d.baseline_direct_allowed(vm, pid) { return false }
     // Never overwrite a live Tier-2 direct entry.
     if pid < d.code_tab_units.len() && d.code_tab_units[pid] != std.u64.MAX { return false }
+    // A baseline body can run without publishing a direct entry. Leave the
+    // last bytes for script allocations when either optional table must grow.
+    if vm.memory_limit != 0u64 && !vm.has_room(8192u64)
+        && (pid >= d.words[ST_CODE_TAB_N] || pid >= d.words[ST_LEAF_WORK + 1u64]) { return false }
     let (plain_ctor_ok, direct_entry_off, reg_entry_off, ask_entry_off, code_addr, uses_upvals, has_safepoints, may_suspend, global_epoch, has_globals) = if d.baseline_units.get_view(pid) is .Some(bv) {
         if !bv.direct_callable || !baseline_guards_clean(vm, bv) { return false }
         (bv.plain_ctor_ok, bv.direct_entry_off, bv.reg_entry_off, bv.ask_entry_off, bv.code.addr, bv.uses_upvals, bv.has_safepoints, bv.may_suspend, bv.global_epoch, !bv.global_slots.is_empty())
@@ -4396,6 +4418,7 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
         behind = false
         let this: u64 = bloodjs.VAL_UNDEFINED
         let ran_unit: bool = false
+        let resume_opt: bool = false
         // Metered execution must also skip previously published optimizing
         // entries. Ordinary warmup gates only new submissions.
         let metered = d.policy.step_budget_baseline_only && vm.jit_has_step_budget()
@@ -4599,13 +4622,28 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
                 if d.units[ui].backs > 8u32 && vm.frames[top].proto_id.to_u64() == pid && vm.frames[top].base == base && vm.frames[top].pc != pc { again = .Some((pid, cid, base, vm.frames[top].pc)) }
                 // Where the loop around it cannot stay in machine code, every turn of that one would come back here
                 if d.units[ui].backs == d.outward && d.list[si].wider is .No && !d.list[si].learnt.outward { d.list[si].wider = .Wanted }
-            }
+            } else { resume_opt = d.units[ui].left is X_GUESS | X_SOFT | X_TABLE | X_CALL }
             break
         }
         let used_baseline: bool = false
         let osr_pending: bool = !metered && !d.list[si].off && (d.list[si].put_off > 0u32
             || d.list[si].deferred > 0u32
             || (d.list[si].unit != std.u64.MAX && d.units[d.list[si].unit].job != 0u64))
+        if !ran_unit && first_tier && d.policy.hir_fast && (warming || osr_pending || d.list[si].off)
+            && (pc != 0u64 || !vm.jit_ready_inside(pid)) {
+            if d.try_run_hir_fast(mut vm, pid, cid, base, pc)? is .Some(ret_opt) {
+                ran_unit = true
+                used_baseline = true
+                vm.jit_mark_ready(pid, pc, true)
+                if ret_opt is .Some(v) {
+                    let r = vm.finish_jit_ret(depth, v)?
+                    if r.is_some() { return r }
+                    stay = false
+                    again = d.after_call(vm)
+                    behind = again.is_some()
+                }
+            }
+        }
         let eligible = !ran_unit && (metered || d.list[si].off || osr_pending || (first_tier && d.list[si].unit == std.u64.MAX))
         let want_baseline = eligible && (metered || pc != 0u64 || !vm.jit_ready_inside(pid))
         if eligible && !want_baseline && vm.jit_gone.is_empty() {
@@ -4615,7 +4653,7 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
             // Revisit a long-running loop even if its very first call reaches
             // the optimizing threshold entirely inside the baseline.
             let slice = osr_pending || (warming && d.units.len() < d.policy.max_units)
-            if d.try_run_baseline(mut vm, pid, cid, base, pc, slice)? is .Some(ret_opt) {
+            if d.run_baseline_slice(mut vm, pid, cid, base, pc, slice, 0u64, mut resume_opt)? is .Some(ret_opt) {
                 used_baseline = true
                 if (metered || warming || d.list[si].off) && !d.baseline_off.contains(key) { vm.jit_mark_ready(pid, pc, true) }
                 if ret_opt is .Some(v) {
@@ -4624,11 +4662,13 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
                     stay = false
                     again = d.after_call(vm)
                     behind = again.is_some()
-                } else if osr_pending && d.list[si].unit != std.u64.MAX
+                } else if !resume_opt && osr_pending && d.list[si].unit != std.u64.MAX
                     && d.units[d.list[si].unit].job != 0u64
                     && JitMem.job_state(d.units[d.list[si].unit].job) != 0i32
-                    && vm.pending_throw == bloodjs.VAL_TDZ
+                    && vm.pending_throw == bloodjs.VAL_TDZ && vm.jit_gone.is_empty() && vm.frames.len() > depth
                     && vm.frames[vm.frames.len() - 1u64].proto_id.to_u64() == pid
+                    && vm.frames[vm.frames.len() - 1u64].closure_id == cid
+                    && vm.frames[vm.frames.len() - 1u64].base == base
                     && vm.frames[vm.frames.len() - 1u64].pc == pc {
                     // Pending Tier-2 job finished while baseline ran its OSR slice:
                     // immediately collect and enter the optimized unit at `pc`.
@@ -4642,12 +4682,38 @@ pub fn Driver.run(mut d: Driver, mut vm: bloodjs.Vm, depth: u64, first: Option<(
                 vm.jit_mark_ready(pid, pc, false)
             }
         }
+        // An optimizing guard may fail in the root unit or in a direct
+        // callee of a baseline caller. Both unwinds have now restored the
+        // innermost activation. Give it one bounded slice, even if that
+        // slice itself unwinds through another optimized callee.
+        if resume_opt && first_tier && d.fail.at == NONE && vm.pending_throw == bloodjs.VAL_TDZ
+            && vm.jit_gone.is_empty() && vm.frames.len() > depth {
+            let fr = vm.frames[vm.frames.len() - 1u64]
+            let before = vm.steps_used
+            if d.try_run_baseline(mut vm, fr.proto_id.to_u64(), fr.closure_id, fr.base, fr.pc, false, 16u64)? is .Some(ret_opt) {
+                d.opt_deopts_to_baseline += 1u64
+                // ST_STEPS advances for unmetered work too. Advance the VM
+                // watermark so a metered slice is not charged a second time.
+                if d.missed != std.u64.MAX {
+                    let after = d.words[ST_STEPS.to_u64() / 8u64]
+                    if after > before { d.units[d.missed].lost += after - before }
+                    d.missed_at = vm.steps_used
+                }
+                if ret_opt is .Some(v) {
+                    let r = vm.finish_jit_ret(depth, v)?
+                    if r.is_some() { return r }
+                    stay = false
+                    again = d.after_call(vm)
+                    behind = again.is_some()
+                }
+            }
+        }
         if d.list[si].off && (!used_baseline || d.baseline_off.contains(key)) && !(pc == 0u64 && d.baselines.contains(pid)) && !d.has_live_consumer_site(key, si) { d.leave_to_vm(mut vm, pid, pc) }
         if d.show { d.left_ns = vm.watch_now(); vm.watch.last = d.left_ns }
     }
 }
 
-priv fn Driver.baseline_first(d: Driver, vm: bloodjs.Vm) -> bool {
+fn Driver.baseline_first(d: Driver, vm: bloodjs.Vm) -> bool {
     d.policy.baseline_first && vm.jit_threshold == bloodjs.JIT_THRESHOLD
         && !(d.policy.step_budget_baseline_only && vm.jit_has_step_budget())
 }
@@ -4686,9 +4752,22 @@ priv fn Driver.resume_fiber(mut d: Driver, mut vm: bloodjs.Vm, key: u64, pending
 /// Fallback / first-tier baseline template JIT execution.
 /// Returns `.None` if baseline cannot run or is not profitable at `pc`;
 /// `.Some(ret_opt)` when baseline executed native code.
-fn Driver.try_run_baseline(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, cid: u32, base: u64, pc: u64, osr_pending: bool) -> Option<Option<u64>> needs { JitMem } fails { bloodjs.JsError } {
+fn Driver.try_run_baseline(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, cid: u32, base: u64, pc: u64, osr_pending: bool, slice_steps: u64 = 0u64) -> Option<Option<u64>> needs { JitMem } fails { bloodjs.JsError } {
+    // An embedder may prepare a call directly after collection, without a
+    // Driver.start in between. Retire old targets before looking up the body.
+    if !d.fiber_active && !vm.jit_gone.is_empty() { d.forget(mut vm) }
+    let resume_opt = false
+    d.run_baseline_slice(mut vm, pid, cid, base, pc, osr_pending, slice_steps, mut resume_opt)?
+}
+
+priv fn Driver.run_baseline_slice(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, cid: u32, base: u64, pc: u64, osr_pending: bool, slice_steps: u64, mut resume_opt: bool) -> Option<Option<u64>> needs { JitMem } fails { bloodjs.JsError } {
     let .Some(lay) = d.lay else { return .None }
     if d.fiber_active || pid >= vm.protos.len() || vm.jit_never(pid) { return .None }
+    if vm.frames.is_empty() || cid.to_u64() >= vm.closures.len() || !vm.closures[cid.to_u64()].alive
+        || vm.closures[cid.to_u64()].proto_id.to_u64() != pid || !vm.jit_may_run() || vm.jit_elsewhere(cid) { return .None }
+    let fr = vm.frames[vm.frames.len() - 1u64]
+    if fr.proto_id.to_u64() != pid || fr.closure_id != cid || fr.base != base || fr.pc != pc
+        || vm.pending_throw != bloodjs.VAL_TDZ || !vm.jit_gone.is_empty() { return .None }
     if d.pool_tab == 0u64 && !d.set_up() { return .None }
     let key: u64 = (pid << 24u64) | pc
     if d.baseline_off.contains(key) { return .None }
@@ -4723,20 +4802,16 @@ fn Driver.try_run_baseline(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, cid: u32
         d.baseline_units.insert(pid, move compiled)
         if d.baseline_first(vm) { let _ = d.publish_feedback(mut vm, pid) }
     }
-    let (code_addr, entry_off, fiber_entry_off, bl_code_len, uses_props, uses_str_cmp, uses_calls, uses_pools, uses_typeof, uses_closures, is_direct_callable, has_backedge, bv_needs): (u64, u64, u32, u64, bool, bool, bool, bool, bool, bool, bool, bool, UnitNeeds) = if d.baseline_units.get_view(pid) is .Some(bv) {
-        (bv.code.addr, bv.pc_offs[pc].to_u64(), if bv.may_suspend { bv.fiber_entry_off } else { std.u32.MAX }, bv.code_len.to_u64(), bv.uses_props, bv.uses_str_cmp, bv.uses_calls, bv.uses_pools, bv.uses_typeof, bv.uses_closures, bv.direct_callable, bv.has_backedge, bv.needs)
+    let (code_addr, entry_off, fiber_entry_off, uses_props, uses_str_cmp, uses_calls, uses_pools, uses_typeof, is_direct_callable, bv_needs) = if d.baseline_units.get_view(pid) is .Some(bv) {
+        if pc >= bv.pc_offs.len() || bv.pc_offs[pc] == std.u32.MAX { return .None }
+        (bv.code.addr, bv.pc_offs[pc].to_u64(), if bv.may_suspend { bv.fiber_entry_off } else { std.u32.MAX }, bv.uses_props, bv.uses_str_cmp, bv.uses_calls, bv.uses_pools, bv.uses_typeof, bv.direct_callable, bv.needs)
     } else { return .None }
     if is_direct_callable && !d.code_tab_baseline.contains(pid) {
         let _ = d.publish_baseline_direct(mut vm, pid)
     }
-    // Under fallback-only mode, small straight-line leaves (< 20 bytecodes) skip VM-to-native entry
-    // while staying published in ST_CODE_TAB. Under baseline-first, execute directly.
-    let first_tier = d.baseline_first(vm)
-    if !first_tier && !has_backedge && bl_code_len < 20u64 { return .None }
     let raw_this: u64 = vm.frames[vm.frames.len() - 1u64].this_val
     if vm.jit_needs_box_this(cid, raw_this) { return .None }
     let this_val: u64 = vm.jit_this(cid, raw_this)
-    if uses_closures && vm.jit_elsewhere(cid) { return .None }
     // The tiny table can trigger a collection. Finish it before publishing
     // spare identities and cell addresses, including under a memory limit.
     if (bv_needs.tiny || (uses_calls && d.code_tab_needs.tiny)) && !vm.tiny_full {
@@ -4803,7 +4878,8 @@ fn Driver.try_run_baseline(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, cid: u32
     if uses_props || needs.room { d.memory_room(vm) }
     let most: u64 = vm.jit_step_limit()
     let raw_budget: u64 = if most == 0u64 || most > std.i64.MAX.to_u64() { std.i64.MAX.to_u64() } else { if vm.prof.cpu_on { vm.profile_entered() }; most }
-    let osr_limit: u64 = if osr_pending && steps_before <= std.i64.MAX.to_u64() - 256u64 { steps_before + 256u64 } else { std.i64.MAX.to_u64() }
+    let slice_cap = if osr_pending { 256u64 } else { slice_steps }
+    let osr_limit: u64 = if slice_cap != 0u64 && slice_cap <= std.i64.MAX.to_u64() && steps_before <= std.i64.MAX.to_u64() - slice_cap { steps_before + slice_cap } else { std.i64.MAX.to_u64() }
     d.words[ST_BUDGET.to_u64() / 8u64] = std.num.min(raw_budget, osr_limit)
     let regs_addr: u64 = JitMem.addr_of(mut vm.regs.items.slice_mut(base, base + 1u64))
     d.words[ST_REGS.to_u64() / 8u64] = regs_addr
@@ -4876,6 +4952,10 @@ fn Driver.try_run_baseline(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, cid: u32
     // when the baseline later exits partway through the function.
     if d.traces_returns() && has_direct { d.drain_direct_returns() }
     let taken: u64 = d.words[ST_STEPS.to_u64() / 8u64] - steps_before
+    // This is the outermost native entry, so its counter also covers direct
+    // optimized callees that never went through Driver.go.
+    let turn = taken * 10u64
+    if turn > d.worth { d.saved += turn - d.worth }
     if most != 0u64 { vm.steps_used += taken }
     let raw_u: u64 = raw_ret.to_u64()
     let exit_code: u32 = (raw_u >> 32u64).to_u32()
@@ -4888,6 +4968,7 @@ fn Driver.try_run_baseline(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, cid: u32
         if attempts >= 4u32 {
             d.baseline_off.insert(key)
             d.baseline_stalls.remove(key)
+            if pc == 0u64 { d.unpublish_baseline_direct(pid) }
         } else { d.baseline_stalls.insert(key, attempts) }
     } else if !d.baseline_stalls.is_empty() { d.baseline_stalls.remove(key) }
     if exit_code == BL_X64_RET {
@@ -4913,6 +4994,7 @@ fn Driver.try_run_baseline(mut d: Driver, mut vm: bloodjs.Vm, pid: u64, cid: u32
         }
         let exit_ui: u64 = d.words[ST_EXIT_UNIT]
         let x: view Exit = d.units[exit_ui].hot.exits[id - 1u64]
+        resume_opt = x.why is X_GUESS | X_SOFT | X_TABLE | X_CALL
         for run in x.fills {
             let begin: u64 = top + run.offset.to_u64()
             for j in begin..begin + run.count.to_u64() { vm.regs[j] = run.value }
@@ -5343,6 +5425,7 @@ priv fn Driver.forget(mut d: Driver, mut vm: bloodjs.Vm) needs { JitMem } {
         }
         d.unpublish_baseline_direct(p)
         if d.baseline_units.remove(p) is .Some(b) { b.release() }
+        d.forget_hir_fast(p)
     }
     let boff: Vec<u64> = []
     for k in d.baseline_off.items_view() { if gone.contains(k >> 24u64) { boff.push(k) } }

@@ -53,12 +53,15 @@ pub struct HirFastStats {
     pub inlined_calls: u32 = 0u32
     pub code_bytes: u64 = 0u64
     pub deopt_sites: u32 = 0u32
+    pub ir_ins_count: u32 = 0u32
     pub guard_count: u32 = 0u32
     pub spill_slots: u32 = 0u32
 }
 
 pub struct FastCompiledUnit {
     pub proto_id: u32
+    pub epoch: CompileEpoch
+    pub guards: HirEntryGuards
     pub osr_pc: u64
     pub x64: bool
     pub code: Option<JitCode>
@@ -66,6 +69,72 @@ pub struct FastCompiledUnit {
     pub bytes: Vec<u8>
     pub deopt: DeoptTable
     pub stats: HirFastStats
+}
+
+/// Non-local inputs to native code. A check on a closure's prototype ID
+/// alone cannot distinguish two generations that have reused the same ID.
+pub struct HirEntryGuards {
+    pub callees: Vec<(u32, u32)> = []
+    pub globals: Vec<(u32, u32)> = []
+    pub lexicals: Vec<(u32, u64)> = []
+    pub extra_frames: u64 = 0u64
+    pub regs: u64 = 0u64
+}
+
+fn HirEntryGuards.valid(g: HirEntryGuards, vm: bloodjs.Vm) -> bool {
+    for (pid, gen) in g.callees {
+        if !vm.feedback_proto_is_live(pid) || vm.jit_proto_generation(pid.to_u64()) != gen
+            || vm.jit_gone.contains(pid) { return false }
+    }
+    for (sid, slot) in g.globals {
+        if !vm.jit_global_matches(sid, slot, false) { return false }
+    }
+    for (sid, v) in g.lexicals {
+        if vm.jit_fixed_lexical(sid) != v { return false }
+    }
+    true
+}
+
+/// Collect before redundant guards are removed. Include even an inlined
+/// leaf which has no side exits of its own when computing maximum depth.
+priv fn hir_entry_guards(vm: bloodjs.Vm, hir: HirFunc) -> HirEntryGuards fails { bloodjs.JsError } {
+    let g = HirEntryGuards {}
+    for n in hir.nodes {
+        if n.op == .CheckCallee && vm.feedback_proto_is_live(n.imm.to_u32()) {
+            let pid = n.imm.to_u64()
+            let callee = (pid.to_u32(), vm.jit_proto_generation(pid))
+            if !g.callees.contains(callee) { g.callees.push(callee) }
+            let .Some(site) = hir.deopt.lookup(n.deopt_id) else {
+                fail bloodjs.js_compile_err("HIR: missing callee state")
+            }
+            let chain = hir.deopt.frame_chain(site.frame_state)?
+            let regs = std.num.max(1u64, vm.protos[pid].max_regs.to_u64())
+            for id in chain {
+                regs += std.num.max(1u64, hir.deopt.frame_states[id.to_u64()].num_regs.to_u64())
+            }
+            g.extra_frames = std.num.max(g.extra_frames, chain.len())
+            g.regs = std.num.max(g.regs, regs)
+        } else if n.op == .LoadGlobal {
+            let sid = n.imm.to_u32()
+            let v = vm.jit_fixed_lexical(sid)
+            if v != bloodjs.VAL_TDZ {
+                if !g.lexicals.contains((sid, v)) { g.lexicals.push((sid, v)) }
+            } else {
+                let slot = find_global_read_slot_ro(vm, sid)
+                if slot != bloodjs.NO_PID && !g.globals.contains((sid, slot)) { g.globals.push((sid, slot)) }
+            }
+        } else if (n.op == .LoadField || n.op == .StoreField) && n.imm >= 0i64 {
+            let check = hir.nodes[n.a.to_u64()]
+            if check.op != .CheckShapeSet { continue }
+            for k in 0u64..check.extra_len.to_u64() {
+                let shape = hir.args[check.extra_start.to_u64() + k]
+                if !hir_field_is_safe(vm, shape, n.aux, n.imm.to_u32(), n.op == .StoreField) {
+                    fail bloodjs.js_compile_err("HIR: stale field hint")
+                }
+            }
+        }
+    }
+    g
 }
 
 pub fn FastCompiledUnit.release(mut u: FastCompiledUnit) needs { JitMem } {
@@ -82,7 +151,7 @@ pub fn FastCompiledUnit.release(mut u: FastCompiledUnit) needs { JitMem } {
 pub fn should_admit_fast(proto: bloodjs.RuntimeProto, entries: u32, backedges: u32) -> bool {
     let clen: u64 = proto.code.len()
     if clen == 0u64 || clen > FAST_MAX_OPS || proto.later != 0u32 { return false }
-    if proto.is_async || proto.gen != bloodjs.GEN_NONE || proto.has_rest { return false }
+    if proto.is_async || proto.gen != bloodjs.GEN_NONE || proto.has_rest || !proto.captured_params.is_empty() { return false }
     if proto.max_regs > FAST_MAX_REGS { return false }
     if entries == 0u32 && backedges == 0u32 { return false }
     let heat: u64 = entries.to_u64() + backedges.to_u64() * 2u64
@@ -223,16 +292,6 @@ priv fn OsrBuilder.ensure_to_i32(mut b: OsrBuilder, blk: u32, env: HirEnv, v: u3
     b.f.emit(blk, tr)
 }
 
-priv fn OsrBuilder.ensure_bool(mut b: OsrBuilder, blk: u32, v: u32, pc: u32) -> u32 {
-    let n: HirNode = b.f.nodes[v.to_u64()]
-    if n.rep == .Bool { return v }
-    if n.op == .BoxBool { return n.a }
-    let tv: u32 = b.ensure_tagged(blk, v, pc)
-    let tb: HirNode = hir_node(.ToBool, .Bool, .Bool)
-    tb.a = tv; tb.bc_pc = pc
-    b.f.emit(blk, tb)
-}
-
 priv fn OsrBuilder.want_f64(b: OsrBuilder, lv: u32, rv: u32, pc: u32) -> bool {
     let hint: u8 = b.fb.arith_hint(pc)
     if hint == ARITH_HINT_F64 { return true }
@@ -282,21 +341,6 @@ priv fn OsrBuilder.emit_cmp(mut b: OsrBuilder, blk: u32, env: HirEnv, cmp: HirCm
     let ri: u32 = b.ensure_i32(blk, env, rv, pc)
     let n: HirNode = hir_node(.CmpI32, .Bool, .Bool)
     n.a = li; n.b = ri; n.aux = hir_cmp_to_u32(cmp); n.bc_pc = pc
-    b.f.emit(blk, n)
-}
-
-priv fn OsrBuilder.emit_strict_eq(mut b: OsrBuilder, blk: u32, lv: u32, rv: u32, pc: u32) -> u32 {
-    let ln: HirNode = b.f.nodes[lv.to_u64()]
-    let rn: HirNode = b.f.nodes[rv.to_u64()]
-    if ln.rep == .Int32 && rn.rep == .Int32 {
-        let n: HirNode = hir_node(.CmpI32, .Bool, .Bool)
-        n.a = lv; n.b = rv; n.aux = hir_cmp_to_u32(.Eq); n.bc_pc = pc
-        return b.f.emit(blk, n)
-    }
-    let lt: u32 = b.ensure_tagged(blk, lv, pc)
-    let rt: u32 = b.ensure_tagged(blk, rv, pc)
-    let n: HirNode = hir_node(.StrictEq, .Bool, .Bool)
-    n.a = lt; n.b = rt; n.bc_pc = pc
     b.f.emit(blk, n)
 }
 
@@ -555,7 +599,7 @@ pub fn build_hir_osr(
                     }
                 },
                 bloodjs.OP_NOT => {
-                    let bv: u32 = b.ensure_bool(hir_blk, env.get(rb), pc)
+                    let bv: u32 = env.ensure_bool(mut b.f, hir_blk, env.get(rb), pc)
                     let n: HirNode = hir_node(.LogicalNot, .Bool, .Bool)
                     n.a = bv; n.bc_pc = pc
                     env.set(ra, b.f.emit(hir_blk, n))
@@ -613,7 +657,7 @@ pub fn build_hir_osr(
                     env.set(ra, b.emit_cmp(hir_blk, env, cmp, env.get(rb), env.get(rc), pc))
                 },
                 bloodjs.OP_SEQ | bloodjs.OP_SNE => {
-                    let eq: u32 = b.emit_strict_eq(hir_blk, env.get(rb), env.get(rc), pc)
+                    let eq: u32 = env.emit_strict_eq(mut b.f, hir_blk, env.get(rb), env.get(rc), pc)
                     if op == bloodjs.OP_SNE {
                         let nn: HirNode = hir_node(.LogicalNot, .Bool, .Bool)
                         nn.a = eq; nn.bc_pc = pc
@@ -661,7 +705,7 @@ pub fn build_hir_osr(
                     terminated = true
                 },
                 bloodjs.OP_JMP_FALSE | bloodjs.OP_JMP_TRUE => {
-                    let cond: u32 = b.ensure_bool(hir_blk, env.get(ra), pc)
+                    let cond: u32 = env.ensure_bool(mut b.f, hir_blk, env.get(ra), pc)
                     let tgt_bc: u32 = cfg.pc_to_blk[imm.to_u64()]
                     let fall_bc: u32 = cfg.pc_to_blk[pc_u + 1u64]
                     let tgt_hir: u32 = b.bc_to_hir[tgt_bc.to_u64()]
@@ -714,7 +758,7 @@ pub fn build_hir_osr(
                     let is_ne: bool = op == bloodjs.OP_JMP_SNE || op == bloodjs.OP_JMP_SNE_K
                     let lv: u32 = env.get(ra)
                     let rv: u32 = if is_k { b.load_const_val(hir_blk, rb, pc) } else { env.get(rb) }
-                    let cond: u32 = b.emit_strict_eq(hir_blk, lv, rv, pc)
+                    let cond: u32 = env.emit_strict_eq(mut b.f, hir_blk, lv, rv, pc)
                     let tgt_bc: u32 = cfg.pc_to_blk[imm.to_u64()]
                     let fall_bc: u32 = cfg.pc_to_blk[pc_u + 1u64]
                     let tgt_hir: u32 = b.bc_to_hir[tgt_bc.to_u64()]
@@ -970,9 +1014,12 @@ priv fn FastExtLower.lower_loc(
             for s in spilled {
                 if s.0 == val && s.1 == rep { return .SpillSlot { slot: s.2, rep } }
             }
+            if spilled.len() >= ST_OUT_END - ST_OUT {
+                fail bloodjs.js_compile_err("HIR deopt: spill area exhausted")
+            }
             let slot: u32 = spilled.len().to_u32()
             let ir_v: u32 = c.val_map[val.to_u64()]
-            if ir_v == NONE { return .Undefined }
+            if ir_v == NONE { fail bloodjs.js_compile_err("HIR deopt: missing value $val") }
             let off: i64 = (ST_OUT + slot.to_u64()).to_i64() * 8i64
             let mk: u32 = if c.ir.at(ir_v).ty == .F { MK_F64 } else { MK_I64 }
             let _ = c.ir.append(stub_blk, Ins { a: c.st, b: ir_v, cc: mk, imm: off, alias_set: MEM_STATE, ..ins(.Store, .No) })?
@@ -1249,7 +1296,10 @@ priv fn lower_hir_fast_extended(
                     let hi: u32 = c.ir.append(cur, Ins { a: obj, b: c.k_i(32i64)?, ..ins(.Lsr, .I) })?
                     cur = c.guard_cc(cur, depth, CC_EQ, hi, c.k_i(0xFFFC_0000i64)?, stub)
                     let oid: u32 = c.ir.append(cur, Ins { a: obj, ..ins(.Uxtw, .I) })?
+                    cur = c.ir.hir_guard(cur, stub, CC_LO, oid, c.ir.hir_word(c.st, ST_OBJS_N)?)
+                    cur = c.ir.hir_guard(cur, stub, CC_NE, oid, c.ir.hir_word(c.st, ST_GLOBAL_OID)?)
                     let optr: u32 = c.emit_obj_ptr(cur, oid)?
+                    cur = c.ir.hir_guard_object(cur, stub, optr, c.lay)?
                     let sh: u32 = c.ir.append(cur, Ins { a: optr, cc: MK_U32, imm: c.lay.o_shape, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
                     let ok_blk: u32 = c.new_ir_blk(depth, false)
                     let chk_cur: u32 = cur
@@ -1280,6 +1330,8 @@ priv fn lower_hir_fast_extended(
                     cur = c.guard_cc(cur, depth, CC_NE, clo_base, c.k_i(0i64)?, stub)
                     let off: u32 = c.ir.append(cur, Ins { a: cid, b: c.k_i(c.lay.clo_size.to_i64())?, ..ins(.Mul, .I) })?
                     let cptr: u32 = c.ir.append(cur, Ins { a: clo_base, b: off, ..ins(.Add, .I) })?
+                    let alive = c.ir.append(cur, Ins { a: cptr, cc: MK_U8, imm: c.lay.c_alive, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
+                    cur = c.guard_cc(cur, depth, CC_NE, alive, c.k_i(0i64)?, stub)
                     let got_pid: u32 = c.ir.append(cur, Ins { a: cptr, cc: MK_U32, imm: c.lay.c_proto, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
                     cur = c.guard_cc(cur, depth, CC_EQ, got_pid, c.k_i(n.imm)?, stub)
                     let got_ctx: u32 = c.ir.append(cur, Ins { a: cptr, cc: MK_U32, imm: c.lay.c_ctx, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
@@ -1295,13 +1347,17 @@ priv fn lower_hir_fast_extended(
                         c.ir.append(cur, Ins { a: c.st, cc: MK_I64, imm: ST_CUR_CID, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
                     }
                     let cid: u32 = c.ir.append(cur, Ins { a: cur_clo, ..ins(.Uxtw, .I) })?
+                    cur = c.ir.hir_guard(cur, stub, CC_LO, cid, c.ir.hir_word(c.st, ST_CLOSURES_N)?)
                     let clo_base: u32 = c.ensure_closures_ptr()?
                     cur = c.guard_cc(cur, depth, CC_NE, clo_base, c.k_i(0i64)?, stub)
                     let off: u32 = c.ir.append(cur, Ins { a: cid, b: c.k_i(c.lay.clo_size.to_i64())?, ..ins(.Mul, .I) })?
                     let cptr: u32 = c.ir.append(cur, Ins { a: clo_base, b: off, ..ins(.Add, .I) })?
                     let upv_ptr: u32 = c.ir.append(cur, Ins { a: cptr, cc: MK_I64, imm: c.lay.c_upvals, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
+                    let upv_len = c.ir.append(cur, Ins { a: cptr, cc: MK_I64, imm: c.lay.c_upvals + 8i64, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
+                    cur = c.guard_cc(cur, depth, CC_LO, c.k_i(n.imm)?, upv_len, stub)
                     cur = c.guard_cc(cur, depth, CC_NE, upv_ptr, c.k_i(0i64)?, stub)
                     let cell_id: u32 = c.ir.append(cur, Ins { a: upv_ptr, cc: MK_U32, imm: n.imm * 4i64, alias_set: MEM_IMMUT, ..ins(.Load, .I) })?
+                    cur = c.ir.hir_guard(cur, stub, CC_LO, cell_id, c.ir.hir_word(c.st, ST_HIR_CELLS_N)?)
                     let cells_base: u32 = c.ensure_cells_ptr()?
                     cur = c.guard_cc(cur, depth, CC_NE, cells_base, c.k_i(0i64)?, stub)
                     let val: u32 = c.ir.append(cur, Ins { a: cells_base, c: cell_id, cc: MK_I64, imm: 0i64, alias_set: MEM_CELL, ..ins(.Load, .I) })?
@@ -1320,6 +1376,8 @@ priv fn lower_hir_fast_extended(
                             cur = c.maybe_fail(cur, depth, stub)?
                             let gbase: u32 = c.ensure_globals_ptr()?
                             cur = c.guard_cc(cur, depth, CC_NE, gbase, c.k_i(0i64)?, stub)
+                            let ng = c.ir.hir_word(c.st, ST_HIR_GLOBALS_N)?
+                            cur = c.guard_cc(cur, depth, CC_LO, c.k_i(gslot.to_i64())?, ng, stub)
                             let goff: i64 = gslot.to_i64() * 8i64
                             let val: u32 = if fits_i32(goff) {
                                 c.ir.append(cur, Ins { a: gbase, cc: MK_I64, imm: goff, alias_set: MEM_CELL, ..ins(.Load, .I) })?
@@ -1370,6 +1428,9 @@ priv fn lower_hir_fast_extended(
                 },
                 .ToBool => {
                     let a: u32 = c.val_map[n.a.to_u64()]
+                    let stub = c.make_stub(hir, n.deopt_id)?
+                    cur = c.maybe_fail(cur, depth, stub)?
+                    cur = c.ir.hir_guard_tagged(cur, stub, a, c.st)?
                     let f_blk: u32 = c.new_ir_blk(depth, false)
                     let t_blk: u32 = c.new_ir_blk(depth, false)
                     let m_blk: u32 = c.new_ir_blk(depth, false)
@@ -1475,6 +1536,10 @@ priv fn lower_hir_fast_extended(
                 .StrictEq => {
                     let a: u32 = c.val_map[n.a.to_u64()]
                     let b: u32 = c.val_map[n.b.to_u64()]
+                    let stub = c.make_stub(hir, n.deopt_id)?
+                    cur = c.maybe_fail(cur, depth, stub)?
+                    cur = c.ir.hir_guard_tagged(cur, stub, a)?
+                    cur = c.ir.hir_guard_tagged(cur, stub, b)?
                     let tb: u32 = c.k_i(bloodjs.TAG_BASE.to_i64())?
                     let s32: u32 = c.k_i(32i64)?
                     let tag_i: u32 = c.k_i(0xFFFA_0000i64)?
@@ -1512,9 +1577,12 @@ priv fn lower_hir_fast_extended(
                 },
                 .LogicalNot => c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { cc: CC_EQ, a: c.val_map[n.a.to_u64()], b: c.k_i(0i64)?, ..ins(.SetI, .I) })?,
                 .LoadField => {
-                    if n.imm >= 0i64 && n.imm < 6i64 {
+                    if n.imm >= 0i64 && n.imm < bloodjs.OBJ_INLINE.to_i64() && hir.nodes[n.a.to_u64()].op == .CheckShapeSet {
                         let oid: u32 = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.Uxtw, .I) })?
                         let optr: u32 = c.emit_obj_ptr(cur, oid)?
+                        let stub = c.make_stub(hir, n.deopt_id, DEOPT_REASON_SHAPE)?
+                        cur = c.maybe_fail(cur, depth, stub)?
+                        cur = c.ir.hir_guard_field(cur, stub, c.st, c.lay, c.val_map[n.a.to_u64()], optr, n.imm, NONE)?
                         let alias: u16 = 16u16 << (n.imm % 4i64).to_u16()
                         c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: optr, cc: MK_I64, imm: n.imm * 8i64, alias_set: alias, ..ins(.Load, .I) })?
                     } else {
@@ -1525,9 +1593,12 @@ priv fn lower_hir_fast_extended(
                     }
                 },
                 .StoreField => {
-                    if n.imm >= 0i64 && n.imm < 6i64 {
+                    if n.imm >= 0i64 && n.imm < bloodjs.OBJ_INLINE.to_i64() && hir.nodes[n.a.to_u64()].op == .CheckShapeSet {
                         let oid: u32 = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.Uxtw, .I) })?
                         let optr: u32 = c.emit_obj_ptr(cur, oid)?
+                        let stub = c.make_stub(hir, n.deopt_id, DEOPT_REASON_SHAPE)?
+                        cur = c.maybe_fail(cur, depth, stub)?
+                        cur = c.ir.hir_guard_field(cur, stub, c.st, c.lay, c.val_map[n.a.to_u64()], optr, n.imm, c.val_map[n.b.to_u64()])?
                         let alias: u16 = 16u16 << (n.imm % 4i64).to_u16()
                         let _ = c.ir.append(cur, Ins { a: optr, b: c.val_map[n.b.to_u64()], cc: MK_I64, imm: n.imm * 8i64, alias_set: alias, ..ins(.Store, .No) })?
                     } else {
@@ -1544,12 +1615,15 @@ priv fn lower_hir_fast_extended(
                     let hi: u32 = c.ir.append(cur, Ins { a: arr, b: c.k_i(32i64)?, ..ins(.Lsr, .I) })?
                     cur = c.guard_cc(cur, depth, CC_EQ, hi, c.k_i(0xFFFD_0000i64)?, stub)
                     let aid: u32 = c.ir.append(cur, Ins { a: arr, ..ins(.Uxtw, .I) })?
+                    cur = c.ir.hir_guard(cur, stub, CC_LO, aid, c.ir.hir_word(c.st, ST_ARRAYS_N)?)
                     let aptr: u32 = c.emit_arr_ptr(cur, aid)?
+                    cur = c.ir.hir_guard_array(cur, stub, aptr, c.lay)?
                     let raw_len: u32 = c.ir.append(cur, Ins { a: aptr, cc: MK_I64, imm: c.lay.a_len, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
                     cur = c.guard_cc(cur, depth, CC_LS, raw_len, c.k_i(0x7FFF_FFFFi64)?, stub)
                     c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: raw_len, ..ins(.Sxtw, .I) })?
                 },
                 .LoadElem => {
+                    if !hir_checked_element(hir, n) { fail bloodjs.js_compile_err("HIR: unguarded element load") }
                     let aid: u32 = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.Uxtw, .I) })?
                     let aptr: u32 = c.emit_arr_ptr(cur, aid)?
                     let elems: u32 = c.ir.append(cur, Ins { a: aptr, cc: MK_I64, imm: c.lay.a_elems, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
@@ -1557,10 +1631,14 @@ priv fn lower_hir_fast_extended(
                     c.val_map[nid.to_u64()] = c.ir.append(cur, Ins { a: elems, c: uidx, cc: MK_I64, imm: 0i64, alias_set: MEM_VALUE, ..ins(.Load, .I) })?
                 },
                 .StoreElem => {
+                    if !hir_checked_element(hir, n) { fail bloodjs.js_compile_err("HIR: unguarded element store") }
                     let aid: u32 = c.ir.append(cur, Ins { a: c.val_map[n.a.to_u64()], ..ins(.Uxtw, .I) })?
                     let aptr: u32 = c.emit_arr_ptr(cur, aid)?
                     let elems: u32 = c.ir.append(cur, Ins { a: aptr, cc: MK_I64, imm: c.lay.a_elems, alias_set: MEM_HEADER, ..ins(.Load, .I) })?
                     let uidx: u32 = c.ir.append(cur, Ins { a: c.val_map[n.b.to_u64()], ..ins(.Uxtw, .I) })?
+                    let stub = c.make_stub(hir, n.deopt_id, DEOPT_REASON_BOUNDS)?
+                    cur = c.maybe_fail(cur, depth, stub)?
+                    cur = c.ir.hir_guard_element_store(cur, stub, c.lay, aptr, elems, uidx, c.val_map[n.c.to_u64()])?
                     let _ = c.ir.append(cur, Ins { a: elems, b: c.val_map[n.c.to_u64()], c: uidx, cc: MK_I64, imm: 0i64, alias_set: MEM_VALUE, ..ins(.Store, .No) })?
                 },
                 .StepCheck => {
@@ -1762,6 +1840,7 @@ pub fn compile_hir_fast(
         stats.inlined_calls = inline_hir_fast(mut hir, vm, fb, cfg.inline_max_ops, cfg.inline_max_depth)?
         stats.hir_inline_ns = std.perf.now_ns() - ti0
     }
+    let guards = hir_entry_guards(vm, hir)?
 
     // 3. Single-pass representation selection, redundancy elimination, and local folding.
     if cfg.enable_opt {
@@ -1796,6 +1875,7 @@ pub fn compile_hir_fast(
     stats.hir_lower_ns = std.perf.now_ns() - tl0
     stats.guard_count = lowered.guard_count
     stats.deopt_sites = lowered.deopt.sites.len().to_u32()
+    stats.ir_ins_count = lowered.ir.ins.len().to_u32()
 
     // 5. Fast linear-scan register allocation (bypassing Ir.improve / quadratic coalescing!).
     let tr0: u64 = std.perf.now_ns()
@@ -1841,6 +1921,8 @@ pub fn compile_hir_fast(
 
     FastCompiledUnit {
         proto_id: pid.to_u32(),
+        epoch: capture_compile_epoch(vm, pid),
+        guards: move guards,
         osr_pc: cfg.osr_pc,
         x64: target_x64,
         code: code_opt,
@@ -1862,6 +1944,16 @@ pub struct FastRunResult {
     pub reconstructed: Option<ReconstructedDeopt>
 }
 
+priv fn FastCompiledUnit.check_entry(u: FastCompiledUnit, vm: bloodjs.Vm, fn_val: u64, osr: bool) fails { bloodjs.JsError } {
+    let cid = bloodjs.as_id(fn_val).to_u64()
+    if !bloodjs.is_fn(fn_val) || bloodjs.is_native_fn(fn_val) || cid >= vm.closures.len() || !vm.closures[cid].alive
+        || vm.closures[cid].proto_id != u.proto_id || vm.jit_elsewhere(cid.to_u32()) || osr != (u.osr_pc > 0u64)
+        || !vm.feedback_proto_is_live(u.proto_id) || vm.jit_gone.contains(u.proto_id)
+        || capture_compile_epoch(vm, u.proto_id.to_u64()) != u.epoch || !u.guards.valid(vm) {
+        fail bloodjs.js_compile_err("HIR fast run: stale or incompatible activation")
+    }
+}
+
 priv fn execute_fast_code_with_regs(
     mut vm: bloodjs.Vm,
     jc: JitCode,
@@ -1877,20 +1969,7 @@ priv fn execute_fast_code_with_regs(
     state[(ST_REGS / 8i64).to_u64()] = JitMem.addr_of(mut regs)
     state[ST_THIS] = this_val
     state[(ST_CUR_CID / 8i64).to_u64()] = fn_val
-    state[(ST_OBJS / 8i64).to_u64()] = objs_at(mut vm.objects, 0u64)
-    state[(ST_ARRAYS / 8i64).to_u64()] = arrs_at(mut vm.arrays, 0u64)
-    state[(ST_CLOSURES / 8i64).to_u64()] = clos_at(mut vm.closures, 0u64)
-    state[ST_CLOSURES_N] = vm.closures.len()
-    state[(ST_CELLS / 8i64).to_u64()] = if vm.cells.is_empty() {
-        0u64
-    } else {
-        JitMem.addr_of(mut vm.cells.items.slice_mut(0u64, 1u64))
-    }
-    state[ST_GLOBALS] = if vm.globals.is_empty() {
-        0u64
-    } else {
-        JitMem.addr_const_u64(vm.globals.values_view())
-    }
+    hir_publish_heap(mut state, mut vm)
     state[(ST_STEPS / 8i64).to_u64()] = 0u64
     state[(ST_BUDGET / 8i64).to_u64()] = step_budget
     state[(ST_FAIL / 8i64).to_u64()] = fail_at
@@ -1930,8 +2009,8 @@ pub fn run_hir_fast_unit(
     let .Some(jc) = unit.code else {
         fail bloodjs.js_compile_err("HIR fast run: unit has no published executable code")
     }
-    let cid: u32 = bloodjs.as_id(fn_val)
-    let pid: u64 = vm.closures[cid.to_u64()].proto_id.to_u64()
+    unit.check_entry(vm, fn_val, false)?
+    let pid = unit.proto_id.to_u64()
     let max_regs: u64 = std.num.max(vm.protos[pid].max_regs.to_u64(), args.len())
     let regs: Vec<u64> = std.Vec.filled(std.num.max(max_regs, 1u64), bloodjs.VAL_UNDEFINED)
     for i in 0u64..args.len() { regs[i] = args[i] }
@@ -1951,6 +2030,10 @@ pub fn run_hir_fast_osr(
     let .Some(jc) = unit.code else {
         fail bloodjs.js_compile_err("HIR fast OSR run: unit has no published executable code")
     }
+    unit.check_entry(vm, fn_val, true)?
+    if frame_regs.len() < vm.protos[unit.proto_id.to_u64()].max_regs.to_u64() {
+        fail bloodjs.js_compile_err("HIR fast OSR run: incomplete activation")
+    }
     execute_fast_code_with_regs(mut vm, jc, unit.deopt, fn_val, this_val, mut frame_regs, fail_at, step_budget)?
 }
 
@@ -1967,62 +2050,11 @@ pub fn resume_deopt_frames(
         fail bloodjs.js_compile_err("HIR deopt resume: empty reconstructed frame list")
     }
     let target_depth: u64 = vm.frames.len()
+    let saved_tries = vm.tries.len()
+    errdefer vm.jit_drop_frames(target_depth, saved_tries)
     let prep: Option<u64> = vm.prepare_call_val(fn_val, this_val, args)?
     if prep is .Some(v) { return v }
-
-    // Populate outermost caller frame (at `target_depth`).
-    let rf0: view ReconstructedFrame = rec.frames[0]
     let base0: u64 = vm.frames[target_depth].base
-    vm.frames[target_depth].pc = rf0.pc.to_u64()
-    let need0: u64 = base0 + rf0.regs.len()
-    if vm.regs.len() < need0 {
-        vm.regs.reserve(need0 - vm.regs.len())
-        while vm.regs.len() < need0 { vm.regs.push(bloodjs.VAL_UNDEFINED) }
-    }
-    for r in 0u64..rf0.regs.len() {
-        vm.regs[base0 + r] = rf0.regs[r]
-    }
-
-    // Materialize every nested inlined callee frame on top of the caller frame.
-    for fi in 1u64..rec.frames.len() {
-        let rf: view ReconstructedFrame = rec.frames[fi]
-        let prev_fr: bloodjs.CallFrame = vm.frames[target_depth + fi - 1u64]
-        let child_base: u64 = prev_fr.base + std.num.max(prev_fr.max_regs.to_u64(), 1u64)
-        let pid_u: u64 = rf.proto_id.to_u64()
-        let child_max_regs: u8 = if pid_u < vm.protos.len() { vm.protos[pid_u].max_regs } else { rf.regs.len().to_u8() }
-        let span: u64 = std.num.max(child_max_regs.to_u64(), rf.regs.len())
-        let need: u64 = child_base + span
-        if vm.regs.len() < need {
-            vm.regs.reserve(need - vm.regs.len())
-            while vm.regs.len() < need { vm.regs.push(bloodjs.VAL_UNDEFINED) }
-        }
-        for r in 0u64..span { vm.regs[child_base + r] = bloodjs.VAL_UNDEFINED }
-        for r in 0u64..rf.regs.len() { vm.regs[child_base + r] = rf.regs[r] }
-        let child_cid: u32 = if bloodjs.is_fn(rf.closure_val) {
-            bloodjs.as_id(rf.closure_val)
-        } else {
-            // Fallback lookup if closure wasn't materialized: find closure matching `proto_id`.
-            let found_c: u32 = 0u32
-            for ci in 0u64..vm.closures.len() {
-                if vm.closures[ci].alive && vm.closures[ci].proto_id == rf.proto_id {
-                    found_c = ci.to_u32()
-                    break
-                }
-            }
-            found_c
-        }
-        vm.push_materialized_jit_frame(
-            rf.proto_id,
-            child_cid,
-            child_base,
-            rf.pc.to_u64(),
-            child_max_regs,
-            rf.ret_reg,
-            rf.this_val,
-            rf.is_ctor,
-            false,
-        )
-    }
-
+    materialize_hir_deopt_live(mut vm, target_depth, base0, rec)?
     vm.exec_plainly(target_depth)?
 }
