@@ -1,0 +1,215 @@
+namespace bloodjs_jit
+
+// Regression tests for Wave-B1 fixes:
+// 1. `OP_FOR_OF_STEP` wiring `exec` so custom JS `for..of` iterators run inside the JIT (acorn tokenizer fix).
+// 2. Non-escaping `arguments` virtualization (`args_only_for_safe_reads`) eliminating `ASK_ARGS` while preserving
+//    sloppy mapped `arguments`, string-key lookup semantics, and escaping `arguments`.
+// 3. Fiber-stack `vm.regs` / arena reallocation across Baseline direct calls, `OP_NEW_CALL`, and Tier-2 `Hot.reload_arenas_after_suspend`.
+
+priv fn wb1_show(mut vm: bloodjs.Vm, v: u64) -> str {
+    if bloodjs.is_str(v) {
+        let si: u64 = bloodjs.as_id(v).to_u64()
+        return vm.str_flat_view(si).to_owned()
+    }
+    if bloodjs.is_number(v) {
+        return "${bloodjs.val_to_f64(v)}"
+    }
+    "${v}"
+}
+
+priv fn wb1_run_interp(src: str) -> str fails { bloodjs.JsError } {
+    let vm: bloodjs.Vm = bloodjs.Vm.new()
+    vm.jit_threshold = 0u32
+    let depth: u64 = vm.prepare_eval_bytecode(bloodjs.compile_module("wb1_interp.js", src)?)?
+    let v: u64 = vm.exec_plainly(depth)?
+    let out: str = wb1_show(mut vm, v)
+    assert bloodjs.gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+    out
+}
+
+priv fn wb1_run_jit(src: str, baseline_first: bool, keep_asks: bool) -> (str, u64, u64, u64) needs { JitMem } fails { bloodjs.JsError } {
+    let vm: bloodjs.Vm = bloodjs.Vm.new()
+    let pol: UnitPolicy = UnitPolicy {
+        baseline_first,
+        baseline_entries: 4u32,
+        baseline_backedges: 8u32,
+        optimize_entries: 16u32,
+        optimize_backedges: 32u32,
+    }
+    let d: Driver = Driver.new(keep_asks, pol)
+    d.keep_asks = keep_asks
+    defer d.release(mut vm)
+    let v: u64 = d.eval(mut vm, "wb1_jit.js", src)?
+    let out: str = wb1_show(mut vm, v)
+    let asks_args: u64 = 0u64
+    for a in d.asked {
+        if a.what == bloodjs.ASK_ARGS { asks_args += 1u64 }
+    }
+    assert bloodjs.gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+    (out, d.enters + d.baseline_enters, d.units.len(), asks_args)
+}
+
+test "wave-b1: OP_FOR_OF_STEP custom iterator .next() executes inside JIT with full parity" {
+    provide { JitMem } {
+        let src: str = """
+            function stepWork(n) {
+                let s = 0;
+                for (let i = 0; i < 40; i++) s = (s + n + i) | 0;
+                return s;
+            }
+            function makeTokenizer(limit) {
+                let i = 0;
+                let closed = 0;
+                return {
+                    closedCount() { return closed; },
+                    [Symbol.iterator]() {
+                        return {
+                            next() {
+                                if (i >= limit) return { done: true, value: undefined };
+                                const v = stepWork(i++);
+                                return { done: false, value: v };
+                            },
+                            return() {
+                                closed++;
+                                return { done: true, value: undefined };
+                            }
+                        };
+                    }
+                };
+            }
+            let sum = 0;
+            for (const tok of makeTokenizer(600)) {
+                sum = (sum + tok) | 0;
+            }
+            const t2 = makeTokenizer(100);
+            let early = 0;
+            for (const tok of t2) {
+                early = (early + tok) | 0;
+                if (tok > 5000) break;
+            }
+            sum + ":" + early + ":" + t2.closedCount();
+        """
+        let expected: str = wb1_run_interp(src)?
+        let (got, entries, units, _) = wb1_run_jit(src, true, false)?
+        assert got == expected
+        // Custom iterator `.next()` and `stepWork` MUST actually execute in JIT, not pure interpreter!
+        assert entries > 50u64
+        assert units > 0u64
+    }
+}
+
+test "wave-b1: arguments virtualization eliminates ASK_ARGS while preserving sloppy/string-key/escape semantics" {
+    provide { JitMem } {
+        // 1. Virtualizable sc_list / sc_append pattern: zero ASK_ARGS once hot in Tier-2!
+        let src_fast: str = """
+            function Pair(car, cdr) { this.car = car; this.cdr = cdr; }
+            function sc_list() {
+                let res = null;
+                for (let i = arguments.length - 1; i >= 0; i--) {
+                    res = new Pair(arguments[i], res);
+                }
+                return res;
+            }
+            function run() {
+                let acc = 0;
+                for (let k = 0; k < 400; k++) {
+                    const p = sc_list(k, k + 1, k + 2);
+                    acc = (acc + p.car + p.cdr.car + p.cdr.cdr.car) | 0;
+                }
+                return acc;
+            }
+            run();
+        """
+        let expected_fast: str = wb1_run_interp(src_fast)?
+        let (got_fast, _, _, asks_args) = wb1_run_jit(src_fast, false, true)?
+        assert got_fast == expected_fast
+        assert asks_args == 0u64
+
+        // 2. Semantic edge cases that MUST NOT miscompile:
+        //    - sloppy mapped parameter aliasing (`a = 99; arguments[0] === 99`)
+        //    - non-numeric key lookup (`arguments["map"] === undefined`, NOT `Array.prototype.map`)
+        //    - out-of-bounds integer lookup (`arguments[99] === undefined`)
+        //    - escaping `arguments` returned to caller (`typeof args.map === "undefined"`)
+        let src_edge: str = """
+            function mapped(a, b) {
+                a = a + 10;
+                let s = 0;
+                for (let i = 0; i < arguments.length; i++) s += arguments[i];
+                return s + b;
+            }
+            function keyLookup(k) {
+                let v = arguments[k];
+                return typeof v;
+            }
+            function oob() {
+                let x = 0;
+                for (let i = 0; i < 5; i++) {
+                    const v = arguments[i];
+                    if (v !== undefined) x += v;
+                }
+                return x;
+            }
+            function escapeArgs() {
+                return arguments;
+            }
+            let r1 = 0, r2 = 0, r3 = 0, r4 = 0;
+            for (let i = 0; i < 120; i++) {
+                r1 += mapped(i, 1);
+                if (keyLookup("map") === "undefined") r2++;
+                r3 += oob(1, 2);
+                const ea = escapeArgs(1, 2);
+                if (ea.map === undefined && ea.length === 2 && ea[1] === 2) r4++;
+            }
+            r1 + ":" + r2 + ":" + r3 + ":" + r4;
+        """
+        let expected_edge: str = wb1_run_interp(src_edge)?
+        let (got_edge, _, _, _) = wb1_run_jit(src_edge, true, false)?
+        assert got_edge == expected_edge
+    }
+}
+
+test "wave-b1: fiber-stack vm.regs & arena growth across direct calls and OP_NEW_CALL" {
+    provide { JitMem } {
+        let src: str = """
+            function makeOuter() {
+                let upv = 7;
+                function recurseGrow(n) {
+                    let a0 = n + 1, a1 = n + 2, a2 = n + 3, a3 = n + 4;
+                    let a4 = n + 5, a5 = n + 6, a6 = n + 7, a7 = n + 8;
+                    if (n <= 0) {
+                        // Trigger string/object/closure allocations & GC while deep on stack
+                        let arr = [];
+                        for (let i = 0; i < 200; i++) arr.push({ v: i, s: "x" + i });
+                        return arr.length + upv;
+                    }
+                    return recurseGrow(n - 1) + ((a0 + a7 - a1 - a6) | 0);
+                }
+                function Box(n) {
+                    this.val = recurseGrow(n);
+                    this.tag = upv;
+                }
+                function caller(k) {
+                    let local1 = k * 3 + 1;
+                    let local2 = k * 5 + 2;
+                    let direct = recurseGrow(25);
+                    let boxed = new Box(25);
+                    upv = (upv + 1) | 0;
+                    return local1 + local2 + direct + boxed.val + boxed.tag + upv;
+                }
+                let total = 0;
+                for (let i = 0; i < 60; i++) {
+                    total = (total + caller(i)) | 0;
+                }
+                return total;
+            }
+            makeOuter();
+        """
+        let expected: str = wb1_run_interp(src)?
+        let (got_bf, _, _, _) = wb1_run_jit(src, true, false)?
+        assert got_bf == expected
+        let (got_t2, _, _, _) = wb1_run_jit(src, false, false)?
+        assert got_t2 == expected
+    }
+}
