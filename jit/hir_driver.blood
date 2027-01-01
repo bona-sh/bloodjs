@@ -1,0 +1,310 @@
+namespace bloodjs_jit
+
+// Phase 4 (P4-1W / P4-2W): Tier-1.5 Maglev Fast SSA & Off-Thread HIR Driver Integration.
+//
+// Gated behind `UnitPolicy.hir_fast` and `UnitPolicy.hir_bg` (default `false` until Phase 4A
+// benchmark gates pass). Integrates:
+//   - Fast zero-restart Maglev compilation (`compile_hir_fast`, < 35 us p95) for entry & OSR
+//   - Off-thread VM-free snapshot compilation (`HirBgQueue` -> atomic epoch-validated install)
+//   - Zero-copy execution directly against `d.words` + `&vm.regs[base]`
+//   - Multi-frame side-table deopt reconstruction (`DeoptTable.reconstruct`) directly onto
+//     `vm.frames` / `vm.regs`, seamlessly continuing in Tier-1 Baseline (`pc_offs[d_pc]`)!
+
+/// Release all installed Tier-1.5 Maglev/HIR units and drop any pending background jobs.
+fn Driver.release_hir_fast(mut d: Driver) needs { JitMem } {
+    d.hir_bg_queue.release_all()
+    let keys: Vec<u64> = []
+    for k in d.hir_fast_units.keys_view() { keys.push(k) }
+    for k in keys {
+        if d.hir_fast_units.remove(k) is .Some(u) {
+            let c: JitCode = u.code
+            c.release()
+        }
+    }
+    d.hir_fast_off = std.Set.new()
+}
+
+/// Cancel pending background HIR jobs and drop installed units for a reclaimed prototype `pid`.
+fn Driver.forget_hir_fast(mut d: Driver, pid: u64) needs { JitMem } {
+    let _ = d.hir_bg_queue.cancel_pid(pid)
+    let drop_keys: Vec<u64> = []
+    for k in d.hir_fast_units.keys_view() {
+        if (k >> 24u64) == pid { drop_keys.push(k) }
+    }
+    for k in drop_keys {
+        if d.hir_fast_units.remove(k) is .Some(u) {
+            let c: JitCode = u.code
+            c.release()
+        }
+    }
+    let off_drop: Vec<u64> = []
+    for k in d.hir_fast_off.items_view() {
+        if (k >> 24u64) == pid { off_drop.push(k) }
+    }
+    for k in off_drop { d.hir_fast_off.remove(k) }
+}
+
+/// Poll completed off-thread HIR compile jobs and atomically install epoch-valid outputs.
+pub fn Driver.poll_hir_bg(mut d: Driver, vm: bloodjs.Vm, focus_pid: u64) needs { JitMem } {
+    if d.hir_bg_queue.jobs.is_empty() { return }
+    let cur_ep: CompileEpoch = if focus_pid < vm.protos.len() {
+        capture_compile_epoch(vm, focus_pid)
+    } else {
+        CompileEpoch {
+            pid: 0u64,
+            generation: 0u32,
+            proto_epoch: vm.proto_epoch.to_u64(),
+            layout_epoch: vm.layout_epoch,
+            global_epoch: vm.global_epoch,
+            math_clean: vm.jit_math_clean(),
+        }
+    }
+    let res: Result<Vec<InstalledHirUnit>, bloodjs.JsError> = try d.hir_bg_queue.poll_install(cur_ep)
+    let .Ok(ready) = res else { return }
+    while !ready.is_empty() {
+        let .Ok(u) = try ready.pop() else { break }
+        if u.pid >= vm.protos.len() {
+            let c: JitCode = u.code
+            c.release()
+            continue
+        }
+        let pid_ep: CompileEpoch = capture_compile_epoch(vm, u.pid)
+        if u.epoch.is_stale_against(pid_ep) {
+            let c: JitCode = u.code
+            c.release()
+            d.hir_bg_queue.stats.discarded_stale += 1u64
+            continue
+        }
+        let key: u64 = u.pid << 24u64
+        d.hir_fast_compiles += 1u64
+        d.hir_fast_compile_ns += u.compile_ns
+        if d.hir_fast_units.remove(key) is .Some(old) {
+            let oc: JitCode = old.code
+            oc.release()
+        }
+        d.hir_fast_units.insert(key, move u)
+    }
+}
+
+/// Materialize reconstructed deopt frames `rec` onto the live top activation `vm.frames[top_fi]`
+/// (for caller frame 0) and push any nested inlined callee frames `1..N` onto `vm.frames`/`vm.regs`.
+priv fn materialize_hir_deopt_live(
+    mut vm: bloodjs.Vm,
+    top_fi: u64,
+    base: u64,
+    rec: ReconstructedDeopt,
+) fails { bloodjs.JsError } {
+    if rec.frames.is_empty() {
+        fail bloodjs.js_compile_err("hir_driver: empty reconstructed deopt")
+    }
+    let rf0: view ReconstructedFrame = rec.frames[0]
+    vm.frames[top_fi].pc = rf0.pc.to_u64()
+    let need0: u64 = base + rf0.regs.len()
+    if vm.regs.len() < need0 { vm.ensure_regs_for_jit(need0)? }
+    for r in 0u64..rf0.regs.len() {
+        vm.regs[base + r] = rf0.regs[r]
+    }
+    for fi in 1u64..rec.frames.len() {
+        let rf: view ReconstructedFrame = rec.frames[fi]
+        let prev_fr: bloodjs.CallFrame = vm.frames[top_fi + fi - 1u64]
+        let child_base: u64 = prev_fr.base + std.num.max(prev_fr.max_regs.to_u64(), 1u64)
+        let pid_u: u64 = rf.proto_id.to_u64()
+        let child_max_regs: u8 = if pid_u < vm.protos.len() { vm.protos[pid_u].max_regs } else { rf.regs.len().to_u8() }
+        let span: u64 = std.num.max(child_max_regs.to_u64(), rf.regs.len())
+        let need: u64 = child_base + span
+        if vm.regs.len() < need { vm.ensure_regs_for_jit(need)? }
+        for r in 0u64..span { vm.regs[child_base + r] = bloodjs.VAL_UNDEFINED }
+        for r in 0u64..rf.regs.len() { vm.regs[child_base + r] = rf.regs[r] }
+        let child_cid: u32 = if bloodjs.is_fn(rf.closure_val) {
+            bloodjs.as_id(rf.closure_val)
+        } else {
+            let found_c: u32 = 0u32
+            for ci in 0u64..vm.closures.len() {
+                if vm.closures[ci].alive && vm.closures[ci].proto_id == rf.proto_id {
+                    found_c = ci.to_u32()
+                    break
+                }
+            }
+            found_c
+        }
+        vm.push_materialized_jit_frame(
+            rf.proto_id,
+            child_cid,
+            child_base,
+            rf.pc.to_u64(),
+            child_max_regs,
+            rf.ret_reg,
+            rf.this_val,
+            rf.is_ctor,
+            false,
+        )
+    }
+}
+
+/// Try to compile (sync Maglev or off-thread HIR snapshot) and execute `(pid, pc)` in Tier-1.5.
+/// Returns:
+///   - `.None` if Tier-1.5 is disabled, not yet hot enough, pending in background, or declined
+///   - `.Some(.Some(v))` if Tier-1.5 executed to normal function return with value `v`
+///   - `.Some(.None)` if Tier-1.5 executed and deopted (frames materialized; optionally resumed in Tier-1)
+fn Driver.try_run_hir_fast(
+    mut d: Driver,
+    mut vm: bloodjs.Vm,
+    pid: u64,
+    cid: u32,
+    base: u64,
+    pc: u64,
+) -> Option<Option<u64>> needs { JitMem } fails { bloodjs.JsError } {
+    if !d.policy.hir_fast { return .None }
+    let .Some(lay) = d.lay else { return .None }
+    if !vm.jit_gone.is_empty() || vm.jit_never(pid) || vm.jit_has_step_budget()
+        || vm.step_budget > 0u64 || vm.deadline_ns > 0u64 || vm.interrupt_fn.is_some() || vm.prof.cpu_on {
+        return .None
+    }
+    if pid >= vm.protos.len() || pc >= vm.protos[pid].code.len() { return .None }
+    if d.policy.hir_bg { d.poll_hir_bg(vm, pid) }
+
+    let key: u64 = (pid << 24u64) | pc
+    let cur_ep: CompileEpoch = capture_compile_epoch(vm, pid)
+
+    // Validate epoch of any installed unit at `key`; release and evict if stale.
+    let is_stale: bool = if d.hir_fast_units.get_view(key) is .Some(u) {
+        u.epoch.is_stale_against(cur_ep)
+    } else { false }
+    if is_stale {
+        if d.hir_fast_units.remove(key) is .Some(old) {
+            let oc: JitCode = old.code
+            oc.release()
+        }
+    }
+
+    // Compile on demand if hot enough and not yet installed or declined.
+    if !d.hir_fast_units.contains(key) && !d.hir_fast_off.contains(key) {
+        let entries: u32 = vm.jit_entry_count(pid)
+        let backedges: u32 = vm.jit_backedge_count(pid)
+        let hot_enough: bool = entries >= d.policy.hir_fast_entries || backedges >= d.policy.hir_fast_backedges
+        if !hot_enough || !should_admit_fast(vm.protos[pid], entries, backedges) {
+            return .None
+        }
+        if pc > 0u64 {
+            let hdrs: Vec<u64> = find_osr_loop_headers(vm.protos[pid])
+            if !hdrs.contains(pc) {
+                d.hir_fast_off.insert(key)
+                return .None
+            }
+        }
+        if d.policy.hir_bg && pc == 0u64 {
+            let submitted: bool = d.hir_bg_queue.submit_from_vm(vm, pid, lay)
+            if submitted {
+                if d.threaded {
+                    let _ = d.hir_bg_queue.dispatch_pending_threaded(d.helpers.clone())
+                } else {
+                    let _ = d.hir_bg_queue.run_pending_sync(d.helpers.clone())
+                }
+            }
+            d.poll_hir_bg(vm, pid)
+            if !d.hir_fast_units.contains(key) { return .None }
+        } else {
+            let cfg: FastCompileConfig = FastCompileConfig {
+                osr_pc: pc,
+                budgeted: false,
+                publish_code: true,
+                ..FastCompileConfig {}
+            }
+            let fb: HirFeedbackView = HirFeedbackView.from_vm(vm, pid)
+            let comp: Result<FastCompiledUnit, bloodjs.JsError> = try compile_hir_fast(vm, pid, lay, fb, cfg)
+            match comp {
+                .Ok(fu) => {
+                    if fu.code is .Some(jc) {
+                        d.hir_fast_compiles += 1u64
+                        d.hir_fast_compile_ns += fu.stats.total_ns
+                        d.hir_fast_units.insert(key, InstalledHirUnit {
+                            pid,
+                            generation: cur_ep.generation,
+                            epoch: cur_ep,
+                            code: jc,
+                            deopt: move fu.deopt,
+                            ir_ins_count: fu.stats.deopt_sites,
+                            compile_ns: fu.stats.total_ns,
+                        })
+                    } else {
+                        d.hir_fast_off.insert(key)
+                        return .None
+                    }
+                },
+                .Err(_) => {
+                    d.hir_fast_off.insert(key)
+                    return .None
+                },
+            }
+        }
+    }
+
+    let code_addr: u64 = if d.hir_fast_units.get_view(key) is .Some(u) { u.code.addr } else { return .None }
+    let raw_this: u64 = vm.frames[vm.frames.len() - 1u64].this_val
+    if vm.jit_needs_box_this(cid, raw_this) { return .None }
+    let this_val: u64 = vm.jit_this(cid, raw_this)
+    let room: u64 = base + std.num.max(vm.protos[pid].max_regs.to_u64(), 1u64) + 16u64
+    if vm.regs.len() < room { vm.ensure_regs_for_jit(room)? }
+
+    let regs_addr: u64 = JitMem.addr_of(mut vm.regs.items.slice_mut(base, base + 1u64))
+    d.words[0] = 0u64
+    d.words[1] = bloodjs.VAL_UNDEFINED
+    d.words[(ST_REGS / 8i64).to_u64()] = regs_addr
+    d.words[ST_THIS] = this_val
+    d.words[(ST_CUR_CID / 8i64).to_u64()] = bloodjs.TAG_FN | cid.to_u64()
+    d.words[(ST_OBJS / 8i64).to_u64()] = objs_at(mut vm.objects, 0u64)
+    d.words[(ST_ARRAYS / 8i64).to_u64()] = arrs_at(mut vm.arrays, 0u64)
+    d.words[(ST_CLOSURES / 8i64).to_u64()] = clos_at(mut vm.closures, 0u64)
+    d.words[ST_CLOSURES_N] = vm.closures.len()
+    d.words[(ST_CELLS / 8i64).to_u64()] = if vm.cells.is_empty() {
+        0u64
+    } else {
+        JitMem.addr_of(mut vm.cells.items.slice_mut(0u64, 1u64))
+    }
+    d.words[ST_GLOBALS] = if vm.globals.is_empty() {
+        0u64
+    } else {
+        JitMem.addr_const_u64(vm.globals.values_view())
+    }
+    d.words[(ST_STEPS / 8i64).to_u64()] = vm.steps_used
+    d.words[(ST_BUDGET / 8i64).to_u64()] = std.i64.MAX.to_u64()
+    d.words[(ST_FAIL / 8i64).to_u64()] = 0u64
+
+    JitMem.run_words(code_addr, mut d.words)
+    d.hir_fast_enters += 1u64
+    let exit_code: u64 = d.words[0]
+    if exit_code == 0u64 {
+        return .Some(.Some(d.words[1]))
+    }
+
+    // Side-table deopt: reconstruct 1..N frames onto live vm.frames/vm.regs.
+    d.hir_fast_deopts += 1u64
+    let did: u32 = (exit_code - 1u64).to_u32()
+    let out_slice: Vec<u64> = d.words.slice(ST_OUT, ST_OUT_END)
+    let rec: ReconstructedDeopt = if d.hir_fast_units.get_view(key) is .Some(u) {
+        u.deopt.reconstruct(did, out_slice.view_of())?
+    } else {
+        fail bloodjs.js_compile_err("hir_driver: missing deopt table")
+    }
+    let top_fi: u64 = vm.frames.len() - 1u64
+    materialize_hir_deopt_live(mut vm, top_fi, base, rec)?
+
+    // Seamlessly continue the deopted top frame in Tier-1 Baseline (bounded slice) if eligible.
+    let new_top: u64 = vm.frames.len() - 1u64
+    let d_pid: u64 = vm.frames[new_top].proto_id.to_u64()
+    let d_cid: u32 = vm.frames[new_top].closure_id
+    let d_base: u64 = vm.frames[new_top].base
+    let d_pc: u64 = vm.frames[new_top].pc
+    if d.policy.baseline_first && d_pid < vm.protos.len() && d_pc < vm.protos[d_pid].code.len() {
+        if d.try_run_baseline(mut vm, d_pid, d_cid, d_base, d_pc, false, 16u64)? is .Some(ret_opt) {
+            d.hir_fast_deopts_to_t1 += 1u64
+            if new_top == top_fi && ret_opt is .Some(v) {
+                return .Some(.Some(v))
+            }
+            if new_top > top_fi && ret_opt is .Some(v) {
+                let _ = vm.finish_jit_ret(top_fi, v)?
+            }
+        }
+    }
+    .Some(.None)
+}
