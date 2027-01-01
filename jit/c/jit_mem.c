@@ -1981,6 +1981,10 @@ static inline int bjs_key_is_internal_or_proto(const uint64_t *st, uint64_t kid,
 // Positively verify that interned string `kid` is neither an internal `\x01...` attribute/accessor
 // key nor `"__proto__"`, so a read on a shape with `S_MARKED != 0` and `S_HAS_ACC == 0` is sound.
 static inline int bjs_key_safe_for_marked_read(const uint64_t *st, uint64_t kid) {
+    if (st[BJS_ST_STR_META] != 0 && kid < st[BJS_ST_STR_U16_N]) {
+        const uint8_t *meta = (const uint8_t *)(uintptr_t)st[BJS_ST_STR_META] + kid * 12ULL;
+        if ((meta[10] & 64u) != 0u) return 1;
+    }
     if (st[BJS_ST_STR_TAB] == 0 || kid >= st[BJS_ST_STR_TAB_N]) return 0;
     const uint64_t *stab = (const uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB];
     uint64_t sptr = stab[2ULL * kid];
@@ -2006,11 +2010,11 @@ static inline int bjs_key_safe_for_marked_read(const uint64_t *st, uint64_t kid)
 //   has == 2: own-only check (`Object.hasOwn` / `hasOwnProperty.call`, never walks prototype chain)
 uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, uint64_t has) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
-    if ((obj_val >> 32) != (BJS_TAG_OBJ >> 32)) return BJS_VAL_TDZ;
+    uint32_t obj_tag = (uint32_t)(obj_val >> 32);
+    int is_fn_recv = (obj_tag == (uint32_t)(BJS_TAG_FN >> 32));
+    if (obj_tag != (uint32_t)(BJS_TAG_OBJ >> 32) && !is_fn_recv) return BJS_VAL_TDZ;
     int is_sym = (key_val >> 32) == 0xFFFE000EULL; // TAG_TA | TA_SYMBOL (14)
     if (!is_sym && (key_val >> 32) != (BJS_TAG_STR >> 32)) return BJS_VAL_TDZ;
-    uint64_t oid = obj_val & 0xFFFFFFFFULL;
-    if (oid >= st[BJS_ST_OBJS_N] || oid == st[BJS_ST_GLOBAL_OID]) return BJS_VAL_TDZ;
     uint64_t kid;
     if (is_sym) {
         kid = key_val & 0xFFFFFFFFULL;
@@ -2019,6 +2023,40 @@ uint64_t bjs_jit_obj_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
         if (ck == BJS_VAL_TDZ) return BJS_VAL_TDZ;
         kid = ck & 0xFFFFFFFFULL;
     }
+    if (is_fn_recv) {
+        // Fast own-property read on JS closure static properties (e.g. `b2Math.Dot`, `Vector.add`, `Ctor.prototype`).
+        // Misses fall back to VM for virtual `name`/`length`/`prototype` or `Function.prototype`.
+        uint64_t cid = obj_val & 0xFFFFFFFFULL;
+        if (cid >= st[BJS_ST_CLOSURES_N] || st[BJS_ST_CLOSURES] == 0) return BJS_VAL_TDZ;
+        uintptr_t clo = (uintptr_t)st[BJS_ST_CLOSURES] + (uintptr_t)(cid * st[BJS_ST_LAY_CLO_SIZE]);
+        uint32_t props = *(const uint32_t *)(clo + (intptr_t)st[BJS_ST_LAY_C_PROPS]);
+        if (props >= st[BJS_ST_OBJS_N]) return BJS_VAL_TDZ;
+        uintptr_t pobj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)((uint64_t)props * st[BJS_ST_LAY_OBJ_SIZE]);
+        uint32_t psid = *(const uint32_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
+        if (psid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
+        uintptr_t psh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)psid * st[BJS_ST_LAY_SH_SIZE]);
+        if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0) return BJS_VAL_TDZ;
+        if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) {
+            if (!is_sym && !bjs_key_safe_for_marked_read(st, kid)) return BJS_VAL_TDZ;
+        }
+        uint64_t pslot = bjs_cached_slot(st, psh, psid, kid);
+        if (pslot >= UINT64_MAX - 1) return BJS_VAL_TDZ;
+        uint64_t picnt = *(const uint8_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & BJS_OBJ_BITS_COUNT;
+        if (pslot < BJS_OBJ_INLINE) {
+            if (pslot >= picnt) return BJS_VAL_TDZ;
+            return has ? BJS_VAL_TRUE : ((const uint64_t *)pobj)[pslot];
+        }
+        uint32_t pspill = *(const uint32_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_SPILL]);
+        if (pspill == UINT32_MAX || st[BJS_ST_SPILLS] == 0 || st[BJS_ST_SPILL_VALUES] == 0) return BJS_VAL_TDZ;
+        uintptr_t psp = (uintptr_t)st[BJS_ST_SPILLS] + (uintptr_t)((uint64_t)pspill * st[BJS_ST_LAY_SPILL_SIZE]);
+        if (pslot - BJS_OBJ_INLINE >= (uint64_t)*(const uint32_t *)(psp + (intptr_t)st[BJS_ST_LAY_SP_LEN])) return BJS_VAL_TDZ;
+        if (has) return BJS_VAL_TRUE;
+        uint32_t poff = *(const uint32_t *)(psp + (intptr_t)st[BJS_ST_LAY_SP_OFF]);
+        const uint64_t *pbuf = (const uint64_t *)(uintptr_t)st[BJS_ST_SPILL_VALUES] + (uint64_t)poff;
+        return pbuf[pslot - BJS_OBJ_INLINE];
+    }
+    uint64_t oid = obj_val & 0xFFFFFFFFULL;
+    if (oid >= st[BJS_ST_OBJS_N] || oid == st[BJS_ST_GLOBAL_OID]) return BJS_VAL_TDZ;
     uintptr_t obj = (uintptr_t)st[BJS_ST_OBJS] + (uintptr_t)(oid * st[BJS_ST_LAY_OBJ_SIZE]);
     uint8_t kind = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_KIND]);
     if (has == 2ULL) {
@@ -2464,10 +2502,14 @@ uint64_t bjs_jit_obj_set(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val, ui
             uint32_t psid = *(const uint32_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
             if (psid >= st[BJS_ST_SHAPES_N]) return BJS_VAL_TDZ;
             uintptr_t psh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)psid * st[BJS_ST_LAY_SH_SIZE]);
-            if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0 ||
-                *(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0)
+            if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0)
                 return BJS_VAL_TDZ;
-            if (bjs_cached_slot(st, psh, psid, kid) != UINT64_MAX - 1) return BJS_VAL_TDZ;
+            // Unmarked prototypes (`S_MARKED == 0 && S_HAS_ACC == 0`) contain only plain writable data
+            // properties, so shadowing `kid` on the receiver is always ES-compliant. Marked prototypes
+            // (e.g. `Foo.prototype` carrying non-enumerable `constructor`) are also safe when `kid` is absent.
+            if (*(const uint8_t *)(psh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) {
+                if (bjs_cached_slot(st, psh, psid, kid) != UINT64_MAX - 1) return BJS_VAL_TDZ;
+            }
             cur_proto = *(const uint32_t *)(pobj + (intptr_t)st[BJS_ST_LAY_O_PROTO]);
             phops++;
         }
@@ -2524,7 +2566,7 @@ uint64_t bjs_jit_ctor_proto(uint64_t st_ptr, uint64_t fn_val) {
     uint32_t sid = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SHAPE]);
     if (sid >= st[BJS_ST_SHAPES_N]) return 0xFFFFFFFFULL;
     uintptr_t sh = (uintptr_t)st[BJS_ST_KEYS] + (uintptr_t)((uint64_t)sid * st[BJS_ST_LAY_SH_SIZE]);
-    if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_MARKED]) != 0) return 0xFFFFFFFFULL;
+    if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0) return 0xFFFFFFFFULL;
     uint64_t slot = bjs_find_shape_slot(st, sh, st[BJS_ST_WK_PROTOTYPE]);
     uint64_t icnt = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & BJS_OBJ_BITS_COUNT;
     uint64_t p;
@@ -2532,7 +2574,7 @@ uint64_t bjs_jit_ctor_proto(uint64_t st_ptr, uint64_t fn_val) {
         if (slot >= icnt) return 0xFFFFFFFFULL;
         p = ((const uint64_t *)obj)[slot];
     } else {
-        if (slot == UINT64_MAX) return 0xFFFFFFFFULL;
+        if (slot >= UINT64_MAX - 1) return 0xFFFFFFFFULL;
         uint32_t spill = *(const uint32_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_SPILL]);
         if (spill == UINT32_MAX || st[BJS_ST_SPILLS] == 0 || st[BJS_ST_SPILL_VALUES] == 0) return 0xFFFFFFFFULL;
         uintptr_t sp = (uintptr_t)st[BJS_ST_SPILLS] + (uintptr_t)((uint64_t)spill * st[BJS_ST_LAY_SPILL_SIZE]);
@@ -3629,7 +3671,14 @@ uint64_t bjs_jit_obj_set_at(void)    { return (uint64_t)(uintptr_t)bjs_jit_obj_s
 // Returns TAG_FN|cid on hit, BJS_VAL_TDZ on any miss or non-JS-closure value.
 uint64_t bjs_jit_method_get(uint64_t st_ptr, uint64_t obj_val, uint64_t key_val) {
     uint64_t *st = (uint64_t *)(uintptr_t)st_ptr;
-    if ((obj_val >> 32) != (BJS_TAG_OBJ >> 32) || (key_val >> 32) != (BJS_TAG_STR >> 32)) return BJS_VAL_TDZ;
+    if ((key_val >> 32) != (BJS_TAG_STR >> 32)) return BJS_VAL_TDZ;
+    uint32_t obj_tag = (uint32_t)(obj_val >> 32);
+    if (obj_tag == (uint32_t)(BJS_TAG_FN >> 32)) {
+        // Static method call on a JS constructor/function (e.g. `b2Math.Clamp(...)`, `Vector.add(...)`).
+        uint64_t v = bjs_jit_obj_get(st_ptr, obj_val, key_val, 0ULL);
+        return ((v >> 32) == (BJS_TAG_FN >> 32)) ? v : BJS_VAL_TDZ;
+    }
+    if (obj_tag != (uint32_t)(BJS_TAG_OBJ >> 32)) return BJS_VAL_TDZ;
     uint64_t oid = obj_val & 0xFFFFFFFFULL;
     if (oid >= st[BJS_ST_OBJS_N] || oid == st[BJS_ST_GLOBAL_OID]) return BJS_VAL_TDZ;
     uint64_t ck = bjs_canon_key(st, key_val);
