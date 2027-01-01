@@ -702,7 +702,8 @@ typedef struct {
     uintptr_t stack_top;    // offset +56 (16-byte aligned top of fiber stack)
 } jit_fiber;
 
-_Static_assert(offsetof(jit_ask, answer) == 96 && offsetof(jit_ask, room) == 104
+_Static_assert(sizeof(jit_ask) == 56 * sizeof(uint64_t)
+    && offsetof(jit_ask, answer) == 96 && offsetof(jit_ask, room) == 104
     && offsetof(jit_ask, host) == 128 && offsetof(jit_ask, own) == 288,
     "jit_ask assembly offsets changed");
 _Static_assert(offsetof(jit_fiber, host_sp) == 0 && offsetof(jit_fiber, own_sp) == 8

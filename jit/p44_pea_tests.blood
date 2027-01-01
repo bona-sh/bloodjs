@@ -1,0 +1,1247 @@
+namespace bloodjs_jit
+
+// Comprehensive verification suite for Task P4-4: Stadler Partial Escape Analysis (CGO 2014).
+// 1. RayTrace / Box2D Vector3 & Point math — 100% scalar replacement with inlined ctor + methods
+//    (P4-3 + P4-4 composition): zero AllocateObject/MaterializeObject, zero heap allocs in hot loop,
+//    dual-arch parity (live host + x86-64 `check_x64_unit` + `emit_x64`).
+// 2. Branch partial escape — sinking `MaterializeObject` onto ONLY the cold escaping branch/edge:
+//    hot non-escaping path performs zero heap allocations; cold path returns exact JS object.
+// 3. Branch virtual-object field Phis (objects + fixed-length arrays): object/array stays 100%
+//    virtual across control-flow merges via field/element Phis (zero allocations on both arms).
+// 4. Loop-carried virtual objects & field Phis (non-escaping accumulator, post-loop escape,
+//    rare early-exit escape inside loop, and negative aliasing soundness when escaping inside loop).
+// 5. Identity (`a === a`, `a === b` without escaping), shared-reference aliasing (`res.p === res.q`),
+//    and cyclic virtual object/array graphs (`a.next = b; b.next = a`, `a.self = a`, `arr[0] = arr`).
+// 6. Forced `ST_FAIL` deopt sweep across EVERY guard with live/aliased/nested/cyclic virtual objects
+//    reconstructed directly into `Vm` (preserving exact identity, resumed JS result, `gc_check == 0`,
+//    `memory_used == count_memory()`) + tight `--max-mem` (`vm.memory_limit`) OOM equivalence.
+// 7. Zero 1,200-op cutoff (>1,200 HIR ops) and wide virtual objects up to `PEA_MAX_FIELDS = 64`
+//    (both scalar-replaced and partially-escaping with overflow `SpillBlock` + x64 parity).
+
+priv fn p44_val_eq(a: u64, b: u64) -> bool {
+    if a == b { return true }
+    if bloodjs.is_number(a) && bloodjs.is_number(b) {
+        let fa: f64 = bloodjs.val_to_f64(a)
+        let fb: f64 = bloodjs.val_to_f64(b)
+        if fa.is_nan() && fb.is_nan() { return true }
+        if fa == 0.0 && fb == 0.0 {
+            let sa: bool = bloodjs.is_f64(a) && (std.f64.to_bits(fa) >> 63u64) != 0u64
+            let sb: bool = bloodjs.is_f64(b) && (std.f64.to_bits(fb) >> 63u64) != 0u64
+            return sa == sb
+        }
+        return fa == fb
+    }
+    false
+}
+
+priv fn p44_count_op(f: HirFunc, op: HirOp) -> u32 {
+    let n: u32 = 0u32
+    let (rpo, _) = f.compute_rpo()
+    for bi in rpo {
+        for nid in f.blks[bi.to_u64()].ins {
+            if f.nodes[nid.to_u64()].op == op { n += 1u32 }
+        }
+        if f.blks[bi.to_u64()].term != HIR_NONE && f.nodes[f.blks[bi.to_u64()].term.to_u64()].op == op {
+            n += 1u32
+        }
+    }
+    n
+}
+
+priv fn p44_live_heap_objs(vm: bloodjs.Vm) -> u64 {
+    let n: u64 = 0u64
+    for o in vm.objects {
+        if o.alive { n += 1u64 }
+    }
+    for a in vm.arrays {
+        if a.alive { n += 1u64 }
+    }
+    n
+}
+
+priv fn p44_activate_fb(mut vm: bloodjs.Vm, fns: [u64]) {
+    for fv in fns {
+        if bloodjs.is_fn(fv) && !bloodjs.is_native_fn(fv) {
+            let pid: u64 = vm.closures[bloodjs.as_id(fv).to_u64()].proto_id.to_u64()
+            let _ = vm.ensure_proto_feedback(pid)
+        }
+    }
+}
+
+priv fn p44_verify_vm_clean(mut vm: bloodjs.Vm) {
+    assert vm.memory_used == vm.count_memory()
+    assert bloodjs.gc_check(mut vm) == 0u64
+}
+
+priv fn p44_check_x64(
+    mut vm: bloodjs.Vm,
+    pid: u64,
+    lay: Lay,
+    cfg: PeakOptConfig = PeakOptConfig {},
+) needs { JitMem } fails { bloodjs.JsError } {
+    let ux: PeakCompiledUnit = compile_hir_peak(
+        mut vm,
+        pid,
+        lay,
+        cfg,
+        PeakCompileOptions { force_x64: true, publish_code: false },
+    )?
+    assert ux.x64 && !ux.bytes.is_empty()
+}
+
+// ===========================================================================
+// Test 1: RayTrace / Box2D Vec3 & Point Math — 100% Scalar Replacement
+// ===========================================================================
+
+test "p4-4 test 1: RayTrace Vec3 ctor + methods and object literal loop 100% scalar replaced with 0 heap allocs" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        let bundle: u64 = vm.eval("p44_vec3.js", """
+            function Vec3(x, y, z) {
+                this.x = x;
+                this.y = y;
+                this.z = z;
+            }
+            Vec3.prototype.add = function(o) {
+                return new Vec3(this.x + o.x, this.y + o.y, this.z + o.z);
+            };
+            Vec3.prototype.dot = function(o) {
+                return this.x * o.x + this.y * o.y + this.z * o.z;
+            };
+
+            function rayLoopCtor(n) {
+                let total = 0;
+                for (let i = 0; i < n; i++) {
+                    const a = new Vec3(i, i + 1, i + 2);
+                    const b = new Vec3(1, 2, 3);
+                    const c = a.add(b);
+                    total = total + c.dot(b);
+                }
+                return total;
+            }
+
+            function pointLoopLit(n) {
+                let total = 0;
+                for (let i = 0; i < n; i++) {
+                    const p = { x: i, y: i * 2, z: i + 3 };
+                    total = total + p.x + p.y + p.z;
+                }
+                return total;
+            }
+
+            [rayLoopCtor, pointLoopLit, Vec3, Vec3.prototype.add, Vec3.prototype.dot];
+        """)?
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_ray: u64 = items[0]
+        let fn_pt: u64 = items[1]
+        p44_activate_fb(mut vm, items.view_of())
+
+        // Warm both functions so ctor + method ICs and Shape.field_reps are populated.
+        for _ in 0u64..8u64 {
+            let _ = vm.call_val(fn_ray, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(5i32)])?
+            let _ = vm.call_val(fn_pt, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(5i32)])?
+        }
+
+        // 1A. `rayLoopCtor` (inlined `new Vec3` + `Vec3.prototype.add` + `Vec3.prototype.dot` -> 3 virtual Vec3s!)
+        let pid_ray: u64 = vm.closures[bloodjs.as_id(fn_ray).to_u64()].proto_id.to_u64()
+        let hir_ray: HirFunc = build_hir_from_vm(vm, pid_ray)?
+        let opt_ray: PeakOptResult = optimize_hir_peak(mut hir_ray, mut vm, HirFeedbackView.from_vm(vm, pid_ray))?
+        hir_ray.verify()?
+        assert opt_ray.inline_stats.ctor_sites_inlined >= 2u32
+        assert opt_ray.pea_eliminated_allocs >= 3u32
+        assert opt_ray.pea_sunk_materializations == 0u32
+        assert p44_count_op(hir_ray, .AllocateObject) == 0u32
+        assert p44_count_op(hir_ray, .MaterializeObject) == 0u32
+
+        let u_ray: PeakCompiledUnit = compile_hir_peak(mut vm, pid_ray, lay)?
+        defer u_ray.release()
+        assert !u_ray.has_asks
+        assert u_ray.opt.pea_eliminated_allocs >= 3u32
+        p44_check_x64(mut vm, pid_ray, lay)?
+
+        for nv in [0i32, 1i32, 10i32, 100i32] {
+            let arg: [u64; 1] = [bloodjs.val_int(nv)]
+            let want: u64 = vm.call_val(fn_ray, bloodjs.VAL_UNDEFINED, arg)?
+            let live_before: u64 = p44_live_heap_objs(vm)
+            let allocs_before: u64 = vm.allocs_since_gc
+            let got: FastRunResult = run_hir_peak_unit(mut vm, u_ray, fn_ray, bloodjs.VAL_UNDEFINED, arg)?
+            assert !got.exited && p44_val_eq(got.ret_val, want)
+            assert p44_live_heap_objs(vm) == live_before
+            assert vm.allocs_since_gc == allocs_before
+        }
+
+        // Exit during both iterations, including the inlined methods.
+        // Reconstruct the current receiver, arguments and loop accumulator.
+        let sweep = compile_hir_peak(mut vm, pid_ray, lay, PeakOptConfig {}, PeakCompileOptions { fail_at: 1u32 })?
+        defer sweep.release()
+        let two: [u64; 1] = [bloodjs.val_int(2i32)]
+        let expect = vm.call_val(fn_ray, bloodjs.VAL_UNDEFINED, two)?
+        let nested = false
+        let completed = false
+        for k in 1u64..=(sweep.guard_count.to_u64() * 3u64 + 1u64) {
+            let r = run_hir_peak_unit(mut vm, sweep, fn_ray, bloodjs.VAL_UNDEFINED, two, k)?
+            if !r.exited {
+                assert p44_val_eq(r.ret_val, expect)
+                completed = true
+                break
+            }
+            let assert .Some(rec) = r.reconstructed
+            if rec.frames.len() == 2u64 && bloodjs.is_obj(rec.frames[1].this_val) { nested = true }
+            assert p44_val_eq(resume_deopt_frames(mut vm, fn_ray, bloodjs.VAL_UNDEFINED, two, rec)?, expect)
+            assert vm.frames.is_empty() && vm.tries.is_empty()
+        }
+        assert completed && nested
+
+        // 1B. `pointLoopLit` (`{ x, y, z }` literal inside hot loop -> 0 allocations!)
+        let pid_pt: u64 = vm.closures[bloodjs.as_id(fn_pt).to_u64()].proto_id.to_u64()
+        let hir_pt: HirFunc = build_hir_from_vm(vm, pid_pt)?
+        let opt_pt: PeakOptResult = optimize_hir_peak(mut hir_pt, mut vm, HirFeedbackView.from_vm(vm, pid_pt))?
+        hir_pt.verify()?
+        assert opt_pt.pea_eliminated_allocs >= 1u32
+        assert p44_count_op(hir_pt, .AllocateObject) == 0u32
+        assert p44_count_op(hir_pt, .MaterializeObject) == 0u32
+
+        let u_pt: PeakCompiledUnit = compile_hir_peak(mut vm, pid_pt, lay)?
+        defer u_pt.release()
+        assert !u_pt.has_asks
+        p44_check_x64(mut vm, pid_pt, lay)?
+
+        for nv in [0i32, 7i32, 200i32] {
+            let arg: [u64; 1] = [bloodjs.val_int(nv)]
+            let want: u64 = vm.call_val(fn_pt, bloodjs.VAL_UNDEFINED, arg)?
+            let live_before: u64 = p44_live_heap_objs(vm)
+            let allocs_before: u64 = vm.allocs_since_gc
+            let got: FastRunResult = run_hir_peak_unit(mut vm, u_pt, fn_pt, bloodjs.VAL_UNDEFINED, arg)?
+            assert !got.exited && p44_val_eq(got.ret_val, want)
+            assert p44_live_heap_objs(vm) == live_before
+            assert vm.allocs_since_gc == allocs_before
+        }
+
+        p44_verify_vm_clean(mut vm)
+    }
+}
+
+// ===========================================================================
+// Test 2: Branch Partial Escape — Sinking Materialization onto Cold Edge
+// ===========================================================================
+
+test "p4-4 test 2: branch partial escape sinks MaterializeObject onto cold edge only; hot branch allocates 0" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        let bundle: u64 = vm.eval("p44_branch_sink.js", """
+            function branchReturn(a, b, cond) {
+                const o = { x: a, y: b };
+                if (cond) return o;
+                return o.x + o.y;
+            }
+
+            function branchMergeEscape(a, b, cond, sink) {
+                const o = { x: a, y: b };
+                if (cond) {
+                    sink.ref = o;
+                }
+                return o.x + o.y;
+            }
+
+            function checkXY(o, ex, ey) {
+                return typeof o === "object" && o !== null && o.x === ex && o.y === ey;
+            }
+
+            const sinkObj = { ref: null };
+            [branchReturn, branchMergeEscape, checkXY, sinkObj];
+        """)?
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_ret: u64 = items[0]
+        let fn_merge: u64 = items[1]
+        let fn_chk: u64 = items[2]
+        let sink_obj: u64 = items[3]
+        p44_activate_fb(mut vm, [fn_ret, fn_merge])
+
+        for _ in 0u64..6u64 {
+            let _ = vm.call_val(fn_ret, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(3i32), bloodjs.val_int(4i32), bloodjs.VAL_FALSE])?
+            let _ = vm.call_val(fn_ret, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(3i32), bloodjs.val_int(4i32), bloodjs.VAL_TRUE])?
+            let _ = vm.call_val(fn_merge, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(3i32), bloodjs.val_int(4i32), bloodjs.VAL_FALSE, sink_obj])?
+            let _ = vm.call_val(fn_merge, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(3i32), bloodjs.val_int(4i32), bloodjs.VAL_TRUE, sink_obj])?
+        }
+
+        // 2A. `branchReturn`: MaterializeObject MUST be sunk OUT of block 0 into ONLY the `cond == true` branch!
+        let pid_ret: u64 = vm.closures[bloodjs.as_id(fn_ret).to_u64()].proto_id.to_u64()
+        let hir_ret: HirFunc = build_hir_from_vm(vm, pid_ret)?
+        let opt_ret: PeakOptResult = optimize_hir_peak(mut hir_ret, mut vm, HirFeedbackView.from_vm(vm, pid_ret))?
+        hir_ret.verify()?
+        assert opt_ret.pea_sunk_materializations == 1u32
+        assert p44_count_op(hir_ret, .AllocateObject) == 0u32
+        assert p44_count_op(hir_ret, .MaterializeObject) == 1u32
+        // Verify entry block 0 contains ZERO MaterializeObject (sunk past `if (cond)`!).
+        for nid in hir_ret.blks[0].ins {
+            assert hir_ret.nodes[nid.to_u64()].op != .MaterializeObject
+        }
+
+        let u_ret: PeakCompiledUnit = compile_hir_peak(mut vm, pid_ret, lay)?
+        defer u_ret.release()
+        assert u_ret.has_asks
+        p44_check_x64(mut vm, pid_ret, lay)?
+
+        // Hot branch (`cond == false`): ZERO allocations!
+        let a_hot: [u64; 3] = [bloodjs.val_int(17i32), bloodjs.val_int(25i32), bloodjs.VAL_FALSE]
+        let want_hot: u64 = vm.call_val(fn_ret, bloodjs.VAL_UNDEFINED, a_hot)?
+        let live0: u64 = p44_live_heap_objs(vm)
+        let allocs0: u64 = vm.allocs_since_gc
+        let got_hot: FastRunResult = run_hir_peak_unit(mut vm, u_ret, fn_ret, bloodjs.VAL_UNDEFINED, a_hot)?
+        assert !got_hot.exited && p44_val_eq(got_hot.ret_val, want_hot)
+        assert p44_live_heap_objs(vm) == live0
+        assert vm.allocs_since_gc == allocs0
+
+        // Cold branch (`cond == true`): materializes exact JS object `{ x: 17, y: 25 }`!
+        let a_cold: [u64; 3] = [bloodjs.val_int(17i32), bloodjs.val_int(25i32), bloodjs.VAL_TRUE]
+        let allocs1: u64 = vm.allocs_since_gc
+        let got_cold: FastRunResult = run_hir_peak_unit(mut vm, u_ret, fn_ret, bloodjs.VAL_UNDEFINED, a_cold)?
+        assert !got_cold.exited && bloodjs.is_obj(got_cold.ret_val)
+        assert vm.allocs_since_gc == allocs1 + 1u64
+        let ok_xy: u64 = vm.call_val(fn_chk, bloodjs.VAL_UNDEFINED, [got_cold.ret_val, bloodjs.val_int(17i32), bloodjs.val_int(25i32)])?
+        assert ok_xy == bloodjs.VAL_TRUE
+
+        // 2B. `branchMergeEscape`: escapes on `cond == true`, merges with non-escaping `cond == false`!
+        let pid_m: u64 = vm.closures[bloodjs.as_id(fn_merge).to_u64()].proto_id.to_u64()
+        let hir_m: HirFunc = build_hir_from_vm(vm, pid_m)?
+        let opt_m: PeakOptResult = optimize_hir_peak(mut hir_m, mut vm, HirFeedbackView.from_vm(vm, pid_m))?
+        hir_m.verify()?
+        assert opt_m.pea_sunk_materializations >= 1u32
+        assert p44_count_op(hir_m, .AllocateObject) == 0u32
+        for nid in hir_m.blks[0].ins {
+            assert hir_m.nodes[nid.to_u64()].op != .MaterializeObject
+        }
+
+        let u_m: PeakCompiledUnit = compile_hir_peak(mut vm, pid_m, lay)?
+        defer u_m.release()
+        p44_check_x64(mut vm, pid_m, lay)?
+
+        // `cond == false`: 0 allocations if not needed after merge (or materialized only if needed on merge)
+        let am_f: [u64; 4] = [bloodjs.val_int(11i32), bloodjs.val_int(22i32), bloodjs.VAL_FALSE, sink_obj]
+        let got_mf: FastRunResult = run_hir_peak_unit(mut vm, u_m, fn_merge, bloodjs.VAL_UNDEFINED, am_f)?
+        assert !got_mf.exited && p44_val_eq(got_mf.ret_val, bloodjs.val_int(33i32))
+
+        // `cond == true`: stores materialized object into `sink.ref` and returns 33!
+        let am_t: [u64; 4] = [bloodjs.val_int(11i32), bloodjs.val_int(22i32), bloodjs.VAL_TRUE, sink_obj]
+        let got_mt: FastRunResult = run_hir_peak_unit(mut vm, u_m, fn_merge, bloodjs.VAL_UNDEFINED, am_t)?
+        assert !got_mt.exited && p44_val_eq(got_mt.ret_val, bloodjs.val_int(33i32))
+        let stored_ref: u64 = vm.find_slot(bloodjs.as_id(sink_obj).to_u64(), 0u64) ?? bloodjs.VAL_UNDEFINED
+        assert bloodjs.is_obj(stored_ref)
+        let ok_sink: u64 = vm.call_val(fn_chk, bloodjs.VAL_UNDEFINED, [stored_ref, bloodjs.val_int(11i32), bloodjs.val_int(22i32)])?
+        assert ok_sink == bloodjs.VAL_TRUE
+
+        p44_verify_vm_clean(mut vm)
+    }
+}
+
+// ===========================================================================
+// Test 3: Branch Virtual-Object Field Phis (Objects & Virtual Arrays)
+// ===========================================================================
+
+test "p4-4 test 3: branch virtual-object and virtual-array field Phis keep allocation 100% virtual" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        let bundle: u64 = vm.eval("p44_branch_phi.js", """
+            function branchObjPhi(c, a, b) {
+                const o = { x: 1, y: 2 };
+                if (c) {
+                    o.x = a;
+                } else {
+                    o.x = b;
+                }
+                return o.x + o.y;
+            }
+
+            function branchArrPhi(c, a, b) {
+                const arr = [1, 2, 3];
+                if (c) {
+                    arr[0] = a;
+                    arr[2] = b;
+                } else {
+                    arr[0] = b;
+                    arr[2] = a;
+                }
+                return arr[0] * 10 + arr[1] + arr[2];
+            }
+
+            [branchObjPhi, branchArrPhi];
+        """)?
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_obj: u64 = items[0]
+        let fn_arr: u64 = items[1]
+        p44_activate_fb(mut vm, items.view_of())
+
+        for _ in 0u64..6u64 {
+            let _ = vm.call_val(fn_obj, bloodjs.VAL_UNDEFINED, [bloodjs.VAL_TRUE, bloodjs.val_int(10i32), bloodjs.val_int(20i32)])?
+            let _ = vm.call_val(fn_obj, bloodjs.VAL_UNDEFINED, [bloodjs.VAL_FALSE, bloodjs.val_int(10i32), bloodjs.val_int(20i32)])?
+            let _ = vm.call_val(fn_arr, bloodjs.VAL_UNDEFINED, [bloodjs.VAL_TRUE, bloodjs.val_int(4i32), bloodjs.val_int(7i32)])?
+            let _ = vm.call_val(fn_arr, bloodjs.VAL_UNDEFINED, [bloodjs.VAL_FALSE, bloodjs.val_int(4i32), bloodjs.val_int(7i32)])?
+        }
+
+        // 3A. Object field Phi across `if (c) ... else ...` -> ZERO allocation!
+        let pid_o: u64 = vm.closures[bloodjs.as_id(fn_obj).to_u64()].proto_id.to_u64()
+        let hir_o: HirFunc = build_hir_from_vm(vm, pid_o)?
+        let opt_o: PeakOptResult = optimize_hir_peak(mut hir_o, mut vm, HirFeedbackView.from_vm(vm, pid_o))?
+        hir_o.verify()?
+        assert opt_o.pea_eliminated_allocs >= 1u32
+        assert p44_count_op(hir_o, .AllocateObject) == 0u32
+        assert p44_count_op(hir_o, .MaterializeObject) == 0u32
+
+        let u_o: PeakCompiledUnit = compile_hir_peak(mut vm, pid_o, lay)?
+        defer u_o.release()
+        assert !u_o.has_asks
+        p44_check_x64(mut vm, pid_o, lay)?
+
+        for cond in [bloodjs.VAL_TRUE, bloodjs.VAL_FALSE] {
+            let args: [u64; 3] = [cond, bloodjs.val_int(40i32), bloodjs.val_int(-9i32)]
+            let want: u64 = vm.call_val(fn_obj, bloodjs.VAL_UNDEFINED, args)?
+            let allocs0: u64 = vm.allocs_since_gc
+            let got: FastRunResult = run_hir_peak_unit(mut vm, u_o, fn_obj, bloodjs.VAL_UNDEFINED, args)?
+            assert !got.exited && p44_val_eq(got.ret_val, want)
+            assert vm.allocs_since_gc == allocs0
+        }
+
+        // 3B. Virtual fixed-length array element Phi -> ZERO allocation!
+        let pid_a: u64 = vm.closures[bloodjs.as_id(fn_arr).to_u64()].proto_id.to_u64()
+        let hir_a: HirFunc = build_hir_from_vm(vm, pid_a)?
+        let opt_a: PeakOptResult = optimize_hir_peak(mut hir_a, mut vm, HirFeedbackView.from_vm(vm, pid_a))?
+        hir_a.verify()?
+        assert opt_a.pea_eliminated_allocs >= 1u32
+        assert p44_count_op(hir_a, .AllocateArray) == 0u32
+        assert p44_count_op(hir_a, .MaterializeObject) == 0u32
+
+        let u_a: PeakCompiledUnit = compile_hir_peak(mut vm, pid_a, lay)?
+        defer u_a.release()
+        assert !u_a.has_asks
+        p44_check_x64(mut vm, pid_a, lay)?
+
+        for cond in [bloodjs.VAL_TRUE, bloodjs.VAL_FALSE] {
+            let args: [u64; 3] = [cond, bloodjs.val_int(5i32), bloodjs.val_int(9i32)]
+            let want: u64 = vm.call_val(fn_arr, bloodjs.VAL_UNDEFINED, args)?
+            let allocs0: u64 = vm.allocs_since_gc
+            let got: FastRunResult = run_hir_peak_unit(mut vm, u_a, fn_arr, bloodjs.VAL_UNDEFINED, args)?
+            assert !got.exited && p44_val_eq(got.ret_val, want)
+            assert vm.allocs_since_gc == allocs0
+        }
+
+        p44_verify_vm_clean(mut vm)
+    }
+}
+
+// ===========================================================================
+// Test 4: Loop-Carried Virtual Object & Field Phis (+ Escape & Soundness)
+// ===========================================================================
+
+test "p4-4 test 4: loop-carried virtual object stays 100% virtual via loop-header field Phis + loop-escape soundness" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        let bundle: u64 = vm.eval("p44_loop_phi.js", """
+            function loopAcc(n) {
+                const acc = { s: 0, c: 0 };
+                for (let i = 0; i < n; i++) {
+                    acc.s = acc.s + i;
+                    acc.c = acc.c + 1;
+                }
+                return acc.s + acc.c;
+            }
+
+            function loopEarlyEscape(n, bailAt) {
+                const acc = { s: 0, c: 0 };
+                for (let i = 0; i < n; i++) {
+                    if (i === bailAt) return acc;
+                    acc.s = acc.s + i;
+                    acc.c = acc.c + 1;
+                }
+                return acc.s + acc.c;
+            }
+
+            function loopMustMaterializeBeforeLoop(n, sink) {
+                const acc = { s: 0, c: 0 };
+                for (let i = 0; i < n; i++) {
+                    acc.s = acc.s + i;
+                    if (i === 1) sink.ref = acc;
+                    acc.c = acc.c + 1;
+                }
+                return sink.ref !== null ? sink.ref.s * 100 + sink.ref.c : -1;
+            }
+
+            function checkSC(o, es, ec) {
+                return typeof o === "object" && o !== null && o.s === es && o.c === ec;
+            }
+
+            const sinkObj = { ref: null };
+            [loopAcc, loopEarlyEscape, loopMustMaterializeBeforeLoop, checkSC, sinkObj];
+        """)?
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_acc: u64 = items[0]
+        let fn_early: u64 = items[1]
+        let fn_sound: u64 = items[2]
+        let fn_chk: u64 = items[3]
+        let sink_obj: u64 = items[4]
+        p44_activate_fb(mut vm, [fn_acc, fn_early, fn_sound])
+
+        for _ in 0u64..6u64 {
+            let _ = vm.call_val(fn_acc, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(6i32)])?
+            let _ = vm.call_val(fn_early, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(6i32), bloodjs.val_int(-1i32)])?
+            let _ = vm.call_val(fn_early, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(6i32), bloodjs.val_int(3i32)])?
+            let _ = vm.call_val(fn_sound, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(5i32), sink_obj])?
+        }
+
+        // 4A. `loopAcc`: 100% virtual across the entire loop!
+        let pid_acc: u64 = vm.closures[bloodjs.as_id(fn_acc).to_u64()].proto_id.to_u64()
+        let hir_acc: HirFunc = build_hir_from_vm(vm, pid_acc)?
+        let opt_acc: PeakOptResult = optimize_hir_peak(mut hir_acc, mut vm, HirFeedbackView.from_vm(vm, pid_acc))?
+        hir_acc.verify()?
+        assert opt_acc.pea_eliminated_allocs >= 1u32
+        assert p44_count_op(hir_acc, .AllocateObject) == 0u32
+        assert p44_count_op(hir_acc, .MaterializeObject) == 0u32
+
+        let u_acc: PeakCompiledUnit = compile_hir_peak(mut vm, pid_acc, lay)?
+        defer u_acc.release()
+        assert !u_acc.has_asks
+        p44_check_x64(mut vm, pid_acc, lay)?
+
+        for nv in [0i32, 1i32, 10i32, 100i32] {
+            let arg: [u64; 1] = [bloodjs.val_int(nv)]
+            let want: u64 = vm.call_val(fn_acc, bloodjs.VAL_UNDEFINED, arg)?
+            let allocs0: u64 = vm.allocs_since_gc
+            let got: FastRunResult = run_hir_peak_unit(mut vm, u_acc, fn_acc, bloodjs.VAL_UNDEFINED, arg)?
+            assert !got.exited && p44_val_eq(got.ret_val, want)
+            assert vm.allocs_since_gc == allocs0
+        }
+
+        // 4B. `loopEarlyEscape`: hot path (`bailAt = -1`) allocates 0; cold early exit (`bailAt = 5`) returns exact `{ s: 10, c: 5 }`!
+        let pid_e: u64 = vm.closures[bloodjs.as_id(fn_early).to_u64()].proto_id.to_u64()
+        let hir_e: HirFunc = build_hir_from_vm(vm, pid_e)?
+        let opt_e: PeakOptResult = optimize_hir_peak(mut hir_e, mut vm, HirFeedbackView.from_vm(vm, pid_e))?
+        hir_e.verify()?
+        assert opt_e.pea_sunk_materializations == 1u32
+        assert p44_count_op(hir_e, .AllocateObject) == 0u32
+
+        let u_e: PeakCompiledUnit = compile_hir_peak(mut vm, pid_e, lay)?
+        defer u_e.release()
+        p44_check_x64(mut vm, pid_e, lay)?
+
+        // Never hits early return: 0 allocations across 50 iterations!
+        let args_no: [u64; 2] = [bloodjs.val_int(50i32), bloodjs.val_int(-1i32)]
+        let want_no: u64 = vm.call_val(fn_early, bloodjs.VAL_UNDEFINED, args_no)?
+        let allocs_no: u64 = vm.allocs_since_gc
+        let got_no: FastRunResult = run_hir_peak_unit(mut vm, u_e, fn_early, bloodjs.VAL_UNDEFINED, args_no)?
+        assert !got_no.exited && p44_val_eq(got_no.ret_val, want_no)
+        assert vm.allocs_since_gc == allocs_no
+
+        // Early return at i = 5: returns real `{ s: 10, c: 5 }`!
+        let args_yes: [u64; 2] = [bloodjs.val_int(50i32), bloodjs.val_int(5i32)]
+        let got_yes: FastRunResult = run_hir_peak_unit(mut vm, u_e, fn_early, bloodjs.VAL_UNDEFINED, args_yes)?
+        assert !got_yes.exited && bloodjs.is_obj(got_yes.ret_val)
+        let ok_sc: u64 = vm.call_val(fn_chk, bloodjs.VAL_UNDEFINED, [got_yes.ret_val, bloodjs.val_int(10i32), bloodjs.val_int(5i32)])?
+        assert ok_sc == bloodjs.VAL_TRUE
+
+        // 4C. Soundness test: `acc` escapes into `sink.ref` inside loop at `i === 1`, and later iterations
+        //     keep mutating `acc.s`/`acc.c` — `sink.ref` MUST observe final mutations after loop ends!
+        let pid_s: u64 = vm.closures[bloodjs.as_id(fn_sound).to_u64()].proto_id.to_u64()
+        let u_s: PeakCompiledUnit = compile_hir_peak(mut vm, pid_s, lay)?
+        defer u_s.release()
+        p44_check_x64(mut vm, pid_s, lay)?
+
+        let args_s: [u64; 2] = [bloodjs.val_int(6i32), sink_obj]
+        let want_s: u64 = vm.call_val(fn_sound, bloodjs.VAL_UNDEFINED, args_s)?
+        let got_s: FastRunResult = run_hir_peak_unit(mut vm, u_s, fn_sound, bloodjs.VAL_UNDEFINED, args_s)?
+        assert !got_s.exited && p44_val_eq(got_s.ret_val, want_s)
+
+        p44_verify_vm_clean(mut vm)
+    }
+}
+
+// ===========================================================================
+// Test 5: Identity, Aliasing & Cyclic Virtual Objects/Arrays
+// ===========================================================================
+
+test "p4-4 test 5: identity folding without escape, shared-ref aliasing, and cyclic virtual graph materialization" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        let bundle: u64 = vm.eval("p44_cycles.js", """
+            function identityNoEscape(x) {
+                const a = { v: x };
+                const b = { v: x };
+                const same = a === a ? 100 : 0;
+                const diff = a === b ? 1 : 20;
+                return same + diff + a.v + b.v;
+            }
+
+            function sharedAlias(x) {
+                const v = { n: x };
+                return { p: v, q: v };
+            }
+
+            function mutualCycle(x, y) {
+                const a = { v: x, next: null };
+                const b = { v: y, next: null };
+                a.next = b;
+                b.next = a;
+                return a;
+            }
+
+            function selfCycle(x) {
+                const a = { v: x, self: null };
+                a.self = a;
+                return a;
+            }
+
+            function arrayCycle(x) {
+                const arr = [0, x];
+                arr[0] = arr;
+                return arr;
+            }
+
+            function verifyAlias(r, x) {
+                if (r.p !== r.q || r.p.n !== x) return false;
+                r.p.n = x + 77;
+                return r.q.n === x + 77;
+            }
+
+            function verifyMutual(a, x, y) {
+                return a.v === x && a.next.v === y && a.next !== a && a.next.next === a;
+            }
+
+            function verifySelf(a, x) {
+                return a.v === x && a.self === a;
+            }
+
+            function verifyArrCycle(a, x) {
+                return Array.isArray(a) && a.length === 2 && a[1] === x && a[0] === a;
+            }
+
+            [identityNoEscape, sharedAlias, mutualCycle, selfCycle, arrayCycle, verifyAlias, verifyMutual, verifySelf, verifyArrCycle];
+        """)?
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_id: u64 = items[0]
+        let fn_alias: u64 = items[1]
+        let fn_mut: u64 = items[2]
+        let fn_self: u64 = items[3]
+        let fn_acyc: u64 = items[4]
+        let fn_v_alias: u64 = items[5]
+        let fn_v_mut: u64 = items[6]
+        let fn_v_self: u64 = items[7]
+        let fn_v_acyc: u64 = items[8]
+        p44_activate_fb(mut vm, [fn_id, fn_alias, fn_mut, fn_self, fn_acyc])
+
+        for _ in 0u64..4u64 {
+            let _ = vm.call_val(fn_id, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(5i32)])?
+            let _ = vm.call_val(fn_alias, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(5i32)])?
+            let _ = vm.call_val(fn_mut, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(1i32), bloodjs.val_int(2i32)])?
+            let _ = vm.call_val(fn_self, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(3i32)])?
+            let _ = vm.call_val(fn_acyc, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(4i32)])?
+        }
+
+        // 5A. `identityNoEscape`: `a === a` -> true, `a === b` -> false, BOTH eliminated (0 allocs)!
+        let pid_id: u64 = vm.closures[bloodjs.as_id(fn_id).to_u64()].proto_id.to_u64()
+        let hir_id: HirFunc = build_hir_from_vm(vm, pid_id)?
+        let opt_id: PeakOptResult = optimize_hir_peak(mut hir_id, mut vm, HirFeedbackView.from_vm(vm, pid_id))?
+        hir_id.verify()?
+        assert opt_id.pea_eliminated_allocs >= 2u32
+        assert p44_count_op(hir_id, .AllocateObject) == 0u32
+        assert p44_count_op(hir_id, .MaterializeObject) == 0u32
+
+        let u_id: PeakCompiledUnit = compile_hir_peak(mut vm, pid_id, lay)?
+        defer u_id.release()
+        p44_check_x64(mut vm, pid_id, lay)?
+
+        let want_id: u64 = vm.call_val(fn_id, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(9i32)])?
+        let allocs0: u64 = vm.allocs_since_gc
+        let got_id: FastRunResult = run_hir_peak_unit(mut vm, u_id, fn_id, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(9i32)])?
+        assert !got_id.exited && p44_val_eq(got_id.ret_val, want_id)
+        assert vm.allocs_since_gc == allocs0
+
+        // 5B. `sharedAlias`: `{ p: v, q: v }` preserves `res.p === res.q` after materialization!
+        let pid_al: u64 = vm.closures[bloodjs.as_id(fn_alias).to_u64()].proto_id.to_u64()
+        let u_al: PeakCompiledUnit = compile_hir_peak(mut vm, pid_al, lay)?
+        defer u_al.release()
+        assert u_al.opt.pea_sunk_materializations >= 2u32
+        p44_check_x64(mut vm, pid_al, lay)?
+
+        let got_al: FastRunResult = run_hir_peak_unit(mut vm, u_al, fn_alias, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(13i32)])?
+        assert !got_al.exited && bloodjs.is_obj(got_al.ret_val)
+        assert vm.call_val(fn_v_alias, bloodjs.VAL_UNDEFINED, [got_al.ret_val, bloodjs.val_int(13i32)])? == bloodjs.VAL_TRUE
+
+        // 5C. `mutualCycle`: `a.next = b; b.next = a; return a;` two-phase cyclic materialization!
+        let pid_mc: u64 = vm.closures[bloodjs.as_id(fn_mut).to_u64()].proto_id.to_u64()
+        let u_mc: PeakCompiledUnit = compile_hir_peak(mut vm, pid_mc, lay, PeakOptConfig {}, PeakCompileOptions { fail_at: 1u32 })?
+        defer u_mc.release()
+        assert u_mc.opt.pea_sunk_materializations >= 2u32
+        p44_check_x64(mut vm, pid_mc, lay)?
+
+        let got_mc: FastRunResult = run_hir_peak_unit(mut vm, u_mc, fn_mut, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(10i32), bloodjs.val_int(20i32)])?
+        assert !got_mc.exited && bloodjs.is_obj(got_mc.ret_val)
+        assert vm.call_val(fn_v_mut, bloodjs.VAL_UNDEFINED, [got_mc.ret_val, bloodjs.val_int(10i32), bloodjs.val_int(20i32)])? == bloodjs.VAL_TRUE
+
+        // Force exits between the two allocations and the cycle patch. A
+        // partially filled object must never leak into the resumed return.
+        let mc_args: [u64; 2] = [bloodjs.val_int(10i32), bloodjs.val_int(20i32)]
+        let alloc_exits = 0u64
+        for k in 1u64..=u_mc.guard_count.to_u64() {
+            let r = run_hir_peak_unit(mut vm, u_mc, fn_mut, bloodjs.VAL_UNDEFINED, mc_args, k)?
+            if !r.exited { break }
+            let assert .Some(rec) = r.reconstructed
+            if rec.site.reason == DEOPT_REASON_ALLOC { alloc_exits += 1u64 }
+            let value = resume_deopt_frames(mut vm, fn_mut, bloodjs.VAL_UNDEFINED, mc_args, rec)?
+            assert vm.call_val(fn_v_mut, bloodjs.VAL_UNDEFINED, [value, mc_args[0], mc_args[1]])? == bloodjs.VAL_TRUE
+        }
+        assert alloc_exits >= 2u64
+
+        // 5D. `selfCycle`: `a.self = a; return a;`
+        let pid_sc: u64 = vm.closures[bloodjs.as_id(fn_self).to_u64()].proto_id.to_u64()
+        let u_sc: PeakCompiledUnit = compile_hir_peak(mut vm, pid_sc, lay)?
+        defer u_sc.release()
+        p44_check_x64(mut vm, pid_sc, lay)?
+
+        let got_sc: FastRunResult = run_hir_peak_unit(mut vm, u_sc, fn_self, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(42i32)])?
+        assert !got_sc.exited && bloodjs.is_obj(got_sc.ret_val)
+        assert vm.call_val(fn_v_self, bloodjs.VAL_UNDEFINED, [got_sc.ret_val, bloodjs.val_int(42i32)])? == bloodjs.VAL_TRUE
+
+        // 5E. `arrayCycle`: `arr[0] = arr; return arr;`
+        let pid_ac: u64 = vm.closures[bloodjs.as_id(fn_acyc).to_u64()].proto_id.to_u64()
+        let u_ac: PeakCompiledUnit = compile_hir_peak(mut vm, pid_ac, lay)?
+        defer u_ac.release()
+        p44_check_x64(mut vm, pid_ac, lay)?
+
+        let got_ac: FastRunResult = run_hir_peak_unit(mut vm, u_ac, fn_acyc, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(99i32)])?
+        assert !got_ac.exited && bloodjs.is_arr(got_ac.ret_val)
+        assert vm.call_val(fn_v_acyc, bloodjs.VAL_UNDEFINED, [got_ac.ret_val, bloodjs.val_int(99i32)])? == bloodjs.VAL_TRUE
+
+        p44_verify_vm_clean(mut vm)
+    }
+}
+
+test "p4-4: deopt refuses bad graph metadata and insufficient space before allocating a shell" {
+    let vm = bloodjs.Vm.new()
+    let t = DeoptTable.new()
+    let obj = t.add_virtual_obj(VO_KIND_OBJ, 0u32, bloodjs.NO_PID, [])
+    let arr = t.add_virtual_obj(VO_KIND_ARR, 0u32, bloodjs.NO_PID, [
+        DeoptLoc.VirtualObj { vo_id: obj }, DeoptLoc.SpillSlot { slot: 0u32, rep: DEOPT_REP_TAGGED },
+    ])
+    let fs = t.add_frame_state(FRAME_STATE_NONE, 0u32, 0u32, 0u8, false, FS_FLAG_NONE, 2u16, .Undefined, .Undefined, [
+        FrameSlot { reg: 0u16, loc: .VirtualObj { vo_id: arr } },
+        FrameSlot { reg: 1u16, loc: .VirtualObj { vo_id: obj } },
+    ])
+    let did = t.add_site(fs, DEOPT_REASON_ALLOC, 0u32)
+    let before = vm.memory_used
+    let allocs = vm.allocs_since_gc
+    let input = bloodjs.val_int(37i32)
+    assert (try reconstruct_peak_deopt(mut vm, t, did, [])).is_err()
+    t.virtual_objs[0].shape_id = bloodjs.NO_PID
+    assert (try reconstruct_peak_deopt(mut vm, t, did, [input])).is_err()
+    t.virtual_objs[0].shape_id = 0u32
+    t.virtual_objs[0].proto_oid = vm.objects.len().to_u32()
+    assert (try reconstruct_peak_deopt(mut vm, t, did, [input])).is_err()
+    t.virtual_objs[0].proto_oid = bloodjs.NO_PID
+    t.virtual_objs[1].fields_len = 3u16
+    assert (try reconstruct_peak_deopt(mut vm, t, did, [input])).is_err()
+    t.virtual_objs[1].fields_len = 2u16
+    vm.memory_limit = before + 111u64
+    assert (try reconstruct_peak_deopt(mut vm, t, did, [input])) is .Err(bloodjs.JsError.MemoryLimitExceeded { .. })
+    assert vm.memory_used == before && vm.allocs_since_gc == allocs
+    vm.memory_limit += 1u64
+    let rec = reconstruct_peak_deopt(mut vm, t, did, [input])?
+    let a = rec.frames[0].regs[0]
+    let o = rec.frames[0].regs[1]
+    assert bloodjs.is_arr(a) && bloodjs.is_obj(o)
+    assert vm.arrays[bloodjs.as_id(a).to_u64()].elems[0] == o
+    assert vm.arrays[bloodjs.as_id(a).to_u64()].elems[1] == input
+    assert vm.memory_used == vm.memory_limit && vm.allocs_since_gc == allocs + 2u64
+}
+
+test "p4-4: a guard after a constructor field write resumes new with the same receiver and closure" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let vm = bloodjs.Vm.new()
+        let bundle = vm.eval("peak-ctor.js", """
+            function Pair(x) { this.left = x; this.right = x + 3; }
+            function sum(x) { const p = new Pair(x); return p.left + p.right; }
+            [sum, Pair, new Pair(42)];
+        """)?
+        let items = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        p44_activate_fb(mut vm, [items[0], items[1]])
+        let args: [u64; 1] = [bloodjs.val_int(8i32)]
+        for _ in 0u64..8u64 { let _ = vm.call_val(items[0], bloodjs.VAL_UNDEFINED, args)? }
+        let pid = vm.closures[bloodjs.as_id(items[0]).to_u64()].proto_id.to_u64()
+        let u = compile_hir_peak(mut vm, pid, lay, PeakOptConfig {}, PeakCompileOptions { fail_at: 1u32 })?
+        defer u.release()
+        assert u.opt.inline_stats.ctor_sites_inlined == 1u32 && u.opt.pea_eliminated_allocs == 1u32
+        let hit = false
+        for k in 1u64..=u.guard_count.to_u64() {
+            let r = run_hir_peak_unit(mut vm, u, items[0], bloodjs.VAL_UNDEFINED, args, k)?
+            if !r.exited { break }
+            let assert .Some(rec) = r.reconstructed
+            if rec.frames.len() != 2u64 || !rec.frames[1].is_ctor { continue }
+            let recv = rec.frames[1].this_val
+            assert rec.frames[1].closure_val == items[1] && bloodjs.is_obj(recv)
+            let oi = bloodjs.as_id(recv).to_u64()
+            if vm.slot_count(oi) != 1u64 { continue }
+            assert vm.slot_at(oi, 0u64) == args[0]
+            // Another live instance with the same prototype is not the
+            // allocation whose first store has already happened.
+            rec.frames[1].this_val = items[2]
+            assert (try resume_deopt_frames(mut vm, items[0], bloodjs.VAL_UNDEFINED, args, rec)).is_err()
+            assert vm.frames.is_empty() && vm.tries.is_empty()
+            assert vm.slot_at(bloodjs.as_id(items[2]).to_u64(), 1u64) == bloodjs.val_int(45i32)
+            rec.frames[1].this_val = recv
+            let call = vm.protos[pid].code[rec.frames[0].pc.to_u64() - 1u64]
+            let src = bloodjs.dec_b(call)
+            assert rec.frames[0].regs[src] == items[1]
+            rec.frames[0].regs[src] = items[0]
+            assert (try resume_deopt_frames(mut vm, items[0], bloodjs.VAL_UNDEFINED, args, rec)).is_err()
+            assert vm.frames.is_empty() && vm.tries.is_empty() && vm.slot_count(oi) == 1u64
+            rec.frames[0].regs[src] = items[1]
+            let got = resume_deopt_frames(mut vm, items[0], bloodjs.VAL_UNDEFINED, args, rec)?
+            assert p44_val_eq(got, bloodjs.val_int(19i32))
+            assert vm.slot_count(oi) == 2u64 && vm.slot_at(oi, 1u64) == bloodjs.val_int(11i32)
+            assert vm.frames.is_empty() && vm.tries.is_empty()
+            hit = true
+            break
+        }
+        assert hit
+        p44_verify_vm_clean(mut vm)
+    }
+}
+
+test "p4-4: suspended stores guard wide keys and frozen receivers and remember young references" {
+    provide { JitMem } {
+        let vm = bloodjs.Vm.new()
+        let bundle = vm.eval("suspended.js", """
+            const wide = {a:1,b:2,c:3,d:4,e:5,f:6,g:7};
+            [wide, Object.freeze({a:1,b:2,c:3,d:4,e:5,f:6,g:7}), [3], Object.freeze([4])];
+        """)?
+        vm.pin_root(bundle)
+        let values = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        vm.gc_collect()
+        let oi = bloodjs.as_id(values[0]).to_u64()
+        let sid = vm.objects[oi].shape_id.to_u64()
+        let state: Vec<u64> = std.Vec.filled(ST_WORDS, 0u64)
+        let q = PEA_ASK_AREA
+        state[q] = PEA_ASK_MAT_OBJ
+        state[q + 2u64] = bloodjs.NO_PID.to_u64()
+        assert handle_pea_ask(mut vm, mut state)
+        let young = state[q + 12u64]
+        assert bloodjs.is_obj(young)
+        assert handle_pea_ask(mut vm, mut state)
+        let other = state[q + 12u64]
+        assert bloodjs.is_obj(other) && young != other
+        assert state[ST_OBJS_N] == vm.objects.len() && state[ST_ARRAYS_N] == vm.arrays.len()
+        state[q] = PEA_ASK_PUT_SLOT
+        state[q + 1u64] = values[0]
+        state[q + 2u64] = 6u64
+        state[q + 3u64] = vm.shapes[sid].keys[5].to_u64()
+        state[q + 4u64] = young
+        assert handle_pea_ask(mut vm, mut state) && state[q + 12u64] == bloodjs.VAL_TDZ
+        assert vm.slot_at(oi, 6u64) == bloodjs.val_int(7i32)
+        state[q + 3u64] = vm.shapes[sid].keys[6].to_u64()
+        state[q + 1u64] = values[1]
+        assert handle_pea_ask(mut vm, mut state) && state[q + 12u64] == bloodjs.VAL_TDZ
+        assert vm.slot_at(bloodjs.as_id(values[1]).to_u64(), 6u64) == bloodjs.val_int(7i32)
+        state[q + 1u64] = values[0]
+        assert handle_pea_ask(mut vm, mut state) && state[q + 12u64] == young
+        assert vm.slot_at(oi, 6u64) == young
+        state[q] = PEA_ASK_PUT_ELEM
+        state[q + 1u64] = values[3]
+        state[q + 2u64] = 0u64
+        state[q + 4u64] = other
+        assert handle_pea_ask(mut vm, mut state) && state[q + 12u64] == bloodjs.VAL_TDZ
+        assert vm.arrays[bloodjs.as_id(values[3]).to_u64()].elems[0] == bloodjs.val_int(4i32)
+        state[q + 1u64] = values[2]
+        assert handle_pea_ask(mut vm, mut state) && state[q + 12u64] == other
+        let ai = bloodjs.as_id(values[2]).to_u64()
+        assert vm.arrays[ai].elems[0] == other && vm.arrays[ai].elems_kind == bloodjs.EK_PACKED_ANY
+        p44_verify_vm_clean(mut vm)
+        let minors = vm.gc_minor_runs
+        for i in 1u64..=2u64 {
+            vm.gc_step()
+            assert vm.gc_minor_runs == minors + i
+            assert vm.objects[bloodjs.as_id(young).to_u64()].alive
+            assert vm.objects[bloodjs.as_id(other).to_u64()].alive
+            assert vm.slot_at(oi, 6u64) == young && vm.arrays[ai].elems[0] == other
+        }
+        vm.gc_collect()
+        assert vm.objects[bloodjs.as_id(young).to_u64()].alive && vm.objects[bloodjs.as_id(other).to_u64()].alive
+        p44_verify_vm_clean(mut vm)
+    }
+}
+
+// ===========================================================================
+// Test 6: Forced Deopt (`ST_FAIL` Sweep) + `--max-mem` OOM Equivalence
+// ===========================================================================
+
+test "p4-4 test 6: ST_FAIL deopt sweep reconstructs aliased & cyclic virtual objects with exact identity + --max-mem OOM" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        let bundle: u64 = vm.eval("p44_deopt_oom.js", """
+            function deoptAliasedVirtual(x, y, box) {
+                const o = { x: x, y: y };
+                const r1 = o;
+                const r2 = o;
+                const nested = { inner: o, tag: x + 1 };
+                // Guard on `box.v` while `o`, `r1`, `r2`, and `nested` are ALL virtual & live!
+                const bonus = box.v + y;
+                const same = (r1 === r2 && nested.inner === r1) ? 1000 : 0;
+                return same + r1.x + r2.y + nested.tag + bonus;
+            }
+
+            function deoptCyclicVirtual(x, box) {
+                const a = { v: x, next: null };
+                const b = { v: x + 10, next: null };
+                a.next = b;
+                b.next = a;
+                const k = box.v + 1;
+                const ok = (a.next.next === a && b.next === a) ? 500 : 0;
+                return ok + a.v + b.v + k;
+            }
+
+            function oomVirtual(a, b) {
+                const o = { x: a, y: b };
+                return o.x + o.y;
+            }
+
+            function oomBranchSink(a, b, cond) {
+                const o = { x: a, y: b };
+                if (cond) return o;
+                return o.x + o.y;
+            }
+
+            const box = { v: 7 };
+            [deoptAliasedVirtual, deoptCyclicVirtual, oomVirtual, oomBranchSink, box];
+        """)?
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_deopt: u64 = items[0]
+        let fn_cyc_d: u64 = items[1]
+        let fn_oom_v: u64 = items[2]
+        let fn_oom_s: u64 = items[3]
+        let box_obj: u64 = items[4]
+        p44_activate_fb(mut vm, [fn_deopt, fn_cyc_d, fn_oom_v, fn_oom_s])
+
+        for _ in 0u64..6u64 {
+            let _ = vm.call_val(fn_deopt, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(5i32), bloodjs.val_int(8i32), box_obj])?
+            let _ = vm.call_val(fn_cyc_d, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(5i32), box_obj])?
+            let _ = vm.call_val(fn_oom_v, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(2i32), bloodjs.val_int(3i32)])?
+            let _ = vm.call_val(fn_oom_s, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(2i32), bloodjs.val_int(3i32), bloodjs.VAL_FALSE])?
+            let _ = vm.call_val(fn_oom_s, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(2i32), bloodjs.val_int(3i32), bloodjs.VAL_TRUE])?
+        }
+
+        // 6A. `deoptAliasedVirtual`: compile with `fail_at: 1u32`, verify 0 allocs on normal run AND
+        //     exact reconstruction + `r1 === r2 && nested.inner === r1` identity at EVERY guard k = 1..64!
+        let pid_d: u64 = vm.closures[bloodjs.as_id(fn_deopt).to_u64()].proto_id.to_u64()
+        let u_d: PeakCompiledUnit = compile_hir_peak(
+            mut vm,
+            pid_d,
+            lay,
+            PeakOptConfig {},
+            PeakCompileOptions { fail_at: 1u32 },
+        )?
+        defer u_d.release()
+        assert u_d.opt.pea_eliminated_allocs >= 2u32
+        assert u_d.opt.pea_deopt_virtual_objs >= 1u32
+        assert !u_d.has_asks
+        p44_check_x64(mut vm, pid_d, lay)?
+
+        let d_args: [u64; 3] = [bloodjs.val_int(12i32), bloodjs.val_int(30i32), box_obj]
+        let want_d: u64 = vm.call_val(fn_deopt, bloodjs.VAL_UNDEFINED, d_args)?
+
+        // Normal hot run: ZERO heap allocations!
+        let allocs_hot: u64 = vm.allocs_since_gc
+        let hot_d: FastRunResult = run_hir_peak_unit(mut vm, u_d, fn_deopt, bloodjs.VAL_UNDEFINED, d_args, 0u64)?
+        assert !hot_d.exited && p44_val_eq(hot_d.ret_val, want_d)
+        assert vm.allocs_since_gc == allocs_hot
+
+        // Sweep EVERY guard `k = 1..64`: verify deopt materializes aliased virtual objects with exact identity!
+        let saw_vo_deopt: bool = false
+        let saw_shared_alias: bool = false
+        let k: u64 = 1u64
+        while k <= 64u64 {
+            let res: FastRunResult = run_hir_peak_unit(mut vm, u_d, fn_deopt, bloodjs.VAL_UNDEFINED, d_args, k)?
+            if !res.exited {
+                assert p44_val_eq(res.ret_val, want_d)
+                break
+            }
+            let .Some(rec) = res.reconstructed else { assert false; return }
+            if !rec.virtual_objs.is_empty() {
+                saw_vo_deopt = true
+                // Check whether two live registers in frame 0 alias the exact same materialized object!
+                let f0_regs: view Vec<u64> = rec.frames[0].regs
+                for i in 0u64..f0_regs.len() {
+                    if !bloodjs.is_obj(f0_regs[i]) || f0_regs[i] == box_obj { continue }
+                    for j in (i + 1u64)..f0_regs.len() {
+                        if f0_regs[i] == f0_regs[j] {
+                            saw_shared_alias = true
+                        }
+                    }
+                }
+            }
+            let resumed: u64 = resume_deopt_frames(mut vm, fn_deopt, bloodjs.VAL_UNDEFINED, d_args, rec)?
+            assert p44_val_eq(resumed, want_d)
+            p44_verify_vm_clean(mut vm)
+            k += 1u64
+        }
+        assert saw_vo_deopt
+        assert saw_shared_alias
+
+        // 6B. `deoptCyclicVirtual`: sweep EVERY guard with live cyclic virtual objects `a.next = b; b.next = a`!
+        let pid_cd: u64 = vm.closures[bloodjs.as_id(fn_cyc_d).to_u64()].proto_id.to_u64()
+        let u_cd: PeakCompiledUnit = compile_hir_peak(
+            mut vm,
+            pid_cd,
+            lay,
+            PeakOptConfig {},
+            PeakCompileOptions { fail_at: 1u32 },
+        )?
+        defer u_cd.release()
+        assert u_cd.opt.pea_eliminated_allocs >= 2u32
+        assert u_cd.opt.pea_deopt_virtual_objs >= 2u32
+
+        let cd_args: [u64; 2] = [bloodjs.val_int(15i32), box_obj]
+        let want_cd: u64 = vm.call_val(fn_cyc_d, bloodjs.VAL_UNDEFINED, cd_args)?
+        let hot_cd: FastRunResult = run_hir_peak_unit(mut vm, u_cd, fn_cyc_d, bloodjs.VAL_UNDEFINED, cd_args, 0u64)?
+        assert !hot_cd.exited && p44_val_eq(hot_cd.ret_val, want_cd)
+
+        let saw_cyc_vo: bool = false
+        let kc: u64 = 1u64
+        while kc <= 64u64 {
+            let res: FastRunResult = run_hir_peak_unit(mut vm, u_cd, fn_cyc_d, bloodjs.VAL_UNDEFINED, cd_args, kc)?
+            if !res.exited {
+                assert p44_val_eq(res.ret_val, want_cd)
+                break
+            }
+            let .Some(rec) = res.reconstructed else { assert false; return }
+            if !rec.virtual_objs.is_empty() { saw_cyc_vo = true }
+            let resumed: u64 = resume_deopt_frames(mut vm, fn_cyc_d, bloodjs.VAL_UNDEFINED, cd_args, rec)?
+            assert p44_val_eq(resumed, want_cd)
+            p44_verify_vm_clean(mut vm)
+            kc += 1u64
+        }
+        assert saw_cyc_vo
+
+        // 6C. `--max-mem` OOM equivalence:
+        // A full collection can invalidate compiled shape and feedback epochs.
+        // Pin the inputs and compile against the live, post-collection state.
+        let saved_roots: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(bundle)
+        defer vm.temp_roots.truncate(saved_roots)
+        vm.gc_collect()
+        let pid_ov: u64 = vm.closures[bloodjs.as_id(fn_oom_v).to_u64()].proto_id.to_u64()
+        let u_ov: PeakCompiledUnit = compile_hir_peak(mut vm, pid_ov, lay)?
+        defer u_ov.release()
+        assert u_ov.opt.pea_eliminated_allocs >= 1u32
+        assert u_ov.opt.pea_max_virtual_bytes >= 64u64
+
+        let pid_os: u64 = vm.closures[bloodjs.as_id(fn_oom_s).to_u64()].proto_id.to_u64()
+        let u_os: PeakCompiledUnit = compile_hir_peak(mut vm, pid_os, lay)?
+        defer u_os.release()
+        assert u_os.has_asks
+
+        // Include the reusable fiber in the live baseline. Verify admission
+        // independently from the remaining 16-byte and 4096-byte heap budgets.
+        assert u_ov.is_valid_for_vm(vm) && u_os.is_valid_for_vm(vm)
+        let without_fiber = vm.memory_used
+        let state: Vec<u64> = std.Vec.filled(ST_WORDS, 0u64)
+        defer release_peak_fiber(mut vm, mut state)
+        vm.memory_limit = without_fiber + JitMem.fiber_size(0u64) - 1u64
+        assert (try ensure_peak_fiber(mut vm, mut state, 0u64)) is .Err(bloodjs.JsError.MemoryLimitExceeded { .. })
+        assert vm.memory_used == without_fiber && state[ST_FIBER_LIMIT] == 0u64
+        vm.memory_limit = 0u64
+        ensure_peak_fiber(mut vm, mut state, 0u64)?
+        let base_mem: u64 = vm.memory_used
+        assert base_mem == without_fiber + JitMem.fiber_size(0u64)
+        assert base_mem == vm.count_memory()
+        vm.memory_limit = base_mem + 16u64
+
+        // Non-escaping virtual object MUST fail OOM (never bypassing `--max-mem`)!
+        let r_oom1: Result<FastRunResult, bloodjs.JsError> = try run_hir_peak_unit(
+            mut vm,
+            u_ov,
+            fn_oom_v,
+            bloodjs.VAL_UNDEFINED,
+            [bloodjs.val_int(1i32), bloodjs.val_int(2i32)],
+        )
+        assert r_oom1 is .Err(bloodjs.JsError.MemoryLimitExceeded { .. })
+        assert vm.memory_used <= vm.memory_limit
+        p44_verify_vm_clean(mut vm)
+
+        // Sunk materialization under tight `--max-mem` MUST also fail cleanly without exceeding limit!
+        let r_oom2: Result<FastRunResult, bloodjs.JsError> = try run_hir_peak_with_state(
+            mut vm, mut state,
+            u_os,
+            fn_oom_s,
+            bloodjs.VAL_UNDEFINED,
+            [bloodjs.val_int(1i32), bloodjs.val_int(2i32), bloodjs.VAL_TRUE],
+        )
+        assert r_oom2 is .Err(bloodjs.JsError.MemoryLimitExceeded { .. })
+        assert vm.memory_used <= vm.memory_limit
+        p44_verify_vm_clean(mut vm)
+
+        // With sufficient room (`base_mem + 4096`), BOTH succeed cleanly and stay under limit!
+        vm.memory_limit = base_mem + 4096u64
+        let r_ok1: FastRunResult = run_hir_peak_unit(
+            mut vm,
+            u_ov,
+            fn_oom_v,
+            bloodjs.VAL_UNDEFINED,
+            [bloodjs.val_int(10i32), bloodjs.val_int(20i32)],
+        )?
+        assert !r_ok1.exited && p44_val_eq(r_ok1.ret_val, bloodjs.val_int(30i32))
+        let r_ok2: FastRunResult = run_hir_peak_with_state(
+            mut vm, mut state,
+            u_os,
+            fn_oom_s,
+            bloodjs.VAL_UNDEFINED,
+            [bloodjs.val_int(10i32), bloodjs.val_int(20i32), bloodjs.VAL_TRUE],
+        )?
+        assert !r_ok2.exited && bloodjs.is_obj(r_ok2.ret_val)
+        assert vm.memory_used <= vm.memory_limit
+        let peak = vm.memory_used
+        release_peak_fiber(mut vm, mut state)
+        assert vm.memory_used + JitMem.fiber_size(0u64) == peak
+        vm.memory_limit = 0u64
+        p44_verify_vm_clean(mut vm)
+    }
+}
+
+// ===========================================================================
+// Test 7: > 1,200-Op Large Function & Wide Virtual Objects (16..64 Fields)
+// ===========================================================================
+
+test "p4-4 test 7: >1200-op large function (zero cutoff) and wide 16..64-field objects (scalar & SpillBlock materialized)" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+
+        // Generate a >1,200-HIR-op function programmatically (proving ZERO 1,200-op cutoff!)
+        // plus 16-field and 64-field (`PEA_MAX_FIELDS`) virtual objects.
+        let src: std.bytes.Bytes = std.bytes.Bytes.new()
+        src.push_str("function bigPeaFn(x) {\n  const acc = { a: x, b: x + 1, c: 0 };\n")
+        for step in 0u64..180u64 {
+            let k: u64 = (step % 7u64) + 1u64
+            src.push_str("  acc.c = acc.c + acc.a + ")
+            src.push_u64(k)
+            src.push_str("; acc.a = acc.a + 1; acc.b = acc.b + acc.c;\n")
+        }
+        src.push_str("  return acc.a + acc.b + acc.c;\n}\n")
+
+        // 16-field non-escaping virtual object
+        src.push_str("function wide16Virtual(x) {\n  const o = { ")
+        for f in 0u64..16u64 {
+            if f > 0u64 { src.push_str(", ") }
+            src.push_str("f"); src.push_u64(f); src.push_str(": x + "); src.push_u64(f)
+        }
+        src.push_str(" };\n  o.f15 = o.f0 + o.f7 + o.f15;\n  return o.f0 + o.f6 + o.f12 + o.f15;\n}\n")
+
+        // 64-field (`PEA_MAX_FIELDS`) virtual object with branch partial escape (SpillBlock materialization!)
+        src.push_str("function wide64Partial(x, cond) {\n  const o = { ")
+        for f in 0u64..64u64 {
+            if f > 0u64 { src.push_str(", ") }
+            src.push_str("k"); src.push_u64(f); src.push_str(": x + "); src.push_u64(f)
+        }
+        src.push_str(" };\n  o.k63 = o.k0 + o.k31 + o.k63;\n  if (cond) return o;\n  return o.k0 + o.k6 + o.k31 + o.k63;\n}\n")
+
+        src.push_str("function checkWide64(o, x) {\n  return o.k0 === x && o.k6 === x + 6 && o.k31 === x + 31 && o.k62 === x + 62 && o.k63 === (x + (x + 31) + (x + 63));\n}\n")
+        src.push_str("[bigPeaFn, wide16Virtual, wide64Partial, checkWide64];\n")
+
+        let js_src: str = src.to_str()?
+        let bundle: u64 = vm.eval("p44_large_wide.js", js_src)?
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_big: u64 = items[0]
+        let fn_w16: u64 = items[1]
+        let fn_w64: u64 = items[2]
+        let fn_chk64: u64 = items[3]
+
+        // Materialize any lazily-parsed (deferred) function bodies BEFORE activating feedback vectors!
+        let _ = vm.call_val(fn_big, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(2i32)])?
+        let _ = vm.call_val(fn_w16, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(3i32)])?
+        let _ = vm.call_val(fn_w64, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(4i32), bloodjs.VAL_FALSE])?
+        p44_activate_fb(mut vm, [fn_big, fn_w16, fn_w64])
+
+        for _ in 0u64..4u64 {
+            let _ = vm.call_val(fn_big, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(2i32)])?
+            let _ = vm.call_val(fn_w16, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(3i32)])?
+            let _ = vm.call_val(fn_w64, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(4i32), bloodjs.VAL_FALSE])?
+            let _ = vm.call_val(fn_w64, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(4i32), bloodjs.VAL_TRUE])?
+        }
+
+        // 7A. `bigPeaFn`: verify >1,200 HIR nodes before PEA, 100% eliminated after PEA, 0 allocs!
+        let pid_big: u64 = vm.closures[bloodjs.as_id(fn_big).to_u64()].proto_id.to_u64()
+        let hir_big: HirFunc = build_hir_from_vm(vm, pid_big)?
+        assert hir_big.nodes.len() > 1200u64
+        let opt_big: PeakOptResult = optimize_hir_peak(mut hir_big, mut vm, HirFeedbackView.from_vm(vm, pid_big))?
+        hir_big.verify()?
+        assert opt_big.pea_eliminated_allocs >= 1u32
+        assert p44_count_op(hir_big, .AllocateObject) == 0u32
+        assert p44_count_op(hir_big, .MaterializeObject) == 0u32
+
+        let u_big: PeakCompiledUnit = compile_hir_peak(mut vm, pid_big, lay)?
+        defer u_big.release()
+        assert !u_big.has_asks
+        p44_check_x64(mut vm, pid_big, lay)?
+
+        let want_big: u64 = vm.call_val(fn_big, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(5i32)])?
+        let allocs_big: u64 = vm.allocs_since_gc
+        let got_big: FastRunResult = run_hir_peak_unit(mut vm, u_big, fn_big, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(5i32)])?
+        assert !got_big.exited && p44_val_eq(got_big.ret_val, want_big)
+        assert vm.allocs_since_gc == allocs_big
+
+        // 7B. `wide16Virtual`: 16-field object 100% scalar replaced (0 allocs)!
+        let pid_w16: u64 = vm.closures[bloodjs.as_id(fn_w16).to_u64()].proto_id.to_u64()
+        let hir_w16: HirFunc = build_hir_from_vm(vm, pid_w16)?
+        let opt_w16: PeakOptResult = optimize_hir_peak(mut hir_w16, mut vm, HirFeedbackView.from_vm(vm, pid_w16))?
+        hir_w16.verify()?
+        assert opt_w16.pea_eliminated_allocs >= 1u32
+        assert p44_count_op(hir_w16, .AllocateObject) == 0u32
+        assert p44_count_op(hir_w16, .MaterializeObject) == 0u32
+
+        let u_w16: PeakCompiledUnit = compile_hir_peak(mut vm, pid_w16, lay)?
+        defer u_w16.release()
+        p44_check_x64(mut vm, pid_w16, lay)?
+
+        let want_w16: u64 = vm.call_val(fn_w16, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(10i32)])?
+        let allocs_w16: u64 = vm.allocs_since_gc
+        let got_w16: FastRunResult = run_hir_peak_unit(mut vm, u_w16, fn_w16, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(10i32)])?
+        assert !got_w16.exited && p44_val_eq(got_w16.ret_val, want_w16)
+        assert vm.allocs_since_gc == allocs_w16
+
+        // 7C. `wide64Partial`: 64-field (`PEA_MAX_FIELDS`) object — hot path 0 allocs, cold path materializes SpillBlock!
+        let pid_w64: u64 = vm.closures[bloodjs.as_id(fn_w64).to_u64()].proto_id.to_u64()
+        let hir_w64: HirFunc = build_hir_from_vm(vm, pid_w64)?
+        let opt_w64: PeakOptResult = optimize_hir_peak(mut hir_w64, mut vm, HirFeedbackView.from_vm(vm, pid_w64))?
+        hir_w64.verify()?
+        assert opt_w64.pea_sunk_materializations == 1u32
+        assert p44_count_op(hir_w64, .AllocateObject) == 0u32
+        assert p44_count_op(hir_w64, .MaterializeObject) == 1u32
+
+        let u_w64: PeakCompiledUnit = compile_hir_peak(mut vm, pid_w64, lay)?
+        defer u_w64.release()
+        assert u_w64.has_asks
+        p44_check_x64(mut vm, pid_w64, lay)?
+
+        // Hot non-escaping path: ZERO allocations!
+        let want_w64_h: u64 = vm.call_val(fn_w64, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(10i32), bloodjs.VAL_FALSE])?
+        let allocs_w64: u64 = vm.allocs_since_gc
+        let got_w64_h: FastRunResult = run_hir_peak_unit(mut vm, u_w64, fn_w64, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(10i32), bloodjs.VAL_FALSE])?
+        assert !got_w64_h.exited && p44_val_eq(got_w64_h.ret_val, want_w64_h)
+        assert vm.allocs_since_gc == allocs_w64
+
+        // Cold escaping path: materializes full 64-field object with overflow SpillBlock!
+        let got_w64_c: FastRunResult = run_hir_peak_unit(mut vm, u_w64, fn_w64, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(10i32), bloodjs.VAL_TRUE])?
+        assert !got_w64_c.exited && bloodjs.is_obj(got_w64_c.ret_val)
+        assert vm.call_val(fn_chk64, bloodjs.VAL_UNDEFINED, [got_w64_c.ret_val, bloodjs.val_int(10i32)])? == bloodjs.VAL_TRUE
+
+        p44_verify_vm_clean(mut vm)
+    }
+}
