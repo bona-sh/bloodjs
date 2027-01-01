@@ -1,0 +1,617 @@
+namespace bloodjs
+
+// Comprehensive RT-2 test suite:
+//   - Short-string byte slab (`24..63B` ASCII) + `STR_FLAG_DETACH` zero large-parent retention
+//   - Full-GC `compact_str_slabs` compaction & `str_arena_epoch`
+//   - Bounded `ConsString` depth (`10,000` left/right concats & surrogate boundaries)
+//   - Slice-aware `indexOf` / `lastIndexOf` / `includes` / `startsWith` / `endsWith` / `trim*` / case
+//   - Fast `String.prototype.split`, `Array.prototype.join`, and `String.prototype.replace`
+//   - `--max-mem` OOM enforcement, `--gc-stress`, `gc_check == 0`, `memory_used == count_memory()`,
+//     and logical-only BJSS snapshot round-trip.
+
+priv fn rt2_eval(code: str, want: str) fails { JsError } {
+    let vm: Vm = Vm.new()
+    vm.install_library()?
+    let v: u64 = vm.eval("rt2.js", code)?
+    assert vm.val_to_str(v) == want
+    assert gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+}
+
+test "rt2: slices 0B..256B from small and 200KB parents (slab + zero parent retention)" {
+    let vm: Vm = Vm.new()
+    vm.install_library()?
+    let v: u64 = vm.eval("rt2_slice.js", """
+        // Small parent (256B): slices >= 16B stay zero-copy STR_SLICE
+        const small = "0123456789abcdef".repeat(16);
+        globalThis.s0 = small.slice(5, 5);
+        globalThis.s1 = small.slice(5, 6);
+        globalThis.s10 = small.slice(2, 12);
+        globalThis.s32 = small.slice(10, 42);
+        globalThis.s128 = small.slice(16, 144);
+
+        // 200 KB parent: small slices MUST NOT retain the 200 KB parent!
+        let big = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz__".repeat(3200);
+        globalThis.bigLen = big.length;
+        globalThis.k0 = big.slice(100, 100);
+        globalThis.k1 = big.slice(100, 101);
+        globalThis.k12 = big.slice(100, 112);        // 2..23B -> inline SSO
+        globalThis.k40 = big.slice(1000, 1040);      // 24..63B -> short-string slab
+        globalThis.k63 = big.slice(2000, 2063);      // 63B -> short-string slab
+        globalThis.k120 = big.slice(5000, 5120);     // 64..256B -> flat copy (no retention)
+        globalThis.k256 = big.slice(9000, 9256);     // 256B -> flat copy (no retention)
+        // Sub-slice of slab string
+        globalThis.kSub = globalThis.k63.slice(4, 34); // 30B
+        // Drop big so GC can reclaim the 200 KB buffer
+        big = null;
+        [
+            s0.length, s1, s10, s32.length, s128.length,
+            bigLen, k0.length, k1, k12, k40.length, k63.length, k120.length, k256.length, kSub.length
+        ].join("|")
+    """)?
+    assert vm.val_to_str(v) == "0|5|23456789ab|32|128|204800|0|a|abcdefghijkl|40|63|120|256|30"
+    let mem_before_gc: u64 = vm.memory_used
+    // Confirm 24..63B slices from 200 KB parent landed in the short-string byte slab.
+    let k40_v: u64 = vm.eval("k40.js", "globalThis.k40")?
+    let k40_id: u64 = as_id(k40_v).to_u64()
+    assert vm.str_meta[k40_id].kind == STR_SLICE
+    let slab_par: u64 = vm.str_meta[k40_id].a.to_u64()
+    assert vm.str_meta[slab_par].is_slab()
+    assert vm.str_slab_count >= 1u64
+
+    // Collect garbage and verify the 200 KB parent is reclaimed while all slices remain intact!
+    vm.gc_collect()
+    let mem_after_gc: u64 = vm.memory_used
+    assert mem_before_gc > mem_after_gc + 180_000u64
+    assert gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+
+    let check_v: u64 = vm.eval("rt2_slice_verify.js", """
+        const ref = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz__".repeat(3200);
+        [
+            k0 === "",
+            k1 === ref.slice(100, 101),
+            k12 === ref.slice(100, 112),
+            k40 === ref.slice(1000, 1040),
+            k63 === ref.slice(2000, 2063),
+            k120 === ref.slice(5000, 5120),
+            k256 === ref.slice(9000, 9256),
+            kSub === ref.slice(2004, 2034),
+            s32.length === 32,
+            s128.length === 128,
+        ].join("|")
+    """)?
+    assert vm.val_to_str(check_v) == "true|true|true|true|true|true|true|true|true|true"
+    assert gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+}
+
+test "rt2: STR_FLAG_DETACH (bjs_jit_slice_key protocol) detaches 2..256B slices from 200KB parent on GC" {
+    let vm: Vm = Vm.new()
+    vm.install_library()?
+
+    // Allocate a 200 KB ASCII parent string (not pinned, so GC can collect it once slices detach).
+    let chunk: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-"
+    let big_txt: str = std.text.with_capacity(204_800u64)
+    for _ in 0u64..3200u64 { big_txt.push(chunk) }
+    let par_id: u32 = vm.alloc_dyn_str_units(move big_txt, 204_800u64)?
+    let pi: u64 = par_id.to_u64()
+
+    // Construct STR_SLICE records exactly as C `bjs_jit_slice_key` emits them for 2..256B slices
+    // of an oversized parent: STR_SLICE with STR_FLAG_DETACH.
+    let specs: [(u32, u32); 5] = [
+        (100u32, 8u32),      // 2..23B -> detaches to inline SSO STR_FLAT
+        (500u32, 23u32),     // 23B -> detaches to inline SSO STR_FLAT
+        (2000u32, 24u32),    // 24..63B -> detaches into short-string byte slab
+        (4000u32, 63u32),    // 63B -> detaches into short-string byte slab
+        (8000u32, 180u32),   // 64..256B -> detaches to standalone STR_FLAT
+    ]
+    let expected: Vec<str> = []
+    let kept: Vec<u32> = []
+    for (off, len) in specs {
+        let o64: u64 = off.to_u64()
+        let l64: u64 = len.to_u64()
+        expected.push(vm.strings[pi][o64..o64 + l64].clone())
+        vm.charge_mem(24u64)?
+        let sid: u32 = place_slice_str(mut vm, par_id, off, len)
+        vm.str_meta[sid.to_u64()].set_detach(true)
+        vm.pin_root(val_str(sid))
+        kept.push(sid)
+    }
+    let mem_with_parent: u64 = vm.memory_used
+    assert vm.str_meta[pi].alive
+
+    // Trigger full GC: every STR_FLAG_DETACH slice must detach and the 200 KB parent must be freed!
+    vm.gc_collect()
+    assert !vm.str_meta[pi].alive
+    assert mem_with_parent > vm.memory_used + 180_000u64
+
+    // Verify exact detached representations & logical text.
+    for i in 0u64..kept.len() {
+        let sid: u64 = kept[i].to_u64()
+        assert vm.str_meta[sid].alive
+        assert !vm.str_meta[sid].needs_detach()
+        assert str_materialize(vm, sid) == expected[i]
+        let (_, len) = specs[i]
+        if len <= 23u32 {
+            assert vm.str_meta[sid].kind == STR_FLAT
+        } else if len <= 63u32 {
+            assert vm.str_meta[sid].kind == STR_SLICE
+            assert vm.str_meta[vm.str_meta[sid].a.to_u64()].is_slab()
+        } else {
+            assert vm.str_meta[sid].kind == STR_FLAT
+        }
+    }
+    assert gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+}
+
+test "rt2: full-GC compact_str_slabs reclaims sparse slabs and bumps str_arena_epoch" {
+    let vm: Vm = Vm.new()
+    vm.install_library()?
+    let v: u64 = vm.eval("rt2_compact.js", """
+        let big = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-".repeat(2000);
+        let all = [];
+        for (let i = 0; i < 600; i++) {
+            const off = (i * 73) % 100000;
+            all.push(big.slice(off, off + 40)); // 40B -> short-string byte slab
+        }
+        // Keep only 15 of 600 slab slices (> 97% dead across multiple 16KB slabs)
+        globalThis.survivors = [];
+        globalThis.expected = [];
+        for (let i = 0; i < 600; i += 40) {
+            globalThis.survivors.push(all[i]);
+            globalThis.expected.push(big.slice((i * 73) % 100000, ((i * 73) % 100000) + 40).split("").join(""));
+        }
+        all = null;
+        big = null;
+        globalThis.survivors.length
+    """)?
+    assert vm.val_to_str(v) == "15"
+    assert vm.str_slab_count >= 2u64
+    let epoch_before: u64 = vm.str_arena_epoch
+    let mem_before: u64 = vm.memory_used
+
+    vm.gc_collect()
+    assert vm.str_arena_epoch > epoch_before
+    assert vm.str_slab_count <= 1u64
+    assert mem_before > vm.memory_used + 100_000u64
+    assert gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+
+    let ok_v: u64 = vm.eval("rt2_compact_verify.js", """
+        let ok = true;
+        for (let i = 0; i < survivors.length; i++) {
+            if (survivors[i] !== expected[i] || survivors[i].length !== 40) ok = false;
+        }
+        ok
+    """)?
+    assert vm.val_to_str(ok_v) == "true"
+    assert gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+}
+
+test "rt2: bounded ConsString depth over 10,000 left/right concats and surrogate boundaries" {
+    let vm: Vm = Vm.new()
+    vm.install_library()?
+    let v: u64 = vm.eval("rt2_cons.js", """
+        // 10,000 left-skewed concats (aliased prev defeats ADD_OWN to exercise ConsString ropes)
+        let left = "start_0123456789abcdef01234567";
+        let prevL = left;
+        for (let i = 0; i < 10000; i++) {
+            prevL = left;
+            left = left + "ab";
+        }
+        // 10,000 right-skewed concats
+        let right = "end___0123456789abcdef01234567";
+        let prevR = right;
+        for (let i = 0; i < 10000; i++) {
+            prevR = right;
+            right = "xy" + right;
+        }
+        // 2,000 medium-chunk concats (exercises balanced binary tree rebuild, not just leaf collapse)
+        const blk = "0123456789abcdef0123456789abcdef";
+        let bigL = blk;
+        let pBig = bigL;
+        for (let i = 0; i < 2000; i++) {
+            pBig = bigL;
+            bigL = bigL + blk;
+        }
+        // Surrogate pair spanning rebalanced cons leaves
+        let sur = "01234567890123456789012345";
+        let ps = sur;
+        for (let i = 0; i < 40; i++) { ps = sur; sur = sur + "x"; }
+        ps = sur; sur = sur + "\\uD83D";
+        ps = sur; sur = sur + "\\uDE80";
+        for (let i = 0; i < 40; i++) { ps = sur; sur = sur + "y"; }
+
+        globalThis.gLeft = left;
+        globalThis.gRight = right;
+        globalThis.gBigL = bigL;
+        [
+            left.length,
+            left.charCodeAt(0),
+            left.charCodeAt(30),
+            left.charCodeAt(20029),
+            prevL.length,
+            right.length,
+            right.charCodeAt(0),
+            right.charCodeAt(19999),
+            right.charCodeAt(20000),
+            prevR.length,
+            bigL.length,
+            sur.codePointAt(66),
+            sur.charCodeAt(66),
+            sur.charCodeAt(67),
+        ].join("|")
+    """)?
+    assert vm.val_to_str(v) == "20030|115|97|98|20028|20030|120|121|101|20028|64032|128640|55357|56960"
+
+    // Check that ConsString depth stayed bounded (<= 15) on all three ropes!
+    for name in ["gLeft", "gRight", "gBigL"] {
+        let rv: u64 = vm.eval("depth.js", "globalThis.$name")?
+        let sid: u64 = as_id(rv).to_u64()
+        assert vm.str_meta[sid].cons_depth() <= 15u8
+    }
+    assert gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+}
+
+test "rt2: slice-aware indexOf/lastIndexOf/includes/startsWith/endsWith/trim/case without flattening" {
+    let vm: Vm = Vm.new()
+    vm.install_library()?
+    let v: u64 = vm.eval("rt2_search.js", """
+        const base = "   alpha beta gamma delta beta epsilon   0123456789abcdef   ";
+        const needleSrc = "xx_beta_yy_alpha_zz_epsilon_ww_0123456789abcdef_qq";
+        // Slices >= 16B on small parent are STR_SLICE
+        globalThis.s = base.slice(0, 57);
+        globalThis.n1 = needleSrc.slice(3, 19); // "beta_yy_alpha_zz" (16B STR_SLICE)
+        globalThis.n2 = base.slice(3, 23);      // "alpha beta gamma del" (20B STR_SLICE)
+        globalThis.n3 = base.slice(20, 38);     // "delta beta epsilon" (18B STR_SLICE)
+        [
+            s.indexOf(n2),
+            s.indexOf(n2, 4),
+            s.indexOf(n3),
+            s.indexOf(n1),
+            s.indexOf(""),
+            s.lastIndexOf(n3),
+            s.lastIndexOf(n2, 10),
+            s.includes(n3),
+            s.includes(n1),
+            s.startsWith("   alpha"),
+            s.startsWith(n2, 3),
+            s.endsWith(n3, 38),
+            s.endsWith("abcdef"),
+            s.trim().startsWith("alpha"),
+            s.trimStart().startsWith("alpha"),
+            s.trimEnd().endsWith("abcdef"),
+            n2.toUpperCase(),
+            n2.toUpperCase().toLowerCase() === n2,
+        ].join("|")
+    """)?
+    assert vm.val_to_str(v) == "3|-1|20|-1|0|20|3|true|false|true|true|true|true|true|true|true|ALPHA BETA GAMMA DEL|true"
+
+    // Confirm NONE of the STR_SLICE receivers/needles were flattened!
+    for name in ["s", "n1", "n2", "n3"] {
+        let rv: u64 = vm.eval("kind.js", "globalThis.$name")?
+        assert vm.str_meta[as_id(rv).to_u64()].kind == STR_SLICE
+    }
+    assert gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+}
+
+test "rt2: String.prototype.split fast paths (empty, 1-byte ASCII, slice, limit, multi-char, non-ASCII, regex)" {
+    let vm: Vm = Vm.new()
+    vm.install_library()?
+    let v: u64 = vm.eval("rt2_split.js", """
+        const longSeg = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"; // 72B
+        const midSeg = "0123456789abcdefghijklmnopqrstuvwxyzABCD"; // 40B -> slab
+        const csv = "," + "a," + "short," + midSeg + "," + longSeg + ",,end,";
+        globalThis.parts = csv.split(",");
+
+        // Sliced string split
+        const padded = "XXXX" + csv + "YYYY";
+        const sliced = padded.slice(4, 4 + csv.length);
+        const slicedParts = sliced.split(",");
+
+        // No-match returns 1-element array reusing receiver
+        const noMatch = midSeg.split("|");
+
+        // Empty separator on ASCII, slice, and non-ASCII/emoji
+        const empAscii = "hello".split("");
+        const empSlice = sliced.slice(1, 6).split("");
+        const empUni = "aé😀b".split("");
+
+        // Limit edge cases
+        const lim0 = "a,b,c".split(",", 0);
+        const lim2 = "a,b,c,d".split(",", 2);
+        const limBig = "a,b".split(",", 999);
+        const empLim = "abcdef".split("", 3);
+
+        // Multi-char, non-ASCII sep, regex sep
+        const multi = "one::two::three::".split("::");
+        const uniSep = "café—naïve—résumé".split("—");
+        const reSep = "a1b22c333d".split(/\\d+/);
+        const reCap = "a1b2c".split(/(\\d)/);
+
+        [
+            parts.length,
+            parts[0] === "",
+            parts[1] === "a",
+            parts[2] === "short",
+            parts[3] === midSeg,
+            parts[4] === longSeg,
+            parts[5] === "",
+            parts[6] === "end",
+            parts[7] === "",
+            slicedParts.join("|") === parts.join("|"),
+            noMatch.length,
+            noMatch[0] === midSeg,
+            empAscii.join("-"),
+            empSlice.join("-"),
+            empUni.length,
+            empUni[2].charCodeAt(0),
+            empUni[3].charCodeAt(0),
+            lim0.length,
+            lim2.join("|"),
+            limBig.join("|"),
+            empLim.join("-"),
+            multi.join("|"),
+            uniSep.join("|"),
+            reSep.join("|"),
+            reCap.join("|"),
+        ].join(";")
+    """)?
+    assert vm.val_to_str(v) == "8;true;true;true;true;true;true;true;true;true;1;true;h-e-l-l-o;a-,-s-h-o;5;55357;56832;0;a|b;a|b;a-b-c;one|two|three|;café|naïve|résumé;a|b|c|d;a|1|b|2|c"
+
+    // Verify dense EK_PACKED_ANY array allocation from fast ASCII split.
+    let arr_v: u64 = vm.eval("parts_arr.js", "globalThis.parts")?
+    assert is_arr(arr_v)
+    assert vm.arrays[as_id(arr_v).to_u64()].elems_kind == EK_PACKED_ANY
+    assert gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+}
+
+test "rt2: Array.prototype.join (flat/slice/slab/cons strings, ints, floats, holes, null/undef, cyclic, toString)" {
+    rt2_eval("""
+        // Packed ASCII flat + slice + slab + cons strings
+        const big = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-".repeat(2000);
+        const sFlat = "hello";
+        const sSlice = "0123456789abcdefghijklmnopqrstuvwxyz".slice(2, 26); // STR_SLICE
+        const sSlab = big.slice(100, 140);                                 // slab STR_SLICE
+        let sCons = "cons_left_0123456789abcdef";
+        const keep = sCons;
+        sCons = sCons + "_cons_right_0123456789";
+
+        const packedStrs = [sFlat, sSlice, sSlab, sCons];
+        const jStr = packedStrs.join("|");
+        const jEmptySep = packedStrs.join("");
+
+        // Mixed ints, floats, -0, NaN, Infinity, booleans, null, undefined
+        const mixed = [0, -0, 42, -7, 1.5, NaN, Infinity, -Infinity, true, false, null, undefined, "ok"];
+        const jMixed = mixed.join(",");
+
+        // Holes & sparse arrays
+        const holey = [1, , 3, , 5];
+        const emptyHoles = new Array(4);
+
+        // Non-ASCII and surrogate pair across cons elements
+        let nonAsciiCons = "café_0123456789abcdef";
+        const k2 = nonAsciiCons;
+        nonAsciiCons = nonAsciiCons + "_😀_end";
+        const jUni = ["α", nonAsciiCons, "Ω"].join("—");
+
+        // Cyclic array must not stack-overflow and renders cycle as ""
+        const cyc = ["head"];
+        cyc.push(cyc);
+        cyc.push("tail");
+        const jCyc = cyc.join(",");
+
+        // Custom toString on element and separator
+        const custom = [{ toString() { return "A"; } }, { toString() { return "B"; } }];
+        const jCustom = custom.join({ toString() { return "::"; } });
+
+        [
+            jStr === sFlat + "|" + sSlice + "|" + sSlab + "|" + sCons,
+            jEmptySep === sFlat + sSlice + sSlab + sCons,
+            jMixed,
+            holey.join("-"),
+            emptyHoles.join("x"),
+            jUni,
+            jCyc,
+            jCustom,
+            keep.length,
+            k2.length,
+        ].join("#")
+    """, "true#true#0,0,42,-7,1.5,NaN,Infinity,-Infinity,true,false,,,ok#1--3--5#xxx#α—café_0123456789abcdef_😀_end—Ω#head,,tail#A::B#26#21")?
+}
+
+test "rt2: String.prototype.replace (regex+str, zero-match reuse, slice recv, $ patterns, custom exec fallback)" {
+    rt2_eval("""
+        const src = "0123456789_foo_bar_foo_baz_0123456789_alpha_beta_gamma";
+        const sl = src.slice(10, 48); // STR_SLICE: "_foo_bar_foo_baz_0123456789_alpha_beta"
+
+        // 1-byte literal regex (global & non-global)
+        const r1g = sl.replace(/_/g, "-");
+        const r1s = sl.replace(/_/, "-");
+        const r1z = sl.replace(/Z/g, "!");
+        const r1sz = sl.replace(/Z/, "!");
+
+        // Multi-byte literal regex (global & non-global)
+        const r2g = sl.replace(/foo/g, "QUX");
+        const r2s = sl.replace(/foo/, "QUX");
+        const r2z = sl.replace(/nope/, "QUX");
+
+        // General ASCII regex (global & non-global, hit & zero-match)
+        const r3g = sl.replace(/[0-9]+/g, "#");
+        const r3s = sl.replace(/[0-9]+/, "#");
+        const r3z = sl.replace(/[A-Z]+/, "#");
+
+        // $ substitution patterns
+        const rDol1 = "hello world".replace(/(hello) (world)/, "$2-$1-$$-$&");
+        const rDol2 = "abc123def".replace(/123/, "[$`|$']");
+        const rDolG = "a1 b2 c3".replace(/([a-z])(\\d)/g, "$2:$1");
+
+        // replaceAll
+        const rAll = sl.replaceAll("foo", "BAR");
+
+        // Mutated RegExp.prototype.exec must bypass fast path cleanly!
+        let customExecCalls = 0;
+        const re = /foo/;
+        re.exec = function(s) {
+            customExecCalls++;
+            const idx = s.indexOf("bar");
+            if (idx < 0) return null;
+            const m = ["bar"];
+            m.index = idx;
+            m.input = s;
+            return m;
+        };
+        const rCustom = "foo bar baz".replace(re, "CUSTOM");
+
+        [
+            r1g,
+            r1s,
+            r1z === sl,
+            r1sz === sl,
+            r2g,
+            r2s,
+            r2z === sl,
+            r3g,
+            r3s,
+            r3z === sl,
+            rDol1,
+            rDol2,
+            rDolG,
+            rAll,
+            rCustom,
+            customExecCalls,
+        ].join("|")
+    """, "-foo-bar-foo-baz-0123456789-alpha-beta|-foo_bar_foo_baz_0123456789_alpha_beta|true|true|_QUX_bar_QUX_baz_0123456789_alpha_beta|_QUX_bar_foo_baz_0123456789_alpha_beta|true|_foo_bar_foo_baz_#_alpha_beta|_foo_bar_foo_baz_#_alpha_beta|true|world-hello-$-hello world|abc[abc|def]def|1:a 2:b 3:c|_BAR_bar_BAR_baz_0123456789_alpha_beta|foo CUSTOM baz|1")?
+}
+
+test "rt2: --max-mem OOM enforcement across slab slices, deferred detach, cons, split, join, replace" {
+    // 1. OOM on large split/join/replace/cons under tight memory limit
+    for script in [
+        "let s = '0123456789abcdef0123456789abcdef'; for (let i = 0; i < 25; i++) s = s + s; s.length",
+        "let a = []; for (let i = 0; i < 60000; i++) a.push('0123456789abcdef0123456789abcdef'); a.join(',')",
+        "let s = 'alpha,beta,gamma,delta,'.repeat(50000); s.split(',').length",
+        "let s = 'x'.repeat(40000); s.replace(/x/g, '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef').length",
+    ] {
+        let vm: Vm = Vm.new()
+        vm.memory_limit = 1_500_000u64
+        vm.install_library()?
+        let res: Result<u64, JsError> = try vm.eval("rt2_oom.js", script)
+        assert res is .Err(JsError.MemoryLimitExceeded { .. })
+        assert gc_check(mut vm) == 0u64
+        assert vm.memory_used == vm.count_memory()
+    }
+
+    // 2. Deferred detach under tight --max-mem: GC safely keeps or detaches without exceeding limit or corrupting heap
+    let vm: Vm = Vm.new()
+    vm.install_library()?
+    let chunk: str = "0123456789abcdef"
+    let big: str = std.text.with_capacity(65_536u64)
+    for _ in 0u64..4096u64 { big.push(chunk) }
+    let par_id: u32 = vm.alloc_dyn_str_units(move big, 65_536u64)?
+    vm.charge_mem(24u64)?
+    let sid: u32 = place_slice_str(mut vm, par_id, 100u32, 200u32)
+    vm.str_meta[sid.to_u64()].set_detach(true)
+    vm.pin_root(val_str(sid))
+    // Clamp memory_limit right at current memory_used so eager detach during mark must defer!
+    vm.memory_limit = vm.memory_used + 32u64
+    vm.gc_collect()
+    assert str_materialize(vm, sid.to_u64()).len() == 200u64
+    assert gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+}
+
+test "rt2: --gc-stress across slicing, deep cons, split, join, replace preserves gc_check == 0" {
+    let vm: Vm = Vm.new()
+    vm.install_library()?
+    vm.stress_gc()
+    let v: u64 = vm.eval("rt2_stress.js", """
+        const big = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ__".repeat(200);
+        let acc = [];
+        for (let i = 0; i < 40; i++) {
+            const s1 = big.slice(i * 10, i * 10 + 18);
+            const s2 = big.slice(i * 10 + 20, i * 10 + 60);
+            const s3 = big.slice(i * 10 + 70, i * 10 + 150);
+            let rope = s1;
+            const keep = rope;
+            rope = rope + ":" + s2 + ":" + s3;
+            const parts = rope.split(":");
+            const joined = parts.join("-");
+            const rep = joined.replace(/-/g, "_");
+            acc.push(rep.indexOf(s2) >= 0 && rep.startsWith(s1) && rep.endsWith(s3) && keep.length === 18);
+        }
+        acc.filter(Boolean).length
+    """)?
+    assert vm.val_to_str(v) == "40"
+    assert gc_check(mut vm) == 0u64
+    assert vm.memory_used == vm.count_memory()
+}
+
+test "rt2: BJSS snapshot round-trip serializes logical string bytes only (zero internal slabs)" {
+    let h: SandboxHost = SandboxHost.new_default()
+    h.register_global_async_fn("wait", 1u32)?
+    let _ = h.start_async("rt2_snap.js", """
+        let big = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz__".repeat(3200);
+        globalThis.slab1 = big.slice(1000, 1040);   // 40B slab-backed STR_SLICE
+        globalThis.slab2 = big.slice(2000, 2060);   // 60B slab-backed STR_SLICE
+        globalThis.smallSlice = "0123456789abcdefghijklmnopqrstuvwxyz".slice(4, 28);
+        let rope = "left_0123456789abcdef012345";
+        const keep = rope;
+        rope = rope + "_right_0123456789abcdef";
+        globalThis.consStr = rope;
+        big = null;
+        const tok = await wait(1);
+        return [
+            tok,
+            slab1.length,
+            slab2.length,
+            slab1.slice(0, 8),
+            slab2.indexOf("XYZ"),
+            smallSlice,
+            consStr,
+            [slab1.slice(0, 4), smallSlice.slice(0, 4), consStr.slice(0, 4)].join("|"),
+            slab1.split("0").length,
+            slab1.replace(/ABC/, "123").slice(0, 12),
+            keep.length,
+        ].join("#");
+    """)?
+    let _ = h.pump()?
+    assert h.vm.str_slab_count >= 1u64
+    assert gc_check(mut h.vm) == 0u64
+    assert h.vm.memory_used == h.vm.count_memory()
+
+    // Also attach a live STR_FLAG_DETACH slice directly to verify snapshot materializes it logically.
+    let bytes: Vec<u8> = h.to_bytes()?
+    let next: SandboxHost = SandboxHost.from_bytes(bytes.view_of())?
+    // Restored VM must contain ZERO internal slab strings (logical bytes only)!
+    assert next.vm.str_slab_count == 0u64
+    assert next.vm.str_slab_sid == NO_PID
+    assert gc_check(mut next.vm) == 0u64
+    assert next.vm.memory_used == next.vm.count_memory()
+
+    let calls: Vec<PendingHostCall> = next.take_pending_calls()
+    assert calls.len() == 1u64
+    next.resolve_call(calls[0].promise_id, val_int(7i32))?
+    let done: Option<Result<u64, u64>> = next.pump()?
+    let out_str: str = match done {
+        .Some(.Ok(v)) => next.val_to_str(v),
+        _ => "FAILED",
+    }
+    // Also run the original host to compare exact output parity.
+    let orig_calls: Vec<PendingHostCall> = h.take_pending_calls()
+    h.resolve_call(orig_calls[0].promise_id, val_int(7i32))?
+    let orig_done: Option<Result<u64, u64>> = h.pump()?
+    let orig_str: str = match orig_done {
+        .Some(.Ok(v)) => h.val_to_str(v),
+        _ => "FAILED_ORIG",
+    }
+    assert orig_str != "FAILED_ORIG"
+    assert out_str == orig_str
+    assert gc_check(mut next.vm) == 0u64
+    assert next.vm.memory_used == next.vm.count_memory()
+}

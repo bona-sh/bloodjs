@@ -981,7 +981,11 @@ priv fn gc_drain(mut vm: Vm, work: u64) -> u64 {
                     gc_mark_or_push_hi(mut vm, val_str(vm.str_meta[id].b), ep, str_ep)
                     done += 2u64
                 } else if sk == STR_SLICE {
-                    gc_mark_or_push_hi(mut vm, val_str(vm.str_meta[id].a), ep, str_ep)
+                    if vm.str_meta[id].needs_detach() {
+                        gc_detach_or_defer_slice(mut vm, id, ep, str_ep)
+                    } else {
+                        gc_mark_or_push_hi(mut vm, val_str(vm.str_meta[id].a), ep, str_ep)
+                    }
                     done += 1u64
                 }
             }
@@ -1440,6 +1444,14 @@ priv fn gc_free_cell(mut vm: Vm, i: u64) {
 
 @inline(always)
 priv fn gc_free_str_inner(mut vm: Vm, i: u64) {
+    let was_slab: bool = vm.str_meta[i].is_slab()
+    if was_slab {
+        if vm.str_slab_sid.to_u64() == i {
+            vm.str_slab_sid = NO_PID
+            vm.str_slab_cap = 0u64
+        }
+        if vm.str_slab_count > 0u64 { vm.str_slab_count -= 1u64 }
+    }
     let bytes: u64 = vm.strings[i].len() + 24u64
     release_mem(mut vm, bytes)
     if vm.str_is_interned[i] { let _ = vm.str_intern.remove(vm.strings[i]) }
@@ -1454,7 +1466,7 @@ priv fn gc_free_str_inner(mut vm: Vm, i: u64) {
     }
     if vm.text_position.sid == i { vm.text_position = TextPosition {} }
     vm.str_meta[i] = StrMeta {}
-    if bytes > INLINE_TEXT + 24u64 { vm.keep_text(std.mem.replace(mut vm.strings[i], "")) } else { vm.strings[i] = "" }
+    if !was_slab && bytes > INLINE_TEXT + 24u64 { vm.keep_text(std.mem.replace(mut vm.strings[i], "")) } else { vm.strings[i] = "" }
     vm.free_strings.push(i.to_u32())
 }
 
@@ -1959,10 +1971,229 @@ priv fn gc_unmark_dirty(mut vm: Vm, v: u64) {
 @inline(always)
 priv fn gc_unmarked(mark: u8, ep: u8) -> bool { mark != ep && mark != GC_DIRTY }
 
+/// Detach a surviving `STR_FLAG_DETACH` slice from its oversized parent during GC marking.
+/// Copies <= 23B into inline SSO `STR_FLAT`, 24..63B into the short-string byte slab, or >= 64B into
+/// standalone `STR_FLAT`, without marking the oversized parent (allowing it to be reclaimed immediately).
+/// Under tight `--max-mem`, defers to `gc_finish_deferred_detaches` after marking completes.
+@inline(never)
+priv fn gc_detach_or_defer_slice(mut vm: Vm, id: u64, ep: u8, _str_ep: u8) {
+    let par: u64 = vm.str_meta[id].a.to_u64()
+    if par >= vm.strings.len() || !vm.str_meta[par].alive || vm.str_meta[par].kind != STR_FLAT {
+        vm.str_meta[id].set_detach(false)
+        return
+    }
+    let off: u64 = vm.str_meta[id].b.to_u64()
+    let len: u64 = vm.str_u16[id].to_u64()
+    let room_for_flat: bool = vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && len <= vm.memory_limit - vm.memory_used)
+    if !room_for_flat {
+        vm.gc_detach_slices.push(id.to_u32())
+        return
+    }
+    if len <= INLINE_TEXT {
+        let out: str = vm.strings[par][off..off + len].clone()
+        vm.memory_used += len
+        publish_flat_str(mut vm, id, move out)
+        vm.str_meta[id].set_frozen(true)
+        return
+    }
+    if len >= STR_SLAB_MIN && len <= STR_SLAB_MAX {
+        let have_slab: bool = active_slab_has_room(vm, len) && vm.str_slab_sid.to_u64() != par
+        let cap: u64 = if have_slab { 1u64 } else { str_slab_cap(vm) }
+        let room_for_slab: bool = have_slab || (cap > 0u64 && (vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && len + 24u64 <= vm.memory_limit - vm.memory_used)))
+        if room_for_slab {
+            let si: u64 = if have_slab {
+                vm.str_slab_sid.to_u64()
+            } else {
+                vm.memory_used += 24u64
+                open_str_slab_charged(mut vm, cap, ep).to_u64()
+            }
+            vm.str_meta[si].mark = ep
+            if vm.gc_phase == GC_MARK { bm_set(mut vm.str_mark_bits, si) }
+            let tmp: [u8; 64] = [0u8; 64]
+            let src_bs: [u8] = vm.strings[par]
+            for k in 0u64..len { tmp[k] = src_bs[off + k] }
+            let slab_off: u32 = vm.strings[si].len().to_u32()
+            let slab_txt: str = std.mem.take(mut vm.strings[si])
+            push_ascii_bytes(mut slab_txt, tmp[0u64..len])
+            vm.strings[si] = move slab_txt
+            vm.str_u16[si] += len.to_u32()
+            vm.memory_used += len
+            vm.str_meta[id].a = si.to_u32()
+            vm.str_meta[id].b = slab_off
+            vm.str_meta[id].set_detach(false)
+            vm.str_meta[id].set_frozen(true)
+            note_str_moved(mut vm, id)
+            return
+        }
+    }
+    let out: str = vm.strings[par][off..off + len].clone()
+    vm.memory_used += len
+    publish_flat_str(mut vm, id, move out)
+    vm.str_meta[id].set_frozen(true)
+}
+
+/// Resolve any `STR_FLAG_DETACH` slices that were deferred because `--max-mem` had less than `len` bytes
+/// remaining during marking. When a parent is otherwise dead and we are about to sweep synchronously,
+/// detaching saves net memory if the sum of its live slices is smaller than the parent.
+@inline(never)
+priv fn gc_finish_deferred_detaches(mut vm: Vm, sync_sweep: bool) {
+    if vm.gc_detach_slices.is_empty() { return }
+    let ep: u8 = vm.gc_epoch
+    let str_ep: u8 = if vm.gc_weak.is_empty() { ep } else { 0u8 }
+    let deferred: Vec<u32> = std.mem.take(mut vm.gc_detach_slices)
+    let mark_any: bool = false
+    for i in 0u64..deferred.len() {
+        let id: u64 = deferred[i].to_u64()
+        if id >= vm.str_meta.len() || !vm.str_meta[id].alive || !vm.str_meta[id].needs_detach() { continue }
+        let par: u64 = vm.str_meta[id].a.to_u64()
+        if par >= vm.strings.len() || !vm.str_meta[par].alive || vm.str_meta[par].kind != STR_FLAT {
+            vm.str_meta[id].set_detach(false)
+            continue
+        }
+        let off: u64 = vm.str_meta[id].b.to_u64()
+        let len: u64 = vm.str_u16[id].to_u64()
+        if vm.memory_limit == 0u64 || (vm.memory_used <= vm.memory_limit && len <= vm.memory_limit - vm.memory_used) {
+            let out: str = vm.strings[par][off..off + len].clone()
+            vm.memory_used += len
+            publish_flat_str(mut vm, id, move out)
+            vm.str_meta[id].set_frozen(true)
+            continue
+        }
+        if sync_sweep && vm.str_meta[par].mark != ep {
+            // Check total bytes of all deferred slices sharing this dead parent.
+            let sum_par: u64 = 0u64
+            for j in i..deferred.len() {
+                let jd: u64 = deferred[j].to_u64()
+                if jd < vm.str_meta.len() && vm.str_meta[jd].alive && vm.str_meta[jd].needs_detach() && vm.str_meta[jd].a.to_u64() == par {
+                    sum_par += vm.str_u16[jd].to_u64()
+                }
+            }
+            if sum_par < vm.strings[par].len() {
+                let out: str = vm.strings[par][off..off + len].clone()
+                vm.memory_used += len
+                publish_flat_str(mut vm, id, move out)
+                vm.str_meta[id].set_frozen(true)
+                continue
+            }
+        }
+        gc_mark_or_push_hi(mut vm, val_str(par.to_u32()), ep, str_ep)
+        mark_any = true
+    }
+    if mark_any { let _ = gc_drain(mut vm, GC_EVERYTHING) }
+}
+
+/// Maximum dead/idle bytes tolerated in short-string byte slabs before full-GC compaction.
+priv fn str_slab_idle_budget(vm: Vm) -> u64 {
+    if vm.memory_limit == 0u64 { 262_144u64 } else { std.num.min(262_144u64, vm.memory_limit / 64u64) }
+}
+
+/// Compact sparse short-string byte slabs after a full GC sweep.
+/// Re-packs surviving `STR_SLICE`s out of under-utilized slabs into a single tight slab (or inline SSO),
+/// frees all old slabs, bumps `vm.str_arena_epoch`, and keeps `vm.memory_used == vm.count_memory()` exact.
+pub fn compact_str_slabs(mut vm: Vm) {
+    if vm.str_slab_count == 0u64 {
+        vm.str_slab_sid = NO_PID
+        vm.str_slab_cap = 0u64
+        return
+    }
+    let total_slab_bytes: u64 = 0u64
+    let old_slabs: Vec<u32> = []
+    for i in 0u64..vm.str_meta.len() {
+        if vm.str_meta[i].alive && vm.str_meta[i].is_slab() {
+            total_slab_bytes += vm.strings[i].len()
+            old_slabs.push(i.to_u32())
+        }
+    }
+    if old_slabs.is_empty() {
+        vm.str_slab_sid = NO_PID
+        vm.str_slab_cap = 0u64
+        vm.str_slab_count = 0u64
+        return
+    }
+    let live_slices: Vec<u32> = []
+    let live_bytes: u64 = 0u64
+    let packed_bytes: u64 = 0u64
+    for i in 0u64..vm.str_meta.len() {
+        if vm.str_meta[i].alive && vm.str_meta[i].kind == STR_SLICE {
+            let par: u64 = vm.str_meta[i].a.to_u64()
+            if par < vm.str_meta.len() && vm.str_meta[par].is_slab() {
+                let n: u64 = vm.str_u16[i].to_u64()
+                live_slices.push(i.to_u32())
+                live_bytes += n
+                if n > INLINE_TEXT { packed_bytes += n }
+            }
+        }
+    }
+    let dead_bytes: u64 = if total_slab_bytes > live_bytes { total_slab_bytes - live_bytes } else { 0u64 }
+    let budget: u64 = str_slab_idle_budget(vm)
+    let new_bytes: u64 = live_bytes + (if packed_bytes > 0u64 { 24u64 } else { 0u64 })
+    let old_bytes: u64 = total_slab_bytes + old_slabs.len() * 24u64
+    if packed_bytes > std.u32.MAX.to_u64() || (!live_slices.is_empty() && new_bytes > old_bytes) { return }
+    let sparse: bool = dead_bytes > budget || (total_slab_bytes >= 4096u64 && live_bytes * 2u64 < total_slab_bytes) || live_slices.is_empty()
+    if !sparse { return }
+
+    // Seal active slab; allocate a fresh tightly-sized compacted slab if any >23B slices survive.
+    vm.str_slab_sid = NO_PID
+    vm.str_slab_cap = 0u64
+    let new_slab: u32 = NO_PID
+    let new_buf: str = if packed_bytes > 0u64 { std.text.with_capacity(packed_bytes) } else { "" }
+    if packed_bytes > 0u64 {
+        let ep: u8 = vm.gc_epoch
+        new_slab = place_str(mut vm, "", 0u64)
+        let nsi: u64 = new_slab.to_u64()
+        vm.str_meta[nsi].mark = ep
+        vm.str_meta[nsi].set_slab(true)
+        vm.str_meta[nsi].set_frozen(true)
+        bm_set(mut vm.str_alive_bits, nsi)
+        vm.gc_old += 1u64
+        vm.str_slab_count += 1u64
+        vm.memory_used += 24u64
+    }
+
+    for id_u32 in live_slices {
+        let id: u64 = id_u32.to_u64()
+        let par: u64 = vm.str_meta[id].a.to_u64()
+        let off: u64 = vm.str_meta[id].b.to_u64()
+        let n: u64 = vm.str_u16[id].to_u64()
+        if n <= INLINE_TEXT {
+            let out: str = vm.strings[par][off..off + n].clone()
+            vm.memory_used += n
+            publish_flat_str(mut vm, id, move out)
+            vm.str_meta[id].set_frozen(true)
+        } else {
+            let dst_off: u32 = new_buf.len().to_u32()
+            new_buf.push(vm.strings[par][off..off + n])
+            vm.str_meta[id].a = new_slab
+            vm.str_meta[id].b = dst_off
+            vm.str_meta[id].set_detach(false)
+            note_str_moved(mut vm, id)
+        }
+    }
+
+    if new_slab != NO_PID {
+        let nsi: u64 = new_slab.to_u64()
+        let actual: u64 = new_buf.len()
+        vm.strings[nsi] = move new_buf
+        vm.str_u16[nsi] = actual.to_u32()
+        vm.memory_used += actual
+    }
+
+    for old_u32 in old_slabs {
+        let oi: u64 = old_u32.to_u64()
+        if vm.str_meta[oi].alive && vm.str_meta[oi].is_slab() {
+            note_str_moved(mut vm, oi)
+            bm_clear(mut vm.str_alive_bits, oi)
+            gc_free_str_inner(mut vm, oi)
+            vm.gc_old -= std.num.min(1u64, vm.gc_old)
+        }
+    }
+    vm.str_arena_epoch += 1u64
+}
+
 /// Mark from the roots and from everything written to since the last collection. Then allocations count anew for
 /// the next one. It looks at all of an array or a list of jobs that anything was added to, so it waits longer
 /// after much work: the time for collections then stays in proportion to what a script allocates.
-priv fn gc_mark_all(mut vm: Vm, is_full: bool) {
+priv fn gc_mark_all(mut vm: Vm, is_full: bool, sync_sweep: bool = false) {
     gc_push_roots(mut vm, is_full)
     if !vm.gc_young_roots.is_empty() {
         let ep: u8 = vm.gc_epoch
@@ -1980,6 +2211,7 @@ priv fn gc_mark_all(mut vm: Vm, is_full: bool) {
     vm.gc_dirty = move dirty
     if vm.wasm.active { wasm_push_dirty(mut vm) }
     let work: u64 = gc_drain(mut vm, GC_EVERYTHING)
+    if !vm.gc_detach_slices.is_empty() { gc_finish_deferred_detaches(mut vm, sync_sweep) }
     if vm.gc_weak.len() > 0u64 { gc_mark_weak(mut vm) }
     if vm.gc_weak_refs.len() > 0u64 { gc_sweep_weak_refs(mut vm) }
     if vm.gc_fin_regs.len() > 0u64 { gc_sweep_fin_regs(mut vm) }
@@ -2022,6 +2254,7 @@ priv fn gc_start_full(mut vm: Vm) {
     vm.gc_weak_refs.clear()
     vm.gc_fin_regs.clear()
     vm.gc_young_roots.clear()
+    vm.gc_detach_slices.clear()
     bm_zero(mut vm.obj_mark_bits, vm.objects.len())
     bm_zero(mut vm.arr_mark_bits, vm.arrays.len())
     bm_zero(mut vm.str_mark_bits, vm.strings.len())
@@ -2062,9 +2295,17 @@ priv fn gc_finish_mark(mut vm: Vm, incremental: bool = true) {
     vm.gc_mark_mem_bumps = 0u8
     vm.gc_mark_arr_pushes = 0u64
     vm.gc_mark_mem_cap = 0u64
-    gc_mark_all(mut vm, true)
+    gc_mark_all(mut vm, true, !incremental)
     if vm.wasm.active || vm.wasm.paused_count > 0u64 { wasm_sweep_unreachable(mut vm) }
     gc_sweep_young(mut vm)
+    // Detach active slab before incremental sweep if it was not marked alive.
+    if vm.str_slab_sid != NO_PID {
+        let si: u64 = vm.str_slab_sid.to_u64()
+        if si >= vm.str_meta.len() || !vm.str_meta[si].alive || vm.str_meta[si].mark != vm.gc_epoch {
+            vm.str_slab_sid = NO_PID
+            vm.str_slab_cap = 0u64
+        }
+    }
     // A synchronous sweep finishes before the script can look up a name.
     if incremental { unlink_dead_names(mut vm) }
     vm.gc_phase = GC_SWEEP
@@ -2296,6 +2537,7 @@ priv fn gc_sweep_old(mut vm: Vm, work: u64) {
     // A full sweep may finish here after many incremental slices, or
     // within an explicit collection. Reclaim excess storage in both cases.
     compact_spill_arena(mut vm)
+    compact_str_slabs(mut vm)
     // `free_unused` may not come before the next full collection, and the one after that uses the mark of this one again
     for m in mut vm.proto_mark { if m == dead { m = GC_NEW } }
     vm.gc_phase = GC_IDLE
@@ -2789,7 +3031,14 @@ pub fn gc_check(mut vm: Vm) -> u64 {
                 vm.gc_worklist.push(val_str(vm.str_meta[id].a))
                 vm.gc_worklist.push(val_str(vm.str_meta[id].b))
             } else if sk == STR_SLICE {
-                vm.gc_worklist.push(val_str(vm.str_meta[id].a))
+                let par: u64 = vm.str_meta[id].a.to_u64()
+                let off: u64 = vm.str_meta[id].b.to_u64()
+                let slen: u64 = vm.str_u16[id].to_u64()
+                if par >= vm.strings.len() || !vm.str_meta[par].alive || vm.str_meta[par].kind != STR_FLAT || off + slen > vm.strings[par].len() {
+                    bad += 1u64
+                } else {
+                    vm.gc_worklist.push(val_str(vm.str_meta[id].a))
+                }
             }
         } else if is_fn(v) && !is_native_fn(v) {
             if !vm.closures[id].alive || vm.protos[vm.closures[id].proto_id.to_u64()].code.is_empty() { bad += 1u64; continue }
@@ -2854,6 +3103,15 @@ pub fn gc_check(mut vm: Vm) -> u64 {
         if p.alive && p.host_op_id != 0u32 && p.state == PROMISE_PENDING { host_pending += 1u64 }
     }
     if host_pending != vm.host_pending_promises { bad += 1u64 }
+    let slab_cnt: u64 = 0u64
+    for i in 0u64..vm.str_meta.len() {
+        if vm.str_meta[i].alive && vm.str_meta[i].is_slab() { slab_cnt += 1u64 }
+    }
+    if slab_cnt != vm.str_slab_count { bad += 1u64 }
+    if vm.str_slab_sid != NO_PID {
+        let si: u64 = vm.str_slab_sid.to_u64()
+        if si >= vm.str_meta.len() || !vm.str_meta[si].alive || !vm.str_meta[si].is_slab() { bad += 1u64 }
+    }
     if vm.memory_used != vm.count_memory() { bad += 1u64 }
     bad
 }
