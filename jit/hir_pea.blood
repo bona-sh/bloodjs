@@ -1,0 +1,3166 @@
+namespace bloodjs_jit
+
+// Task P4-4: Stadler Partial Escape Analysis (CGO 2014) over Semantic SSA HIR.
+//
+// Design:
+// - Flow-sensitive Partial Escape Analysis in RPO order with ZERO op-count cutoff,
+//   supporting plain objects (`AllocateObject`) and fixed-length arrays (`AllocateArray`)
+//   up to `PEA_MAX_FIELDS = 64` fields/elements.
+// - Two-phase architecture for strict SSA & loop soundness:
+//     Phase 1: Pure monotone abstract fixed-point over the CFG (zero mutation of `HirFunc`),
+//              resolving virtual object states, virtual shape transitions (`StoreField` with
+//              `HIR_SLOT_DYNAMIC` from inlined constructors & `{}` literals), static method
+//              dispatch folding (`HIR_TEST_SHAPE_GUARD` / `HIR_TEST_SHAPE_PROTO_GUARD`),
+//              identity comparisons (`a === a` -> true, `a === b` -> false without escape),
+//              CFG merge field Phis, loop-header fixed-point field Phis, and partial-escape merges.
+//     Phase 2: Deterministic single-pass rewrite emitting scalar replacements, field Phis,
+//              edge-sunk `MaterializeObject` nodes (splitting critical edges so hot non-escaping
+//              paths perform ZERO allocation), two-phase cyclic materialization (`a.next = b;
+//              b.next = a`), and exact `DeoptLoc.VirtualObj` snapshots on every `DeoptSite`
+//              so guard exits never force escape on the hot path.
+// - Runtime materialization helpers (`handle_pea_ask`, `materialize_deopt_virtual_objs`) enforce
+//   `vm.memory_limit` (`--max-mem`), `vm.memory_used == vm.count_memory()`, `Shape.field_reps`,
+//   exact shared identity, cyclic graphs, and `gc_check == 0`.
+
+pub const PEA_MAX_FIELDS: u64 = 64u64
+pub const PEA_ASK_AREA: u64 = 3700u64 // 56 words [3700..3756], disjoint from ST_OUT[0..3300], ST_POOLS[3776], ST_FAIL[3950]
+pub const PEA_ASK_MAT_OBJ: u64 = 0x5045_4101u64
+pub const PEA_ASK_MAT_ARR: u64 = 0x5045_4102u64
+pub const PEA_ASK_PUT_SLOT: u64 = 0x5045_4103u64
+
+const PEA_NO_VID: u32 = std.u32.MAX
+const PEA_MAX_FIXPOINT_ITERS: u32 = 16u32
+
+const PEA_ST_UNBORN: u8 = 0u8
+const PEA_ST_VIRTUAL: u8 = 1u8
+const PEA_ST_ESCAPED: u8 = 2u8
+
+@derive(Copy, Eq)
+pub struct HirPeaStats {
+    pub pea_virtualized: u32 = 0u32
+    pub pea_eliminated_allocs: u32 = 0u32
+    pub pea_sunk_materializations: u32 = 0u32
+    pub pea_eliminated_loads: u32 = 0u32
+    pub pea_eliminated_stores: u32 = 0u32
+    pub pea_eliminated_shape_checks: u32 = 0u32
+    pub pea_field_phis: u32 = 0u32
+    pub pea_deopt_virtual_objs: u32 = 0u32
+    pub pea_max_virtual_bytes: u64 = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Abstract Values & Per-Object Virtual States
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum PeaVal {
+    Node { id: u32 }
+    Obj { vid: u32 }
+    FieldPhi { blk: u32, vid: u32, slot: u32 }
+    ConstBool { val: bool }
+    ConstI32 { val: i32 }
+}
+
+priv struct PeaObjState {
+    status: u8
+    kind: u8
+    shape_id: u32
+    proto_oid: u32
+    identity_id: u32
+    fields: Vec<PeaVal>
+    real_node: u32
+}
+
+priv fn PeaObjState.unborn(identity_id: u32) -> PeaObjState {
+    PeaObjState {
+        status: PEA_ST_UNBORN,
+        kind: VO_KIND_OBJ,
+        shape_id: 0u32,
+        proto_oid: bloodjs.NO_PID,
+        identity_id,
+        fields: [],
+        real_node: HIR_NONE,
+    }
+}
+
+priv fn PeaObjState.clone_obj(o: PeaObjState) -> PeaObjState {
+    PeaObjState {
+        status: o.status,
+        kind: o.kind,
+        shape_id: o.shape_id,
+        proto_oid: o.proto_oid,
+        identity_id: o.identity_id,
+        fields: o.fields.clone(),
+        real_node: o.real_node,
+    }
+}
+
+priv fn pea_obj_eq(a: PeaObjState, b: PeaObjState) -> bool {
+    a.status == b.status
+        && a.kind == b.kind
+        && a.shape_id == b.shape_id
+        && a.proto_oid == b.proto_oid
+        && a.fields == b.fields
+}
+
+priv fn clone_state_vec(xs: [PeaObjState]) -> Vec<PeaObjState> {
+    let out: Vec<PeaObjState> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(x.clone_obj()) }
+    out
+}
+
+priv fn state_vec_eq(a: [PeaObjState], b: [PeaObjState]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if !pea_obj_eq(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv struct PeaAllocCand {
+    vid: u32
+    node_id: u32
+    blk: u32
+    kind: u8
+    shape_id: u32
+    proto_oid: u32
+    init_fields: Vec<u32>
+    deopt_id: u32
+    bc_pc: u32
+}
+
+// ---------------------------------------------------------------------------
+// VM Shape / Prototype Soundness Helpers
+// ---------------------------------------------------------------------------
+
+priv fn pea_shape_is_clean(vm: bloodjs.Vm, shape_id: u32) -> bool {
+    let si: u64 = shape_id.to_u64()
+    if si >= vm.shapes.len() { return false }
+    let sh: view bloodjs.Shape = vm.shapes[si]
+    !sh.has_acc && !sh.marked && sh.level == bloodjs.OPEN && sh.owner == bloodjs.NO_PID
+}
+
+/// True iff adding property `key_id` onto an object inheriting from `proto_oid` cannot invoke
+/// a prototype setter or hit a non-writable inherited property (also checking `Object.prototype`).
+priv fn pea_proto_chain_clean_for_add(vm: bloodjs.Vm, proto_oid: u32, key_id: u32) -> bool {
+    if key_id == 0u32 || key_id == bloodjs.NO_PID { return false }
+    let cur: u32 = proto_oid
+    let hops: u32 = 0u32
+    while cur != bloodjs.NO_PID && hops < 16u32 {
+        let oi: u64 = cur.to_u64()
+        if oi >= vm.objects.len() || !vm.objects[oi].alive { return false }
+        let o: bloodjs.JsObject = vm.objects[oi]
+        if o.kind == bloodjs.OBJ_PROXY || o.kind >= bloodjs.OBJ_HOST { return false }
+        if o.shape_id.to_u64() >= vm.shapes.len() { return false }
+        if vm.shape_find_slot(o.shape_id, key_id).is_some() { return false }
+        cur = o.proto
+        hops += 1u32
+    }
+    if hops >= 16u32 { return false }
+    // Check Object.prototype (`LIB_OBJECT = 7` in `vm.lib_protos`) for any property/accessor shadowing `key_id`.
+    if vm.lib_protos.len() > 7u64 {
+        let op: u32 = vm.lib_protos[7u64]
+        if op != bloodjs.NO_PID && op.to_u64() < vm.objects.len() && vm.objects[op.to_u64()].alive {
+            let oo: bloodjs.JsObject = vm.objects[op.to_u64()]
+            if oo.kind == bloodjs.OBJ_PROXY || oo.kind >= bloodjs.OBJ_HOST { return false }
+            if oo.shape_id.to_u64() >= vm.shapes.len() { return false }
+            if vm.shape_find_slot(oo.shape_id, key_id).is_some() { return false }
+        }
+    }
+    true
+}
+
+/// Look up an existing shared shape transition `(shape_id, key_id) -> next_shape`, or create one
+/// via `vm.shape_transition_checked` if none exists yet and memory allows.
+priv fn pea_find_or_add_transition(mut vm: bloodjs.Vm, shape_id: u32, key_id: u32) -> u32 {
+    if !pea_shape_is_clean(vm, shape_id) { return bloodjs.NO_PID }
+    let si: u64 = shape_id.to_u64()
+    for tr in vm.shapes[si].transitions {
+        if tr.key_id == key_id {
+            let ns: u32 = tr.next_shape
+            if pea_shape_is_clean(vm, ns) && vm.shapes[ns.to_u64()].keys.len() == vm.shapes[si].keys.len() + 1u64 {
+                return ns
+            }
+            return bloodjs.NO_PID
+        }
+    }
+    if vm.memory_limit > 0u64 && !vm.has_room(128u64) { return bloodjs.NO_PID }
+    let res: Result<u32, bloodjs.JsError> = try vm.shape_transition_checked(shape_id, key_id)
+    let .Ok(ns) = res else { return bloodjs.NO_PID }
+    if pea_shape_is_clean(vm, ns) && vm.shapes[ns.to_u64()].keys.len() == vm.shapes[si].keys.len() + 1u64 {
+        ns
+    } else {
+        bloodjs.NO_PID
+    }
+}
+
+priv fn pea_find_const_i32(f: HirFunc, val_abs: [PeaVal], v: u32) -> Option<i32> {
+    if v == HIR_NONE || v.to_u64() >= f.nodes.len() { return .None }
+    if v.to_u64() < val_abs.len() {
+        if val_abs[v.to_u64()] is .ConstI32 { val } { return .Some(val) }
+    }
+    let cur: u32 = v
+    let steps: u32 = 0u32
+    while cur != HIR_NONE && cur.to_u64() < f.nodes.len() && steps < 8u32 {
+        let n: HirNode = f.nodes[cur.to_u64()]
+        match n.op {
+            .ConstInt => return .Some(n.imm.to_i32()),
+            .CheckBounds => cur = n.a,
+            .UnboxInt32 => {
+                if n.a != HIR_NONE && f.nodes[n.a.to_u64()].op == .BoxInt32 {
+                    cur = f.nodes[n.a.to_u64()].a
+                } else if n.a != HIR_NONE && f.nodes[n.a.to_u64()].op == .ConstTagged
+                    && bloodjs.is_int(f.nodes[n.a.to_u64()].imm.to_u64()) {
+                    return .Some(bloodjs.as_i32_raw(f.nodes[n.a.to_u64()].imm.to_u64()))
+                } else {
+                    break
+                }
+            },
+            _ => break,
+        }
+        steps += 1u32
+    }
+    .None
+}
+
+priv fn pea_is_primitive_const(f: HirFunc, v: u32) -> bool {
+    if v == HIR_NONE || v.to_u64() >= f.nodes.len() { return false }
+    let n: HirNode = f.nodes[v.to_u64()]
+    match n.op {
+        .ConstInt | .ConstFloat | .BoxInt32 | .BoxFloat64 | .BoxUint32 | .BoxBool => true,
+        .ConstTagged => {
+            let bits: u64 = n.imm.to_u64()
+            !bloodjs.is_obj(bits) && !bloodjs.is_arr(bits) && !bloodjs.is_fn(bits)
+        },
+        _ => false,
+    }
+}
+
+priv fn pea_shape_set_contains(f: HirFunc, start: u32, len: u16, shape_id: u32) -> bool {
+    let s: u64 = start.to_u64()
+    let e: u64 = s + len.to_u64()
+    for k in s..e {
+        if f.args[k] == shape_id { return true }
+    }
+    false
+}
+
+/// True iff `chk_nid` (`CheckShapeSet`) is the post-transition shape guard emitted by `OP_SET_PROP`
+/// immediately preceding a 1-step add-property `StoreField(a = chk_nid, imm = cur_obj.fields.len(), aux = key_id)`
+/// whose target shape `shape_transition(cur_obj.shape_id, key_id)` matches `chk`'s shape set.
+priv fn pea_check_shape_is_add_transition(
+    f: HirFunc,
+    mut vm: bloodjs.Vm,
+    ins: [u32],
+    ins_i: u64,
+    chk_nid: u32,
+    cur_obj: PeaObjState,
+) -> bool {
+    if cur_obj.kind != VO_KIND_OBJ || cur_obj.fields.len() >= PEA_MAX_FIELDS { return false }
+    let chk_n: HirNode = f.nodes[chk_nid.to_u64()]
+    let j: u64 = ins_i + 1u64
+    let scan_end: u64 = std.num.min(ins.len(), ins_i + 12u64)
+    while j < scan_end {
+        let jid: u32 = ins[j]
+        let jn: HirNode = f.nodes[jid.to_u64()]
+        if jn.op == .Nop { j += 1u64; continue }
+        if jn.op == .StoreField && jn.a == chk_nid {
+            if (jn.imm < 0i64 || jn.imm.to_u64() == cur_obj.fields.len()) && jn.aux != 0u32 {
+                if !pea_proto_chain_clean_for_add(vm, cur_obj.proto_oid, jn.aux) { return false }
+                let next_sh: u32 = pea_find_or_add_transition(mut vm, cur_obj.shape_id, jn.aux)
+                return next_sh != bloodjs.NO_PID
+                    && pea_shape_set_contains(f, chk_n.extra_start, chk_n.extra_len, next_sh)
+            }
+            return false
+        }
+        // Only allow pure, non-escaping helper ops (like `ConstInt`/`BoxInt32`) between `chk` and its `StoreField`.
+        if jn.a == chk_nid || jn.b == chk_nid || jn.c == chk_nid { return false }
+        if (hir_op_effects(jn.op) & (EFF_ALLOC | EFF_CALL_ANY | EFF_ALL_WRITES | EFF_DEOPT)) != 0u32 {
+            return false
+        }
+        j += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Candidate Discovery
+// ---------------------------------------------------------------------------
+
+priv fn discover_pea_candidates(f: HirFunc, vm: bloodjs.Vm, rpo: [u32], skip_nodes: [bool] = []) -> (Vec<PeaAllocCand>, Vec<u32>) {
+    let cands: Vec<PeaAllocCand> = []
+    let node_to_vid: Vec<u32> = std.Vec.filled(f.nodes.len(), PEA_NO_VID)
+    for bi in rpo {
+        let b: view HirBlock = f.blks[bi.to_u64()]
+        for nid in b.ins {
+            if nid.to_u64() < skip_nodes.len() && skip_nodes[nid.to_u64()] { continue }
+            let n: HirNode = f.nodes[nid.to_u64()]
+            if n.op == .AllocateObject {
+                let shape_id: u32 = n.imm.to_u32()
+                let fc: u64 = n.extra_len.to_u64()
+                if fc > PEA_MAX_FIELDS { continue }
+                if !pea_shape_is_clean(vm, shape_id) { continue }
+                if vm.shapes[shape_id.to_u64()].keys.len() != fc { continue }
+                let proto_oid: u32 = if fc == 0u64 && shape_id == 0u32 && n.aux != 0u32 && n.aux != bloodjs.NO_PID {
+                    if n.aux.to_u64() < vm.objects.len() && vm.objects[n.aux.to_u64()].alive {
+                        n.aux
+                    } else {
+                        continue
+                    }
+                } else {
+                    bloodjs.NO_PID
+                }
+                let fields: Vec<u32> = Vec.with_capacity(fc)
+                let end: u64 = n.extra_start.to_u64() + fc
+                for k in n.extra_start.to_u64()..end { fields.push(f.args[k]) }
+                let vid: u32 = cands.len().to_u32()
+                node_to_vid[nid.to_u64()] = vid
+                cands.push(PeaAllocCand {
+                    vid,
+                    node_id: nid,
+                    blk: bi,
+                    kind: VO_KIND_OBJ,
+                    shape_id,
+                    proto_oid,
+                    init_fields: move fields,
+                    deopt_id: n.deopt_id,
+                    bc_pc: n.bc_pc,
+                })
+            } else if n.op == .AllocateArray {
+                if n.aux != 0u32 { continue }
+                let fc: u64 = n.extra_len.to_u64()
+                if n.imm < 0i64 || n.imm.to_u64() != fc || fc > PEA_MAX_FIELDS { continue }
+                let fields: Vec<u32> = Vec.with_capacity(fc)
+                let end: u64 = n.extra_start.to_u64() + fc
+                for k in n.extra_start.to_u64()..end { fields.push(f.args[k]) }
+                let vid: u32 = cands.len().to_u32()
+                node_to_vid[nid.to_u64()] = vid
+                cands.push(PeaAllocCand {
+                    vid,
+                    node_id: nid,
+                    blk: bi,
+                    kind: VO_KIND_ARR,
+                    shape_id: 0u32,
+                    proto_oid: bloodjs.NO_PID,
+                    init_fields: move fields,
+                    deopt_id: n.deopt_id,
+                    bc_pc: n.bc_pc,
+                })
+            }
+        }
+    }
+    (move cands, move node_to_vid)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1: Pure Monotone Abstract Fixed-Point Analysis
+// ---------------------------------------------------------------------------
+
+priv fn pea_escape_transitive(mut objs: Vec<PeaObjState>, root_vid: u32) {
+    if root_vid == PEA_NO_VID || root_vid.to_u64() >= objs.len() { return }
+    if objs[root_vid.to_u64()].status != PEA_ST_VIRTUAL { return }
+    let work: Vec<u32> = [root_vid]
+    objs[root_vid.to_u64()].status = PEA_ST_ESCAPED
+    while !work.is_empty() {
+        let cur: u32 = work.pop() ?? PEA_NO_VID
+        if cur == PEA_NO_VID { continue }
+        let fields: Vec<PeaVal> = objs[cur.to_u64()].fields.clone()
+        for fv in fields {
+            if fv is .Obj { vid: w } {
+                if w.to_u64() < objs.len() && objs[w.to_u64()].status == PEA_ST_VIRTUAL {
+                    objs[w.to_u64()].status = PEA_ST_ESCAPED
+                    work.push(w)
+                }
+            }
+        }
+    }
+}
+
+priv fn pea_abs_lookup(val_abs: [PeaVal], v: u32) -> PeaVal {
+    if v != HIR_NONE && v.to_u64() < val_abs.len() { val_abs[v.to_u64()] } else { .Node { id: v } }
+}
+
+priv fn pea_abs_virtual_vid(val_abs: [PeaVal], objs: [PeaObjState], v: u32) -> u32 {
+    if v == HIR_NONE || v.to_u64() >= val_abs.len() { return PEA_NO_VID }
+    if val_abs[v.to_u64()] is .Obj { vid } {
+        if vid.to_u64() < objs.len() && objs[vid.to_u64()].status == PEA_ST_VIRTUAL {
+            return vid
+        }
+    }
+    PEA_NO_VID
+}
+
+priv fn pea_escape_operand(val_abs: [PeaVal], mut objs: Vec<PeaObjState>, v: u32) {
+    let vid: u32 = pea_abs_virtual_vid(val_abs, objs.view_of(), v)
+    if vid != PEA_NO_VID {
+        pea_escape_transitive(mut objs, vid)
+    }
+}
+
+priv fn pea_pred_edge_live(f: HirFunc, blk_reachable: [bool], edge_live: [Vec<bool>], pred: u32, dst: u32, occ: u64) -> bool {
+    if !blk_reachable[pred.to_u64()] { return false }
+    let seen: u64 = 0u64
+    let succs: view Vec<u32> = f.blks[pred.to_u64()].succs
+    for si in 0u64..succs.len() {
+        if succs[si] == dst {
+            if seen == occ {
+                return si < edge_live[pred.to_u64()].len() && edge_live[pred.to_u64()][si]
+            }
+            seen += 1u64
+        }
+    }
+    false
+}
+
+/// Count how many earlier predecessor slots in `dst.preds[0..pidx]` equal `pred`.
+priv fn pea_pred_occ(f: HirFunc, dst: u32, pidx: u64) -> u64 {
+    let p: u32 = f.blks[dst.to_u64()].preds[pidx]
+    let occ: u64 = 0u64
+    for i in 0u64..pidx {
+        if f.blks[dst.to_u64()].preds[i] == p { occ += 1u64 }
+    }
+    occ
+}
+
+priv struct PeaAnalysis {
+    cands: Vec<PeaAllocCand>
+    node_to_vid: Vec<u32>
+    rpo: Vec<u32>
+    blk_rpo: Vec<u32>
+    idom: Vec<u32>
+    blk_reachable: Vec<bool>
+    edge_live: Vec<Vec<bool>>
+    in_objs: Vec<Vec<PeaObjState>>
+    out_objs: Vec<Vec<PeaObjState>>
+    val_abs: Vec<PeaVal>
+    vid_useful: Vec<bool>
+    has_proto_dep: bool
+}
+
+priv fn run_pea_phase1(f: HirFunc, mut vm: bloodjs.Vm, skip_nodes: [bool] = []) -> PeaAnalysis {
+    let (rpo, blk_rpo) = f.compute_rpo()
+    let idom: Vec<u32> = f.compute_idom(rpo.view_of(), blk_rpo.view_of())
+    let (cands, node_to_vid) = discover_pea_candidates(f, vm, rpo.view_of(), skip_nodes)
+
+    let nb: u64 = f.blks.len()
+    let nv: u64 = cands.len()
+    let nn: u64 = f.nodes.len()
+
+    let blk_reachable: Vec<bool> = std.Vec.filled(nb, false)
+    if nb > 0u64 { blk_reachable[0] = true }
+
+    let edge_live: Vec<Vec<bool>> = Vec.with_capacity(nb)
+    let in_objs: Vec<Vec<PeaObjState>> = Vec.with_capacity(nb)
+    let out_objs: Vec<Vec<PeaObjState>> = Vec.with_capacity(nb)
+    for bi in 0u64..nb {
+        edge_live.push(std.Vec.filled(f.blks[bi].succs.len(), true))
+        let iv: Vec<PeaObjState> = Vec.with_capacity(nv)
+        let ov: Vec<PeaObjState> = Vec.with_capacity(nv)
+        for vi in 0u64..nv {
+            iv.push(PeaObjState.unborn(vi.to_u32()))
+            ov.push(PeaObjState.unborn(vi.to_u32()))
+        }
+        in_objs.push(move iv)
+        out_objs.push(move ov)
+    }
+
+    let val_abs: Vec<PeaVal> = Vec.with_capacity(nn)
+    for i in 0u64..nn { val_abs.push(.Node { id: i.to_u32() }) }
+    let visited: Vec<bool> = std.Vec.filled(nb, false)
+    let vid_useful: Vec<bool> = std.Vec.filled(nv, false)
+    let has_proto_dep: bool = false
+
+    if nv == 0u64 {
+        return PeaAnalysis {
+            cands: move cands,
+            node_to_vid: move node_to_vid,
+            rpo: move rpo,
+            blk_rpo: move blk_rpo,
+            idom: move idom,
+            blk_reachable: move blk_reachable,
+            edge_live: move edge_live,
+            in_objs: move in_objs,
+            out_objs: move out_objs,
+            val_abs: move val_abs,
+            vid_useful: move vid_useful,
+            has_proto_dep: false,
+        }
+    }
+
+    // Track per-block forced escapes (propagated from FieldPhi / existing Phi inputs).
+    let forced_escape_in: Vec<Vec<bool>> = Vec.with_capacity(nb)
+    for _ in 0u64..nb { forced_escape_in.push(std.Vec.filled(nv, false)) }
+
+    let converged: bool = for _ in 0u32..PEA_MAX_FIXPOINT_ITERS {
+        let changed: bool = false
+
+        // Recompute reachability from block 0 through current `edge_live`.
+        let new_reach: Vec<bool> = std.Vec.filled(nb, false)
+        new_reach[0] = true
+        for b in rpo {
+            if !new_reach[b.to_u64()] { continue }
+            let succs: view Vec<u32> = f.blks[b.to_u64()].succs
+            for si in 0u64..succs.len() {
+                if edge_live[b.to_u64()][si] {
+                    new_reach[succs[si].to_u64()] = true
+                }
+            }
+        }
+        if new_reach != blk_reachable {
+            blk_reachable = move new_reach
+            changed = true
+        }
+
+        for b in rpo {
+            let bu: u64 = b.to_u64()
+            if !blk_reachable[bu] { continue }
+
+            // 1. Merge predecessor `out_objs` into `in_objs[b]`.
+            let merged: Vec<PeaObjState> = clone_state_vec(in_objs[bu].view_of())
+            if b > 0u32 {
+                let preds: view Vec<u32> = f.blks[bu].preds
+                let live_preds: Vec<(u32, u64)> = []
+                for pi in 0u64..preds.len() {
+                    let p: u32 = preds[pi]
+                    let occ: u64 = pea_pred_occ(f, b, pi)
+                    if visited[p.to_u64()] && pea_pred_edge_live(f, blk_reachable.view_of(), edge_live.view_of(), p, b, occ) {
+                        live_preds.push((p, pi))
+                    }
+                }
+                if !live_preds.is_empty() {
+                    for vi in 0u64..nv {
+                        let vid: u32 = vi.to_u32()
+                        if !hir_dominates(idom.view_of(), cands[vi].blk, b) {
+                            merged[vi] = PeaObjState.unborn(vid)
+                            continue
+                        }
+                        if merged[vi].status == PEA_ST_ESCAPED || forced_escape_in[bu][vi] {
+                            merged[vi].status = PEA_ST_ESCAPED
+                            merged[vi].fields.clear()
+                            continue
+                        }
+                        let any_escaped: bool = false
+                        let any_virtual: bool = false
+                        let first_v_idx: u64 = std.u64.MAX
+                        for lpi in 0u64..live_preds.len() {
+                            let st: u8 = out_objs[live_preds[lpi].0.to_u64()][vi].status
+                            if st == PEA_ST_ESCAPED { any_escaped = true }
+                            else if st == PEA_ST_VIRTUAL {
+                                any_virtual = true
+                                if first_v_idx == std.u64.MAX { first_v_idx = lpi }
+                            }
+                        }
+                        if any_escaped {
+                            if any_virtual { vid_useful[vi] = true }
+                            merged[vi].status = PEA_ST_ESCAPED
+                            merged[vi].fields.clear()
+                        } else if any_virtual {
+                            let first_o: view PeaObjState = out_objs[live_preds[first_v_idx].0.to_u64()][vi]
+                            let all_compat: bool = for lpi in 0u64..live_preds.len() {
+                                let po: view PeaObjState = out_objs[live_preds[lpi].0.to_u64()][vi]
+                                if po.status == PEA_ST_UNBORN { continue }
+                                if po.status != PEA_ST_VIRTUAL
+                                    || po.kind != first_o.kind
+                                    || po.shape_id != first_o.shape_id
+                                    || po.proto_oid != first_o.proto_oid
+                                    || po.fields.len() != first_o.fields.len() {
+                                    break false
+                                }
+                            } else { true }
+                            if !all_compat {
+                                merged[vi].status = PEA_ST_ESCAPED
+                                merged[vi].fields.clear()
+                            } else if merged[vi].status == PEA_ST_VIRTUAL
+                                && (merged[vi].kind != first_o.kind
+                                    || merged[vi].shape_id != first_o.shape_id
+                                    || merged[vi].proto_oid != first_o.proto_oid
+                                    || merged[vi].fields.len() != first_o.fields.len()) {
+                                merged[vi].status = PEA_ST_ESCAPED
+                                merged[vi].fields.clear()
+                            } else {
+                                let flen: u64 = first_o.fields.len()
+                                let new_fields: Vec<PeaVal> = Vec.with_capacity(flen)
+                                for s in 0u64..flen {
+                                    let phi_v: PeaVal = .FieldPhi { blk: b, vid, slot: s.to_u32() }
+                                    let already_phi: bool = merged[vi].status == PEA_ST_VIRTUAL
+                                        && s < merged[vi].fields.len()
+                                        && merged[vi].fields[s] == phi_v
+                                    if already_phi {
+                                        new_fields.push(phi_v)
+                                        continue
+                                    }
+                                    let common: Option<PeaVal> = .None
+                                    let differs: bool = for lpi in 0u64..live_preds.len() {
+                                        let po: view PeaObjState = out_objs[live_preds[lpi].0.to_u64()][vi]
+                                        if po.status != PEA_ST_VIRTUAL { continue }
+                                        let pv: PeaVal = po.fields[s]
+                                        if pv == phi_v { continue }
+                                        if common is .Some(cv) {
+                                            if cv != pv { break true }
+                                        } else {
+                                            common = .Some(pv)
+                                        }
+                                    } else { false }
+                                    if differs {
+                                        new_fields.push(phi_v)
+                                    } else {
+                                        new_fields.push(common ?? first_o.fields[s])
+                                    }
+                                }
+                                merged[vi].status = PEA_ST_VIRTUAL
+                                merged[vi].kind = first_o.kind
+                                merged[vi].shape_id = first_o.shape_id
+                                merged[vi].proto_oid = first_o.proto_oid
+                                merged[vi].fields = move new_fields
+                            }
+                        }
+                    }
+
+                    // Propagate transitive escapes from any FieldPhi inputs that hold a virtual Obj(w).
+                    for vi in 0u64..nv {
+                        if merged[vi].status != PEA_ST_VIRTUAL { continue }
+                        for s in 0u64..merged[vi].fields.len() {
+                            if merged[vi].fields[s] is .FieldPhi { .. } {
+                                for lpi in 0u64..live_preds.len() {
+                                    let p: u32 = live_preds[lpi].0
+                                    let po: view PeaObjState = out_objs[p.to_u64()][vi]
+                                    if po.status != PEA_ST_VIRTUAL || s >= po.fields.len() { continue }
+                                    if po.fields[s] is .Obj { vid: w } {
+                                        if hir_dominates(idom.view_of(), cands[w.to_u64()].blk, b)
+                                            && merged[w.to_u64()].status == PEA_ST_VIRTUAL {
+                                            pea_escape_transitive(mut merged, w)
+                                            forced_escape_in[bu][w.to_u64()] = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Handle existing HIR Phis in block `b`.
+                    for pid in f.blks[bu].phis {
+                        let pn: HirNode = f.nodes[pid.to_u64()]
+                        let common_vid: u32 = PEA_NO_VID
+                        let all_same_virtual: bool = true
+                        let any_seen: bool = false
+                        for lpi in 0u64..live_preds.len() {
+                            let pi: u64 = live_preds[lpi].1
+                            let iv: u32 = f.args[pn.extra_start.to_u64() + pi]
+                            if iv == pid { continue }
+                            any_seen = true
+                            let a_iv: PeaVal = pea_abs_lookup(val_abs.view_of(), iv)
+                            if a_iv is .Obj { vid: w } {
+                                if merged[w.to_u64()].status == PEA_ST_VIRTUAL {
+                                    if common_vid == PEA_NO_VID {
+                                        common_vid = w
+                                    } else if common_vid != w {
+                                        all_same_virtual = false
+                                    }
+                                } else {
+                                    all_same_virtual = false
+                                }
+                            } else {
+                                all_same_virtual = false
+                            }
+                        }
+                        if any_seen && all_same_virtual && common_vid != PEA_NO_VID {
+                            val_abs[pid.to_u64()] = .Obj { vid: common_vid }
+                        } else {
+                            val_abs[pid.to_u64()] = .Node { id: pid }
+                            for lpi in 0u64..live_preds.len() {
+                                let pi: u64 = live_preds[lpi].1
+                                let iv: u32 = f.args[pn.extra_start.to_u64() + pi]
+                                if iv == pid { continue }
+                                if pea_abs_lookup(val_abs.view_of(), iv) is .Obj { vid: w } {
+                                    if hir_dominates(idom.view_of(), cands[w.to_u64()].blk, b)
+                                        && merged[w.to_u64()].status == PEA_ST_VIRTUAL {
+                                        pea_escape_transitive(mut merged, w)
+                                        forced_escape_in[bu][w.to_u64()] = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !state_vec_eq(in_objs[bu].view_of(), merged.view_of()) {
+                in_objs[bu] = clone_state_vec(merged.view_of())
+                changed = true
+            }
+
+            // 2. Abstractly interpret every instruction of block `b`.
+            let cur: Vec<PeaObjState> = clone_state_vec(merged.view_of())
+            let b_ins: view Vec<u32> = f.blks[bu].ins
+            for ins_i in 0u64..b_ins.len() {
+                let nid: u32 = b_ins[ins_i]
+                let nu: u64 = nid.to_u64()
+                let n: HirNode = f.nodes[nu]
+                let cand_vid: u32 = node_to_vid[nu]
+                if cand_vid != PEA_NO_VID {
+                    let c: view PeaAllocCand = cands[cand_vid.to_u64()]
+                    let fields: Vec<PeaVal> = Vec.with_capacity(c.init_fields.len())
+                    for fv in c.init_fields {
+                        let fa: PeaVal = pea_abs_lookup(val_abs.view_of(), fv)
+                        if fa is .Obj { vid: w } {
+                            vid_useful[cand_vid.to_u64()] = true
+                            if w.to_u64() < nv { vid_useful[w.to_u64()] = true }
+                        }
+                        fields.push(fa)
+                    }
+                    cur[cand_vid.to_u64()] = PeaObjState {
+                        status: PEA_ST_VIRTUAL,
+                        kind: c.kind,
+                        shape_id: c.shape_id,
+                        proto_oid: c.proto_oid,
+                        identity_id: cand_vid,
+                        fields: move fields,
+                        real_node: HIR_NONE,
+                    }
+                    val_abs[nu] = .Obj { vid: cand_vid }
+                    continue
+                }
+
+                match n.op {
+                    .Nop | .ConstFloat | .ConstTagged | .Param | .This | .Closure => {
+                        val_abs[nu] = .Node { id: nid }
+                    },
+                    .ConstInt => {
+                        val_abs[nu] = .ConstI32 { val: n.imm.to_i32() }
+                    },
+                    .CheckShapeSet => {
+                        let vid: u32 = pea_abs_virtual_vid(val_abs.view_of(), cur.view_of(), n.a)
+                        if vid != PEA_NO_VID && cur[vid.to_u64()].kind == VO_KIND_OBJ
+                            && pea_shape_set_contains(f, n.extra_start, n.extra_len, cur[vid.to_u64()].shape_id) {
+                            val_abs[nu] = .Obj { vid }
+                            vid_useful[vid.to_u64()] = true
+                        } else if vid != PEA_NO_VID
+                            && pea_check_shape_is_add_transition(f, mut vm, b_ins.view_of(), ins_i, nid, cur[vid.to_u64()]) {
+                            val_abs[nu] = .Obj { vid }
+                        } else {
+                            pea_escape_operand(val_abs.view_of(), mut cur, n.a)
+                            val_abs[nu] = .Node { id: nid }
+                        }
+                    },
+                    .CheckNotHole => {
+                        let vid: u32 = pea_abs_virtual_vid(val_abs.view_of(), cur.view_of(), n.a)
+                        if vid != PEA_NO_VID {
+                            val_abs[nu] = .Obj { vid }
+                        } else {
+                            val_abs[nu] = .Node { id: nid }
+                        }
+                    },
+                    .LoadField => {
+                        let vid: u32 = pea_abs_virtual_vid(val_abs.view_of(), cur.view_of(), n.a)
+                        if vid != PEA_NO_VID && cur[vid.to_u64()].kind == VO_KIND_OBJ {
+                            let slot_opt: Option<u64> = if n.imm >= 0i64 && n.imm.to_u64() < cur[vid.to_u64()].fields.len() {
+                                .Some(n.imm.to_u64())
+                            } else if n.imm < 0i64 && n.aux != 0u32 {
+                                match vm.shape_find_slot(cur[vid.to_u64()].shape_id, n.aux) {
+                                    .Some(sl) if sl.to_u64() < cur[vid.to_u64()].fields.len() => .Some(sl.to_u64()),
+                                    _ => .None,
+                                }
+                            } else {
+                                .None
+                            }
+                            if slot_opt is .Some(s) {
+                                val_abs[nu] = cur[vid.to_u64()].fields[s]
+                                vid_useful[vid.to_u64()] = true
+                            } else {
+                                pea_escape_transitive(mut cur, vid)
+                                val_abs[nu] = .Node { id: nid }
+                            }
+                        } else {
+                            pea_escape_operand(val_abs.view_of(), mut cur, n.a)
+                            val_abs[nu] = .Node { id: nid }
+                        }
+                    },
+                    .StoreField => {
+                        let vid: u32 = pea_abs_virtual_vid(val_abs.view_of(), cur.view_of(), n.a)
+                        if vid != PEA_NO_VID && cur[vid.to_u64()].kind == VO_KIND_OBJ {
+                            let val_a: PeaVal = pea_abs_lookup(val_abs.view_of(), n.b)
+                            let did_store: bool = false
+                            if n.imm >= 0i64 && n.imm.to_u64() < cur[vid.to_u64()].fields.len() {
+                                cur[vid.to_u64()].fields[n.imm.to_u64()] = val_a
+                                did_store = true
+                            } else if (n.imm < 0i64 || n.imm.to_u64() == cur[vid.to_u64()].fields.len()) && n.aux != 0u32 {
+                                let cur_sh: u32 = cur[vid.to_u64()].shape_id
+                                if vm.shape_find_slot(cur_sh, n.aux) is .Some(existing)
+                                    && existing.to_u64() < cur[vid.to_u64()].fields.len() {
+                                    cur[vid.to_u64()].fields[existing.to_u64()] = val_a
+                                    did_store = true
+                                } else if cur[vid.to_u64()].fields.len() < PEA_MAX_FIELDS
+                                    && pea_proto_chain_clean_for_add(vm, cur[vid.to_u64()].proto_oid, n.aux) {
+                                    let next_sh: u32 = pea_find_or_add_transition(mut vm, cur_sh, n.aux)
+                                    if next_sh != bloodjs.NO_PID {
+                                        cur[vid.to_u64()].shape_id = next_sh
+                                        cur[vid.to_u64()].fields.push(val_a)
+                                        has_proto_dep = true
+                                        did_store = true
+                                    } else {
+                                        pea_escape_transitive(mut cur, vid)
+                                        pea_escape_operand(val_abs.view_of(), mut cur, n.b)
+                                    }
+                                } else {
+                                    pea_escape_transitive(mut cur, vid)
+                                    pea_escape_operand(val_abs.view_of(), mut cur, n.b)
+                                }
+                            } else {
+                                pea_escape_transitive(mut cur, vid)
+                                pea_escape_operand(val_abs.view_of(), mut cur, n.b)
+                            }
+                            if did_store {
+                                if val_a is .Obj { vid: w } {
+                                    vid_useful[vid.to_u64()] = true
+                                    if w.to_u64() < nv { vid_useful[w.to_u64()] = true }
+                                }
+                                if f.blks[bu].loop_depth > f.blks[cands[vid.to_u64()].blk.to_u64()].loop_depth {
+                                    vid_useful[vid.to_u64()] = true
+                                }
+                            }
+                        } else {
+                            pea_escape_operand(val_abs.view_of(), mut cur, n.a)
+                            pea_escape_operand(val_abs.view_of(), mut cur, n.b)
+                        }
+                        val_abs[nu] = .Node { id: nid }
+                    },
+                    .LoadArrayLen => {
+                        let vid: u32 = pea_abs_virtual_vid(val_abs.view_of(), cur.view_of(), n.a)
+                        if vid != PEA_NO_VID && cur[vid.to_u64()].kind == VO_KIND_ARR {
+                            val_abs[nu] = .ConstI32 { val: cur[vid.to_u64()].fields.len().to_i32() }
+                            vid_useful[vid.to_u64()] = true
+                        } else {
+                            pea_escape_operand(val_abs.view_of(), mut cur, n.a)
+                            val_abs[nu] = .Node { id: nid }
+                        }
+                    },
+                    .CheckBounds => {
+                        if pea_find_const_i32(f, val_abs.view_of(), n.a) is .Some(iv)
+                            && pea_find_const_i32(f, val_abs.view_of(), n.b) is .Some(lv)
+                            && iv >= 0i32 && iv < lv {
+                            val_abs[nu] = .ConstI32 { val: iv }
+                        } else {
+                            val_abs[nu] = .Node { id: nid }
+                        }
+                    },
+                    .LoadElem => {
+                        let vid: u32 = pea_abs_virtual_vid(val_abs.view_of(), cur.view_of(), n.a)
+                        if vid != PEA_NO_VID && cur[vid.to_u64()].kind == VO_KIND_ARR {
+                            if pea_find_const_i32(f, val_abs.view_of(), n.b) is .Some(iv)
+                                && iv >= 0i32 && iv.to_u64() < cur[vid.to_u64()].fields.len() {
+                                val_abs[nu] = cur[vid.to_u64()].fields[iv.to_u64()]
+                                vid_useful[vid.to_u64()] = true
+                            } else {
+                                pea_escape_transitive(mut cur, vid)
+                                val_abs[nu] = .Node { id: nid }
+                            }
+                        } else {
+                            pea_escape_operand(val_abs.view_of(), mut cur, n.a)
+                            val_abs[nu] = .Node { id: nid }
+                        }
+                    },
+                    .StoreElem => {
+                        let vid: u32 = pea_abs_virtual_vid(val_abs.view_of(), cur.view_of(), n.a)
+                        if vid != PEA_NO_VID && cur[vid.to_u64()].kind == VO_KIND_ARR {
+                            if pea_find_const_i32(f, val_abs.view_of(), n.b) is .Some(iv)
+                                && iv >= 0i32 && iv.to_u64() < cur[vid.to_u64()].fields.len() {
+                                let ea: PeaVal = pea_abs_lookup(val_abs.view_of(), n.c)
+                                cur[vid.to_u64()].fields[iv.to_u64()] = ea
+                                if ea is .Obj { vid: w } {
+                                    vid_useful[vid.to_u64()] = true
+                                    if w.to_u64() < nv { vid_useful[w.to_u64()] = true }
+                                }
+                                if f.blks[bu].loop_depth > f.blks[cands[vid.to_u64()].blk.to_u64()].loop_depth {
+                                    vid_useful[vid.to_u64()] = true
+                                }
+                            } else {
+                                pea_escape_transitive(mut cur, vid)
+                                pea_escape_operand(val_abs.view_of(), mut cur, n.c)
+                            }
+                        } else {
+                            pea_escape_operand(val_abs.view_of(), mut cur, n.a)
+                            pea_escape_operand(val_abs.view_of(), mut cur, n.c)
+                        }
+                        val_abs[nu] = .Node { id: nid }
+                    },
+                    .StrictEq => {
+                        if n.aux == HIR_TEST_SHAPE_GUARD {
+                            let vid: u32 = pea_abs_virtual_vid(val_abs.view_of(), cur.view_of(), n.a)
+                            if vid != PEA_NO_VID {
+                                let ok: bool = cur[vid.to_u64()].kind == VO_KIND_OBJ
+                                    && cur[vid.to_u64()].shape_id == n.imm.to_u32()
+                                val_abs[nu] = .ConstBool { val: ok }
+                                vid_useful[vid.to_u64()] = true
+                            } else {
+                                val_abs[nu] = .Node { id: nid }
+                            }
+                        } else if n.aux == HIR_TEST_SHAPE_PROTO_GUARD {
+                            let vid: u32 = pea_abs_virtual_vid(val_abs.view_of(), cur.view_of(), n.a)
+                            if vid != PEA_NO_VID && n.b != HIR_NONE && f.nodes[n.b.to_u64()].op == .ConstTagged {
+                                let exp_p: u32 = bloodjs.as_id(f.nodes[n.b.to_u64()].imm.to_u64())
+                                let ok: bool = cur[vid.to_u64()].kind == VO_KIND_OBJ
+                                    && cur[vid.to_u64()].shape_id == n.imm.to_u32()
+                                    && cur[vid.to_u64()].proto_oid == exp_p
+                                val_abs[nu] = .ConstBool { val: ok }
+                                vid_useful[vid.to_u64()] = true
+                            } else {
+                                pea_escape_operand(val_abs.view_of(), mut cur, n.a)
+                                val_abs[nu] = .Node { id: nid }
+                            }
+                        } else if n.aux == HIR_TEST_CALLEE_GUARD {
+                            let vid: u32 = pea_abs_virtual_vid(val_abs.view_of(), cur.view_of(), n.a)
+                            if vid != PEA_NO_VID {
+                                val_abs[nu] = .ConstBool { val: false }
+                                vid_useful[vid.to_u64()] = true
+                            } else {
+                                val_abs[nu] = .Node { id: nid }
+                            }
+                        } else {
+                            let va: u32 = pea_abs_virtual_vid(val_abs.view_of(), cur.view_of(), n.a)
+                            let vb: u32 = pea_abs_virtual_vid(val_abs.view_of(), cur.view_of(), n.b)
+                            if va != PEA_NO_VID && vb != PEA_NO_VID {
+                                val_abs[nu] = .ConstBool { val: va == vb }
+                                vid_useful[va.to_u64()] = true
+                                vid_useful[vb.to_u64()] = true
+                            } else if va != PEA_NO_VID && pea_is_primitive_const(f, n.b) {
+                                val_abs[nu] = .ConstBool { val: false }
+                                vid_useful[va.to_u64()] = true
+                            } else if vb != PEA_NO_VID && pea_is_primitive_const(f, n.a) {
+                                val_abs[nu] = .ConstBool { val: false }
+                                vid_useful[vb.to_u64()] = true
+                            } else {
+                                pea_escape_operand(val_abs.view_of(), mut cur, n.a)
+                                pea_escape_operand(val_abs.view_of(), mut cur, n.b)
+                                val_abs[nu] = .Node { id: nid }
+                            }
+                        }
+                    },
+                    .ToBool => {
+                        let vid: u32 = pea_abs_virtual_vid(val_abs.view_of(), cur.view_of(), n.a)
+                        if vid != PEA_NO_VID {
+                            val_abs[nu] = .ConstBool { val: true }
+                            vid_useful[vid.to_u64()] = true
+                        } else if n.a != HIR_NONE && f.nodes[n.a.to_u64()].op == .BoxBool
+                            && pea_abs_lookup(val_abs.view_of(), f.nodes[n.a.to_u64()].a) is .ConstBool { val } {
+                            val_abs[nu] = .ConstBool { val }
+                        } else {
+                            val_abs[nu] = .Node { id: nid }
+                        }
+                    },
+                    .LogicalNot => {
+                        if pea_abs_lookup(val_abs.view_of(), n.a) is .ConstBool { val } {
+                            val_abs[nu] = .ConstBool { val: !val }
+                        } else {
+                            val_abs[nu] = .Node { id: nid }
+                        }
+                    },
+                    _ => {
+                        // Any other op using a virtual object forces it (and its transitive fields) to escape!
+                        pea_escape_operand(val_abs.view_of(), mut cur, n.a)
+                        pea_escape_operand(val_abs.view_of(), mut cur, n.b)
+                        pea_escape_operand(val_abs.view_of(), mut cur, n.c)
+                        if hir_op_extra_are_vals(n.op) {
+                            let end: u64 = n.extra_start.to_u64() + n.extra_len.to_u64()
+                            for k in n.extra_start.to_u64()..end {
+                                pea_escape_operand(val_abs.view_of(), mut cur, f.args[k])
+                            }
+                        }
+                        val_abs[nu] = .Node { id: nid }
+                    },
+                }
+            }
+
+            // 3. Abstractly interpret terminator of block `b`.
+            let tid: u32 = f.blks[bu].term
+            if tid != HIR_NONE {
+                let tn: HirNode = f.nodes[tid.to_u64()]
+                match tn.op {
+                    .Return => {
+                        if tn.a != HIR_NONE {
+                            pea_escape_operand(val_abs.view_of(), mut cur, tn.a)
+                        }
+                    },
+                    .Branch => {
+                        if pea_abs_lookup(val_abs.view_of(), tn.a) is .ConstBool { val } {
+                            let want_t: bool = val
+                            let want_f: bool = !val
+                            if edge_live[bu].len() == 2u64
+                                && (edge_live[bu][0] != want_t || edge_live[bu][1] != want_f) {
+                                edge_live[bu][0] = want_t
+                                edge_live[bu][1] = want_f
+                                changed = true
+                            }
+                        } else if edge_live[bu].len() == 2u64 && (!edge_live[bu][0] || !edge_live[bu][1]) {
+                            edge_live[bu][0] = true
+                            edge_live[bu][1] = true
+                            changed = true
+                        }
+                    },
+                    .Deopt => {
+                        // Deopt edges NEVER force escape — virtual objects reconstruct via DeoptLoc.VirtualObj!
+                    },
+                    _ => {},
+                }
+            }
+
+            if !visited[bu] || !state_vec_eq(out_objs[bu].view_of(), cur.view_of()) {
+                out_objs[bu] = move cur
+                visited[bu] = true
+                changed = true
+            }
+        }
+
+        if !changed { break true }
+    } else { false }
+
+    if !converged {
+        // Soundness fallback: mark all candidates escaped if fixed-point hit cap.
+        for bi in 0u64..nb {
+            for vi in 0u64..nv {
+                if in_objs[bi][vi].status == PEA_ST_VIRTUAL {
+                    in_objs[bi][vi].status = PEA_ST_ESCAPED
+                    in_objs[bi][vi].fields.clear()
+                }
+                if out_objs[bi][vi].status == PEA_ST_VIRTUAL {
+                    out_objs[bi][vi].status = PEA_ST_ESCAPED
+                    out_objs[bi][vi].fields.clear()
+                }
+            }
+        }
+    }
+
+    // Mark a candidate useful if it stays Virtual on ANY reachable Return or never escapes,
+    // or participates in a FieldPhi (skipping trivial unconditionally-escaping factory wrappers).
+    for vi in 0u64..nv {
+        if vid_useful[vi] { continue }
+        let any_escaped: bool = false
+        let any_virtual_ret: bool = false
+        let any_field_phi: bool = false
+        for bi in rpo {
+            let bu: u64 = bi.to_u64()
+            if !blk_reachable[bu] { continue }
+            if in_objs[bu][vi].status == PEA_ST_VIRTUAL {
+                for fv in in_objs[bu][vi].fields {
+                    if fv is .FieldPhi { .. } { any_field_phi = true }
+                }
+            }
+            if out_objs[bu][vi].status == PEA_ST_ESCAPED { any_escaped = true }
+            let tid: u32 = f.blks[bu].term
+            if tid != HIR_NONE && f.nodes[tid.to_u64()].op == .Return
+                && out_objs[bu][vi].status == PEA_ST_VIRTUAL {
+                any_virtual_ret = true
+            }
+        }
+        if !any_escaped || any_virtual_ret || any_field_phi {
+            vid_useful[vi] = true
+        }
+    }
+
+    PeaAnalysis {
+        cands: move cands,
+        node_to_vid: move node_to_vid,
+        rpo: move rpo,
+        blk_rpo: move blk_rpo,
+        idom: move idom,
+        blk_reachable: move blk_reachable,
+        edge_live: move edge_live,
+        in_objs: move in_objs,
+        out_objs: move out_objs,
+        val_abs: move val_abs,
+        vid_useful: move vid_useful,
+        has_proto_dep,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Deterministic Rewrite, Edge Sinking, Cyclic Materialization & Deopt
+// ---------------------------------------------------------------------------
+
+priv struct PeaRewriteCtx {
+    cands: Vec<PeaAllocCand>
+    node_to_vid: Vec<u32>
+    rpo: Vec<u32>
+    idom: Vec<u32>
+    blk_reachable: Vec<bool>
+    edge_live: Vec<Vec<bool>>
+    in_objs: Vec<Vec<PeaObjState>>
+    p2_out_objs: Vec<Vec<PeaObjState>>
+    p2_val_abs: Vec<PeaVal>
+    subst: Vec<u32>
+    // (blk, vid, slot) -> HirVal of field Phi
+    field_phi_keys: Vec<(u32, u32, u32)>
+    field_phi_vals: Vec<u32>
+    // (blk, vid) -> HirVal of object merge Phi
+    obj_phi_keys: Vec<(u32, u32)>
+    obj_phi_vals: Vec<u32>
+    // Entry-block constants created lazily (prepended to block 0 at end of Phase 2 so they dominate everything!)
+    entry_consts: Vec<u32>
+    c_zero: u32
+    c_one: u32
+    c_true: u32
+    c_false: u32
+    c_tdz: u32
+    // Track which candidate `vid`s emitted at least one MaterializeObject
+    vid_materialized: Vec<bool>
+    stats: HirPeaStats
+}
+
+priv fn PeaRewriteCtx.lookup_field_phi(c: PeaRewriteCtx, blk: u32, vid: u32, slot: u32) -> u32 {
+    for i in 0u64..c.field_phi_keys.len() {
+        let k: (u32, u32, u32) = c.field_phi_keys[i]
+        if k.0 == blk && k.1 == vid && k.2 == slot { return c.field_phi_vals[i] }
+    }
+    HIR_NONE
+}
+
+priv fn PeaRewriteCtx.lookup_obj_phi(c: PeaRewriteCtx, blk: u32, vid: u32) -> u32 {
+    for i in 0u64..c.obj_phi_keys.len() {
+        let k: (u32, u32) = c.obj_phi_keys[i]
+        if k.0 == blk && k.1 == vid { return c.obj_phi_vals[i] }
+    }
+    HIR_NONE
+}
+
+priv fn PeaRewriteCtx.push_entry_const(mut c: PeaRewriteCtx, mut f: HirFunc, node: HirNode) -> u32 {
+    let n: HirNode = node
+    n.blk = 0u32
+    let nid: u32 = f.nodes.len().to_u32()
+    f.nodes.push(n)
+    c.entry_consts.push(nid)
+    nid
+}
+
+priv fn PeaRewriteCtx.ensure_bool_const(mut c: PeaRewriteCtx, mut f: HirFunc, val: bool) -> u32 {
+    if c.c_zero == HIR_NONE {
+        let n0: HirNode = hir_node(.ConstInt, .Int32, .Int32)
+        n0.imm = 0i64
+        c.c_zero = c.push_entry_const(mut f, n0)
+    }
+    if val {
+        if c.c_true == HIR_NONE {
+            let nt: HirNode = hir_node(.CmpI32, .Bool, .Bool)
+            nt.a = c.c_zero
+            nt.b = c.c_zero
+            nt.aux = hir_cmp_to_u32(.Eq)
+            c.c_true = c.push_entry_const(mut f, nt)
+        }
+        c.c_true
+    } else {
+        if c.c_one == HIR_NONE {
+            let n1: HirNode = hir_node(.ConstInt, .Int32, .Int32)
+            n1.imm = 1i64
+            c.c_one = c.push_entry_const(mut f, n1)
+        }
+        if c.c_false == HIR_NONE {
+            let nf: HirNode = hir_node(.CmpI32, .Bool, .Bool)
+            nf.a = c.c_zero
+            nf.b = c.c_one
+            nf.aux = hir_cmp_to_u32(.Eq)
+            c.c_false = c.push_entry_const(mut f, nf)
+        }
+        c.c_false
+    }
+}
+
+priv fn PeaRewriteCtx.ensure_tdz(mut c: PeaRewriteCtx, mut f: HirFunc) -> u32 {
+    if c.c_tdz == HIR_NONE {
+        let nt: HirNode = hir_node(.ConstTagged, .Tagged, .Any)
+        nt.imm = bloodjs.VAL_TDZ.to_i64()
+        c.c_tdz = c.push_entry_const(mut f, nt)
+    }
+    c.c_tdz
+}
+
+priv fn PeaRewriteCtx.emit_const_i32_entry(mut c: PeaRewriteCtx, mut f: HirFunc, val: i32) -> u32 {
+    let cn: HirNode = hir_node(.ConstInt, .Int32, .Int32)
+    cn.imm = val.to_i64()
+    c.push_entry_const(mut f, cn)
+}
+
+priv fn PeaRewriteCtx.resolve_subst(mut c: PeaRewriteCtx, v: u32) -> u32 {
+    if v == HIR_NONE || v.to_u64() >= c.subst.len() { return v }
+    let r: u32 = v
+    while r.to_u64() < c.subst.len() && c.subst[r.to_u64()] != r {
+        r = c.subst[r.to_u64()]
+    }
+    let cur: u32 = v
+    while cur.to_u64() < c.subst.len() && c.subst[cur.to_u64()] != r {
+        let nxt: u32 = c.subst[cur.to_u64()]
+        c.subst[cur.to_u64()] = r
+        cur = nxt
+    }
+    r
+}
+
+/// Convert a concrete scalar HIR node into the tightest `DeoptLoc` (unwrapping pure boxes
+/// so hot-path `BoxInt32`/`BoxFloat64` do not stay live just for deopt reconstruction).
+priv fn pea_node_to_deopt_loc(f: HirFunc, v: u32) -> DeoptLoc {
+    if v == HIR_NONE || v.to_u64() >= f.nodes.len() { return .Undefined }
+    let n: HirNode = f.nodes[v.to_u64()]
+    match n.op {
+        .ConstInt => .ConstI32 { val: n.imm.to_i32() },
+        .ConstFloat => .ConstF64 { bits: n.imm.to_u64() },
+        .ConstTagged => {
+            if n.imm.to_u64() == bloodjs.VAL_UNDEFINED { .Undefined } else { .ConstU64 { bits: n.imm.to_u64() } }
+        },
+        .BoxInt32 | .BoxFloat64 | .BoxUint32 | .BoxBool => pea_node_to_deopt_loc(f, n.a),
+        .VirtualObject => .VirtualObj { vo_id: n.imm.to_u32() },
+        _ => .HirVal { val: v, rep: hir_rep_to_deopt(n.rep) },
+    }
+}
+
+/// Convert a `PeaVal` to a `DeoptLoc` at the current program point, creating cycle-safe
+/// shared `VirtualObjDesc` entries in `f.deopt` for every live `Virtual` object!
+priv fn PeaRewriteCtx.abs_to_deopt_loc(
+    mut c: PeaRewriteCtx,
+    mut f: HirFunc,
+    pv: PeaVal,
+    objs: [PeaObjState],
+    mut vid_to_vo: Vec<u32>,
+) -> DeoptLoc {
+    match pv {
+        .ConstI32 { val } => .ConstI32 { val },
+        .ConstBool { val } => .ConstU64 { bits: bloodjs.val_bool(val) },
+        .FieldPhi { blk, vid, slot } => {
+            let fp: u32 = c.lookup_field_phi(blk, vid, slot)
+            pea_node_to_deopt_loc(f, fp)
+        },
+        .Node { id } => {
+            let rv: u32 = c.resolve_subst(id)
+            if rv != HIR_NONE && rv.to_u64() < c.p2_val_abs.len() {
+                let pa: PeaVal = c.p2_val_abs[rv.to_u64()]
+                if !(pa is .Node { id: nid } && nid == rv) {
+                    return c.abs_to_deopt_loc(mut f, pa, objs, mut vid_to_vo)
+                }
+            }
+            pea_node_to_deopt_loc(f, rv)
+        },
+        .Obj { vid } => {
+            let vu: u64 = vid.to_u64()
+            if vu >= objs.len() { return .Undefined }
+            if objs[vu].status == PEA_ST_ESCAPED {
+                let rn: u32 = c.resolve_subst(objs[vu].real_node)
+                return pea_node_to_deopt_loc(f, rn)
+            }
+            if objs[vu].status != PEA_ST_VIRTUAL { return .Undefined }
+            if vid_to_vo[vu] != DEOPT_NONE {
+                return .VirtualObj { vo_id: vid_to_vo[vu] }
+            }
+            // Pre-allocate VirtualObjDesc FIRST to break cycles (a.next = b; b.next = a)!
+            let flen: u64 = objs[vu].fields.len()
+            let placeholders: Vec<DeoptLoc> = std.Vec.filled(flen, .Undefined)
+            let vo_id: u32 = f.deopt.add_virtual_obj(
+                objs[vu].kind,
+                objs[vu].shape_id,
+                objs[vu].proto_oid,
+                placeholders.view_of(),
+            )
+            vid_to_vo[vu] = vo_id
+            let start: u64 = f.deopt.virtual_objs[vo_id.to_u64()].fields_start.to_u64()
+            let fields_copy: Vec<PeaVal> = objs[vu].fields.clone()
+            for s in 0u64..flen {
+                let floc: DeoptLoc = c.abs_to_deopt_loc(mut f, fields_copy[s], objs, mut vid_to_vo)
+                f.deopt.vo_fields[start + s] = floc
+            }
+            .VirtualObj { vo_id }
+        },
+    }
+}
+
+priv fn PeaRewriteCtx.rewrite_deopt_loc(
+    mut c: PeaRewriteCtx,
+    mut f: HirFunc,
+    loc: DeoptLoc,
+    objs: [PeaObjState],
+    mut vid_to_vo: Vec<u32>,
+) -> DeoptLoc {
+    match loc {
+        .HirVal { val, .. } => {
+            let pv: PeaVal = if val != HIR_NONE && val.to_u64() < c.p2_val_abs.len() {
+                c.p2_val_abs[val.to_u64()]
+            } else {
+                .Node { id: val }
+            }
+            c.abs_to_deopt_loc(mut f, pv, objs, mut vid_to_vo)
+        },
+        _ => loc,
+    }
+}
+
+/// Snapshot `orig_deopt_id` at the current program point, converting every live virtual object
+/// reference into shared, cycle-safe `DeoptLoc.VirtualObj` entries with exact current field values.
+priv fn PeaRewriteCtx.snapshot_deopt_site(
+    mut c: PeaRewriteCtx,
+    mut f: HirFunc,
+    orig_deopt_id: u32,
+    objs: [PeaObjState],
+    reason_override: u8 = 0u8,
+) -> u32 {
+    if orig_deopt_id == DEOPT_NONE { return DEOPT_NONE }
+    let .Some(orig_site) = f.deopt.lookup(orig_deopt_id) else { return orig_deopt_id }
+    let .Ok(chain) = (try f.deopt.frame_chain(orig_site.frame_state)) else { return orig_deopt_id }
+
+    let vid_to_vo: Vec<u32> = std.Vec.filled(c.cands.len(), DEOPT_NONE)
+    let parent_new: u32 = FRAME_STATE_NONE
+    for fsid in chain {
+        let fs: FrameState = f.deopt.frame_states[fsid.to_u64()]
+        let this_l: DeoptLoc = c.rewrite_deopt_loc(mut f, fs.this_loc, objs, mut vid_to_vo)
+        let clo_l: DeoptLoc = c.rewrite_deopt_loc(mut f, fs.closure_loc, objs, mut vid_to_vo)
+        let end: u64 = fs.values_start.to_u64() + fs.values_len.to_u64()
+        let orig_slots: Vec<FrameSlot> = Vec.with_capacity(fs.values_len.to_u64())
+        for k in fs.values_start.to_u64()..end { orig_slots.push(f.deopt.fs_values[k]) }
+        let new_slots: Vec<FrameSlot> = Vec.with_capacity(orig_slots.len())
+        for sl in orig_slots {
+            let nl: DeoptLoc = c.rewrite_deopt_loc(mut f, sl.loc, objs, mut vid_to_vo)
+            new_slots.push(FrameSlot { reg: sl.reg, loc: nl })
+        }
+        parent_new = f.deopt.add_frame_state(
+            parent_new,
+            fs.proto_id,
+            fs.pc,
+            fs.ret_reg,
+            fs.is_ctor,
+            fs.flags,
+            fs.num_regs,
+            this_l,
+            clo_l,
+            new_slots.view_of(),
+        )
+    }
+    let reason: u8 = if reason_override != 0u8 { reason_override } else { orig_site.reason }
+    f.deopt.add_site(parent_new, reason, orig_site.bytecode_pc, orig_site.safepoint_id)
+}
+
+/// Build an exact `DeoptSite` for `Return(val)` (`OP_RET(ra)` at `ret_pc`) when materializing on return.
+priv fn PeaRewriteCtx.make_return_deopt_site(
+    mut c: PeaRewriteCtx,
+    mut f: HirFunc,
+    vm: bloodjs.Vm,
+    ret_pc: u32,
+    ret_val: u32,
+    fallback_deopt_id: u32,
+) -> u32 {
+    let _ = c
+    let pid_u: u64 = f.proto_id.to_u64()
+    if pid_u < vm.protos.len() && ret_pc.to_u64() < vm.protos[pid_u].code.len() {
+        let ins: u64 = vm.protos[pid_u].code[ret_pc.to_u64()]
+        if bloodjs.dec_op(ins) == bloodjs.OP_RET {
+            let ra: u16 = bloodjs.dec_a(ins).to_u16()
+            if ra < f.max_regs.to_u16() {
+                let rloc: DeoptLoc = .HirVal { val: ret_val, rep: DEOPT_REP_TAGGED }
+                let slots: [FrameSlot; 1] = [FrameSlot { reg: ra, loc: rloc }]
+                let fs: u32 = f.deopt.add_frame_state(
+                    FRAME_STATE_NONE,
+                    f.proto_id,
+                    ret_pc,
+                    0u8,
+                    false,
+                    FS_FLAG_NONE,
+                    f.max_regs.to_u16(),
+                    .Undefined,
+                    .Undefined,
+                    slots,
+                )
+                return f.deopt.add_site(fs, DEOPT_REASON_ALLOC, ret_pc, DEOPT_NONE)
+            }
+        }
+    }
+    fallback_deopt_id
+}
+
+/// Emit a raw node into `f.nodes` and append its id to `out_ins` (caller sets final `.blk`).
+priv fn pea_push_node(mut f: HirFunc, blk: u32, node: HirNode, mut out_ins: Vec<u32>) -> u32 {
+    let id: u32 = f.nodes.len().to_u32()
+    let n: HirNode = node
+    n.blk = blk
+    f.nodes.push(n)
+    out_ins.push(id)
+    id
+}
+
+/// Box `v` to `Rep.Tagged` inside `out_ins` if not already `.Tagged`.
+priv fn pea_box_into(mut f: HirFunc, blk: u32, v: u32, bc_pc: u32, mut out_ins: Vec<u32>) -> u32 {
+    if v == HIR_NONE { return HIR_NONE }
+    let n: HirNode = f.nodes[v.to_u64()]
+    match n.rep {
+        .Tagged => v,
+        .Int32 => {
+            if n.op == .ConstInt {
+                let cn: HirNode = hir_node(.ConstTagged, .Tagged, .Int32)
+                cn.imm = bloodjs.val_int(n.imm.to_i32()).to_i64()
+                cn.bc_pc = bc_pc
+                return f.emit(0u32, cn)
+            }
+            let b: HirNode = hir_node(.BoxInt32, .Tagged, .Int32)
+            b.a = v; b.bc_pc = bc_pc
+            pea_push_node(mut f, blk, b, mut out_ins)
+        },
+        .Uint32 => {
+            let b: HirNode = hir_node(.BoxUint32, .Tagged, .Number)
+            b.a = v; b.bc_pc = bc_pc
+            pea_push_node(mut f, blk, b, mut out_ins)
+        },
+        .Float64 => {
+            if n.op == .ConstFloat {
+                let cn: HirNode = hir_node(.ConstTagged, .Tagged, .Float64)
+                cn.imm = bloodjs.val_f64(std.f64.from_bits(n.imm.to_u64())).to_i64()
+                cn.bc_pc = bc_pc
+                return f.emit(0u32, cn)
+            }
+            let b: HirNode = hir_node(.BoxFloat64, .Tagged, .Float64)
+            b.a = v; b.bc_pc = bc_pc
+            pea_push_node(mut f, blk, b, mut out_ins)
+        },
+        .Bool => {
+            let b: HirNode = hir_node(.BoxBool, .Tagged, .Bool)
+            b.a = v; b.bc_pc = bc_pc
+            pea_push_node(mut f, blk, b, mut out_ins)
+        },
+        .None => v,
+    }
+}
+
+/// Resolve a non-`Virtual` `PeaVal` to a concrete HIR node (converting constants/FieldPhis cleanly).
+priv fn PeaRewriteCtx.resolve_non_virtual(
+    mut c: PeaRewriteCtx,
+    mut f: HirFunc,
+    pv: PeaVal,
+    objs: [PeaObjState],
+) -> u32 {
+    match pv {
+        .Node { id } => c.resolve_subst(id),
+        .FieldPhi { blk, vid, slot } => c.lookup_field_phi(blk, vid, slot),
+        .ConstBool { val } => c.ensure_bool_const(mut f, val),
+        .ConstI32 { val } => c.emit_const_i32_entry(mut f, val),
+        .Obj { vid } => c.resolve_subst(objs[vid.to_u64()].real_node),
+    }
+}
+
+/// Materialize `root_vid` and every virtual object transitively reachable from its fields into
+/// `out_ins`, using 3-color DFS topological ordering + two-phase back-edge patching so shared
+/// references (`o.p === o.q`) allocate once and cycles (`a.next = b; b.next = a`) preserve exact
+/// cyclic object identity without infinite recursion!
+priv fn PeaRewriteCtx.materialize_vid(
+    mut c: PeaRewriteCtx,
+    mut f: HirFunc,
+    vm: bloodjs.Vm,
+    blk: u32,
+    root_vid: u32,
+    mat_deopt_id: u32,
+    bc_pc: u32,
+    mut objs: Vec<PeaObjState>,
+    mut out_ins: Vec<u32>,
+) -> u32 {
+    let ru: u64 = root_vid.to_u64()
+    if objs[ru].status == PEA_ST_ESCAPED {
+        return c.resolve_subst(objs[ru].real_node)
+    }
+
+    // 1. 3-color DFS to compute bottom-up order over reachable virtual subgraph (cycle-safe).
+    let nv: u64 = objs.len()
+    let color: Vec<u8> = std.Vec.filled(nv, 0u8) // 0=unvisited, 1=visiting, 2=done
+    let topo: Vec<u32> = []
+    let dfs_v: Vec<u32> = [root_vid]
+    let dfs_i: Vec<u64> = [0u64]
+    color[ru] = 1u8
+    while !dfs_v.is_empty() {
+        let top: u64 = dfs_v.len() - 1u64
+        let u: u32 = dfs_v[top]
+        let si: u64 = dfs_i[top]
+        if si < objs[u.to_u64()].fields.len() {
+            dfs_i[top] = si + 1u64
+            if objs[u.to_u64()].fields[si] is .Obj { vid: w } {
+                let wu: u64 = w.to_u64()
+                if wu < nv && objs[wu].status == PEA_ST_VIRTUAL && color[wu] == 0u8 {
+                    color[wu] = 1u8
+                    dfs_v.push(w)
+                    dfs_i.push(0u64)
+                }
+            }
+        } else {
+            let _ = dfs_v.pop() ?? 0u32
+            let _ = dfs_i.pop() ?? 0u64
+            color[u.to_u64()] = 2u8
+            topo.push(u)
+        }
+    }
+
+    // 2. Pass A: emit VirtualObject snapshot + MaterializeObject for each object in `topo`.
+    //    Any field referencing an object in `topo` not yet materialized is a cycle back-edge:
+    //    fill with `VAL_TDZ` placeholder and record in `pending_patches` for Pass B!
+    let mat_nodes: Vec<u32> = std.Vec.filled(nv, HIR_NONE)
+    let pending_patches: Vec<(u32, u8, u64, u32)> = [] // (owner_vid, kind, slot_idx, target_vid)
+
+    for w in topo {
+        let wu: u64 = w.to_u64()
+        let o_kind: u8 = objs[wu].kind
+        let o_shape: u32 = objs[wu].shape_id
+        let o_proto: u32 = objs[wu].proto_oid
+        let o_fields: Vec<PeaVal> = objs[wu].fields.clone()
+        let flen: u64 = o_fields.len()
+
+        let field_hir_vals: Vec<u32> = Vec.with_capacity(flen)
+        let field_dlocs: Vec<DeoptLoc> = Vec.with_capacity(flen)
+        for s in 0u64..flen {
+            let fv: PeaVal = o_fields[s]
+            let concrete: u32 = match fv {
+                .Obj { vid: target } => {
+                    let tu: u64 = target.to_u64()
+                    if objs[tu].status == PEA_ST_ESCAPED {
+                        c.resolve_subst(objs[tu].real_node)
+                    } else if mat_nodes[tu] != HIR_NONE {
+                        mat_nodes[tu]
+                    } else {
+                        pending_patches.push((w, o_kind, s, target))
+                        c.ensure_tdz(mut f)
+                    }
+                },
+                _ => {
+                    let raw: u32 = c.resolve_non_virtual(mut f, fv, objs.view_of())
+                    pea_box_into(mut f, blk, raw, bc_pc, mut out_ins)
+                },
+            }
+            field_hir_vals.push(concrete)
+            field_dlocs.push(pea_node_to_deopt_loc(f, concrete))
+        }
+
+        let vo_id: u32 = f.deopt.add_virtual_obj(o_kind, o_shape, o_proto, field_dlocs.view_of())
+        let (es, el) = f.push_args(field_hir_vals.view_of())
+        let v_ty: HirType = if o_kind == VO_KIND_ARR { .Array } else { .Object }
+        let v_snap_node: HirNode = hir_node(.VirtualObject, .Tagged, v_ty)
+        v_snap_node.imm = vo_id.to_i64()
+        v_snap_node.extra_start = es
+        v_snap_node.extra_len = el
+        v_snap_node.bc_pc = bc_pc
+        let v_snap: u32 = pea_push_node(mut f, blk, v_snap_node, mut out_ins)
+
+        let base_did: u32 = if mat_deopt_id != DEOPT_NONE { mat_deopt_id } else { c.cands[wu].deopt_id }
+        let did_for_mat: u32 = c.snapshot_deopt_site(mut f, base_did, objs.view_of(), DEOPT_REASON_ALLOC)
+        let m_node: HirNode = hir_node(.MaterializeObject, .Tagged, v_ty)
+        m_node.a = v_snap
+        m_node.deopt_id = did_for_mat
+        m_node.bc_pc = bc_pc
+        let m_id: u32 = pea_push_node(mut f, blk, m_node, mut out_ins)
+
+        mat_nodes[wu] = m_id
+        objs[wu].status = PEA_ST_ESCAPED
+        objs[wu].real_node = m_id
+        objs[wu].fields.clear()
+        c.vid_materialized[wu] = true
+        c.stats.pea_sunk_materializations += 1u32
+    }
+
+    // 3. Pass B: patch cyclic back-edges now that every object in the cycle has a real heap id!
+    for p in pending_patches {
+        let owner_m: u32 = mat_nodes[p.0.to_u64()]
+        let target_m: u32 = mat_nodes[p.3.to_u64()]
+        let base_pdid: u32 = if mat_deopt_id != DEOPT_NONE { mat_deopt_id } else { c.cands[p.0.to_u64()].deopt_id }
+        let patch_did: u32 = c.snapshot_deopt_site(mut f, base_pdid, objs.view_of(), DEOPT_REASON_ALLOC)
+        if p.1 == VO_KIND_OBJ {
+            let sh_id: u32 = objs[p.0.to_u64()].shape_id
+            let key_id: u32 = if sh_id.to_u64() < vm.shapes.len() && p.2 < vm.shapes[sh_id.to_u64()].keys.len() {
+                vm.shapes[sh_id.to_u64()].keys[p.2]
+            } else { 0u32 }
+            let st: HirNode = hir_node(.StoreField, .None, .Bottom)
+            st.a = owner_m
+            st.b = target_m
+            st.imm = p.2.to_i64()
+            st.aux = key_id
+            st.deopt_id = patch_did
+            st.bc_pc = bc_pc
+            let _ = pea_push_node(mut f, blk, st, mut out_ins)
+        } else {
+            let idx_c: u32 = c.emit_const_i32_entry(mut f, p.2.to_i32())
+            let st: HirNode = hir_node(.StoreElem, .None, .Bottom)
+            st.a = owner_m
+            st.b = idx_c
+            st.c = target_m
+            st.deopt_id = patch_did
+            st.bc_pc = bc_pc
+            let _ = pea_push_node(mut f, blk, st, mut out_ins)
+        }
+    }
+
+    mat_nodes[ru]
+}
+
+priv fn PeaRewriteCtx.materialize_if_virtual(
+    mut c: PeaRewriteCtx,
+    mut f: HirFunc,
+    vm: bloodjs.Vm,
+    blk: u32,
+    v: u32,
+    mat_deopt_id: u32,
+    bc_pc: u32,
+    mut objs: Vec<PeaObjState>,
+    mut out_ins: Vec<u32>,
+) -> u32 {
+    if v == HIR_NONE { return HIR_NONE }
+    let pv: PeaVal = if v.to_u64() < c.p2_val_abs.len() { c.p2_val_abs[v.to_u64()] } else { .Node { id: v } }
+    match pv {
+        .Obj { vid } => {
+            if objs[vid.to_u64()].status == PEA_ST_VIRTUAL {
+                c.materialize_vid(mut f, vm, blk, vid, mat_deopt_id, bc_pc, mut objs, mut out_ins)
+            } else {
+                c.resolve_subst(objs[vid.to_u64()].real_node)
+            }
+        },
+        _ => c.resolve_non_virtual(mut f, pv, objs.view_of()),
+    }
+}
+
+/// Remove `pred` at slot `pidx` from `b.preds` and from every `Phi` in `b.phis`.
+priv fn pea_drop_pred_slot(mut f: HirFunc, b: u32, pidx: u64) {
+    let bu: u64 = b.to_u64()
+    let old_p: Vec<u32> = std.mem.take(mut f.blks[bu].preds)
+    let new_p: Vec<u32> = Vec.with_capacity(if old_p.len() > 0u64 { old_p.len() - 1u64 } else { 0u64 })
+    for i in 0u64..old_p.len() {
+        if i != pidx { new_p.push(old_p[i]) }
+    }
+    f.blks[bu].preds = move new_p
+    let phis: Vec<u32> = f.blks[bu].phis.clone()
+    for pid in phis {
+        let pn: HirNode = f.nodes[pid.to_u64()]
+        let start: u64 = pn.extra_start.to_u64()
+        let olen: u64 = pn.extra_len.to_u64()
+        let nin: Vec<u32> = Vec.with_capacity(if olen > 0u64 { olen - 1u64 } else { 0u64 })
+        for i in 0u64..olen {
+            if i != pidx { nin.push(f.args[start + i]) }
+        }
+        let (ns, nl) = f.push_args(nin.view_of())
+        f.nodes[pid.to_u64()].extra_start = ns
+        f.nodes[pid.to_u64()].extra_len = nl
+    }
+}
+
+/// Split critical edge `pred -> dst` (at `dst.preds[pidx]`, `occ`-th edge from `pred` to `dst`),
+/// placing `edge_ins` inside the fresh edge block and jumping to `dst`.
+priv fn pea_insert_on_edge(
+    mut f: HirFunc,
+    pred: u32,
+    dst: u32,
+    pidx: u64,
+    occ: u64,
+    edge_ins: Vec<u32>,
+    bc_pc: u32,
+) {
+    if edge_ins.is_empty() { return }
+    if f.blks[pred.to_u64()].succs.len() == 1u64 {
+        for nid in edge_ins {
+            f.nodes[nid.to_u64()].blk = pred
+            f.blks[pred.to_u64()].ins.push(nid)
+        }
+        return
+    }
+    let d_depth: u16 = std.num.min(f.blks[pred.to_u64()].loop_depth, f.blks[dst.to_u64()].loop_depth)
+    let edge_blk: u32 = f.new_blk(bc_pc, false, d_depth)
+    f.blks[edge_blk.to_u64()].cold = f.blks[dst.to_u64()].cold
+    for nid in edge_ins {
+        f.nodes[nid.to_u64()].blk = edge_blk
+        f.blks[edge_blk.to_u64()].ins.push(nid)
+    }
+    // Redirect exact `occ`-th successor edge `pred -> dst` to `pred -> edge_blk`.
+    let seen: u64 = 0u64
+    for si in 0u64..f.blks[pred.to_u64()].succs.len() {
+        if f.blks[pred.to_u64()].succs[si] == dst {
+            if seen == occ {
+                f.blks[pred.to_u64()].succs[si] = edge_blk
+                break
+            }
+            seen += 1u64
+        }
+    }
+    f.blks[edge_blk.to_u64()].preds.push(pred)
+    f.blks[edge_blk.to_u64()].succs.push(dst)
+    f.blks[dst.to_u64()].preds[pidx] = edge_blk
+    let jmp: HirNode = hir_node(.Jump, .None, .Bottom)
+    jmp.bc_pc = bc_pc
+    let _ = f.emit(edge_blk, jmp)
+}
+
+/// Remove dead `VirtualObject` nodes not referenced by any surviving `MaterializeObject` or live node.
+pub fn prune_dead_virtual_objects(mut f: HirFunc) -> u32 {
+    let nn: u64 = f.nodes.len()
+    let used: Vec<bool> = std.Vec.filled(nn, false)
+    let (rpo, _) = f.compute_rpo()
+    for bi in rpo {
+        let b: view HirBlock = f.blks[bi.to_u64()]
+        for pid in b.phis {
+            let pn: HirNode = f.nodes[pid.to_u64()]
+            let end: u64 = pn.extra_start.to_u64() + pn.extra_len.to_u64()
+            for k in pn.extra_start.to_u64()..end {
+                let v: u32 = f.args[k]
+                if v != HIR_NONE && v.to_u64() < nn { used[v.to_u64()] = true }
+            }
+        }
+        let total: u64 = b.ins.len() + 1u64
+        for idx in 0u64..total {
+            let nid: u32 = if idx < b.ins.len() { b.ins[idx] } else { b.term }
+            if nid == HIR_NONE { continue }
+            let n: HirNode = f.nodes[nid.to_u64()]
+            if n.op == .Nop { continue }
+            if n.a != HIR_NONE && n.a.to_u64() < nn { used[n.a.to_u64()] = true }
+            if n.b != HIR_NONE && n.b.to_u64() < nn { used[n.b.to_u64()] = true }
+            if n.c != HIR_NONE && n.c.to_u64() < nn { used[n.c.to_u64()] = true }
+            if hir_op_extra_are_vals(n.op) {
+                let end: u64 = n.extra_start.to_u64() + n.extra_len.to_u64()
+                for k in n.extra_start.to_u64()..end {
+                    let v: u32 = f.args[k]
+                    if v != HIR_NONE && v.to_u64() < nn { used[v.to_u64()] = true }
+                }
+            }
+        }
+    }
+    let removed: u32 = 0u32
+    for bi in rpo {
+        let old_ins: Vec<u32> = std.mem.take(mut f.blks[bi.to_u64()].ins)
+        let keep: Vec<u32> = Vec.with_capacity(old_ins.len())
+        for nid in old_ins {
+            let n: HirNode = f.nodes[nid.to_u64()]
+            if n.op == .Nop || (n.op == .VirtualObject && !used[nid.to_u64()]) {
+                f.nodes[nid.to_u64()].op = .Nop
+                f.nodes[nid.to_u64()].blk = HIR_NONE
+                if n.op == .VirtualObject { removed += 1u32 }
+            } else {
+                keep.push(nid)
+            }
+        }
+        f.blks[bi.to_u64()].ins = move keep
+    }
+    removed
+}
+
+/// Compact `f.deopt` to keep ONLY `DeoptSite`s, `FrameState`s, and `VirtualObjDesc`s reachable
+/// from live HIR nodes (preventing stale eliminated-node references from polluting downstream passes).
+/// Returns the number of `VirtualObjDesc`s referenced by surviving `DeoptSite`s.
+priv fn compact_hir_deopt_table(mut f: HirFunc) -> u32 {
+    let (rpo, _) = f.compute_rpo()
+    let old: DeoptTable = std.mem.replace(mut f.deopt, DeoptTable.new())
+    let fs_map: Vec<u32> = std.Vec.filled(old.frame_states.len(), FRAME_STATE_NONE)
+    let site_map: Vec<u32> = std.Vec.filled(old.sites.len(), DEOPT_NONE)
+    let vo_map: Vec<u32> = std.Vec.filled(old.virtual_objs.len(), DEOPT_NONE)
+    let vo_from_deopt: Vec<bool> = std.Vec.filled(old.virtual_objs.len(), false)
+
+    // First collect all live DeoptSites and live VirtualObject node vo_ids.
+    let live_sites: Vec<u32> = []
+    let live_node_vos: Vec<u32> = []
+    for bi in rpo {
+        let b: view HirBlock = f.blks[bi.to_u64()]
+        let total: u64 = b.ins.len() + 1u64
+        for idx in 0u64..total {
+            let nid: u32 = if idx < b.ins.len() { b.ins[idx] } else { b.term }
+            if nid == HIR_NONE { continue }
+            let n: HirNode = f.nodes[nid.to_u64()]
+            if n.op == .Nop { continue }
+            if n.deopt_id != DEOPT_NONE && n.deopt_id.to_u64() < old.sites.len() {
+                if !live_sites.contains(n.deopt_id) { live_sites.push(n.deopt_id) }
+            }
+            if n.op == .VirtualObject && n.imm >= 0i64 && n.imm.to_u64() < old.virtual_objs.len() {
+                let vid: u32 = n.imm.to_u32()
+                if !live_node_vos.contains(vid) { live_node_vos.push(vid) }
+            }
+        }
+    }
+
+    // Collect all live FrameStates (chains of `live_sites`) and all live VirtualObjDescs.
+    let live_fs: Vec<u32> = []
+    let vo_work: Vec<u32> = []
+    for sid in live_sites {
+        let .Some(s) = old.lookup(sid) else { continue }
+        let .Ok(chain) = (try old.frame_chain(s.frame_state)) else { continue }
+        for fsid in chain {
+            if !live_fs.contains(fsid) {
+                live_fs.push(fsid)
+                let fs: FrameState = old.frame_states[fsid.to_u64()]
+                if fs.this_loc is .VirtualObj { vo_id } && !vo_from_deopt[vo_id.to_u64()] {
+                    vo_from_deopt[vo_id.to_u64()] = true
+                    vo_work.push(vo_id)
+                }
+                if fs.closure_loc is .VirtualObj { vo_id } && !vo_from_deopt[vo_id.to_u64()] {
+                    vo_from_deopt[vo_id.to_u64()] = true
+                    vo_work.push(vo_id)
+                }
+                let end: u64 = fs.values_start.to_u64() + fs.values_len.to_u64()
+                for k in fs.values_start.to_u64()..end {
+                    if old.fs_values[k].loc is .VirtualObj { vo_id } && !vo_from_deopt[vo_id.to_u64()] {
+                        vo_from_deopt[vo_id.to_u64()] = true
+                        vo_work.push(vo_id)
+                    }
+                }
+            }
+        }
+    }
+    while !vo_work.is_empty() {
+        let vid: u32 = vo_work.pop() ?? DEOPT_NONE
+        if vid == DEOPT_NONE || vid.to_u64() >= old.virtual_objs.len() { continue }
+        let desc: VirtualObjDesc = old.virtual_objs[vid.to_u64()]
+        let end: u64 = desc.fields_start.to_u64() + desc.fields_len.to_u64()
+        for k in desc.fields_start.to_u64()..end {
+            if old.vo_fields[k] is .VirtualObj { vo_id } && !vo_from_deopt[vo_id.to_u64()] {
+                vo_from_deopt[vo_id.to_u64()] = true
+                vo_work.push(vo_id)
+            }
+        }
+    }
+
+    let deopt_vo_count: u32 = 0u32
+    let all_live_vos: Vec<u32> = []
+    for vi in 0u64..old.virtual_objs.len() {
+        if vo_from_deopt[vi] {
+            deopt_vo_count += 1u32
+            all_live_vos.push(vi.to_u32())
+        }
+    }
+    for vid in live_node_vos {
+        if !vo_from_deopt[vid.to_u64()] {
+            all_live_vos.push(vid)
+        }
+    }
+
+    // Two-pass copy of VirtualObjDescs (preserves cycles cleanly!).
+    for ovid in all_live_vos {
+        let desc: VirtualObjDesc = old.virtual_objs[ovid.to_u64()]
+        let ph: Vec<DeoptLoc> = std.Vec.filled(desc.fields_len.to_u64(), .Undefined)
+        let nvid: u32 = f.deopt.add_virtual_obj(desc.kind, desc.shape_id, desc.proto_oid, ph.view_of())
+        vo_map[ovid.to_u64()] = nvid
+    }
+    for ovid in all_live_vos {
+        let odesc: VirtualObjDesc = old.virtual_objs[ovid.to_u64()]
+        let nvid: u32 = vo_map[ovid.to_u64()]
+        let nstart: u64 = f.deopt.virtual_objs[nvid.to_u64()].fields_start.to_u64()
+        let ostart: u64 = odesc.fields_start.to_u64()
+        for k in 0u64..odesc.fields_len.to_u64() {
+            let oloc: DeoptLoc = old.vo_fields[ostart + k]
+            f.deopt.vo_fields[nstart + k] = match oloc {
+                .VirtualObj { vo_id } => {
+                    let mv: u32 = vo_map[vo_id.to_u64()]
+                    if mv != DEOPT_NONE { .VirtualObj { vo_id: mv } } else { .Undefined }
+                },
+                _ => oloc,
+            }
+        }
+    }
+
+    // Copy FrameStates (outermost-first because `live_fs` was built from `frame_chain`!).
+    for ofsid in live_fs {
+        let ofs: FrameState = old.frame_states[ofsid.to_u64()]
+        let new_parent: u32 = if ofs.parent == FRAME_STATE_NONE { FRAME_STATE_NONE } else { fs_map[ofs.parent.to_u64()] }
+        let this_l: DeoptLoc = match ofs.this_loc {
+            .VirtualObj { vo_id } => .VirtualObj { vo_id: vo_map[vo_id.to_u64()] },
+            _ => ofs.this_loc,
+        }
+        let clo_l: DeoptLoc = match ofs.closure_loc {
+            .VirtualObj { vo_id } => .VirtualObj { vo_id: vo_map[vo_id.to_u64()] },
+            _ => ofs.closure_loc,
+        }
+        let slots: Vec<FrameSlot> = Vec.with_capacity(ofs.values_len.to_u64())
+        let end: u64 = ofs.values_start.to_u64() + ofs.values_len.to_u64()
+        for k in ofs.values_start.to_u64()..end {
+            let sl: FrameSlot = old.fs_values[k]
+            let nloc: DeoptLoc = match sl.loc {
+                .VirtualObj { vo_id } => .VirtualObj { vo_id: vo_map[vo_id.to_u64()] },
+                _ => sl.loc,
+            }
+            slots.push(FrameSlot { reg: sl.reg, loc: nloc })
+        }
+        fs_map[ofsid.to_u64()] = f.deopt.add_frame_state(
+            new_parent, ofs.proto_id, ofs.pc, ofs.ret_reg, ofs.is_ctor, ofs.flags,
+            ofs.num_regs, this_l, clo_l, slots.view_of(),
+        )
+    }
+
+    // Copy DeoptSites.
+    for osid in live_sites {
+        let os: DeoptSite = old.sites[osid.to_u64()]
+        site_map[osid.to_u64()] = f.deopt.add_site(fs_map[os.frame_state.to_u64()], os.reason, os.bytecode_pc, os.safepoint_id)
+    }
+
+    // Remap all reachable HIR nodes to compacted `site_map` / `vo_map`.
+    for bi in rpo {
+        let b: view HirBlock = f.blks[bi.to_u64()]
+        let total: u64 = b.ins.len() + 1u64
+        for idx in 0u64..total {
+            let nid: u32 = if idx < b.ins.len() { b.ins[idx] } else { b.term }
+            if nid == HIR_NONE { continue }
+            let nu: u64 = nid.to_u64()
+            if f.nodes[nu].op == .Nop { continue }
+            if f.nodes[nu].deopt_id != DEOPT_NONE {
+                f.nodes[nu].deopt_id = site_map[f.nodes[nu].deopt_id.to_u64()]
+            }
+            if f.nodes[nu].op == .VirtualObject && f.nodes[nu].imm >= 0i64 {
+                f.nodes[nu].imm = vo_map[f.nodes[nu].imm.to_u64()].to_i64()
+            }
+        }
+    }
+
+    deopt_vo_count
+}
+
+/// Expand `OP_NEW_CONST_ARR` (`AllocateArray` with `aux == 1`, `imm == arr_template_idx`)
+/// of `<= PEA_MAX_FIELDS` dense elements into `AllocateArray(aux = 0, extra = [ConstTagged...])`
+/// so constant array literals like `[1, 2, 3]` are virtualized identically to dynamic `[a, b, c]`.
+priv fn expand_const_arr_templates(mut f: HirFunc, vm: bloodjs.Vm) {
+    if f.blks.is_empty() { return }
+    let (rpo, _) = f.compute_rpo()
+    let prep: Vec<u32> = []
+    for bi in rpo {
+        let ins_copy: Vec<u32> = f.blks[bi.to_u64()].ins.clone()
+        for nid in ins_copy {
+            let n: HirNode = f.nodes[nid.to_u64()]
+            if n.op != .AllocateArray || n.aux != 1u32 { continue }
+            let pid: u64 = if n.deopt_id != DEOPT_NONE && n.deopt_id.to_u64() < f.deopt.sites.len() {
+                let fsid: u32 = f.deopt.sites[n.deopt_id.to_u64()].frame_state
+                if fsid != FRAME_STATE_NONE && fsid.to_u64() < f.deopt.frame_states.len() {
+                    f.deopt.frame_states[fsid.to_u64()].proto_id.to_u64()
+                } else { f.proto_id.to_u64() }
+            } else { f.proto_id.to_u64() }
+            if pid >= vm.protos.len() { continue }
+            let tidx: u64 = n.imm.to_u64()
+            if n.imm < 0i64 || tidx >= vm.protos[pid].arr_templates.len() { continue }
+            let elems: Vec<u64> = vm.protos[pid].arr_templates[tidx].elems.clone()
+            if elems.len() > PEA_MAX_FIELDS { continue }
+            let has_hole: bool = for ev in elems {
+                if ev == bloodjs.VAL_TDZ { break true }
+            } else { false }
+            if has_hole { continue }
+            let arg_ids: Vec<u32> = Vec.with_capacity(elems.len())
+            for ev in elems {
+                let ct_ty: HirType = if bloodjs.is_int(ev) {
+                    .Int32
+                } else if bloodjs.is_f64(ev) {
+                    .Float64
+                } else if ev == bloodjs.VAL_TRUE || ev == bloodjs.VAL_FALSE {
+                    .Bool
+                } else if ev == bloodjs.VAL_NULL {
+                    .Null
+                } else if ev == bloodjs.VAL_UNDEFINED {
+                    .Undefined
+                } else {
+                    .Any
+                }
+                let cn: HirNode = hir_node(.ConstTagged, .Tagged, ct_ty)
+                cn.imm = ev.to_i64()
+                cn.blk = 0u32
+                cn.bc_pc = n.bc_pc
+                let cid: u32 = f.nodes.len().to_u32()
+                f.nodes.push(cn)
+                prep.push(cid)
+                arg_ids.push(cid)
+            }
+            let (es, el) = f.push_args(arg_ids.view_of())
+            f.nodes[nid.to_u64()].aux = 0u32
+            f.nodes[nid.to_u64()].imm = elems.len().to_i64()
+            f.nodes[nid.to_u64()].extra_start = es
+            f.nodes[nid.to_u64()].extra_len = el
+        }
+    }
+    if !prep.is_empty() {
+        let old0: Vec<u32> = std.mem.take(mut f.blks[0].ins)
+        let combined: Vec<u32> = Vec.with_capacity(prep.len() + old0.len())
+        for cid in prep { combined.push(cid) }
+        for oid in old0 { combined.push(oid) }
+        f.blks[0].ins = move combined
+    }
+}
+
+/// Prune dead `Phi` nodes that have zero executable HIR uses (not read by any reachable
+/// instruction, terminator, live `Phi`, or `.Deopt` terminator `FrameState`), scrubbing
+/// their dead `FrameState` slots to `DeoptLoc.Undefined`. Prevents dead JS register Phis
+/// at loop headers and short-circuit merges from forcing virtual objects to materialize!
+priv fn prune_dead_hir_phis(mut f: HirFunc, blk_reachable: [bool] = []) -> u32 {
+    let nn: u64 = f.nodes.len()
+    let live: Vec<bool> = std.Vec.filled(nn, false)
+    let work: Vec<u32> = []
+    let (rpo, _) = f.compute_rpo()
+
+    for bi in rpo {
+        if !blk_reachable.is_empty() && (bi.to_u64() >= blk_reachable.len() || !blk_reachable[bi.to_u64()]) {
+            continue
+        }
+        let b: view HirBlock = f.blks[bi.to_u64()]
+        let total: u64 = b.ins.len() + 1u64
+        for idx in 0u64..total {
+            let nid: u32 = if idx < b.ins.len() { b.ins[idx] } else { b.term }
+            if nid == HIR_NONE { continue }
+            let n: HirNode = f.nodes[nid.to_u64()]
+            if n.op == .Nop { continue }
+            for opv in [n.a, n.b, n.c] {
+                if opv != HIR_NONE && opv.to_u64() < nn && !live[opv.to_u64()] {
+                    live[opv.to_u64()] = true
+                    work.push(opv)
+                }
+            }
+            if hir_op_extra_are_vals(n.op) {
+                let end: u64 = n.extra_start.to_u64() + n.extra_len.to_u64()
+                for k in n.extra_start.to_u64()..end {
+                    let opv: u32 = f.args[k]
+                    if opv != HIR_NONE && opv.to_u64() < nn && !live[opv.to_u64()] {
+                        live[opv.to_u64()] = true
+                        work.push(opv)
+                    }
+                }
+            }
+            // Any explicit `.Deopt` terminator may resume into unlowered bytecode, so keep its FrameState live.
+            if n.op == .Deopt && n.deopt_id != DEOPT_NONE {
+                if f.deopt.lookup(n.deopt_id) is .Some(site) {
+                    if (try f.deopt.frame_chain(site.frame_state)) is .Ok(chain) {
+                        for fsid in chain {
+                            let fs: FrameState = f.deopt.frame_states[fsid.to_u64()]
+                            if fs.this_loc is .HirVal { val, .. } && val.to_u64() < nn && !live[val.to_u64()] {
+                                live[val.to_u64()] = true; work.push(val)
+                            }
+                            if fs.closure_loc is .HirVal { val, .. } && val.to_u64() < nn && !live[val.to_u64()] {
+                                live[val.to_u64()] = true; work.push(val)
+                            }
+                            let end: u64 = fs.values_start.to_u64() + fs.values_len.to_u64()
+                            for k in fs.values_start.to_u64()..end {
+                                if f.deopt.fs_values[k].loc is .HirVal { val, .. } && val.to_u64() < nn && !live[val.to_u64()] {
+                                    live[val.to_u64()] = true; work.push(val)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    while !work.is_empty() {
+        let cur: u32 = work.pop() ?? HIR_NONE
+        if cur == HIR_NONE || cur.to_u64() >= nn { continue }
+        let cn: HirNode = f.nodes[cur.to_u64()]
+        if cn.op == .Phi {
+            let end: u64 = cn.extra_start.to_u64() + cn.extra_len.to_u64()
+            for k in cn.extra_start.to_u64()..end {
+                let iv: u32 = f.args[k]
+                if iv != HIR_NONE && iv.to_u64() < nn && !live[iv.to_u64()] {
+                    live[iv.to_u64()] = true
+                    work.push(iv)
+                }
+            }
+        }
+    }
+
+    let removed: u32 = 0u32
+    let is_dead_phi: Vec<bool> = std.Vec.filled(nn, false)
+    for bi in rpo {
+        let bu: u64 = bi.to_u64()
+        let old_phis: Vec<u32> = std.mem.take(mut f.blks[bu].phis)
+        let keep: Vec<u32> = Vec.with_capacity(old_phis.len())
+        for pid in old_phis {
+            if !live[pid.to_u64()] {
+                is_dead_phi[pid.to_u64()] = true
+                f.nodes[pid.to_u64()].op = .Nop
+                f.nodes[pid.to_u64()].blk = HIR_NONE
+                removed += 1u32
+            } else {
+                keep.push(pid)
+            }
+        }
+        f.blks[bu].phis = move keep
+    }
+    if removed > 0u32 {
+        for fsi in 0u64..f.deopt.frame_states.len() {
+            if f.deopt.frame_states[fsi].this_loc is .HirVal { val, .. } && val.to_u64() < nn && is_dead_phi[val.to_u64()] {
+                f.deopt.frame_states[fsi].this_loc = .Undefined
+            }
+            if f.deopt.frame_states[fsi].closure_loc is .HirVal { val, .. } && val.to_u64() < nn && is_dead_phi[val.to_u64()] {
+                f.deopt.frame_states[fsi].closure_loc = .Undefined
+            }
+        }
+        for k in 0u64..f.deopt.fs_values.len() {
+            if f.deopt.fs_values[k].loc is .HirVal { val, .. } && val.to_u64() < nn && is_dead_phi[val.to_u64()] {
+                f.deopt.fs_values[k].loc = .Undefined
+            }
+        }
+        for k in 0u64..f.deopt.vo_fields.len() {
+            if f.deopt.vo_fields[k] is .HirVal { val, .. } && val.to_u64() < nn && is_dead_phi[val.to_u64()] {
+                f.deopt.vo_fields[k] = .Undefined
+            }
+        }
+    }
+    removed
+}
+
+/// Run Stadler Partial Escape Analysis (`optimize_hir_pea`) on verified `HirFunc`.
+/// Returns `(HirPeaStats, has_proto_dep)`.
+pub fn optimize_hir_pea(mut f: HirFunc, mut vm: bloodjs.Vm) -> (HirPeaStats, bool) {
+    expand_const_arr_templates(mut f, vm)
+    let _ = prune_dead_hir_phis(mut f)
+    let an: PeaAnalysis = run_pea_phase1(f, mut vm)
+    if an.cands.is_empty() {
+        return (HirPeaStats {}, false)
+    }
+    // If Phase 1 folded cold branches (e.g. polymorphic dispatch guards on virtual receivers),
+    // re-prune any register Phis whose ONLY remaining uses were in now-unreachable cold `.Deopt`
+    // blocks, then re-run Phase 1 so loop-local virtual objects don't escape into dead Phis!
+    if prune_dead_hir_phis(mut f, an.blk_reachable.view_of()) > 0u32 {
+        an = run_pea_phase1(f, mut vm)
+        if an.cands.is_empty() {
+            return (HirPeaStats {}, false)
+        }
+    }
+    // Skip trivial unconditionally-escaping allocations with zero scalarized reads/checks/partial-escape/loop gains.
+    let any_skipped: bool = false
+    let skip_nodes: Vec<bool> = std.Vec.filled(f.nodes.len(), false)
+    for vi in 0u64..an.cands.len() {
+        if !an.vid_useful[vi] {
+            skip_nodes[an.cands[vi].node_id.to_u64()] = true
+            any_skipped = true
+        }
+    }
+    if any_skipped {
+        an = run_pea_phase1(f, mut vm, skip_nodes.view_of())
+    }
+    let nv: u64 = an.cands.len()
+    if nv == 0u64 {
+        return (HirPeaStats {}, false)
+    }
+
+    let nb: u64 = f.blks.len()
+    let orig_nn: u64 = f.nodes.len()
+
+    // Snapshot original CFG topology and block lists before Phase 2 edits.
+    let orig_preds: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    let orig_phis: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    let orig_ins: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    for bi in 0u64..nb {
+        orig_preds.push(f.blks[bi].preds.clone())
+        orig_phis.push(f.blks[bi].phis.clone())
+        orig_ins.push(f.blks[bi].ins.clone())
+    }
+
+    let p2_out_objs: Vec<Vec<PeaObjState>> = Vec.with_capacity(nb)
+    for _ in 0u64..nb {
+        let ov: Vec<PeaObjState> = Vec.with_capacity(nv)
+        for vi in 0u64..nv { ov.push(PeaObjState.unborn(vi.to_u32())) }
+        p2_out_objs.push(move ov)
+    }
+
+    let subst: Vec<u32> = Vec.with_capacity(orig_nn)
+    for i in 0u64..orig_nn { subst.push(i.to_u32()) }
+
+    let c: PeaRewriteCtx = PeaRewriteCtx {
+        cands: move an.cands,
+        node_to_vid: move an.node_to_vid,
+        rpo: move an.rpo,
+        idom: move an.idom,
+        blk_reachable: move an.blk_reachable,
+        edge_live: move an.edge_live,
+        in_objs: move an.in_objs,
+        p2_out_objs: move p2_out_objs,
+        p2_val_abs: move an.val_abs,
+        subst: move subst,
+        field_phi_keys: [],
+        field_phi_vals: [],
+        obj_phi_keys: [],
+        obj_phi_vals: [],
+        entry_consts: [],
+        c_zero: HIR_NONE,
+        c_one: HIR_NONE,
+        c_true: HIR_NONE,
+        c_false: HIR_NONE,
+        c_tdz: HIR_NONE,
+        vid_materialized: std.Vec.filled(nv, false),
+        stats: HirPeaStats { pea_virtualized: nv.to_u32() },
+    }
+
+    // Track per-block nearest dominating valid DeoptSite (DEOPT_NONE until dominated by a real DeoptSite;
+    // `materialize_vid` falls back to `c.cands[w].deopt_id` which is guaranteed to dominate `w`).
+    let blk_last_deopt: Vec<u32> = std.Vec.filled(nb, DEOPT_NONE)
+
+    // 1. Pre-create all Field Phis and Escaped Object Merge Phis in reachable blocks.
+    for b in c.rpo {
+        let bu: u64 = b.to_u64()
+        if !c.blk_reachable[bu] || orig_preds[bu].is_empty() { continue }
+        let n_preds: u64 = orig_preds[bu].len()
+        let bc_start: u32 = f.blks[bu].bc_start
+
+        for vi in 0u64..nv {
+            let vid: u32 = vi.to_u32()
+            let st: view PeaObjState = c.in_objs[bu][vi]
+            if st.status == PEA_ST_VIRTUAL {
+                for s in 0u64..st.fields.len() {
+                    if st.fields[s] == (PeaVal.FieldPhi { blk: b, vid, slot: s.to_u32() }) {
+                        let ph: Vec<u32> = std.Vec.filled(n_preds, HIR_NONE)
+                        let fp_id: u32 = f.emit_phi(b, .Tagged, .Any, ph.view_of(), bc_start)
+                        c.field_phi_keys.push((b, vid, s.to_u32()))
+                        c.field_phi_vals.push(fp_id)
+                        c.stats.pea_field_phis += 1u32
+                    }
+                }
+            } else if st.status == PEA_ST_ESCAPED && (n_preds >= 2u64 || f.blks[bu].is_loop_header) {
+                let ph: Vec<u32> = std.Vec.filled(n_preds, HIR_NONE)
+                let ty: HirType = if c.cands[vi].kind == VO_KIND_ARR { .Array } else { .Object }
+                let op_id: u32 = f.emit_phi(b, .Tagged, ty, ph.view_of(), bc_start)
+                c.obj_phi_keys.push((b, vid))
+                c.obj_phi_vals.push(op_id)
+            }
+        }
+    }
+
+    // 2. Rewrite every reachable block in RPO order.
+    let folded_branches: Vec<(u32, u32, u32, bool)> = [] // (blk, keep_s, drop_s, kept_is_true)
+    for b in c.rpo {
+        let bu: u64 = b.to_u64()
+        if !c.blk_reachable[bu] { continue }
+
+        let dom_b: u32 = c.idom[bu]
+        let cur_deopt: u32 = if dom_b != HIR_NONE && dom_b != b { blk_last_deopt[dom_b.to_u64()] } else { DEOPT_NONE }
+
+        // Initialize `cur` from `in_objs[b]` and wire `real_node` for already-escaped objects.
+        let cur: Vec<PeaObjState> = clone_state_vec(c.in_objs[bu].view_of())
+        for vi in 0u64..nv {
+            if cur[vi].status == PEA_ST_ESCAPED {
+                let op_id: u32 = c.lookup_obj_phi(b, vi.to_u32())
+                if op_id != HIR_NONE {
+                    cur[vi].real_node = op_id
+                } else {
+                    // Single live predecessor: inherit its real_node (or materialize on that pred if virtual!).
+                    for pi in 0u64..orig_preds[bu].len() {
+                        let p: u32 = orig_preds[bu][pi]
+                        let occ: u64 = pea_pred_occ(f, b, pi)
+                        if pea_pred_edge_live(f, c.blk_reachable.view_of(), c.edge_live.view_of(), p, b, occ) {
+                            cur[vi].real_node = c.p2_out_objs[p.to_u64()][vi].real_node
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        let new_ins: Vec<u32> = Vec.with_capacity(orig_ins[bu].len() + 4u64)
+        for ins_i in 0u64..orig_ins[bu].len() {
+            let nid: u32 = orig_ins[bu][ins_i]
+            let nu: u64 = nid.to_u64()
+            let n: HirNode = f.nodes[nu]
+            if n.op == .Nop { continue }
+
+            let cand_vid: u32 = if nu < c.node_to_vid.len() { c.node_to_vid[nu] } else { PEA_NO_VID }
+            if cand_vid != PEA_NO_VID {
+                let cand: view PeaAllocCand = c.cands[cand_vid.to_u64()]
+                let fields: Vec<PeaVal> = Vec.with_capacity(cand.init_fields.len())
+                for fv in cand.init_fields {
+                    let fa: PeaVal = if fv != HIR_NONE && fv.to_u64() < c.p2_val_abs.len() {
+                        c.p2_val_abs[fv.to_u64()]
+                    } else {
+                        .Node { id: fv }
+                    }
+                    fields.push(fa)
+                }
+                cur[cand_vid.to_u64()] = PeaObjState {
+                    status: PEA_ST_VIRTUAL,
+                    kind: cand.kind,
+                    shape_id: cand.shape_id,
+                    proto_oid: cand.proto_oid,
+                    identity_id: cand_vid,
+                    fields: move fields,
+                    real_node: HIR_NONE,
+                }
+                c.p2_val_abs[nu] = .Obj { vid: cand_vid }
+                if cand.deopt_id != DEOPT_NONE { cur_deopt = cand.deopt_id }
+                f.nodes[nu].op = .Nop
+                f.nodes[nu].blk = HIR_NONE
+                continue
+            }
+
+            let op_deopt: u32 = if n.deopt_id != DEOPT_NONE { n.deopt_id } else { cur_deopt }
+
+            match n.op {
+                .ConstInt => {
+                    c.p2_val_abs[nu] = .ConstI32 { val: n.imm.to_i32() }
+                    new_ins.push(nid)
+                },
+                .ConstFloat | .ConstTagged | .Param | .This | .Closure => {
+                    c.p2_val_abs[nu] = .Node { id: nid }
+                    new_ins.push(nid)
+                },
+                .CheckShapeSet => {
+                    let vid: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), n.a)
+                    if vid != PEA_NO_VID && cur[vid.to_u64()].kind == VO_KIND_OBJ
+                        && (pea_shape_set_contains(f, n.extra_start, n.extra_len, cur[vid.to_u64()].shape_id)
+                            || pea_check_shape_is_add_transition(f, mut vm, orig_ins[bu].view_of(), ins_i, nid, cur[vid.to_u64()])) {
+                        c.p2_val_abs[nu] = .Obj { vid }
+                        f.nodes[nu].op = .Nop
+                        f.nodes[nu].blk = HIR_NONE
+                        c.stats.pea_eliminated_shape_checks += 1u32
+                    } else {
+                        let real_a: u32 = c.materialize_if_virtual(mut f, vm, b, n.a, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        f.nodes[nu].a = real_a
+                        f.nodes[nu].deopt_id = c.snapshot_deopt_site(mut f, n.deopt_id, cur.view_of())
+                        c.p2_val_abs[nu] = .Node { id: nid }
+                        new_ins.push(nid)
+                    }
+                },
+                .CheckNotHole => {
+                    let vid: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), n.a)
+                    if vid != PEA_NO_VID {
+                        c.p2_val_abs[nu] = .Obj { vid }
+                        f.nodes[nu].op = .Nop
+                        f.nodes[nu].blk = HIR_NONE
+                    } else {
+                        let ra: u32 = c.materialize_if_virtual(mut f, vm, b, n.a, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        f.nodes[nu].a = ra
+                        f.nodes[nu].deopt_id = c.snapshot_deopt_site(mut f, n.deopt_id, cur.view_of())
+                        c.p2_val_abs[nu] = .Node { id: nid }
+                        new_ins.push(nid)
+                    }
+                },
+                .LoadField => {
+                    let vid: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), n.a)
+                    let slot_opt: Option<u64> = if vid != PEA_NO_VID && cur[vid.to_u64()].kind == VO_KIND_OBJ {
+                        if n.imm >= 0i64 && n.imm.to_u64() < cur[vid.to_u64()].fields.len() {
+                            .Some(n.imm.to_u64())
+                        } else if n.imm < 0i64 && n.aux != 0u32 {
+                            match vm.shape_find_slot(cur[vid.to_u64()].shape_id, n.aux) {
+                                .Some(sl) if sl.to_u64() < cur[vid.to_u64()].fields.len() => .Some(sl.to_u64()),
+                                _ => .None,
+                            }
+                        } else { .None }
+                    } else { .None }
+
+                    if slot_opt is .Some(s) {
+                        let fv: PeaVal = cur[vid.to_u64()].fields[s]
+                        c.p2_val_abs[nu] = fv
+                        if !(fv is .Obj { .. }) {
+                            let rep_v: u32 = c.resolve_non_virtual(mut f, fv, cur.view_of())
+                            let boxed: u32 = pea_box_into(mut f, b, rep_v, n.bc_pc, mut new_ins)
+                            c.subst[nu] = boxed
+                            c.p2_val_abs[nu] = .Node { id: boxed }
+                        }
+                        f.nodes[nu].op = .Nop
+                        f.nodes[nu].blk = HIR_NONE
+                        c.stats.pea_eliminated_loads += 1u32
+                    } else {
+                        let real_a: u32 = c.materialize_if_virtual(mut f, vm, b, n.a, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        f.nodes[nu].a = real_a
+                        f.nodes[nu].deopt_id = c.snapshot_deopt_site(mut f, n.deopt_id, cur.view_of())
+                        c.p2_val_abs[nu] = .Node { id: nid }
+                        new_ins.push(nid)
+                    }
+                },
+                .StoreField => {
+                    let vid: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), n.a)
+                    let handled: bool = false
+                    if vid != PEA_NO_VID && cur[vid.to_u64()].kind == VO_KIND_OBJ {
+                        let val_a: PeaVal = if n.b != HIR_NONE && n.b.to_u64() < c.p2_val_abs.len() {
+                            c.p2_val_abs[n.b.to_u64()]
+                        } else {
+                            .Node { id: n.b }
+                        }
+                        if n.imm >= 0i64 && n.imm.to_u64() < cur[vid.to_u64()].fields.len() {
+                            cur[vid.to_u64()].fields[n.imm.to_u64()] = val_a
+                            handled = true
+                        } else if (n.imm < 0i64 || n.imm.to_u64() == cur[vid.to_u64()].fields.len()) && n.aux != 0u32 {
+                            let cur_sh: u32 = cur[vid.to_u64()].shape_id
+                            if vm.shape_find_slot(cur_sh, n.aux) is .Some(existing)
+                                && existing.to_u64() < cur[vid.to_u64()].fields.len() {
+                                cur[vid.to_u64()].fields[existing.to_u64()] = val_a
+                                handled = true
+                            } else if cur[vid.to_u64()].fields.len() < PEA_MAX_FIELDS
+                                && pea_proto_chain_clean_for_add(vm, cur[vid.to_u64()].proto_oid, n.aux) {
+                                let next_sh: u32 = pea_find_or_add_transition(mut vm, cur_sh, n.aux)
+                                if next_sh != bloodjs.NO_PID {
+                                    cur[vid.to_u64()].shape_id = next_sh
+                                    cur[vid.to_u64()].fields.push(val_a)
+                                    handled = true
+                                }
+                            }
+                        }
+                    }
+                    if handled {
+                        f.nodes[nu].op = .Nop
+                        f.nodes[nu].blk = HIR_NONE
+                        c.stats.pea_eliminated_stores += 1u32
+                    } else {
+                        let real_a: u32 = c.materialize_if_virtual(mut f, vm, b, n.a, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        let real_b: u32 = c.materialize_if_virtual(mut f, vm, b, n.b, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        f.nodes[nu].a = real_a
+                        f.nodes[nu].b = pea_box_into(mut f, b, real_b, n.bc_pc, mut new_ins)
+                        f.nodes[nu].deopt_id = c.snapshot_deopt_site(mut f, n.deopt_id, cur.view_of())
+                        new_ins.push(nid)
+                    }
+                },
+                .LoadArrayLen => {
+                    let vid: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), n.a)
+                    if vid != PEA_NO_VID && cur[vid.to_u64()].kind == VO_KIND_ARR {
+                        let len_i: i32 = cur[vid.to_u64()].fields.len().to_i32()
+                        let ci: u32 = c.emit_const_i32_entry(mut f, len_i)
+                        c.subst[nu] = ci
+                        c.p2_val_abs[nu] = .ConstI32 { val: len_i }
+                        f.nodes[nu].op = .Nop
+                        f.nodes[nu].blk = HIR_NONE
+                        c.stats.pea_eliminated_loads += 1u32
+                    } else {
+                        let real_a: u32 = c.materialize_if_virtual(mut f, vm, b, n.a, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        f.nodes[nu].a = real_a
+                        f.nodes[nu].deopt_id = c.snapshot_deopt_site(mut f, n.deopt_id, cur.view_of())
+                        c.p2_val_abs[nu] = .Node { id: nid }
+                        new_ins.push(nid)
+                    }
+                },
+                .CheckBounds => {
+                    if pea_find_const_i32(f, c.p2_val_abs.view_of(), n.a) is .Some(iv)
+                        && pea_find_const_i32(f, c.p2_val_abs.view_of(), n.b) is .Some(lv)
+                        && iv >= 0i32 && iv < lv {
+                        let ra: u32 = c.resolve_non_virtual(mut f, pea_abs_lookup(c.p2_val_abs.view_of(), n.a), cur.view_of())
+                        c.subst[nu] = ra
+                        c.p2_val_abs[nu] = .ConstI32 { val: iv }
+                        f.nodes[nu].op = .Nop
+                        f.nodes[nu].blk = HIR_NONE
+                    } else {
+                        f.nodes[nu].a = c.materialize_if_virtual(mut f, vm, b, n.a, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        f.nodes[nu].b = c.materialize_if_virtual(mut f, vm, b, n.b, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        f.nodes[nu].deopt_id = c.snapshot_deopt_site(mut f, n.deopt_id, cur.view_of())
+                        c.p2_val_abs[nu] = .Node { id: nid }
+                        new_ins.push(nid)
+                    }
+                },
+                .LoadElem => {
+                    let vid: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), n.a)
+                    let idx_opt: Option<u64> = if vid != PEA_NO_VID && cur[vid.to_u64()].kind == VO_KIND_ARR {
+                        match pea_find_const_i32(f, c.p2_val_abs.view_of(), n.b) {
+                            .Some(iv) => if iv >= 0i32 && iv.to_u64() < cur[vid.to_u64()].fields.len() { .Some(iv.to_u64()) } else { .None },
+                            _ => .None,
+                        }
+                    } else { .None }
+                    if idx_opt is .Some(s) {
+                        let fv: PeaVal = cur[vid.to_u64()].fields[s]
+                        c.p2_val_abs[nu] = fv
+                        if !(fv is .Obj { .. }) {
+                            let rep_v: u32 = c.resolve_non_virtual(mut f, fv, cur.view_of())
+                            let boxed: u32 = pea_box_into(mut f, b, rep_v, n.bc_pc, mut new_ins)
+                            c.subst[nu] = boxed
+                            c.p2_val_abs[nu] = .Node { id: boxed }
+                        }
+                        f.nodes[nu].op = .Nop
+                        f.nodes[nu].blk = HIR_NONE
+                        c.stats.pea_eliminated_loads += 1u32
+                    } else {
+                        let real_a: u32 = c.materialize_if_virtual(mut f, vm, b, n.a, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        let real_b: u32 = c.materialize_if_virtual(mut f, vm, b, n.b, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        f.nodes[nu].a = real_a
+                        f.nodes[nu].b = real_b
+                        f.nodes[nu].deopt_id = c.snapshot_deopt_site(mut f, n.deopt_id, cur.view_of())
+                        c.p2_val_abs[nu] = .Node { id: nid }
+                        new_ins.push(nid)
+                    }
+                },
+                .StoreElem => {
+                    let vid: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), n.a)
+                    let idx_opt: Option<u64> = if vid != PEA_NO_VID && cur[vid.to_u64()].kind == VO_KIND_ARR {
+                        match pea_find_const_i32(f, c.p2_val_abs.view_of(), n.b) {
+                            .Some(iv) => if iv >= 0i32 && iv.to_u64() < cur[vid.to_u64()].fields.len() { .Some(iv.to_u64()) } else { .None },
+                            _ => .None,
+                        }
+                    } else { .None }
+                    if idx_opt is .Some(s) {
+                        let val_a: PeaVal = if n.c != HIR_NONE && n.c.to_u64() < c.p2_val_abs.len() {
+                            c.p2_val_abs[n.c.to_u64()]
+                        } else {
+                            .Node { id: n.c }
+                        }
+                        cur[vid.to_u64()].fields[s] = val_a
+                        f.nodes[nu].op = .Nop
+                        f.nodes[nu].blk = HIR_NONE
+                        c.stats.pea_eliminated_stores += 1u32
+                    } else {
+                        let real_a: u32 = c.materialize_if_virtual(mut f, vm, b, n.a, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        let real_b: u32 = c.materialize_if_virtual(mut f, vm, b, n.b, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        let real_c: u32 = c.materialize_if_virtual(mut f, vm, b, n.c, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        f.nodes[nu].a = real_a
+                        f.nodes[nu].b = real_b
+                        f.nodes[nu].c = pea_box_into(mut f, b, real_c, n.bc_pc, mut new_ins)
+                        f.nodes[nu].deopt_id = c.snapshot_deopt_site(mut f, n.deopt_id, cur.view_of())
+                        new_ins.push(nid)
+                    }
+                },
+                .StrictEq => {
+                    let folded: Option<bool> = if n.aux == HIR_TEST_SHAPE_GUARD {
+                        let vid: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), n.a)
+                        if vid != PEA_NO_VID {
+                            .Some(cur[vid.to_u64()].kind == VO_KIND_OBJ && cur[vid.to_u64()].shape_id == n.imm.to_u32())
+                        } else { .None }
+                    } else if n.aux == HIR_TEST_SHAPE_PROTO_GUARD {
+                        let vid: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), n.a)
+                        if vid != PEA_NO_VID && n.b != HIR_NONE && f.nodes[n.b.to_u64()].op == .ConstTagged {
+                            let exp_p: u32 = bloodjs.as_id(f.nodes[n.b.to_u64()].imm.to_u64())
+                            .Some(cur[vid.to_u64()].kind == VO_KIND_OBJ
+                                && cur[vid.to_u64()].shape_id == n.imm.to_u32()
+                                && cur[vid.to_u64()].proto_oid == exp_p)
+                        } else { .None }
+                    } else if n.aux == HIR_TEST_CALLEE_GUARD {
+                        let vid: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), n.a)
+                        if vid != PEA_NO_VID { .Some(false) } else { .None }
+                    } else {
+                        let va: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), n.a)
+                        let vb: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), n.b)
+                        if va != PEA_NO_VID && vb != PEA_NO_VID {
+                            .Some(va == vb)
+                        } else if va != PEA_NO_VID && pea_is_primitive_const(f, n.b) {
+                            .Some(false)
+                        } else if vb != PEA_NO_VID && pea_is_primitive_const(f, n.a) {
+                            .Some(false)
+                        } else { .None }
+                    }
+                    if folded is .Some(bval) {
+                        let cb: u32 = c.ensure_bool_const(mut f, bval)
+                        c.subst[nu] = cb
+                        c.p2_val_abs[nu] = .ConstBool { val: bval }
+                        f.nodes[nu].op = .Nop
+                        f.nodes[nu].blk = HIR_NONE
+                    } else {
+                        let ra: u32 = c.materialize_if_virtual(mut f, vm, b, n.a, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        let rb: u32 = c.materialize_if_virtual(mut f, vm, b, n.b, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        f.nodes[nu].a = ra
+                        f.nodes[nu].b = rb
+                        c.p2_val_abs[nu] = .Node { id: nid }
+                        new_ins.push(nid)
+                    }
+                },
+                .ToBool => {
+                    let vid: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), n.a)
+                    if vid != PEA_NO_VID {
+                        let cb: u32 = c.ensure_bool_const(mut f, true)
+                        c.subst[nu] = cb
+                        c.p2_val_abs[nu] = .ConstBool { val: true }
+                        f.nodes[nu].op = .Nop
+                        f.nodes[nu].blk = HIR_NONE
+                    } else if n.a != HIR_NONE && f.nodes[n.a.to_u64()].op == .BoxBool
+                        && pea_abs_lookup(c.p2_val_abs.view_of(), f.nodes[n.a.to_u64()].a) is .ConstBool { val } {
+                        let cb: u32 = c.ensure_bool_const(mut f, val)
+                        c.subst[nu] = cb
+                        c.p2_val_abs[nu] = .ConstBool { val }
+                        f.nodes[nu].op = .Nop
+                        f.nodes[nu].blk = HIR_NONE
+                    } else {
+                        f.nodes[nu].a = c.materialize_if_virtual(mut f, vm, b, n.a, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        c.p2_val_abs[nu] = .Node { id: nid }
+                        new_ins.push(nid)
+                    }
+                },
+                .LogicalNot => {
+                    if pea_abs_lookup(c.p2_val_abs.view_of(), n.a) is .ConstBool { val } {
+                        let cb: u32 = c.ensure_bool_const(mut f, !val)
+                        c.subst[nu] = cb
+                        c.p2_val_abs[nu] = .ConstBool { val: !val }
+                        f.nodes[nu].op = .Nop
+                        f.nodes[nu].blk = HIR_NONE
+                    } else {
+                        f.nodes[nu].a = c.materialize_if_virtual(mut f, vm, b, n.a, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        c.p2_val_abs[nu] = .Node { id: nid }
+                        new_ins.push(nid)
+                    }
+                },
+                _ => {
+                    if n.a != HIR_NONE {
+                        f.nodes[nu].a = c.materialize_if_virtual(mut f, vm, b, n.a, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                    }
+                    if n.b != HIR_NONE {
+                        f.nodes[nu].b = c.materialize_if_virtual(mut f, vm, b, n.b, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                    }
+                    if n.c != HIR_NONE {
+                        f.nodes[nu].c = c.materialize_if_virtual(mut f, vm, b, n.c, op_deopt, n.bc_pc, mut cur, mut new_ins)
+                    }
+                    if hir_op_extra_are_vals(n.op) {
+                        let end: u64 = n.extra_start.to_u64() + n.extra_len.to_u64()
+                        for k in n.extra_start.to_u64()..end {
+                            f.args[k] = c.materialize_if_virtual(mut f, vm, b, f.args[k], op_deopt, n.bc_pc, mut cur, mut new_ins)
+                        }
+                    }
+                    if n.deopt_id != DEOPT_NONE {
+                        let new_did: u32 = c.snapshot_deopt_site(mut f, n.deopt_id, cur.view_of())
+                        f.nodes[nu].deopt_id = new_did
+                        cur_deopt = n.deopt_id
+                    }
+                    c.p2_val_abs[nu] = .Node { id: nid }
+                    new_ins.push(nid)
+                },
+            }
+            if n.deopt_id != DEOPT_NONE { cur_deopt = n.deopt_id }
+        }
+
+        // Rewrite terminator of block `b`.
+        let tid: u32 = f.blks[bu].term
+        if tid != HIR_NONE {
+            let tn: HirNode = f.nodes[tid.to_u64()]
+            match tn.op {
+                .Return => {
+                    if tn.a != HIR_NONE {
+                        let vid: u32 = pea_abs_virtual_vid(c.p2_val_abs.view_of(), cur.view_of(), tn.a)
+                        let rv: u32 = if vid != PEA_NO_VID {
+                            let ret_did: u32 = c.make_return_deopt_site(mut f, vm, tn.bc_pc, tn.a, cur_deopt)
+                            c.materialize_vid(mut f, vm, b, vid, ret_did, tn.bc_pc, mut cur, mut new_ins)
+                        } else {
+                            c.materialize_if_virtual(mut f, vm, b, tn.a, cur_deopt, tn.bc_pc, mut cur, mut new_ins)
+                        }
+                        f.nodes[tid.to_u64()].a = pea_box_into(mut f, b, rv, tn.bc_pc, mut new_ins)
+                    }
+                },
+                .Branch => {
+                    if c.edge_live[bu].len() == 2u64 && c.edge_live[bu][0] != c.edge_live[bu][1] {
+                        let kept_true: bool = c.edge_live[bu][0]
+                        let keep_s: u32 = if kept_true { f.blks[bu].succs[0] } else { f.blks[bu].succs[1] }
+                        let drop_s: u32 = if kept_true { f.blks[bu].succs[1] } else { f.blks[bu].succs[0] }
+                        folded_branches.push((b, keep_s, drop_s, kept_true))
+                    } else {
+                        f.nodes[tid.to_u64()].a = c.materialize_if_virtual(mut f, vm, b, tn.a, cur_deopt, tn.bc_pc, mut cur, mut new_ins)
+                    }
+                },
+                .SwitchTable => {
+                    f.nodes[tid.to_u64()].a = c.materialize_if_virtual(mut f, vm, b, tn.a, cur_deopt, tn.bc_pc, mut cur, mut new_ins)
+                },
+                .Deopt => {
+                    f.nodes[tid.to_u64()].deopt_id = c.snapshot_deopt_site(mut f, tn.deopt_id, cur.view_of())
+                },
+                _ => {},
+            }
+        }
+
+        f.blks[bu].ins = move new_ins
+        c.p2_out_objs[bu] = move cur
+        blk_last_deopt[bu] = cur_deopt
+    }
+
+    // 3. Sink edge materializations and patch all Field Phis, Object Merge Phis, and existing Phis!
+    for b in c.rpo {
+        let bu: u64 = b.to_u64()
+        if !c.blk_reachable[bu] || orig_preds[bu].is_empty() { continue }
+        let n_preds: u64 = orig_preds[bu].len()
+        let bc_start: u32 = f.blks[bu].bc_start
+
+        // Collect all Phis in `b` that need per-edge patching.
+        let b_field_phis: Vec<(u32, u32, u32)> = [] // (phi_id, vid, slot)
+        for i in 0u64..c.field_phi_keys.len() {
+            if c.field_phi_keys[i].0 == b {
+                b_field_phis.push((c.field_phi_vals[i], c.field_phi_keys[i].1, c.field_phi_keys[i].2))
+            }
+        }
+        let b_obj_phis: Vec<(u32, u32)> = [] // (phi_id, vid)
+        for i in 0u64..c.obj_phi_keys.len() {
+            if c.obj_phi_keys[i].0 == b {
+                b_obj_phis.push((c.obj_phi_vals[i], c.obj_phi_keys[i].1))
+            }
+        }
+        let keep_orig_phis: Vec<u32> = []
+        let dead_orig_phis: Vec<u32> = []
+        for pid in orig_phis[bu] {
+            if c.p2_val_abs[pid.to_u64()] is .Obj { .. } {
+                dead_orig_phis.push(pid)
+            } else {
+                keep_orig_phis.push(pid)
+            }
+        }
+
+        // Remove dead aliased original Phis from `b.phis`.
+        if !dead_orig_phis.is_empty() {
+            let new_b_phis: Vec<u32> = Vec.with_capacity(f.blks[bu].phis.len())
+            for pid in f.blks[bu].phis {
+                if dead_orig_phis.contains(pid) {
+                    f.nodes[pid.to_u64()].op = .Nop
+                    f.nodes[pid.to_u64()].blk = HIR_NONE
+                } else {
+                    new_b_phis.push(pid)
+                }
+            }
+            f.blks[bu].phis = move new_b_phis
+        }
+
+        if b_field_phis.is_empty() && b_obj_phis.is_empty() && keep_orig_phis.is_empty() {
+            continue
+        }
+
+        for pi in 0u64..n_preds {
+            let p: u32 = orig_preds[bu][pi]
+            let occ: u64 = pea_pred_occ(f, b, pi)
+            let is_live_e: bool = pea_pred_edge_live(f, c.blk_reachable.view_of(), c.edge_live.view_of(), p, b, occ)
+            if !is_live_e {
+                // Dead incoming edge (will be dropped in Step 4 if from a folded branch, or unreachable):
+                // fill valid dummy dominating Tagged/matching values so intermediate state stays clean.
+                let dummy_t: u32 = c.ensure_tdz(mut f)
+                for fp in b_field_phis {
+                    f.args[f.nodes[fp.0.to_u64()].extra_start.to_u64() + pi] = dummy_t
+                }
+                for op in b_obj_phis {
+                    f.args[f.nodes[op.0.to_u64()].extra_start.to_u64() + pi] = dummy_t
+                }
+                continue
+            }
+
+            let edge_objs: Vec<PeaObjState> = clone_state_vec(c.p2_out_objs[p.to_u64()].view_of())
+            let edge_ins: Vec<u32> = []
+            let edge_did: u32 = blk_last_deopt[p.to_u64()]
+
+            // 3a. Object merge Phis (partial escape edge sinking!).
+            for op in b_obj_phis {
+                let op_id: u32 = op.0
+                let vid: u32 = op.1
+                let real_v: u32 = if edge_objs[vid.to_u64()].status == PEA_ST_VIRTUAL {
+                    c.materialize_vid(mut f, vm, p, vid, edge_did, bc_start, mut edge_objs, mut edge_ins)
+                } else {
+                    c.resolve_subst(edge_objs[vid.to_u64()].real_node)
+                }
+                f.args[f.nodes[op_id.to_u64()].extra_start.to_u64() + pi] = real_v
+            }
+
+            // 3b. Field Phis (staying virtual across merges & loops!).
+            for fp in b_field_phis {
+                let fp_id: u32 = fp.0
+                let vid: u32 = fp.1
+                let slot: u64 = fp.2.to_u64()
+                let fv: PeaVal = edge_objs[vid.to_u64()].fields[slot]
+                let in_v: u32 = match fv {
+                    .Obj { vid: w } => {
+                        if edge_objs[w.to_u64()].status == PEA_ST_VIRTUAL {
+                            c.materialize_vid(mut f, vm, p, w, edge_did, bc_start, mut edge_objs, mut edge_ins)
+                        } else {
+                            c.resolve_subst(edge_objs[w.to_u64()].real_node)
+                        }
+                    },
+                    _ => {
+                        let raw: u32 = c.resolve_non_virtual(mut f, fv, edge_objs.view_of())
+                        pea_box_into(mut f, p, raw, bc_start, mut edge_ins)
+                    },
+                }
+                f.args[f.nodes[fp_id.to_u64()].extra_start.to_u64() + pi] = in_v
+            }
+
+            // 3c. Surviving original HIR Phis.
+            for pid in keep_orig_phis {
+                let pn: HirNode = f.nodes[pid.to_u64()]
+                let arg_pos: u64 = pn.extra_start.to_u64() + pi
+                let orig_iv: u32 = f.args[arg_pos]
+                if orig_iv == pid { continue }
+                let rv: u32 = c.materialize_if_virtual(mut f, vm, p, orig_iv, edge_did, bc_start, mut edge_objs, mut edge_ins)
+                f.args[arg_pos] = if pn.rep == .Tagged {
+                    pea_box_into(mut f, p, rv, bc_start, mut edge_ins)
+                } else {
+                    rv
+                }
+            }
+
+            // Insert any sunk materializations/boxes onto edge `p -> b` (splitting if critical!).
+            if !edge_ins.is_empty() {
+                pea_insert_on_edge(mut f, p, b, pi, occ, edge_ins, bc_start)
+            }
+        }
+    }
+
+    // 4. Fold constant branches (from resolved HIR_TEST_SHAPE_GUARD / HIR_TEST_SHAPE_PROTO_GUARD / StrictEq).
+    for fb in folded_branches {
+        let b: u32 = fb.0
+        let kept_true: bool = fb.3
+        let bu: u64 = b.to_u64()
+        let tid: u32 = f.blks[bu].term
+        if f.blks[bu].succs.len() != 2u64 { continue }
+        let keep_s: u32 = if kept_true { f.blks[bu].succs[0] } else { f.blks[bu].succs[1] }
+        let drop_s: u32 = if kept_true { f.blks[bu].succs[1] } else { f.blks[bu].succs[0] }
+        let drop_occ: u64 = if keep_s == drop_s && kept_true { 1u64 } else { 0u64 }
+        let drop_pidx: u64 = std.u64.MAX
+        let seen_occ: u64 = 0u64
+        for di in 0u64..f.blks[drop_s.to_u64()].preds.len() {
+            if f.blks[drop_s.to_u64()].preds[di] == b {
+                if seen_occ == drop_occ { drop_pidx = di; break }
+                seen_occ += 1u64
+            }
+        }
+        if drop_pidx != std.u64.MAX {
+            f.nodes[tid.to_u64()].op = .Jump
+            f.nodes[tid.to_u64()].a = HIR_NONE
+            f.blks[bu].succs = [keep_s]
+            pea_drop_pred_slot(mut f, drop_s, drop_pidx)
+        }
+    }
+
+    // 4a. Prune unreachable predecessor edges from all surviving reachable blocks so
+    //     merged Phis never retain operands from folded-away dead branches!
+    if !folded_branches.is_empty() {
+        let (live_rpo, live_pos) = f.compute_rpo()
+        for lb in live_rpo {
+            let lbu: u64 = lb.to_u64()
+            let pi: u64 = f.blks[lbu].preds.len()
+            while pi > 0u64 {
+                pi -= 1u64
+                let p: u32 = f.blks[lbu].preds[pi]
+                if p.to_u64() >= live_pos.len() || live_pos[p.to_u64()] == HIR_NONE {
+                    pea_drop_pred_slot(mut f, lb, pi)
+                }
+            }
+        }
+        for bi in 0u64..f.blks.len() {
+            if bi >= live_pos.len() || live_pos[bi] == HIR_NONE {
+                f.blks[bi].preds.clear()
+                f.blks[bi].succs.clear()
+                f.blks[bi].phis.clear()
+                f.blks[bi].ins.clear()
+                let dead_tid: u32 = f.blks[bi].term
+                if dead_tid != HIR_NONE {
+                    f.nodes[dead_tid.to_u64()].op = .Return
+                    f.nodes[dead_tid.to_u64()].a = HIR_NONE
+                    f.nodes[dead_tid.to_u64()].b = HIR_NONE
+                    f.nodes[dead_tid.to_u64()].c = HIR_NONE
+                    f.nodes[dead_tid.to_u64()].rep = .None
+                    f.nodes[dead_tid.to_u64()].ty = .Bottom
+                    f.nodes[dead_tid.to_u64()].deopt_id = DEOPT_NONE
+                }
+            }
+        }
+    }
+
+    // 4b. Prepend all lazily-emitted pure entry constants to the start of block 0 (strictly dominating every use!).
+    if !c.entry_consts.is_empty() {
+        let old0: Vec<u32> = std.mem.take(mut f.blks[0].ins)
+        let merged0: Vec<u32> = Vec.with_capacity(c.entry_consts.len() + old0.len())
+        for cid in c.entry_consts { merged0.push(cid) }
+        for oid in old0 { merged0.push(oid) }
+        f.blks[0].ins = move merged0
+    }
+
+    // 5. Finalize stats, prune trivial Phis & dead VirtualObjects, and compact `DeoptTable`.
+    let max_bytes: u64 = 0u64
+    for vi in 0u64..nv {
+        if !c.vid_materialized[vi] {
+            c.stats.pea_eliminated_allocs += 1u32
+        }
+        let max_fields: u64 = c.cands[vi].init_fields.len()
+        for bi in 0u64..nb {
+            if c.p2_out_objs[bi][vi].fields.len() > max_fields {
+                max_fields = c.p2_out_objs[bi][vi].fields.len()
+            }
+        }
+        let obj_bytes: u64 = if c.cands[vi].kind == VO_KIND_ARR {
+            32u64 + max_fields * 8u64
+        } else {
+            64u64 + max_fields * 8u64
+        }
+        max_bytes += obj_bytes
+    }
+    c.stats.pea_max_virtual_bytes = max_bytes
+
+    let _ = prune_trivial_phis(mut f)
+    let _ = prune_dead_virtual_objects(mut f)
+    c.stats.pea_deopt_virtual_objs = compact_hir_deopt_table(mut f)
+
+    (c.stats, an.has_proto_dep)
+}
+
+// ---------------------------------------------------------------------------
+// Lowering & Runtime Execution Support (PEA Ask Handler + Deopt Materializer)
+// ---------------------------------------------------------------------------
+
+/// True iff `hir` contains any reachable op lowered through the `PEA_ASK_AREA` fiber protocol.
+pub fn hir_needs_pea_ask(hir: HirFunc) -> bool {
+    let (rpo, _) = hir.compute_rpo()
+    for bi in rpo {
+        for nid in hir.blks[bi.to_u64()].ins {
+            let n: HirNode = hir.nodes[nid.to_u64()]
+            if n.op == .MaterializeObject { return true }
+            if n.op == .StoreField && n.imm >= 6i64 && n.imm < PEA_MAX_FIELDS.to_i64() { return true }
+        }
+    }
+    false
+}
+
+/// Answer one `PEA_ASK_*` request from a suspended JIT fiber (`PEA_ASK_AREA` inside `state`).
+/// Strictly enforces `vm.memory_limit` without triggering an unrooted mid-unit GC; returns
+/// `bloodjs.VAL_TDZ` on memory-limit exhaustion so the JIT cleanly branches to `DEOPT_REASON_ALLOC`.
+pub fn handle_pea_ask(mut vm: bloodjs.Vm, mut state: Vec<u64>) -> bool needs { JitMem } {
+    let what: u64 = state[PEA_ASK_AREA]
+    let a: u64 = state[PEA_ASK_AREA + 1u64]
+    let b: u64 = state[PEA_ASK_AREA + 2u64]
+    let n: u64 = state[PEA_ASK_AREA + 3u64]
+
+    if what == PEA_ASK_MAT_OBJ {
+        let shape_id: u32 = a.to_u32()
+        let proto_oid: u32 = b.to_u32()
+        if n > PEA_MAX_FIELDS || shape_id.to_u64() >= vm.shapes.len()
+            || vm.shapes[shape_id.to_u64()].keys.len() != n {
+            state[PEA_ASK_AREA + 12u64] = bloodjs.VAL_TDZ
+            return true
+        }
+        let cost: u64 = 64u64 + n * 8u64
+        if vm.memory_limit > 0u64 && (vm.memory_used > vm.memory_limit || cost > vm.memory_limit - vm.memory_used) {
+            state[PEA_ASK_AREA + 12u64] = bloodjs.VAL_TDZ
+            return true
+        }
+        vm.memory_used += cost
+        let vals: Vec<u64> = Vec.with_capacity(n)
+        let is_ph: Vec<bool> = Vec.with_capacity(n)
+        for k in 0u64..n {
+            let v: u64 = state[ST_OUT + k]
+            if v == bloodjs.VAL_TDZ {
+                vals.push(bloodjs.VAL_UNDEFINED)
+                is_ph.push(true)
+            } else {
+                vals.push(v)
+                is_ph.push(false)
+            }
+        }
+        let oid: u32 = vm.alloc_obj_of(shape_id, vals.view_of(), cost)
+        if proto_oid != bloodjs.NO_PID && proto_oid.to_u64() < vm.objects.len() && vm.objects[proto_oid.to_u64()].alive {
+            vm.objects[oid.to_u64()].proto = proto_oid
+            vm.objects[proto_oid.to_u64()].bits |= bloodjs.OBJ_BITS_PROTO
+        }
+        for k in 0u64..n {
+            if !is_ph[k] {
+                let _ = vm.record_shape_field_rep(shape_id, k, vals[k])
+            }
+        }
+        state[PEA_ASK_AREA + 12u64] = bloodjs.val_obj(oid)
+        state[(ST_OBJS / 8i64).to_u64()] = objs_at(mut vm.objects, 0u64)
+        return true
+    }
+
+    if what == PEA_ASK_MAT_ARR {
+        if n > PEA_MAX_FIELDS {
+            state[PEA_ASK_AREA + 12u64] = bloodjs.VAL_TDZ
+            return true
+        }
+        let cost: u64 = 32u64 + n * 8u64
+        if vm.memory_limit > 0u64 && (vm.memory_used > vm.memory_limit || cost > vm.memory_limit - vm.memory_used) {
+            state[PEA_ASK_AREA + 12u64] = bloodjs.VAL_TDZ
+            return true
+        }
+        vm.memory_used += cost
+        let aid: u32 = vm.alloc_arr_charged(n, cost)
+        let ai: u64 = aid.to_u64()
+        let kind: u8 = bloodjs.EK_PACKED_SMI
+        for k in 0u64..n {
+            let v: u64 = state[ST_OUT + k]
+            let elem: u64 = if v == bloodjs.VAL_TDZ { bloodjs.VAL_UNDEFINED } else { v }
+            let vk: u8 = if bloodjs.is_int(elem) {
+                bloodjs.EK_PACKED_SMI
+            } else if bloodjs.is_f64(elem) {
+                bloodjs.EK_PACKED_DOUBLE
+            } else {
+                bloodjs.EK_PACKED_ANY
+            }
+            if vk > kind { kind = vk }
+            vm.arrays[ai].elems.push(elem)
+        }
+        vm.arrays[ai].elems_kind = kind
+        state[PEA_ASK_AREA + 12u64] = bloodjs.val_arr(aid)
+        state[(ST_ARRAYS / 8i64).to_u64()] = arrs_at(mut vm.arrays, 0u64)
+        return true
+    }
+
+    if what == PEA_ASK_PUT_SLOT {
+        if bloodjs.is_obj(a) {
+            let oi: u64 = bloodjs.as_id(a).to_u64()
+            let slot: u64 = b
+            let val: u64 = state[PEA_ASK_AREA + 4u64]
+            if oi < vm.objects.len() && vm.objects[oi].alive && vm.has_slot(oi, slot) {
+                vm.put_slot(oi, slot, val)
+                let _ = vm.record_shape_field_rep(vm.objects[oi].shape_id, slot, val)
+                bloodjs.gc_redo_obj(mut vm, oi)
+                state[PEA_ASK_AREA + 12u64] = val
+                return true
+            }
+        }
+        state[PEA_ASK_AREA + 12u64] = bloodjs.VAL_TDZ
+        return true
+    }
+
+    state[PEA_ASK_AREA + 12u64] = bloodjs.VAL_TDZ
+    false
+}
+
+priv fn eval_deopt_loc_with_vo(
+    loc: DeoptLoc,
+    spill_words: [u64],
+    vo_vals: [u64],
+) -> u64 fails { bloodjs.JsError } {
+    match loc {
+        .Undefined => bloodjs.VAL_UNDEFINED,
+        .ConstU64 { bits } => bits,
+        .ConstI32 { val } => bloodjs.val_int(val),
+        .ConstF64 { bits } => bloodjs.val_f64(std.f64.from_bits(bits)),
+        .SpillSlot { slot, rep } => {
+            if slot.to_u64() >= spill_words.len() {
+                fail bloodjs.js_compile_err("PEA deopt: spill slot $slot out of bounds")
+            }
+            deopt_box_raw(spill_words[slot.to_u64()], rep)
+        },
+        .VirtualObj { vo_id } => {
+            if vo_id.to_u64() >= vo_vals.len() {
+                fail bloodjs.js_compile_err("PEA deopt: virtual object $vo_id out of bounds")
+            }
+            vo_vals[vo_id.to_u64()]
+        },
+        _ => fail bloodjs.js_compile_err("PEA deopt: unsupported DeoptLoc in virtual materializer"),
+    }
+}
+
+/// Materialize all `DeoptLoc.VirtualObj` descriptors reachable from `deopt_id`'s `FrameState` chain
+/// directly into `vm` (with exact shared identity, cyclic references, shapes, protos, `field_reps`,
+/// GC rooting via `vm.temp_roots`, and `--max-mem` OOM enforcement via `vm.charge_mem`), patching
+/// `rec.frames` and `rec.virtual_objs` in place with the real heap values!
+pub fn materialize_deopt_virtual_objs(
+    mut vm: bloodjs.Vm,
+    deopt_tab: DeoptTable,
+    deopt_id: u32,
+    spill_words: [u64],
+    mut rec: ReconstructedDeopt,
+) fails { bloodjs.JsError } {
+    if deopt_tab.virtual_objs.is_empty() { return }
+    let .Some(site) = deopt_tab.lookup(deopt_id) else { return }
+    let chain: Vec<u32> = deopt_tab.frame_chain(site.frame_state)?
+
+    // 1. Discover all transitively reachable `vo_id`s from `chain`.
+    let n_vos: u64 = deopt_tab.virtual_objs.len()
+    let needed: Vec<bool> = std.Vec.filled(n_vos, false)
+    let work: Vec<u32> = []
+    for fsid in chain {
+        let fs: FrameState = deopt_tab.frame_states[fsid.to_u64()]
+        if fs.this_loc is .VirtualObj { vo_id } && !needed[vo_id.to_u64()] {
+            needed[vo_id.to_u64()] = true; work.push(vo_id)
+        }
+        if fs.closure_loc is .VirtualObj { vo_id } && !needed[vo_id.to_u64()] {
+            needed[vo_id.to_u64()] = true; work.push(vo_id)
+        }
+        let end: u64 = fs.values_start.to_u64() + fs.values_len.to_u64()
+        for k in fs.values_start.to_u64()..end {
+            if deopt_tab.fs_values[k].loc is .VirtualObj { vo_id } && !needed[vo_id.to_u64()] {
+                needed[vo_id.to_u64()] = true; work.push(vo_id)
+            }
+        }
+    }
+    let reach: Vec<u32> = []
+    while !work.is_empty() {
+        let vid: u32 = work.pop() ?? DEOPT_NONE
+        if vid == DEOPT_NONE || vid.to_u64() >= n_vos { continue }
+        reach.push(vid)
+        let desc: VirtualObjDesc = deopt_tab.virtual_objs[vid.to_u64()]
+        let end: u64 = desc.fields_start.to_u64() + desc.fields_len.to_u64()
+        for k in desc.fields_start.to_u64()..end {
+            if deopt_tab.vo_fields[k] is .VirtualObj { vo_id } && !needed[vo_id.to_u64()] {
+                needed[vo_id.to_u64()] = true; work.push(vo_id)
+            }
+        }
+    }
+    if reach.is_empty() { return }
+
+    // 2. Root all live non-virtual JS values from `chain` in `vm.temp_roots` BEFORE charging memory
+    //    (in case `vm.charge_mem` triggers `gc_full` under tight `--max-mem`!).
+    let saved_roots: u64 = vm.temp_roots.len()
+    defer vm.temp_roots.truncate(saved_roots)
+
+    let dummy_vo: Vec<u64> = std.Vec.filled(n_vos, bloodjs.VAL_UNDEFINED)
+    for fsid in chain {
+        let fs: FrameState = deopt_tab.frame_states[fsid.to_u64()]
+        if !(fs.this_loc is .VirtualObj { .. }) {
+            vm.temp_roots.push(eval_deopt_loc_with_vo(fs.this_loc, spill_words, dummy_vo.view_of())?)
+        }
+        if !(fs.closure_loc is .VirtualObj { .. }) {
+            vm.temp_roots.push(eval_deopt_loc_with_vo(fs.closure_loc, spill_words, dummy_vo.view_of())?)
+        }
+        let end: u64 = fs.values_start.to_u64() + fs.values_len.to_u64()
+        for k in fs.values_start.to_u64()..end {
+            let loc: DeoptLoc = deopt_tab.fs_values[k].loc
+            if !(loc is .VirtualObj { .. }) {
+                vm.temp_roots.push(eval_deopt_loc_with_vo(loc, spill_words, dummy_vo.view_of())?)
+            }
+        }
+    }
+    for vid in reach {
+        let desc: VirtualObjDesc = deopt_tab.virtual_objs[vid.to_u64()]
+        let end: u64 = desc.fields_start.to_u64() + desc.fields_len.to_u64()
+        for k in desc.fields_start.to_u64()..end {
+            let loc: DeoptLoc = deopt_tab.vo_fields[k]
+            if !(loc is .VirtualObj { .. }) {
+                vm.temp_roots.push(eval_deopt_loc_with_vo(loc, spill_words, dummy_vo.view_of())?)
+            }
+        }
+    }
+
+    // 3. Charge exact total memory upfront so OOM fails atomically with zero partial leaks.
+    let total_cost: u64 = 0u64
+    for vid in reach {
+        let desc: VirtualObjDesc = deopt_tab.virtual_objs[vid.to_u64()]
+        let n: u64 = desc.fields_len.to_u64()
+        total_cost += if desc.kind == VO_KIND_ARR { 32u64 + n * 8u64 } else { 64u64 + n * 8u64 }
+    }
+    vm.charge_mem(total_cost)?
+
+    // 4. Phase 1: allocate every reachable virtual object/array shell first (handles arbitrary cycles!).
+    let vo_vals: Vec<u64> = std.Vec.filled(n_vos, bloodjs.VAL_UNDEFINED)
+    for vid in reach {
+        let desc: VirtualObjDesc = deopt_tab.virtual_objs[vid.to_u64()]
+        let n: u64 = desc.fields_len.to_u64()
+        if desc.kind == VO_KIND_ARR {
+            let cost: u64 = 32u64 + n * 8u64
+            let aid: u32 = vm.alloc_arr_charged(n, cost)
+            let av: u64 = bloodjs.val_arr(aid)
+            vo_vals[vid.to_u64()] = av
+            vm.temp_roots.push(av)
+        } else {
+            let cost: u64 = 64u64 + n * 8u64
+            let oid: u32 = vm.alloc_obj_with_shape_charged(desc.shape_id, n, cost)
+            if desc.proto_oid != bloodjs.NO_PID && desc.proto_oid.to_u64() < vm.objects.len()
+                && vm.objects[desc.proto_oid.to_u64()].alive {
+                vm.objects[oid.to_u64()].proto = desc.proto_oid
+                vm.objects[desc.proto_oid.to_u64()].bits |= bloodjs.OBJ_BITS_PROTO
+            }
+            let ov: u64 = bloodjs.val_obj(oid)
+            vo_vals[vid.to_u64()] = ov
+            vm.temp_roots.push(ov)
+        }
+    }
+
+    // 5. Phase 2: populate all fields/elements resolving `.VirtualObj` directly via `vo_vals`.
+    for vid in reach {
+        let desc: VirtualObjDesc = deopt_tab.virtual_objs[vid.to_u64()]
+        let start: u64 = desc.fields_start.to_u64()
+        let n: u64 = desc.fields_len.to_u64()
+        let real_v: u64 = vo_vals[vid.to_u64()]
+        if desc.kind == VO_KIND_ARR {
+            let ai: u64 = bloodjs.as_id(real_v).to_u64()
+            let kind: u8 = bloodjs.EK_PACKED_SMI
+            for k in 0u64..n {
+                let fv: u64 = eval_deopt_loc_with_vo(deopt_tab.vo_fields[start + k], spill_words, vo_vals.view_of())?
+                let vk: u8 = if bloodjs.is_int(fv) {
+                    bloodjs.EK_PACKED_SMI
+                } else if bloodjs.is_f64(fv) {
+                    bloodjs.EK_PACKED_DOUBLE
+                } else {
+                    bloodjs.EK_PACKED_ANY
+                }
+                if vk > kind { kind = vk }
+                vm.arrays[ai].elems.push(fv)
+            }
+            vm.arrays[ai].elems_kind = kind
+        } else {
+            let oi: u64 = bloodjs.as_id(real_v).to_u64()
+            for k in 0u64..n {
+                let fv: u64 = eval_deopt_loc_with_vo(deopt_tab.vo_fields[start + k], spill_words, vo_vals.view_of())?
+                vm.put_slot(oi, k, fv)
+                let _ = vm.record_shape_field_rep(desc.shape_id, k, fv)
+            }
+        }
+    }
+
+    // 6. Rewrite `rec.frames` directly from `deopt_tab` + `vo_vals` (ZERO ambiguity with pre-existing VM oids!).
+    for fi in 0u64..chain.len() {
+        if fi >= rec.frames.len() { break }
+        let fs: FrameState = deopt_tab.frame_states[chain[fi].to_u64()]
+        rec.frames[fi].this_val = eval_deopt_loc_with_vo(fs.this_loc, spill_words, vo_vals.view_of())?
+        rec.frames[fi].closure_val = eval_deopt_loc_with_vo(fs.closure_loc, spill_words, vo_vals.view_of())?
+        let end: u64 = fs.values_start.to_u64() + fs.values_len.to_u64()
+        for k in fs.values_start.to_u64()..end {
+            let sl: FrameSlot = deopt_tab.fs_values[k]
+            if sl.reg.to_u64() < rec.frames[fi].regs.len() {
+                rec.frames[fi].regs[sl.reg.to_u64()] = eval_deopt_loc_with_vo(sl.loc, spill_words, vo_vals.view_of())?
+            }
+        }
+    }
+    for rvi in 0u64..rec.virtual_objs.len() {
+        let vid: u32 = rec.virtual_objs[rvi].vo_id
+        if vid.to_u64() < n_vos && needed[vid.to_u64()] {
+            let desc: VirtualObjDesc = deopt_tab.virtual_objs[vid.to_u64()]
+            let start: u64 = desc.fields_start.to_u64()
+            for k in 0u64..rec.virtual_objs[rvi].fields.len() {
+                rec.virtual_objs[rvi].fields[k] = eval_deopt_loc_with_vo(deopt_tab.vo_fields[start + k], spill_words, vo_vals.view_of())?
+            }
+        }
+    }
+}
