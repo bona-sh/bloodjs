@@ -47,6 +47,7 @@ pub fn Vm.set_obj_charge(mut vm: Vm, oi: u64, actual: u64, logical_n: u64) {
     }
     vm.objects[oi].bits = vm.objects[oi].bits | OBJ_BITS_CUSTOM_CHARGE
     vm.obj_charge_delta.insert(oi.to_u32(), actual.to_i64() - std_c.to_i64())
+    slab_mark_ext_res(mut vm, oi)
 }
 
 /// Compute and detach accounted memory for object `oi` during GC sweep (before `end_obj` clears `bits`/`spill`).
@@ -568,6 +569,7 @@ priv fn open_spill(mut vm: Vm, oi: u64) {
         vm.spills[e.to_u64()].len = 0u32
     }
     vm.objects[oi].spill = e
+    slab_mark_ext_res(mut vm, oi)
 }
 
 @inline(never)
@@ -654,7 +656,253 @@ pub fn Vm.put_cont(mut vm: Vm, oi: u64, cont: u32) {
 pub fn Vm.is_marked_proto(vm: Vm, oi: u64) -> bool { (vm.objects[oi].bits & OBJ_BITS_PROTO) != 0u8 }
 
 @inline(always)
-pub fn Vm.mark_proto(mut vm: Vm, oi: u64) { vm.objects[oi].bits = vm.objects[oi].bits | OBJ_BITS_PROTO }
+pub fn Vm.mark_proto(mut vm: Vm, oi: u64) {
+    vm.objects[oi].bits = vm.objects[oi].bits | OBJ_BITS_PROTO
+    slab_mark_ext_res(mut vm, oi)
+}
+
+// ---------------------------------------------------------------------------
+// 4 KiB Micro-Slab Nursery Helpers (`slab = oid >> 6`, 64 contiguous JsObject cells/slab)
+
+/// Ensure per-slab metadata vectors (`slab_surv_mask`, `slab_free_mask`, `slab_fl_mask`)
+/// and per-slab bitsets (`slab_ext_res`, `nursery_slab_queued`, `free_slab_queued`,
+/// `partial_slab_queued`) cover at least `num_slabs` slabs.
+@inline(never)
+priv fn ensure_slab_meta(mut vm: Vm, num_slabs: u64) {
+    if vm.slab_surv_mask.len() < num_slabs {
+        let add: u64 = num_slabs - vm.slab_surv_mask.len()
+        vm.slab_surv_mask.reserve(add)
+        for _ in 0u64..add { vm.slab_surv_mask.push(0u64) }
+    }
+    if vm.slab_free_mask.len() < num_slabs {
+        let add: u64 = num_slabs - vm.slab_free_mask.len()
+        vm.slab_free_mask.reserve(add)
+        for _ in 0u64..add { vm.slab_free_mask.push(0u64) }
+    }
+    if vm.slab_fl_mask.len() < num_slabs {
+        let add: u64 = num_slabs - vm.slab_fl_mask.len()
+        vm.slab_fl_mask.reserve(add)
+        for _ in 0u64..add { vm.slab_fl_mask.push(0u64) }
+    }
+    let words: u64 = std.num.max(1u64, (num_slabs + 63u64) >> 6u64)
+    if vm.slab_ext_res.len() < words {
+        let add: u64 = words - vm.slab_ext_res.len()
+        vm.slab_ext_res.reserve(add)
+        for _ in 0u64..add { vm.slab_ext_res.push(0u64) }
+    }
+    if vm.nursery_slab_queued.len() < words {
+        let add: u64 = words - vm.nursery_slab_queued.len()
+        vm.nursery_slab_queued.reserve(add)
+        for _ in 0u64..add { vm.nursery_slab_queued.push(0u64) }
+    }
+    if vm.free_slab_queued.len() < words {
+        let add: u64 = words - vm.free_slab_queued.len()
+        vm.free_slab_queued.reserve(add)
+        for _ in 0u64..add { vm.free_slab_queued.push(0u64) }
+    }
+    if vm.partial_slab_queued.len() < words {
+        let add: u64 = words - vm.partial_slab_queued.len()
+        vm.partial_slab_queued.reserve(add)
+        for _ in 0u64..add { vm.partial_slab_queued.push(0u64) }
+    }
+}
+
+/// Mark that slab `oi >> 6` contains a cell with external resources (spill, proto flag,
+/// custom charge delta, owned shape, special kind, or continuation).
+@inline(always)
+priv fn slab_mark_ext_res(mut vm: Vm, oi: u64) {
+    bm_set(mut vm.slab_ext_res, oi >> NURSERY_SLAB_SHIFT)
+}
+
+@inline(always)
+priv fn slab_has_ext_res(vm: Vm, s: u64) -> bool {
+    bm_test(vm.slab_ext_res.view_of(), s)
+}
+
+@inline(always)
+priv fn slab_clear_ext_res(mut vm: Vm, s: u64) {
+    bm_clear(mut vm.slab_ext_res, s)
+}
+
+/// Register slab `s` in `vm.nursery_slabs` if not already queued.
+@inline(always)
+priv fn queue_nursery_slab(mut vm: Vm, s: u64) {
+    if !bm_test(vm.nursery_slab_queued.view_of(), s) {
+        bm_set(mut vm.nursery_slab_queued, s)
+        vm.nursery_slabs.push(s.to_u32())
+    }
+}
+
+/// Push a completely empty 64-cell slab `s` onto `vm.free_obj_slabs` if not already pooled.
+@inline(always)
+priv fn push_free_obj_slab(mut vm: Vm, s: u64) {
+    if !bm_test(vm.free_slab_queued.view_of(), s) {
+        bm_set(mut vm.free_slab_queued, s)
+        vm.free_obj_slabs.push(s.to_u32())
+    }
+}
+
+/// Add dead/reusable cell bitmask `mask` into partial slab `s`, maintaining `vm.partial_free_cells`
+/// and queuing `s` in `vm.partial_obj_slabs`.
+@inline(always)
+priv fn slab_add_free_bits(mut vm: Vm, s: u64, mask: u64) {
+    if mask == 0u64 { return }
+    if s >= vm.slab_free_mask.len() { ensure_slab_meta(mut vm, s + 1u64) }
+    let old: u64 = vm.slab_free_mask[s]
+    let added: u64 = mask & (old ^ std.u64.MAX)
+    if added == 0u64 { return }
+    vm.slab_free_mask[s] = old | added
+    vm.partial_free_cells += std.u64.popcount(added)
+    if !bm_test(vm.partial_slab_queued.view_of(), s) {
+        bm_set(mut vm.partial_slab_queued, s)
+        vm.partial_obj_slabs.push(s.to_u32())
+    }
+}
+
+/// Clear all dead/reusable cell bits in `vm.slab_free_mask[s]`, updating `vm.partial_free_cells`.
+@inline(always)
+priv fn slab_clear_free_bits(mut vm: Vm, s: u64) {
+    if s >= vm.slab_free_mask.len() { return }
+    let old: u64 = vm.slab_free_mask[s]
+    if old == 0u64 { return }
+    vm.slab_free_mask[s] = 0u64
+    let cnt: u64 = std.u64.popcount(old)
+    if vm.partial_free_cells >= cnt { vm.partial_free_cells -= cnt } else { vm.partial_free_cells = 0u64 }
+}
+
+/// Close any active `(nursery_bump_oid, nursery_bump_end)` slab lease before GC sweep or bulk ops.
+/// Unconsumed cells that already exist inside `vm.objects` are returned to `slab_free_mask[s]`.
+priv fn close_nursery_lease(mut vm: Vm) {
+    if vm.nursery_bump_oid >= vm.nursery_bump_end {
+        vm.nursery_bump_oid = 0u64
+        vm.nursery_bump_end = 0u64
+        return
+    }
+    let lo: u64 = vm.nursery_bump_oid
+    let hi: u64 = std.num.min(vm.nursery_bump_end, vm.objects.len())
+    vm.nursery_bump_oid = 0u64
+    vm.nursery_bump_end = 0u64
+    if lo < hi {
+        let s: u64 = lo >> NURSERY_SLAB_SHIFT
+        let start_bit: u64 = lo & 63u64
+        let count: u64 = hi - lo
+        let mask: u64 = if count >= 64u64 { std.u64.MAX } else { std.u64.mask_below(count) << start_bit }
+        slab_add_free_bits(mut vm, s, mask)
+        queue_nursery_slab(mut vm, s)
+    }
+}
+
+/// Acquire one free cell ID from the 4 KiB micro-slab nursery (O(1) bump fast path).
+@inline(always)
+priv fn alloc_slab_oid(mut vm: Vm) -> u32 {
+    if vm.nursery_bump_oid < vm.nursery_bump_end {
+        let oi: u64 = vm.nursery_bump_oid
+        vm.nursery_bump_oid = oi + 1u64
+        return oi.to_u32()
+    }
+    alloc_slab_oid_slow(mut vm)
+}
+
+@inline(never)
+priv fn alloc_slab_oid_slow(mut vm: Vm) -> u32 {
+    // 1. Drain legacy free-list first (preserves full-GC / snapshot / direct gc_free_obj reuse).
+    if !vm.free_objects.is_empty() {
+        let last: u64 = vm.free_objects.len() - 1u64
+        let id: u32 = vm.free_objects[last]
+        vm.free_objects.truncate(last)
+        let oi: u64 = id.to_u64()
+        bm_clear(mut vm.slab_fl_mask, oi)
+        queue_nursery_slab(mut vm, oi >> NURSERY_SLAB_SHIFT)
+        return id
+    }
+    // 2. Reuse dead cells inside partial-survivor slabs via bitmask (`trailing_zeros`, zero fragmentation).
+    while !vm.partial_obj_slabs.is_empty() {
+        let last: u64 = vm.partial_obj_slabs.len() - 1u64
+        let s: u64 = vm.partial_obj_slabs[last].to_u64()
+        let mask: u64 = if s < vm.slab_free_mask.len() { vm.slab_free_mask[s] } else { 0u64 }
+        if mask == 0u64 {
+            vm.partial_obj_slabs.truncate(last)
+            bm_clear(mut vm.partial_slab_queued, s)
+            continue
+        }
+        let tz: u64 = std.u64.trailing_zeros(mask)
+        let rem: u64 = mask & (mask - 1u64)
+        vm.slab_free_mask[s] = rem
+        if vm.partial_free_cells > 0u64 { vm.partial_free_cells -= 1u64 }
+        if rem == 0u64 {
+            vm.partial_obj_slabs.truncate(last)
+            bm_clear(mut vm.partial_slab_queued, s)
+        }
+        queue_nursery_slab(mut vm, s)
+        vm.gc_partial_slab_reuses += 1u64
+        return ((s << NURSERY_SLAB_SHIFT) + tz).to_u32()
+    }
+    // 3. Lease a recycled completely-empty 4 KiB (64-cell) micro-slab from `free_obj_slabs` in O(1).
+    if !vm.free_obj_slabs.is_empty() {
+        let last: u64 = vm.free_obj_slabs.len() - 1u64
+        let s: u64 = vm.free_obj_slabs[last].to_u64()
+        vm.free_obj_slabs.truncate(last)
+        bm_clear(mut vm.free_slab_queued, s)
+        let lo: u64 = s << NURSERY_SLAB_SHIFT
+        queue_nursery_slab(mut vm, s)
+        vm.nursery_bump_oid = lo + 1u64
+        vm.nursery_bump_end = lo + NURSERY_SLAB_CELLS
+        vm.gc_slab_leases_reused += 1u64
+        return lo.to_u32()
+    }
+    // 4. Reserve-before-allocate a fresh aligned tail micro-slab in `vm.objects`.
+    let cur: u64 = vm.objects.len()
+    let s: u64 = cur >> NURSERY_SLAB_SHIFT
+    let slab_end: u64 = (s + 1u64) << NURSERY_SLAB_SHIFT
+    if vm.objects.cap() <= cur {
+        vm.reserve_objects(slab_end - cur)
+    } else if s >= vm.slab_surv_mask.len() {
+        ensure_slab_meta(mut vm, s + 1u64)
+    }
+    let lease_end: u64 = std.num.min(slab_end, vm.objects.cap())
+    queue_nursery_slab(mut vm, s)
+    vm.nursery_bump_oid = cur + 1u64
+    vm.nursery_bump_end = lease_end
+    vm.gc_slab_leases_fresh += 1u64
+    cur.to_u32()
+}
+
+/// Allocate and initialize a 64-byte `JsObject` cell from the 4 KiB micro-slab nursery.
+@inline(always)
+priv fn place_new_obj(mut vm: Vm, shape_id: u32, n: u64, charged: u64, v0: u64, v1: u64) -> u32 {
+    let id: u32 = alloc_slab_oid(mut vm)
+    let oi: u64 = id.to_u64()
+    if oi < vm.objects.len() {
+        renew_obj(mut vm.objects[oi], shape_id, n)
+        vm.set_obj_charge(oi, charged, n)
+        vm.objects[oi].slots[0] = v0
+        vm.objects[oi].slots[1] = v1
+        let si: u64 = shape_id.to_u64()
+        if si != 0u64 && si < vm.shapes.len() {
+            if n > 0u64 && v0 != VAL_UNDEFINED { let _ = vm.shapes[si].record_field_rep(0u64, v0) }
+            if n > 1u64 && v1 != VAL_UNDEFINED { let _ = vm.shapes[si].record_field_rep(1u64, v1) }
+        }
+        return id
+    }
+    let std_c: u64 = 64u64 + n * 8u64
+    let custom: bool = charged != std_c
+    let bits: u8 = std.num.min(n, OBJ_INLINE).to_u8() | (if custom { OBJ_BITS_CUSTOM_CHARGE } else { 0u8 })
+    let _ = vm.objects.try_push(JsObject {
+        slots: [v0, v1, VAL_UNDEFINED, VAL_UNDEFINED, VAL_UNDEFINED, VAL_UNDEFINED],
+        shape_id, proto: NO_PID, spill: NO_PID,
+        kind: OBJ_PLAIN, bits, alive: true, mark: GC_NEW,
+    })
+    if custom {
+        vm.obj_charge_delta.insert(id, charged.to_i64() - std_c.to_i64())
+        slab_mark_ext_res(mut vm, oi)
+    }
+    let si: u64 = shape_id.to_u64()
+    if si != 0u64 && si < vm.shapes.len() {
+        if n > 0u64 && v0 != VAL_UNDEFINED { let _ = vm.shapes[si].record_field_rep(0u64, v0) }
+        if n > 1u64 && v1 != VAL_UNDEFINED { let _ = vm.shapes[si].record_field_rep(1u64, v1) }
+    }
+    id
+}
 
 /// Make the freed object `o` a new one with `n` values, which the caller writes.
 @inline(always)
@@ -697,7 +945,10 @@ priv fn append_object(mut vm: Vm, shape_id: u32, n: u64, charged: u64, v0: u64, 
         shape_id, proto: NO_PID, spill: NO_PID,
         kind: OBJ_PLAIN, bits, alive: true, mark: GC_NEW,
     })
-    if custom { vm.obj_charge_delta.insert(id, charged.to_i64() - std_c.to_i64()) }
+    if custom {
+        vm.obj_charge_delta.insert(id, charged.to_i64() - std_c.to_i64())
+        slab_mark_ext_res(mut vm, id.to_u64())
+    }
     let si: u64 = shape_id.to_u64()
     if si != 0u64 && si < vm.shapes.len() {
         if n > 0u64 && v0 != VAL_UNDEFINED { let _ = vm.shapes[si].record_field_rep(0u64, v0) }
@@ -706,16 +957,36 @@ priv fn append_object(mut vm: Vm, shape_id: u32, n: u64, charged: u64, v0: u64, 
     id
 }
 
-/// Have room for `more` new objects. Nothing else moves `objects`, except for `Vm.swap`.
+/// Reserve complete slabs and their metadata. Only the JIT publishes
+/// the optional card maps, after admitting their charge and pending growth.
 @inline(never)
 pub fn Vm.reserve_objects(mut vm: Vm, more: u64) {
-    if vm.objects.cap() - vm.objects.len() < more { vm.objects.reserve(std.num.max(more, std.num.max(vm.objects.len(), 8u64))) }
+    let cur: u64 = vm.objects.len()
+    let cap: u64 = vm.objects.cap()
+    if cap - cur < more {
+        let raw_add: u64 = std.num.max(more, std.num.max(cur, NURSERY_SLAB_CELLS))
+        let aligned_total: u64 = ((cur + raw_add + NURSERY_SLAB_CELLS - 1u64) >> NURSERY_SLAB_SHIFT) << NURSERY_SLAB_SHIFT
+        vm.objects.reserve(aligned_total - cur)
+    }
+    let slabs: u64 = std.num.max(1u64, (std.num.max(vm.objects.len(), vm.objects.cap()) + NURSERY_SLAB_CELLS - 1u64) >> NURSERY_SLAB_SHIFT)
+    ensure_slab_meta(mut vm, slabs)
+}
+
+/// Reusable slots below objects.len(). A lease of a fresh tail has no
+/// existing cells; only a partially consumed recycled slab contributes.
+@inline(always)
+priv fn free_object_count(vm: Vm) -> u64 {
+    let obj_len: u64 = vm.objects.len()
+    let leased_existing: u64 = if vm.nursery_bump_oid < obj_len {
+        std.num.min(vm.nursery_bump_end, obj_len) - vm.nursery_bump_oid
+    } else { 0u64 }
+    vm.free_objects.len() + vm.free_obj_slabs.len() * NURSERY_SLAB_CELLS + vm.partial_free_cells + leased_existing
 }
 
 /// Can `n` inline-only objects (no overflow spill needed) be made without moving `objects`?
 @inline(always)
 priv fn has_obj_places(vm: Vm, n: u64) -> bool {
-    vm.free_objects.len() + (vm.objects.cap() - vm.objects.len()) >= n
+    free_object_count(vm) + (vm.objects.cap() - vm.objects.len()) >= n
 }
 
 /// Allocate an empty 64-byte object (`shape_id = 0`, 0 slots, standard 64B charge) with explicit `kind` and `proto`.
@@ -724,11 +995,9 @@ priv fn has_obj_places(vm: Vm, n: u64) -> bool {
 priv fn alloc_empty_obj_fast(mut vm: Vm, kind: u8, proto: u32) -> u32 {
     vm.jit_descs_dirty = true
     vm.allocs_since_gc += 1u64
-    let id: u32 = if !vm.free_objects.is_empty() {
-        let last: u64 = vm.free_objects.len() - 1u64
-        let old: u32 = vm.free_objects[last]
-        vm.free_objects.truncate(last)
-        let oi: u64 = old.to_u64()
+    let id: u32 = alloc_slab_oid(mut vm)
+    let oi: u64 = id.to_u64()
+    if oi < vm.objects.len() {
         vm.objects[oi].slots[0] = VAL_UNDEFINED
         vm.objects[oi].slots[1] = VAL_UNDEFINED
         vm.objects[oi].shape_id = 0u32
@@ -738,17 +1007,14 @@ priv fn alloc_empty_obj_fast(mut vm: Vm, kind: u8, proto: u32) -> u32 {
         vm.objects[oi].bits = 0u8
         vm.objects[oi].alive = true
         vm.objects[oi].mark = GC_NEW
-        old
     } else {
-        let next: u32 = vm.objects.len().to_u32()
-        if vm.objects.len() == vm.objects.cap() { vm.reserve_objects(1u64) }
-        vm.objects.push(JsObject {
+        let _ = vm.objects.try_push(JsObject {
             slots: [VAL_UNDEFINED, VAL_UNDEFINED, VAL_UNDEFINED, VAL_UNDEFINED, VAL_UNDEFINED, VAL_UNDEFINED],
             shape_id: 0u32, proto, spill: NO_PID,
             kind, bits: 0u8, alive: true, mark: GC_NEW,
         })
-        next
     }
+    if kind >= OBJ_GEN { slab_mark_ext_res(mut vm, oi) }
     vm.gc_young.push(val_obj(id))
     id
 }
