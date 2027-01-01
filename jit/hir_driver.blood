@@ -6,17 +6,65 @@ namespace bloodjs_jit
 const PEAK_HIR_MAX_OPS: u64 = 1024u64
 const PEAK_HIR_MAX_REGS: u8 = 128u8
 
+/// Counters are indexed separately so entry needs no mutation of the code
+/// table. The index is owned by the mapping and recycled when it retires.
+fn Driver.retire_hir_unit(mut d: Driver, key: u64) needs { JitMem } {
+    let .Some(u) = d.hir_fast_units.remove(key) else { return }
+    if u.stats_idx.to_u64() < d.hir_bg_queue.unit_stats.len() {
+        d.hir_bg_queue.free_stats.push(u.stats_idx)
+    }
+    let code = u.code
+    code.release()
+}
+
+priv fn Driver.install_hir_unit(mut d: Driver, key: u64, move u: InstalledHirUnit) needs { JitMem } {
+    d.retire_hir_unit(key)
+    if (try d.hir_bg_queue.free_stats.pop()) is .Ok(idx) {
+        d.hir_bg_queue.unit_stats[idx.to_u64()] = HirUnitCounters {}
+        u.stats_idx = idx
+    } else {
+        u.stats_idx = d.hir_bg_queue.unit_stats.len().to_u32()
+        d.hir_bg_queue.unit_stats.push(HirUnitCounters {})
+    }
+    d.hir_fast_units.insert(key, move u)
+}
+
+priv fn Driver.record_hir_exit(mut d: Driver, key: u64, peak: bool, idx: u32, reason: Option<u8>) needs { JitMem } {
+    let i = idx.to_u64()
+    let stats = if i < d.hir_bg_queue.unit_stats.len() { d.hir_bg_queue.unit_stats[i] } else { HirUnitCounters {} }
+    stats.enters += 1u64
+    if reason is .Some(why) {
+        stats.deopts += 1u64
+        stats.consec_deopts += 1u64
+        // Allow occasional speculative exits. Stop re-entering code that
+        // cannot return normally, even when its overall hit rate was high.
+        let retire = why == DEOPT_REASON_UNSUPPORTED || if peak {
+            stats.consec_deopts >= 4u64 || stats.deopts >= 16u64
+                || (stats.deopts >= 4u64 && stats.deopts * 4u64 >= stats.enters)
+        } else {
+            why == DEOPT_REASON_ALLOC || why == DEOPT_REASON_CALLEE
+                || (stats.consec_deopts >= 2u64 && stats.consec_deopts == stats.enters)
+                || (stats.deopts >= 3u64 && stats.deopts * 3u64 >= stats.enters)
+                || stats.deopts >= 4u64
+        }
+        if retire {
+            d.retire_hir_unit(key)
+            d.hir_fast_off.insert(key)
+            if peak { d.hir_bg_queue.peak_off.insert(key) }
+            return
+        }
+    } else { stats.consec_deopts = 0u64 }
+    if i < d.hir_bg_queue.unit_stats.len() { d.hir_bg_queue.unit_stats[i] = stats }
+}
+
 /// Release all installed Tier-1.5 Maglev / Tier-2 Peak HIR units and drop any pending background jobs.
 fn Driver.release_hir_fast(mut d: Driver) needs { JitMem } {
     d.hir_bg_queue.release_all()
     let keys: Vec<u64> = []
     for k in d.hir_fast_units.keys_view() { keys.push(k) }
-    for k in keys {
-        if d.hir_fast_units.remove(k) is .Some(u) {
-            let c: JitCode = u.code
-            c.release()
-        }
-    }
+    for k in keys { d.retire_hir_unit(k) }
+    d.hir_bg_queue.unit_stats = []
+    d.hir_bg_queue.free_stats = []
     d.hir_fast_off = std.Set.new()
     d.hir_bg_queue.peak_off = std.Set.new()
 }
@@ -34,12 +82,7 @@ fn Driver.forget_hir_fast(mut d: Driver, pid: u64) needs { JitMem } {
             }
         }
     }
-    for k in drop_keys {
-        if d.hir_fast_units.remove(k) is .Some(u) {
-            let c: JitCode = u.code
-            c.release()
-        }
-    }
+    for k in drop_keys { d.retire_hir_unit(k) }
     let off_drop: Vec<u64> = []
     for k in d.hir_fast_off.items_view() {
         if (k >> 24u64) == pid { off_drop.push(k) }
@@ -72,6 +115,7 @@ priv fn validate_installed_hir_unit(
     if u.epoch != cur_ep || !u.guards.valid(vm) { return false }
     if !u.is_peak { return true }
     if need_sync_reps && !u.field_deps.is_empty() {
+        if vm.objects.len() > 4096u64 { return false }
         for dep in u.field_deps {
             let _ = vm.sync_shape_field_reps(dep.shape_id)
         }
@@ -93,6 +137,10 @@ pub fn Driver.poll_hir_bg(mut d: Driver, vm: bloodjs.Vm) needs { JitMem } {
     if d.hir_bg_queue.jobs.is_empty() { return }
     if vm.jit_has_step_budget() || vm.deadline_ns != 0u64 || vm.interrupt_fn.is_some() || vm.prof.cpu_on { return }
     let res: Result<Vec<InstalledHirUnit>, bloodjs.JsError> = try d.hir_bg_queue.poll_install(vm)
+    if !d.hir_bg_queue.fast_failed.is_empty() {
+        for key in d.hir_bg_queue.fast_failed.items_view() { d.hir_fast_off.insert(key) }
+        d.hir_bg_queue.fast_failed = std.Set.new()
+    }
     let .Ok(ready) = res else { return }
     while !ready.is_empty() {
         let .Ok(u) = try ready.pop() else { break }
@@ -112,7 +160,8 @@ pub fn Driver.poll_hir_bg(mut d: Driver, vm: bloodjs.Vm) needs { JitMem } {
         let keep_existing_peak: bool = if !u.is_peak {
             if d.hir_fast_units.get_view(key) is .Some(old) { old.is_peak } else { false }
         } else { false }
-        if keep_existing_peak {
+        if keep_existing_peak || (u.is_peak && d.hir_bg_queue.peak_off.contains(key))
+            || (!u.is_peak && d.hir_fast_off.contains(key)) {
             let c: JitCode = u.code
             c.release()
             continue
@@ -129,11 +178,7 @@ pub fn Driver.poll_hir_bg(mut d: Driver, vm: bloodjs.Vm) needs { JitMem } {
             d.hir_bg_queue.stats.peak_ctor_inlined += u.ctor_sites_inlined.to_u64()
             d.hir_bg_queue.stats.peak_method_inlined += u.method_sites_inlined.to_u64()
         }
-        if d.hir_fast_units.remove(key) is .Some(old) {
-            let oc: JitCode = old.code
-            oc.release()
-        }
-        d.hir_fast_units.insert(key, move u)
+        d.install_hir_unit(key, move u)
     }
 }
 
@@ -249,10 +294,7 @@ fn Driver.try_run_hir_fast(
         !validate_installed_hir_unit(mut vm, u, cur_ep, need_sync_reps)
     } else { false }
     if is_stale {
-        if d.hir_fast_units.remove(key) is .Some(old) {
-            let oc: JitCode = old.code
-            oc.release()
-        }
+        d.retire_hir_unit(key)
         d.hir_bg_queue.peak_off.remove(key)
         d.hir_fast_off.remove(key)
     } else if need_sync_reps {
@@ -281,7 +323,7 @@ fn Driver.try_run_hir_fast(
             } else { true }
             if osr_ok {
                 if d.policy.hir_bg && pc == 0u64 {
-                    let submitted: bool = d.hir_bg_queue.submit_peak_from_vm(mut vm, pid, lay, .None, 0u32, 0u64)
+                    let submitted: bool = d.hir_bg_queue.submit_peak_from_vm(mut vm, pid, lay, .None, 0u32, 0u64, false)
                     if submitted {
                         if d.threaded {
                             let _ = d.hir_bg_queue.dispatch_pending_threaded(d.helpers.clone())
@@ -298,7 +340,8 @@ fn Driver.try_run_hir_fast(
                         publish_code: true,
                         ..PeakCompileOptions {}
                     }
-                    let comp: Result<PeakCompiledUnit, bloodjs.JsError> = try compile_hir_peak(mut vm, pid, lay, PeakOptConfig {}, copts)
+                    let cfg = PeakOptConfig { enable_field_reps: vm.objects.len() <= 4096u64 }
+                    let comp: Result<PeakCompiledUnit, bloodjs.JsError> = try compile_hir_peak(mut vm, pid, lay, cfg, copts)
                     let elapsed: u64 = std.perf.now_ns() - t0
                     match comp {
                         .Ok(pu) => {
@@ -313,11 +356,7 @@ fn Driver.try_run_hir_fast(
                                 d.hir_bg_queue.stats.peak_poly_inlined += pu.opt.inline_stats.poly_sites_inlined.to_u64()
                                 d.hir_bg_queue.stats.peak_ctor_inlined += pu.opt.inline_stats.ctor_sites_inlined.to_u64()
                                 d.hir_bg_queue.stats.peak_method_inlined += pu.opt.inline_stats.method_sites_inlined.to_u64()
-                                if d.hir_fast_units.remove(key) is .Some(old) {
-                                    let oc: JitCode = old.code
-                                    oc.release()
-                                }
-                                d.hir_fast_units.insert(key, InstalledHirUnit {
+                                d.install_hir_unit(key, InstalledHirUnit {
                                     pid,
                                     generation: inst_ep.generation,
                                     epoch: inst_ep,
@@ -394,7 +433,7 @@ fn Driver.try_run_hir_fast(
                             if fu.code is .Some(jc) {
                                 d.hir_fast_compiles += 1u64
                                 d.hir_fast_compile_ns += fu.stats.total_ns
-                                d.hir_fast_units.insert(key, InstalledHirUnit {
+                                d.install_hir_unit(key, InstalledHirUnit {
                                     pid,
                                     generation: cur_ep.generation,
                                     epoch: cur_ep,
@@ -425,6 +464,7 @@ fn Driver.try_run_hir_fast(
     let .Some(u) = d.hir_fast_units.get_view(key) else { return .None }
     let code_addr = u.code.addr
     let u_is_peak = u.is_peak
+    let stats_idx = u.stats_idx
     let u_has_asks = u.has_asks
     let u_pea_max_bytes = u.pea_max_virtual_bytes
 
@@ -440,6 +480,10 @@ fn Driver.try_run_hir_fast(
     // Charge the same driver-owned mapping used by baseline and Hot.
     // A collecting reservation here could invalidate the unit and its inputs.
     if u_has_asks && !d.ensure_fiber(mut vm, 0u64) { return .None }
+    // Comparisons can consult cached string bytes even without a hot caller.
+    if vm.gc_runs != d.str_gc || vm.strings.cap() != d.str_cap || vm.str_muts != d.str_muts {
+        d.renew_strs(mut vm)
+    }
     d.sync_cards(mut vm)
     if !vm.has_room(u_pea_max_bytes) { return .None }
 
@@ -481,6 +525,7 @@ fn Driver.try_run_hir_fast(
     if u_is_peak { d.hir_bg_queue.stats.peak_enters += 1u64 }
     let exit_code: u64 = d.words[0]
     if exit_code == 0u64 {
+        d.record_hir_exit(key, u_is_peak, stats_idx, .None)
         return .Some(.Some(d.words[1]))
     }
 
@@ -498,26 +543,7 @@ fn Driver.try_run_hir_fast(
     let top_fi: u64 = vm.frames.len() - 1u64
     materialize_hir_deopt_live(mut vm, top_fi, base, rec)?
 
-    // If a Tier-1.5 Maglev unit hits an unsupported/alloc/callee stub, retire it to `hir_fast_off`
-    // so Tier-1 Baseline handles calls until Peak HIR + Stadler PEA promotes!
-    // If a standalone Peak unit hits `DEOPT_REASON_UNSUPPORTED` (e.g. a standalone constructor
-    // performing dynamic add-property transitions without a caller), retire it to `peak_off`
-    // so it never thrashes (callers still inline it!).
-    if !u_is_peak && (deopt_reason == DEOPT_REASON_UNSUPPORTED
-        || deopt_reason == DEOPT_REASON_ALLOC
-        || deopt_reason == DEOPT_REASON_CALLEE) {
-        if d.hir_fast_units.remove(key) is .Some(old) {
-            let oc: JitCode = old.code
-            oc.release()
-        }
-        d.hir_fast_off.insert(key)
-    } else if u_is_peak && deopt_reason == DEOPT_REASON_UNSUPPORTED {
-        if d.hir_fast_units.remove(key) is .Some(old) {
-            let oc: JitCode = old.code
-            oc.release()
-        }
-        d.hir_bg_queue.peak_off.insert(key)
-    }
+    d.record_hir_exit(key, u_is_peak, stats_idx, .Some(deopt_reason))
 
     // Seamlessly continue the deopted top frame in Tier-1 Baseline (bounded slice) if eligible.
     let new_top: u64 = vm.frames.len() - 1u64

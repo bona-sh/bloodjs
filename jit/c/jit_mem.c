@@ -1360,6 +1360,7 @@ static inline int64_t bjs_string_order(uint64_t st_ptr, uint64_t a, uint64_t b, 
     uint64_t bid = b & 0xFFFFFFFFULL;
     uint64_t n = st[BJS_ST_STR_TAB_N];
     const uint64_t *tab = (const uint64_t *)(uintptr_t)st[BJS_ST_STR_TAB];
+    if (!tab) return 3;
     if (aid >= n || tab[2 * aid] == 0) { st[BJS_ST_TAV] = a; return 2; }
     if (bid >= n || tab[2 * bid] == 0) { st[BJS_ST_TAV] = b; return 2; }
     uint64_t pa = tab[2 * aid];
@@ -1471,9 +1472,14 @@ static uint64_t bjs_jit_truth(uint64_t state, uint64_t v) {
     if (v >> 48 == BJS_TAG_STR >> 48) {
         const uint64_t *st = (const uint64_t *)(uintptr_t)state;
         const uint32_t *len = (const uint32_t *)(uintptr_t)st[BJS_ST_STR_U16];
+        if (!len || (uint32_t)v >= st[BJS_ST_STR_U16_N]) return BJS_VAL_TDZ;
         return len[(uint32_t)v] != 0;
     }
-    if ((v >> 32) == (BJS_TAG_OBJ >> 32)) return bjs_object_kind(state, (uint32_t)v) != BJS_OBJ_HOST_ALL;
+    if ((v >> 32) == (BJS_TAG_OBJ >> 32)) {
+        int kind = bjs_object_kind(state, (uint32_t)v);
+        if (kind < 0) return BJS_VAL_TDZ;
+        return kind != BJS_OBJ_HOST_ALL;
+    }
     return v != UINT64_C(0xffff800000000000); // the unique zero BigInt
 }
 
@@ -3932,16 +3938,32 @@ static uint64_t bjs_jit_instanceof(uint64_t st_ptr, uint64_t lhs, uint64_t rhs) 
     }
     if (props >= objs_n) return BJS_VAL_TDZ;
 
-    // An explicit parent can supply a hook through a logical prototype link.
-    // The side object's physical chain alone cannot prove its absence.
-    uintptr_t p0 = objs + (uintptr_t)((uint64_t)props * obj_sz);
-    if (*(const uint32_t *)(p0 + off_proto) != UINT32_MAX || *(const uint8_t *)(p0 + off_kind) != 0u)
-        return BJS_VAL_TDZ;
-    uint32_t sid0 = *(const uint32_t *)(p0 + off_shape);
-    if (sid0 >= shapes_n) return BJS_VAL_TDZ;
-    uintptr_t sh0 = shapes + (uintptr_t)((uint64_t)sid0 * sh_sz);
-    if (*(const uint8_t *)(sh0 + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0 ||
-        bjs_find_shape_slot(st, sh0, wk_has_inst) != UINT64_MAX - 1) return BJS_VAL_TDZ;
+    // A subclass has a logical closure parent as well as a link between
+    // their side objects. Check both, and rule out hooks on every holder.
+    // Keep arbitrary objects, host parents and long chains in the VM.
+    uint32_t parent_key = (uint32_t)st[BJS_ST_FN_META + 9];
+    for (unsigned depth = 0; ; ++depth) {
+        if (depth >= BJS_FREE_LINKS - 2u || props >= objs_n) return BJS_VAL_TDZ;
+        uintptr_t obj = objs + (uintptr_t)((uint64_t)props * obj_sz);
+        if (*(const uint8_t *)(obj + off_kind) != 0u) return BJS_VAL_TDZ;
+        uint32_t sid = *(const uint32_t *)(obj + off_shape);
+        if (sid >= shapes_n) return BJS_VAL_TDZ;
+        uintptr_t sh = shapes + (uintptr_t)((uint64_t)sid * sh_sz);
+        if (*(const uint8_t *)(sh + (intptr_t)st[BJS_ST_LAY_S_HAS_ACC]) != 0 ||
+            bjs_find_shape_slot(st, sh, wk_has_inst) != UINT64_MAX - 1) return BJS_VAL_TDZ;
+        uint32_t next = *(const uint32_t *)(obj + off_proto);
+        uint64_t slot = parent_key == UINT32_MAX ? UINT64_MAX - 1 : bjs_find_shape_slot(st, sh, parent_key);
+        if (next == UINT32_MAX && slot == UINT64_MAX - 1) break;
+        uint64_t count = *(const uint8_t *)(obj + (intptr_t)st[BJS_ST_LAY_O_BITS]) & BJS_OBJ_BITS_COUNT;
+        if (next >= objs_n || slot >= BJS_OBJ_INLINE || slot >= count) return BJS_VAL_TDZ;
+        uint64_t parent = ((const uint64_t *)obj)[slot];
+        if ((parent >> 32) != (BJS_TAG_FN >> 32) || (uint32_t)parent >= st[BJS_ST_CLOSURES_N]) return BJS_VAL_TDZ;
+        uintptr_t p = (uintptr_t)st[BJS_ST_CLOSURES] + (uintptr_t)((uint32_t)parent * st[BJS_ST_LAY_CLO_SIZE]);
+        if (*(const uint32_t *)(p + (intptr_t)st[BJS_ST_FN_META + 8]) != UINT32_MAX ||
+            *(const uint32_t *)(p + (intptr_t)st[BJS_ST_LAY_C_PROTO]) == (uint32_t)st[BJS_ST_BIND_PID] ||
+            *(const uint32_t *)(p + (intptr_t)st[BJS_ST_LAY_C_PROPS]) != next) return BJS_VAL_TDZ;
+        props = next;
+    }
     if (primitive) return BJS_VAL_FALSE;
     uint32_t tgt = (uint32_t)bjs_jit_ctor_proto(st_ptr, rhs);
     if (tgt >= objs_n) return BJS_VAL_TDZ;
