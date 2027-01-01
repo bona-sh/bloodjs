@@ -1,0 +1,985 @@
+namespace bloodjs_jit
+
+// Comprehensive verification suite for Peak HIR Loop Optimization (`Ir.improve()` + Graph-Coloring
+// `allocate()` with `allocate_fast()` fallback), ES6 `class` Constructor `OP_CHECK_NEW` across all
+// 3 HIR builders, and Off-Thread Snapshot Builder (`jit/hir_snap.blood`) Bytecode & Liveness Parity:
+//   1. Nested NavierStokes-style double-array stencil loop (`lin_solve`):
+//        - Compiled via BOTH `compile_hir_peak` AND off-thread `compile_hir_from_snapshot(is_peak = true)`
+//          AND threaded `HirBgQueue.dispatch_pending_threaded`!
+//        - Verifies bit-exact f64 result & every array element against interpreter.
+//        - Verifies `Ir.improve()` strictly reduces inner-loop instruction & header-load count
+//          (LICM hoists `a_props`/`a_elems`/`a_len`/`a_level` across `StoreElem`'s `a_kind` store).
+//        - Verifies graph-coloring `allocate()` is selected on Peak HIR and NEVER on fast Maglev.
+//        - Verifies x86-64 cross-compile (`force_x64: true` + snapshot `lay.x64 = true`) passes
+//          `check_x64_unit` + `emit_x64`.
+//   2. Peak HIR + `Ir.improve()` deopt soundness:
+//        - Loops that execute 100 clean iterations under optimized Peak HIR, then hit bounds,
+//          type, and shape deopts on iteration 101, reconstruct & resume in the interpreter with
+//          bit-exact results, `gc_check == 0`, and `memory_used == count_memory()`.
+//   3. ES6 `class` constructor (`OP_CHECK_NEW`) in ALL 3 HIR builders (`hir_fast`, `hir_build`, `hir_snap`):
+//        - `class Vec3 { constructor(x, y, z) { this.x = x; this.y = y; this.z = z; } }` builds with
+//          ZERO `DEOPT_REASON_UNSUPPORTED`, executes natively bit-exact via `Driver` (sync + bg),
+//          cross-compiles on x86-64, and still throws `TypeError` when called without `new`.
+//   4. Off-thread snapshot builder (`jit/hir_snap.blood`) full bytecode & liveness parity:
+//        - `OP_INSTANCEOF`, `OP_IN`, `OP_GET/SET_CELL`, `OP_GET/SET_SLOT`, `OP_SWITCH`,
+//          `OP_CHECK_NEW`, `OP_CALL_METHOD`, `OP_NEW_CALL`, `OP_STR_CONCAT`, and `OP_TRY_PUSH`
+//          liveness compile & execute bit-identically via `compile_hir_from_snapshot` on ARM64
+//          and cross-compile cleanly on x86-64.
+
+priv fn pl_val_exact_eq(a: u64, b: u64) -> bool {
+    if a == b { return true }
+    if bloodjs.is_number(a) && bloodjs.is_number(b) {
+        let fa: f64 = bloodjs.val_to_f64(a)
+        let fb: f64 = bloodjs.val_to_f64(b)
+        if fa.is_nan() && fb.is_nan() { return true }
+        return std.f64.to_bits(fa) == std.f64.to_bits(fb)
+    }
+    false
+}
+
+priv fn pl_val_eq_vm(vm1: bloodjs.Vm, a: u64, vm2: bloodjs.Vm, b: u64) -> bool {
+    if pl_val_exact_eq(a, b) { return true }
+    if bloodjs.is_str(a) && bloodjs.is_str(b) {
+        return vm1.strings[bloodjs.as_id(a).to_u64()] == vm2.strings[bloodjs.as_id(b).to_u64()]
+    }
+    false
+}
+
+priv fn pl_proto_has_op(proto: bloodjs.RuntimeProto, want_op: u8) -> bool {
+    for ins in proto.code {
+        if bloodjs.dec_op(ins) == want_op { return true }
+    }
+    false
+}
+
+priv fn pl_count_unsupported_deopts(f: HirFunc) -> u32 {
+    let n: u32 = 0u32
+    let (rpo, _) = f.compute_rpo()
+    for bi in rpo {
+        let tid: u32 = f.blks[bi.to_u64()].term
+        if tid != HIR_NONE {
+            let tn: HirNode = f.nodes[tid.to_u64()]
+            if tn.op == .Deopt && tn.aux == DEOPT_REASON_UNSUPPORTED.to_u32() {
+                n += 1u32
+            }
+        }
+    }
+    n
+}
+
+priv fn pl_verify_vm_clean(mut vm: bloodjs.Vm) {
+    assert vm.memory_used == vm.count_memory()
+    assert bloodjs.gc_check(mut vm) == 0u64
+}
+
+priv fn pl_run_installed(
+    mut vm: bloodjs.Vm,
+    code: JitCode,
+    deopt: DeoptTable,
+    has_asks: bool,
+    fn_val: u64,
+    this_val: u64,
+    args: [u64],
+) -> FastRunResult needs { JitMem } fails { bloodjs.JsError } {
+    let cid: u32 = bloodjs.as_id(fn_val)
+    let pid: u64 = vm.closures[cid.to_u64()].proto_id.to_u64()
+    let max_regs: u64 = std.num.max(vm.protos[pid].max_regs.to_u64(), args.len())
+    let regs: Vec<u64> = std.Vec.filled(std.num.max(max_regs, 1u64), bloodjs.VAL_UNDEFINED)
+    for i in 0u64..args.len() { regs[i] = args[i] }
+    let cp_len: u64 = vm.protos[pid].captured_params.len()
+    for i in 0u64..cp_len {
+        let preg: u64 = vm.protos[pid].captured_params[i].to_u64()
+        let cid_cell: u32 = vm.alloc_cell(regs[preg])?
+        regs[preg] = bloodjs.val_cell(cid_cell)
+    }
+
+    let state: Vec<u64> = std.Vec.filled(ST_WORDS, 0u64)
+    state[(ST_REGS / 8i64).to_u64()] = JitMem.addr_of(mut regs)
+    state[ST_THIS] = this_val
+    state[(ST_CUR_CID / 8i64).to_u64()] = fn_val
+    state[(ST_OBJS / 8i64).to_u64()] = objs_at(mut vm.objects, 0u64)
+    state[(ST_ARRAYS / 8i64).to_u64()] = arrs_at(mut vm.arrays, 0u64)
+    state[(ST_CLOSURES / 8i64).to_u64()] = clos_at(mut vm.closures, 0u64)
+    state[ST_CLOSURES_N] = vm.closures.len()
+    state[(ST_CELLS / 8i64).to_u64()] = if vm.cells.is_empty() {
+        0u64
+    } else {
+        JitMem.addr_of(mut vm.cells.items.slice_mut(0u64, 1u64))
+    }
+    state[ST_GLOBALS] = if vm.globals.is_empty() {
+        0u64
+    } else {
+        JitMem.addr_const_u64(vm.globals.values_view())
+    }
+    hir_sync_vm_state_ptrs(mut vm, mut state)
+    state[(ST_STEPS / 8i64).to_u64()] = 0u64
+    state[(ST_BUDGET / 8i64).to_u64()] = 0u64
+    state[(ST_FAIL / 8i64).to_u64()] = 0u64
+
+    if has_asks {
+        let more: u64 = JitMem.go(code.addr, mut state, PEA_ASK_AREA, 0u64)
+        while more != 0u64 {
+            let _ = handle_pea_ask(mut vm, mut state)
+            more = JitMem.more(mut state, PEA_ASK_AREA)
+        }
+        JitMem.ask_free(JitMem.addr_of(mut state) + PEA_ASK_AREA * 8u64)
+    } else {
+        JitMem.run_words(code.addr, mut state)
+    }
+    if state[ST_CARDS_DIRTY] != 0u64 {
+        state[ST_CARDS_DIRTY] = 0u64
+        vm.jit_note_cards_dirty()
+    }
+    let _ = std.u64.black_box(regs[0])
+    let exit_code: u64 = state[0]
+    if exit_code == 0u64 {
+        return FastRunResult {
+            exited: false,
+            ret_val: state[1],
+            deopt_id: DEOPT_NONE,
+            reconstructed: .None,
+        }
+    }
+    let did: u32 = (exit_code - 1u64).to_u32()
+    let out_slice: Vec<u64> = state.slice(ST_OUT, ST_OUT_END)
+    let rec: ReconstructedDeopt = deopt.reconstruct(did, out_slice.view_of())?
+    materialize_deopt_virtual_objs(mut vm, deopt, did, out_slice.view_of(), mut rec)?
+    FastRunResult {
+        exited: true,
+        ret_val: bloodjs.VAL_UNDEFINED,
+        deopt_id: did,
+        reconstructed: .Some(move rec),
+    }
+}
+
+priv fn pl_make_grid_arrays(mut vm: bloodjs.Vm, make_fn: u64, w: i32, h: i32) -> (u64, u64) fails { bloodjs.JsError } {
+    let pair: u64 = vm.call_val(make_fn, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(w), bloodjs.val_int(h)])?
+    let elems: Vec<u64> = vm.arrays[bloodjs.as_id(pair).to_u64()].elems.clone()
+    (elems[0], elems[1])
+}
+
+// ===========================================================================
+// Test 1: NavierStokes `lin_solve` Nested Double-Array Stencil Loop
+//   - Peak HIR `compile_hir_peak` + `compile_hir_from_snapshot(is_peak = true)`
+//     + `HirBgQueue.dispatch_pending_threaded`
+//   - Verifies `Ir.improve()` hoists inner-loop header loads (`a_props`/`a_elems`/`a_len`)
+//     and reduces inner-loop instructions, uses graph-coloring `allocate()`,
+//     preserves fast Maglev (`!is_peak`) without `improve()`, matches interpreter bit-for-bit,
+//     and passes x86-64 `check_x64_unit` + `emit_x64`!
+// ===========================================================================
+
+test "p4 peak loop 1: NavierStokes lin_solve stencil LICM, graph regalloc, bit-exact parity, and x64 cross-compile" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 0u32
+
+        let bundle: u64 = vm.eval("pl_navier.js", """
+            function makeGrids(width, height) {
+                const rowSize = width + 2;
+                const size = rowSize * (height + 2);
+                const x = new Array(size);
+                const x0 = new Array(size);
+                for (let idx = 0; idx < size; idx++) {
+                    x[idx] = ((idx * 17 + 3) % 97) * 0.015625;
+                    x0[idx] = ((idx * 31 + 7) % 89) * 0.03125;
+                }
+                return [x, x0];
+            }
+
+            // Classic NavierStokes 5-point Gauss-Seidel stencil relaxation (`lin_solve`).
+            function linSolveStencil(width, height, x, x0, a, c) {
+                const invC = 1.0 / c;
+                const rowSize = width + 2;
+                for (let k = 0; k < 4; k++) {
+                    for (let j = 1; j <= height; j++) {
+                        const rowBase = j * rowSize;
+                        for (let i = 1; i <= width; i++) {
+                            const idx = rowBase + i;
+                            x[idx] = (x0[idx] + a * (x[idx - 1] + x[idx + 1] + x[idx - rowSize] + x[idx + rowSize])) * invC;
+                        }
+                    }
+                }
+                let checksum = 0.0;
+                const n = x.length;
+                for (let p = 0; p < n; p++) {
+                    checksum = checksum + x[p];
+                }
+                return checksum;
+            }
+
+            [makeGrids, linSolveStencil];
+        """)?
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_make: u64 = items[0]
+        let fn_lin: u64 = items[1]
+        let pid_lin: u64 = vm.closures[bloodjs.as_id(fn_lin).to_u64()].proto_id.to_u64()
+        assert vm.ensure_proto_feedback(pid_lin)
+
+        // Warm up interpreter so feedback records double arithmetic & dense arrays.
+        for _ in 0u64..4u64 {
+            let (wx, wx0) = pl_make_grid_arrays(mut vm, fn_make, 6i32, 6i32)?
+            let _ = vm.call_val(fn_lin, bloodjs.VAL_UNDEFINED, [
+                bloodjs.val_int(6i32),
+                bloodjs.val_int(6i32),
+                wx,
+                wx0,
+                bloodjs.val_f64(0.25),
+                bloodjs.val_f64(2.0),
+            ])?
+        }
+
+        // Interpreter golden reference on a 12x12 grid.
+        let (ref_x, ref_x0) = pl_make_grid_arrays(mut vm, fn_make, 12i32, 12i32)?
+        let want_sum: u64 = vm.call_val(fn_lin, bloodjs.VAL_UNDEFINED, [
+            bloodjs.val_int(12i32),
+            bloodjs.val_int(12i32),
+            ref_x,
+            ref_x0,
+            bloodjs.val_f64(0.25),
+            bloodjs.val_f64(2.0),
+        ])?
+        let want_elems: Vec<u64> = vm.arrays[bloodjs.as_id(ref_x).to_u64()].elems.clone()
+
+        // 1A. Sync Peak HIR (`compile_hir_peak`): verify Ir.improve() + graph regalloc + LICM!
+        let peak_u: PeakCompiledUnit = compile_hir_peak(
+            mut vm,
+            pid_lin,
+            lay,
+            PeakOptConfig {},
+            PeakCompileOptions { budgeted: false, ..PeakCompileOptions {} },
+        )?
+        defer peak_u.release()
+        assert peak_u.backend.ran_improve
+        assert peak_u.backend.used_graph_alloc
+        // Verify inner-loop LICM strictly eliminated header loads (`a_props`/`a_elems`/`a_len`/`a_level`)
+        // AND strictly reduced inner-loop total loads and instruction count!
+        assert peak_u.backend.pre_improve_loop_hdr_loads > 0u32
+        assert peak_u.backend.post_improve_loop_hdr_loads < peak_u.backend.pre_improve_loop_hdr_loads
+        assert peak_u.backend.post_improve_loop_loads < peak_u.backend.pre_improve_loop_loads
+        assert peak_u.backend.post_improve_loop_ins < peak_u.backend.pre_improve_loop_ins
+
+        let (pk_x, pk_x0) = pl_make_grid_arrays(mut vm, fn_make, 12i32, 12i32)?
+        let pk_res: FastRunResult = run_hir_peak_unit(mut vm, peak_u, fn_lin, bloodjs.VAL_UNDEFINED, [
+            bloodjs.val_int(12i32),
+            bloodjs.val_int(12i32),
+            pk_x,
+            pk_x0,
+            bloodjs.val_f64(0.25),
+            bloodjs.val_f64(2.0),
+        ])?
+        assert !pk_res.exited
+        assert pl_val_exact_eq(pk_res.ret_val, want_sum)
+        let pk_elems: view Vec<u64> = vm.arrays[bloodjs.as_id(pk_x).to_u64()].elems
+        assert pk_elems.len() == want_elems.len()
+        for idx in 0u64..want_elems.len() {
+            assert pl_val_exact_eq(pk_elems[idx], want_elems[idx])
+        }
+
+        // 1B. Off-thread Peak Snapshot (`compile_hir_from_snapshot` with `is_peak = true`)
+        let helpers: Vec<u64> = math_addrs()
+        let pk_inp: HirCompileInput = pack_hir_peak_input(mut vm, pid_lin, lay)
+        assert pk_inp.peak.is_peak
+        let pk_words: Vec<u64> = encode_hir_input_words(pk_inp)
+        let pk_dec: HirCompileInput = decode_hir_input_words(pk_words.view_of())?
+        let pk_out: HirCompileOutput = compile_hir_from_snapshot(pk_dec, helpers)?
+        assert pk_out.is_peak
+        assert pk_out.backend.ran_improve
+        assert pk_out.backend.used_graph_alloc
+        assert pk_out.backend.post_improve_loop_hdr_loads < pk_out.backend.pre_improve_loop_hdr_loads
+        assert pk_out.backend.post_improve_loop_ins < pk_out.backend.pre_improve_loop_ins
+
+        let pk_has_asks: bool = pk_out.has_asks
+        let assert .Some((snap_code, snap_deopt)) = install_hir_output(pk_out, capture_compile_epoch(vm, pid_lin))?
+        defer snap_code.release()
+        let (sn_x, sn_x0) = pl_make_grid_arrays(mut vm, fn_make, 12i32, 12i32)?
+        let sn_res: FastRunResult = pl_run_installed(mut vm, snap_code, snap_deopt, pk_has_asks, fn_lin, bloodjs.VAL_UNDEFINED, [
+            bloodjs.val_int(12i32),
+            bloodjs.val_int(12i32),
+            sn_x,
+            sn_x0,
+            bloodjs.val_f64(0.25),
+            bloodjs.val_f64(2.0),
+        ])?
+        assert !sn_res.exited
+        assert pl_val_exact_eq(sn_res.ret_val, want_sum)
+        let sn_elems: view Vec<u64> = vm.arrays[bloodjs.as_id(sn_x).to_u64()].elems
+        for idx in 0u64..want_elems.len() {
+            assert pl_val_exact_eq(sn_elems[idx], want_elems[idx])
+        }
+
+        // 1C. Fast Maglev Snapshot (`is_peak = false`): MUST NOT run `Ir.improve()` or graph `allocate()`!
+        let fast_inp: HirCompileInput = pack_hir_compile_input(vm, pid_lin, lay, .None)
+        assert !fast_inp.peak.is_peak
+        let fast_out: HirCompileOutput = compile_hir_from_snapshot(fast_inp, helpers)?
+        assert !fast_out.is_peak
+        assert !fast_out.backend.ran_improve
+        assert !fast_out.backend.used_graph_alloc
+
+        // 1D. Threaded Peak Background Queue (`dispatch_pending_threaded` + `wait_threaded` + `poll_install`)
+        let bg_q: HirBgQueue = HirBgQueue.new(4u64)
+        defer bg_q.release_all()
+        let cur_ep: CompileEpoch = capture_compile_epoch(vm, pid_lin)
+        let pk_inp_thr: HirCompileInput = pack_hir_peak_input(mut vm, pid_lin, lay)
+        assert bg_q.submit(pk_inp_thr, cur_ep)
+        assert bg_q.dispatch_pending_threaded(helpers) == 1u64
+        let _ = bg_q.wait_threaded()
+        let installed: Vec<InstalledHirUnit> = bg_q.poll_install(cur_ep)?
+        assert installed.len() == 1u64
+        assert installed[0].is_peak
+        let thr_code: JitCode = installed[0].code
+        defer thr_code.release()
+        let (th_x, th_x0) = pl_make_grid_arrays(mut vm, fn_make, 12i32, 12i32)?
+        let th_res: FastRunResult = pl_run_installed(mut vm, thr_code, installed[0].deopt, installed[0].has_asks, fn_lin, bloodjs.VAL_UNDEFINED, [
+            bloodjs.val_int(12i32),
+            bloodjs.val_int(12i32),
+            th_x,
+            th_x0,
+            bloodjs.val_f64(0.25),
+            bloodjs.val_f64(2.0),
+        ])?
+        assert !th_res.exited
+        assert pl_val_exact_eq(th_res.ret_val, want_sum)
+
+        // 1E. Budgeted Peak HIR (`budgeted: true`, with `ST_STEPS` LoopCheck in inner loop):
+        //     `Ir.improve()` MUST still hoist inner-loop header loads across `MEM_STATE` stores!
+        let peak_bud: PeakCompiledUnit = compile_hir_peak(
+            mut vm,
+            pid_lin,
+            lay,
+            PeakOptConfig {},
+            PeakCompileOptions { budgeted: true, ..PeakCompileOptions {} },
+        )?
+        defer peak_bud.release()
+        assert peak_bud.backend.ran_improve
+        assert peak_bud.backend.used_graph_alloc
+        assert peak_bud.backend.post_improve_loop_hdr_loads < peak_bud.backend.pre_improve_loop_hdr_loads
+        let (bd_x, bd_x0) = pl_make_grid_arrays(mut vm, fn_make, 12i32, 12i32)?
+        let bd_res: FastRunResult = run_hir_peak_unit(mut vm, peak_bud, fn_lin, bloodjs.VAL_UNDEFINED, [
+            bloodjs.val_int(12i32),
+            bloodjs.val_int(12i32),
+            bd_x,
+            bd_x0,
+            bloodjs.val_f64(0.25),
+            bloodjs.val_f64(2.0),
+        ])?
+        assert !bd_res.exited
+        assert pl_val_exact_eq(bd_res.ret_val, want_sum)
+
+        // 1F. x86-64 Cross-Compile (`check_x64_unit` before & after `improve` + `emit_x64`)!
+        let x64_u: PeakCompiledUnit = compile_hir_peak(
+            mut vm,
+            pid_lin,
+            lay,
+            PeakOptConfig {},
+            PeakCompileOptions { force_x64: true, publish_code: false, budgeted: false, ..PeakCompileOptions {} },
+        )?
+        assert x64_u.x64
+        assert x64_u.backend.ran_improve
+        assert x64_u.backend.used_graph_alloc
+        assert x64_u.backend.post_improve_loop_hdr_loads < x64_u.backend.pre_improve_loop_hdr_loads
+        assert !x64_u.bytes.is_empty()
+
+        let x64_lay: Lay = lay
+        x64_lay.x64 = true
+        x64_lay.jscvt = false
+        let x64_inp: HirCompileInput = pack_hir_peak_input(mut vm, pid_lin, x64_lay)
+        let x64_out: HirCompileOutput = compile_hir_from_snapshot(x64_inp, helpers)?
+        assert x64_out.x64
+        assert x64_out.is_peak
+        assert x64_out.backend.ran_improve
+        assert x64_out.backend.used_graph_alloc
+        assert !x64_out.code_bytes.is_empty()
+
+        pl_verify_vm_clean(mut vm)
+    }
+}
+
+// ===========================================================================
+// Test 2: Peak HIR + `Ir.improve()` Deopt Soundness (100 Clean Iters -> Deopt at 101)
+//   - Bounds deopt, Type deopt, and Shape deopt all resume cleanly in interpreter
+//     with exact values, `gc_check == 0`, and `memory_used == count_memory()`!
+// ===========================================================================
+
+test "p4 peak loop 2: Ir.improve() loop deopts on iteration 101 (bounds, type, shape) resume with exact values" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 0u32
+
+        let bundle: u64 = vm.eval("pl_deopt_101.js", """
+            function boundsLoop(a, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const v = a[i];
+                    if (v === undefined) {
+                        return s + i * 1000;
+                    }
+                    s = s + v;
+                }
+                return s;
+            }
+
+            function typeLoop(a) {
+                let s = 0;
+                for (let i = 0; i < a.length; i++) {
+                    const v = a[i];
+                    if (typeof v === "string") {
+                        return s + v.length * 10000 + i;
+                    }
+                    s = s + v;
+                }
+                return s;
+            }
+
+            function shapeLoop(objs) {
+                let s = 0;
+                for (let i = 0; i < objs.length; i++) {
+                    const o = objs[i];
+                    s = s + o.x + o.y;
+                }
+                return s;
+            }
+
+            // Warmup inputs (clean 100-element homogeneous arrays)
+            const warmNums = [];
+            const warmObjs = [];
+            for (let i = 0; i < 100; i++) {
+                warmNums.push(i + 1);
+                warmObjs.push({ x: i + 1, y: i * 2 });
+            }
+
+            // Iteration-101 deopt trigger inputs
+            const deoptTypeArr = warmNums.slice();
+            deoptTypeArr.push("hello");
+
+            const deoptShapeArr = warmObjs.slice();
+            // Different shape (extra leading property `z` shifts `x` and `y` slots!)
+            deoptShapeArr.push({ z: 999, x: 500, y: 700 });
+
+            [boundsLoop, typeLoop, shapeLoop, warmNums, warmObjs, deoptTypeArr, deoptShapeArr];
+        """)?
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_bounds: u64 = items[0]
+        let fn_type: u64 = items[1]
+        let fn_shape: u64 = items[2]
+        let warm_nums: u64 = items[3]
+        let warm_objs: u64 = items[4]
+        let deopt_type_arr: u64 = items[5]
+        let deopt_shape_arr: u64 = items[6]
+
+        let pid_b: u64 = vm.closures[bloodjs.as_id(fn_bounds).to_u64()].proto_id.to_u64()
+        let pid_t: u64 = vm.closures[bloodjs.as_id(fn_type).to_u64()].proto_id.to_u64()
+        let pid_s: u64 = vm.closures[bloodjs.as_id(fn_shape).to_u64()].proto_id.to_u64()
+        assert vm.ensure_proto_feedback(pid_b)
+        assert vm.ensure_proto_feedback(pid_t)
+        assert vm.ensure_proto_feedback(pid_s)
+
+        // Warmup ONLY on clean 100-element homogeneous data so guards stay monomorphic!
+        for _ in 0u64..4u64 {
+            let _ = vm.call_val(fn_bounds, bloodjs.VAL_UNDEFINED, [warm_nums, bloodjs.val_int(100i32)])?
+            let _ = vm.call_val(fn_type, bloodjs.VAL_UNDEFINED, [warm_nums])?
+            let _ = vm.call_val(fn_shape, bloodjs.VAL_UNDEFINED, [warm_objs])?
+        }
+
+        // Compile all 3 via Peak HIR (`Ir.improve()` + graph-coloring `allocate()`)
+        let u_b: PeakCompiledUnit = compile_hir_peak(mut vm, pid_b, lay, PeakOptConfig {}, PeakCompileOptions { budgeted: false, ..PeakCompileOptions {} })?
+        defer u_b.release()
+        let u_t: PeakCompiledUnit = compile_hir_peak(mut vm, pid_t, lay, PeakOptConfig {}, PeakCompileOptions { budgeted: false, ..PeakCompileOptions {} })?
+        defer u_t.release()
+        let u_s: PeakCompiledUnit = compile_hir_peak(mut vm, pid_s, lay, PeakOptConfig {}, PeakCompileOptions { budgeted: false, ..PeakCompileOptions {} })?
+        defer u_s.release()
+        assert u_b.backend.ran_improve && u_b.backend.used_graph_alloc
+        assert u_t.backend.ran_improve && u_t.backend.used_graph_alloc
+        assert u_s.backend.ran_improve && u_s.backend.used_graph_alloc
+
+        // 2A. Bounds deopt at iteration 101 (`n = 101` on 100-elem `warm_nums`)
+        let b_clean_args: [u64; 2] = [warm_nums, bloodjs.val_int(100i32)]
+        let b_clean_want: u64 = vm.call_val(fn_bounds, bloodjs.VAL_UNDEFINED, b_clean_args)?
+        let b_clean_got: FastRunResult = run_hir_peak_unit(mut vm, u_b, fn_bounds, bloodjs.VAL_UNDEFINED, b_clean_args)?
+        assert !b_clean_got.exited && pl_val_exact_eq(b_clean_got.ret_val, b_clean_want)
+
+        let b_deopt_args: [u64; 2] = [warm_nums, bloodjs.val_int(101i32)]
+        let b_deopt_want: u64 = vm.call_val(fn_bounds, bloodjs.VAL_UNDEFINED, b_deopt_args)?
+        let b_deopt_got: FastRunResult = run_hir_peak_unit(mut vm, u_b, fn_bounds, bloodjs.VAL_UNDEFINED, b_deopt_args)?
+        assert b_deopt_got.exited
+        let assert .Some(b_rec) = b_deopt_got.reconstructed
+        let b_resumed: u64 = resume_deopt_frames(mut vm, fn_bounds, bloodjs.VAL_UNDEFINED, b_deopt_args, b_rec)?
+        assert pl_val_exact_eq(b_resumed, b_deopt_want)
+        pl_verify_vm_clean(mut vm)
+
+        // 2B. Type deopt at iteration 101 (`deopt_type_arr[100] === "hello"`)
+        let t_clean_args: [u64; 1] = [warm_nums]
+        let t_clean_want: u64 = vm.call_val(fn_type, bloodjs.VAL_UNDEFINED, t_clean_args)?
+        let t_clean_got: FastRunResult = run_hir_peak_unit(mut vm, u_t, fn_type, bloodjs.VAL_UNDEFINED, t_clean_args)?
+        assert !t_clean_got.exited && pl_val_exact_eq(t_clean_got.ret_val, t_clean_want)
+
+        let t_deopt_args: [u64; 1] = [deopt_type_arr]
+        let t_deopt_want: u64 = vm.call_val(fn_type, bloodjs.VAL_UNDEFINED, t_deopt_args)?
+        let t_deopt_got: FastRunResult = run_hir_peak_unit(mut vm, u_t, fn_type, bloodjs.VAL_UNDEFINED, t_deopt_args)?
+        assert t_deopt_got.exited
+        let assert .Some(t_rec) = t_deopt_got.reconstructed
+        let t_resumed: u64 = resume_deopt_frames(mut vm, fn_type, bloodjs.VAL_UNDEFINED, t_deopt_args, t_rec)?
+        assert pl_val_exact_eq(t_resumed, t_deopt_want)
+        pl_verify_vm_clean(mut vm)
+
+        // 2C. Shape deopt at iteration 101 (`deopt_shape_arr[100]` has `{ z, x, y }` shape)
+        let s_clean_args: [u64; 1] = [warm_objs]
+        let s_clean_want: u64 = vm.call_val(fn_shape, bloodjs.VAL_UNDEFINED, s_clean_args)?
+        let s_clean_got: FastRunResult = run_hir_peak_unit(mut vm, u_s, fn_shape, bloodjs.VAL_UNDEFINED, s_clean_args)?
+        assert !s_clean_got.exited && pl_val_exact_eq(s_clean_got.ret_val, s_clean_want)
+
+        let s_deopt_args: [u64; 1] = [deopt_shape_arr]
+        let s_deopt_want: u64 = vm.call_val(fn_shape, bloodjs.VAL_UNDEFINED, s_deopt_args)?
+        let s_deopt_got: FastRunResult = run_hir_peak_unit(mut vm, u_s, fn_shape, bloodjs.VAL_UNDEFINED, s_deopt_args)?
+        assert s_deopt_got.exited
+        let assert .Some(s_rec) = s_deopt_got.reconstructed
+        let s_resumed: u64 = resume_deopt_frames(mut vm, fn_shape, bloodjs.VAL_UNDEFINED, s_deopt_args, s_rec)?
+        assert pl_val_exact_eq(s_resumed, s_deopt_want)
+        pl_verify_vm_clean(mut vm)
+
+        // Also cross-compile all 3 on x86-64 cleanly!
+        for pid in [pid_b, pid_t, pid_s] {
+            let ux: PeakCompiledUnit = compile_hir_peak(
+                mut vm,
+                pid,
+                lay,
+                PeakOptConfig {},
+                PeakCompileOptions { force_x64: true, publish_code: false, budgeted: false, ..PeakCompileOptions {} },
+            )?
+            assert ux.x64 && ux.backend.ran_improve && !ux.bytes.is_empty()
+        }
+        pl_verify_vm_clean(mut vm)
+    }
+}
+
+// ===========================================================================
+// Test 3: ES6 `class` Constructor (`OP_CHECK_NEW`) in ALL 3 HIR Builders
+//   - `hir_fast.blood` (`build_hir_extended` + `bc_step_live_back`)
+//   - `hir_build.blood` (`build_hir`)
+//   - `hir_snap.blood` (`build_hir_from_snapshot` fast & peak)
+// ===========================================================================
+
+test "p4 peak loop 3: ES6 class Vec3 constructor OP_CHECK_NEW in hir_fast, hir_build, and hir_snap with 0 unsupported deopts" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let src: str = """
+            class Vec3 {
+                constructor(x, y, z) {
+                    this.x = x;
+                    this.y = y;
+                    this.z = z;
+                }
+                dot(o) {
+                    return this.x * o.x + this.y * o.y + this.z * o.z;
+                }
+            }
+            function benchVec3(n) {
+                let sum = 0;
+                const ref = new Vec3(1, 2, 3);
+                for (let i = 0; i < n; i++) {
+                    const v = new Vec3(i, i + 1, i + 2);
+                    sum = sum + v.dot(ref);
+                }
+                return sum;
+            }
+            function callWithoutNew() {
+                try {
+                    Vec3(1, 2, 3);
+                    return 0;
+                } catch (e) {
+                    return 1;
+                }
+            }
+            [Vec3, benchVec3, callWithoutNew];
+        """
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 0u32
+        let bundle: u64 = vm.eval("pl_class_vec3.js", src)?
+        let items: Vec<u64> = vm.arrays[bloodjs.as_id(bundle).to_u64()].elems.clone()
+        let fn_vec3: u64 = items[0]
+        let fn_bench: u64 = items[1]
+        let fn_no_new: u64 = items[2]
+
+        // Warm up so constructor feedback is populated.
+        let want_bench: u64 = vm.call_val(fn_bench, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(50i32)])?
+        let want_throw: u64 = vm.call_val(fn_no_new, bloodjs.VAL_UNDEFINED, [])?
+        assert want_throw == bloodjs.val_int(1i32)
+
+        let pid_ctor: u64 = vm.closures[bloodjs.as_id(fn_vec3).to_u64()].proto_id.to_u64()
+        // Prove the class constructor bytecode genuinely contains `OP_CHECK_NEW`!
+        assert pl_proto_has_op(vm.protos[pid_ctor], bloodjs.OP_CHECK_NEW)
+
+        // 3A. Build `Vec3` constructor in ALL 3 HIR builders and verify ZERO `DEOPT_REASON_UNSUPPORTED`!
+        let fb_ctor: HirFeedbackView = hir_feedback_from_vm_full(vm, pid_ctor)
+        let vctx: HirVmBuildCtx = HirVmBuildCtx.from_vm(vm)
+
+        // Builder 1: `jit/hir_fast.blood` (`build_hir_extended`)
+        let h_fast: HirFunc = build_hir_extended(vm.protos[pid_ctor], pid_ctor.to_u32(), fb_ctor, vctx)?
+        h_fast.verify()?
+        assert pl_count_unsupported_deopts(h_fast) == 0u32
+
+        // Builder 2: `jit/hir_build.blood` (`build_hir`)
+        let h_build: HirFunc = build_hir(vm.protos[pid_ctor], pid_ctor.to_u32(), fb_ctor, HirBuildOptions {})?
+        h_build.verify()?
+        assert pl_count_unsupported_deopts(h_build) == 0u32
+
+        // Builder 3: `jit/hir_snap.blood` (`build_hir_from_snapshot` — BOTH fast and peak!)
+        let snap_fast: HirCompileInput = pack_hir_compile_input(vm, pid_ctor, lay, .None)
+        let h_snap_fast: HirFunc = build_hir_from_snapshot(snap_fast)?
+        h_snap_fast.verify()?
+        assert pl_count_unsupported_deopts(h_snap_fast) == 0u32
+
+        let snap_peak: HirCompileInput = pack_hir_peak_input(mut vm, pid_ctor, lay)
+        let h_snap_peak: HirFunc = build_hir_from_snapshot(snap_peak)?
+        h_snap_peak.verify()?
+        assert pl_count_unsupported_deopts(h_snap_peak) == 0u32
+
+        // 3B. Cross-compile `Vec3` constructor on x86-64 via Peak HIR!
+        let x64_ctor: PeakCompiledUnit = compile_hir_peak(
+            mut vm,
+            pid_ctor,
+            lay,
+            PeakOptConfig {},
+            PeakCompileOptions { force_x64: true, publish_code: false, budgeted: false, ..PeakCompileOptions {} },
+        )?
+        assert x64_ctor.x64 && !x64_ctor.bytes.is_empty()
+
+        // 3C. End-to-end Driver execution (sync + off-thread `hir_bg: true`):
+        //     `new Vec3(...)` runs natively AND `Vec3(...)` without `new` still throws TypeError!
+        let run_src: str = """
+            class Vec3 {
+                constructor(x, y, z) {
+                    this.x = x;
+                    this.y = y;
+                    this.z = z;
+                }
+                dot(o) {
+                    return this.x * o.x + this.y * o.y + this.z * o.z;
+                }
+            }
+            function benchVec3(n) {
+                let sum = 0;
+                const ref = new Vec3(1, 2, 3);
+                for (let i = 0; i < n; i++) {
+                    const v = new Vec3(i, i + 1, i + 2);
+                    sum = sum + v.dot(ref);
+                }
+                return sum;
+            }
+            let total = 0;
+            for (let r = 0; r < 30; r++) total = benchVec3(50);
+            let threw = 0;
+            try { Vec3(1, 2, 3); } catch (e) { threw = 1; }
+            total * 10 + threw;
+        """
+        let expected_run: f64 = bloodjs.val_to_f64(want_bench) * 10.0 + 1.0
+        for use_bg in [false, true] {
+            let vm_d: bloodjs.Vm = bloodjs.Vm.new()
+            let pol: UnitPolicy = UnitPolicy {
+                baseline_first: true,
+                hir_fast: true,
+                hir_bg: use_bg,
+                baseline_entries: 2u32,
+                baseline_backedges: 4u32,
+                hir_fast_entries: 4u32,
+                hir_fast_backedges: 8u32,
+                optimize_entries: 8u32,
+                optimize_backedges: 16u32,
+            }
+            let d: Driver = Driver.new(false, pol)
+            d.threaded = false
+            defer d.release(mut vm_d)
+            let got: u64 = d.eval(mut vm_d, "pl_class_driver.js", run_src)?
+            assert bloodjs.val_to_f64(got) == expected_run
+            pl_verify_vm_clean(mut vm_d)
+        }
+
+        pl_verify_vm_clean(mut vm)
+    }
+}
+
+// ===========================================================================
+// Test 4: Off-Thread Snapshot Builder (`jit/hir_snap.blood`) Bytecode & Liveness Parity
+//   - Covers `OP_INSTANCEOF`, `OP_IN`, `OP_GET/SET_CELL`, `OP_GET/SET_SLOT`,
+//     `OP_SWITCH`, `OP_CHECK_NEW`, `OP_CALL_METHOD`, `OP_NEW_CALL`, `OP_STR_CONCAT`,
+//     and `OP_TRY_PUSH` liveness on ARM64 + x86-64 cross-compile!
+// ===========================================================================
+
+priv fn pl_check_snap_parity_fn(
+    mut vm: bloodjs.Vm,
+    lay: Lay,
+    fn_val: u64,
+    arg_sets: Vec<Vec<u64>>,
+    required_ops: [u8],
+    allow_unsupported_deopt: bool = false,
+) needs { JitMem } fails { bloodjs.JsError } {
+    let pid: u64 = vm.closures[bloodjs.as_id(fn_val).to_u64()].proto_id.to_u64()
+    assert vm.ensure_proto_feedback(pid)
+    for req in required_ops {
+        assert pl_proto_has_op(vm.protos[pid], req)
+    }
+    // Warm up interpreter and collect exact expected outputs.
+    let expected: Vec<u64> = []
+    for args in arg_sets {
+        let want: u64 = vm.call_val(fn_val, bloodjs.VAL_UNDEFINED, args.view_of())?
+        expected.push(want)
+    }
+
+    let helpers: Vec<u64> = math_addrs()
+    let x64_lay: Lay = lay
+    x64_lay.x64 = true
+    x64_lay.jscvt = false
+
+    // Verify BOTH fast Maglev snapshot AND Peak snapshot round-trip + ARM64 execution + x86-64 cross-compile!
+    for is_pk in [false, true] {
+        let inp: HirCompileInput = if is_pk {
+            pack_hir_peak_input(mut vm, pid, lay)
+        } else {
+            pack_hir_compile_input(vm, pid, lay, .None)
+        }
+        let wire: Vec<u64> = encode_hir_input_words(inp)
+        let dec: HirCompileInput = decode_hir_input_words(wire.view_of())?
+        let hf: HirFunc = build_hir_from_snapshot(dec)?
+        hf.verify()?
+        if !allow_unsupported_deopt {
+            assert pl_count_unsupported_deopts(hf) == 0u32
+        }
+
+        // Host compile via `compile_hir_from_snapshot`
+        let out: HirCompileOutput = compile_hir_from_snapshot(dec, helpers)?
+        assert out.is_peak == is_pk
+        let out_asks: bool = out.has_asks
+        let assert .Some((code, dtab)) = install_hir_output(out, capture_compile_epoch(vm, pid))?
+        defer code.release()
+
+        for k in 0u64..arg_sets.len() {
+            let res: FastRunResult = pl_run_installed(mut vm, code, dtab, out_asks, fn_val, bloodjs.VAL_UNDEFINED, arg_sets[k].view_of())?
+            let got_v: u64 = if !res.exited {
+                res.ret_val
+            } else {
+                let assert .Some(rec) = res.reconstructed
+                resume_deopt_frames(mut vm, fn_val, bloodjs.VAL_UNDEFINED, arg_sets[k].view_of(), rec)?
+            }
+            assert pl_val_eq_vm(vm, got_v, vm, expected[k])
+        }
+
+        // x86-64 cross-compile via `compile_hir_from_snapshot`
+        let x64_inp: HirCompileInput = if is_pk {
+            pack_hir_peak_input(mut vm, pid, x64_lay)
+        } else {
+            pack_hir_compile_input(vm, pid, x64_lay, .None)
+        }
+        let x64_out: HirCompileOutput = compile_hir_from_snapshot(x64_inp, helpers)?
+        assert x64_out.x64
+        assert !x64_out.code_bytes.is_empty()
+    }
+}
+
+test "p4 peak loop 4: hir_snap off-thread builder full opcode & OP_TRY_PUSH liveness parity on ARM64 and x64" {
+    provide { JitMem } {
+        let assert .Some(lay) = measure()
+        let vm: bloodjs.Vm = bloodjs.Vm.new()
+        vm.jit_threshold = 0u32
+
+        // 4A. `OP_INSTANCEOF`, `OP_IN`, `OP_SWITCH`, `OP_CALL_METHOD`, `OP_NEW_CALL`, `OP_CHECK_NEW`, `OP_STR_CONCAT`
+        let src1: str = """
+            class Box {
+                constructor(x, y) {
+                    this.x = x;
+                    this.y = y;
+                }
+                scale(k) {
+                    return this.x * k + this.y;
+                }
+            }
+
+            function snapOpsKernel(a, b, sw) {
+                const bx = new Box(a, b);
+                let res = bx.scale(3);
+                if (bx instanceof Box) res += 100;
+                if ("x" in bx) res += 10;
+                if ("nope" in bx) res += 1000;
+                switch (sw) {
+                    case 0: res += 1; break;
+                    case 1: res += 2; break;
+                    case 2: res += 4; break;
+                    case 3: res += 8; break;
+                    case 4: res += 16; break;
+                    case 5: res += 24; break;
+                    case 6: res += 40; break;
+                    case 7: res += 56; break;
+                    default: res += 32; break;
+                }
+                const s1 = sw === 0 ? "ab" : "cde";
+                const tag = `k=$${s1}!`;
+                return res + tag.length;
+            }
+
+            // `OP_GET_CELL` / `OP_SET_CELL` via captured parameter `c` (`captured_params` wraps `c`
+            // into a cell before pc 0 so ZERO `OP_NEW_CELL` is emitted and the loop runs 100% natively!)
+            function snapCellKernel(c, n, capture) {
+                let sum = 0;
+                for (let i = 0; i < n; i++) {
+                    c = c + i + 2;
+                    sum = sum + c;
+                }
+                if (capture) {
+                    const reader = function() { return c; };
+                    return sum + reader();
+                }
+                return sum + c;
+            }
+
+            // `OP_TRY_PUSH` liveness soundness: `preserved` defined BEFORE `try`, modified inside,
+            // read inside `catch` — snapshot liveness MUST keep all registers live!
+            function snapTryLiveness(x, shouldThrow) {
+                let preserved = x * 7 + 5;
+                let extra = x + 11;
+                try {
+                    if (shouldThrow) {
+                        preserved = preserved + 100;
+                        throw new Error("boom");
+                    }
+                    return preserved + extra;
+                } catch (e) {
+                    return preserved * 2 + extra;
+                }
+            }
+
+            [Box, snapOpsKernel, snapCellKernel, snapTryLiveness];
+        """
+        let bundle1: u64 = vm.eval("pl_snap_ops.js", src1)?
+        let items1: Vec<u64> = vm.arrays[bloodjs.as_id(bundle1).to_u64()].elems.clone()
+        let fn_box: u64 = items1[0]
+        let fn_ops: u64 = items1[1]
+        let fn_cell: u64 = items1[2]
+        let fn_try: u64 = items1[3]
+
+        // Verify `Box` constructor has `OP_CHECK_NEW`
+        assert pl_proto_has_op(vm.protos[vm.closures[bloodjs.as_id(fn_box).to_u64()].proto_id.to_u64()], bloodjs.OP_CHECK_NEW)
+
+        // 4A-1: `snapOpsKernel` (`OP_INSTANCEOF`, `OP_IN`, `OP_SWITCH`, `OP_CALL_METHOD`, `OP_NEW_CALL`, `OP_STR_CONCAT`)
+        pl_check_snap_parity_fn(
+            mut vm,
+            lay,
+            fn_ops,
+            [
+                [bloodjs.val_int(2i32), bloodjs.val_int(5i32), bloodjs.val_int(0i32)],
+                [bloodjs.val_int(4i32), bloodjs.val_int(9i32), bloodjs.val_int(3i32)],
+                [bloodjs.val_int(7i32), bloodjs.val_int(1i32), bloodjs.val_int(99i32)],
+            ],
+            [
+                bloodjs.OP_INSTANCEOF,
+                bloodjs.OP_IN,
+                bloodjs.OP_SWITCH,
+                bloodjs.OP_CALL_METHOD,
+                bloodjs.OP_NEW_CALL,
+                bloodjs.OP_STR_CONCAT,
+            ],
+        )?
+
+        // 4A-2: `snapCellKernel` (`OP_GET_CELL`, `OP_SET_CELL`)
+        // Note: inner `function()` creation uses `OP_CLOSURE` (not inlined), so allow_unsupported_deopt = true
+        // while verifying `OP_GET_CELL` / `OP_SET_CELL` themselves emit `LoadUpval`/`StoreUpval` (HIR_UPVAL_CELL)
+        // and execute bit-identically through `compile_hir_from_snapshot`!
+        let pid_cell: u64 = vm.closures[bloodjs.as_id(fn_cell).to_u64()].proto_id.to_u64()
+        assert pl_proto_has_op(vm.protos[pid_cell], bloodjs.OP_GET_CELL)
+        assert pl_proto_has_op(vm.protos[pid_cell], bloodjs.OP_SET_CELL)
+        let hf_cell: HirFunc = build_hir_from_snapshot(pack_hir_compile_input(vm, pid_cell, lay, .None))?
+        hf_cell.verify()?
+        let saw_cell_load: bool = false
+        let saw_cell_store: bool = false
+        for n in hf_cell.nodes {
+            if n.op == .LoadUpval && n.aux == HIR_UPVAL_CELL { saw_cell_load = true }
+            if n.op == .StoreUpval && n.aux == HIR_UPVAL_CELL { saw_cell_store = true }
+        }
+        assert saw_cell_load && saw_cell_store
+        pl_check_snap_parity_fn(
+            mut vm,
+            lay,
+            fn_cell,
+            [
+                [bloodjs.val_int(1i32), bloodjs.val_int(0i32), bloodjs.VAL_FALSE],
+                [bloodjs.val_int(4i32), bloodjs.val_int(5i32), bloodjs.VAL_FALSE],
+                [bloodjs.val_int(7i32), bloodjs.val_int(8i32), bloodjs.VAL_TRUE],
+            ],
+            [bloodjs.OP_GET_CELL, bloodjs.OP_SET_CELL],
+            true,
+        )?
+
+        // 4A-3: `snapTryLiveness` (`OP_TRY_PUSH` liveness soundness across deopt -> catch!)
+        pl_check_snap_parity_fn(
+            mut vm,
+            lay,
+            fn_try,
+            [
+                [bloodjs.val_int(6i32), bloodjs.VAL_FALSE],
+                [bloodjs.val_int(6i32), bloodjs.VAL_TRUE],
+                [bloodjs.val_int(19i32), bloodjs.VAL_TRUE],
+            ],
+            [bloodjs.OP_TRY_PUSH],
+            true,
+        )?
+
+        // 4B. `OP_GET_SLOT` / `OP_SET_SLOT` emitted by real compiler (large spilled outer scope!)
+        let slot_src: str = "(function makeSnapScoped() {\n"
+        for i in 0i32..220i32 {
+            slot_src = "${slot_src}let s${i} = ${i};\n"
+        }
+        slot_src = "${slot_src}return function snapSlotKernel(d) { s1 = s1 + d; s200 = s200 + s0 + 1; return s0 + s1 + s200; };\n})();\n"
+        let fn_slot: u64 = vm.eval("pl_snap_slots.js", slot_src)?
+        // Run interpreter baseline & snapshot parity on fresh VMs so state mutation stays identical.
+        let pid_slot: u64 = vm.closures[bloodjs.as_id(fn_slot).to_u64()].proto_id.to_u64()
+        assert pl_proto_has_op(vm.protos[pid_slot], bloodjs.OP_GET_SLOT)
+        assert pl_proto_has_op(vm.protos[pid_slot], bloodjs.OP_SET_SLOT)
+        let _ = vm.call_val(fn_slot, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(3i32)])?
+
+        let helpers: Vec<u64> = math_addrs()
+        let x64_lay: Lay = lay
+        x64_lay.x64 = true
+        x64_lay.jscvt = false
+        for is_pk in [false, true] {
+            let inp_s: HirCompileInput = if is_pk {
+                pack_hir_peak_input(mut vm, pid_slot, lay)
+            } else {
+                pack_hir_compile_input(vm, pid_slot, lay, .None)
+            }
+            let dec_s: HirCompileInput = decode_hir_input_words(encode_hir_input_words(inp_s).view_of())?
+            let hf_s: HirFunc = build_hir_from_snapshot(dec_s)?
+            hf_s.verify()?
+            assert pl_count_unsupported_deopts(hf_s) == 0u32
+            let out_s: HirCompileOutput = compile_hir_from_snapshot(dec_s, helpers)?
+            let out_s_asks: bool = out_s.has_asks
+            let assert .Some((code_s, dtab_s)) = install_hir_output(out_s, capture_compile_epoch(vm, pid_slot))?
+            defer code_s.release()
+
+            // Compare fresh VM interpreter vs snapshot-compiled native execution step by step!
+            let vm_ref: bloodjs.Vm = bloodjs.Vm.new()
+            vm_ref.jit_threshold = 0u32
+            let fn_ref: u64 = vm_ref.eval("pl_snap_slots_ref.js", slot_src)?
+            let _ = vm_ref.call_val(fn_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(3i32)])?
+            if is_pk {
+                // Fast run above already ran one step on `vm`, advance `vm_ref` to match.
+                let _ = vm_ref.call_val(fn_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(5i32)])?
+                let _ = vm_ref.call_val(fn_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(-2i32)])?
+            }
+            for dv in [5i32, -2i32] {
+                let want_s: u64 = vm_ref.call_val(fn_ref, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(dv)])?
+                let got_s: FastRunResult = pl_run_installed(mut vm, code_s, dtab_s, out_s_asks, fn_slot, bloodjs.VAL_UNDEFINED, [bloodjs.val_int(dv)])?
+                assert !got_s.exited
+                assert pl_val_exact_eq(got_s.ret_val, want_s)
+            }
+
+            let x64_s: HirCompileInput = if is_pk {
+                pack_hir_peak_input(mut vm, pid_slot, x64_lay)
+            } else {
+                pack_hir_compile_input(vm, pid_slot, x64_lay, .None)
+            }
+            let x64_out_s: HirCompileOutput = compile_hir_from_snapshot(x64_s, helpers)?
+            assert x64_out_s.x64 && !x64_out_s.code_bytes.is_empty()
+        }
+
+        pl_verify_vm_clean(mut vm)
+    }
+}
